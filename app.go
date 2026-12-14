@@ -1,0 +1,1247 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/google/uuid"
+	"github.com/wailsapp/wails/v2/pkg/runtime"
+
+	"lathe/internal/chat"
+	"lathe/internal/config"
+	"lathe/internal/events"
+	"lathe/internal/mcps"
+	"lathe/internal/mockmodel"
+	"lathe/internal/provider"
+	"lathe/internal/shell"
+	"lathe/internal/store"
+	"lathe/internal/tools"
+)
+
+// App 是 Wails 绑定层：这里导出的方法即前端可调用的 API。
+type App struct {
+	ctx     context.Context
+	cfg     *config.Config
+	store   *store.Store
+	service *chat.Service
+	// quit 是宿主注册的「真正退出」入口。
+	//
+	// 不能让这里直接调 runtime.Quit：那样会绕过托盘把 quitting 置位，
+	// OnBeforeClose 会把退出当成关闭拦成隐藏，进程反而退不掉。
+	quit func()
+}
+
+// NewApp 构造绑定层。
+func NewApp(cfg *config.Config, st *store.Store) *App {
+	return &App{cfg: cfg, store: st}
+}
+
+// AttachService 注入对话服务。
+//
+// 服务需要 App 作为事件出口，因此必须在本结构创建之后再装配。
+func (a *App) AttachService(service *chat.Service) {
+	a.service = service
+}
+
+// SetQuitHandler 注入宿主的退出入口（Windows 下是托盘退出，其他平台是直接退出）。
+func (a *App) SetQuitHandler(quit func()) {
+	a.quit = quit
+}
+
+// Quit 从界面退出应用。
+//
+// 提供它的理由：托盘不可见时（Windows 把图标收进溢出浮层、或用户把图标拖掉了）
+// 关闭按钮只会隐藏窗口，界面上再无退出入口，用户只能用任务管理器杀进程。
+// 退出仍然走同一条路，不绕开 store.Close（否则 SQLite 的 WAL 不会合并）。
+func (a *App) Quit() {
+	if a.quit == nil {
+		return
+	}
+	a.quit()
+}
+
+// startup 保存 Wails 上下文。
+func (a *App) startup(ctx context.Context) {
+	a.ctx = ctx
+}
+
+// shutdown 关闭数据库。
+func (a *App) shutdown(_ context.Context) {
+	if err := a.store.Close(); err != nil {
+		runtime.LogErrorf(a.ctx, "close store: %v", err)
+	}
+}
+
+// Emit 实现 chat.Emitter，把事件推给前端。
+func (a *App) Emit(name string, payload any) {
+	runtime.EventsEmit(a.ctx, name, payload)
+}
+
+// --- 供应商与模型 ---
+
+// ProviderView 是暴露给前端的供应商视图，不包含凭据明文。
+type ProviderView struct {
+	ID            string        `json:"id"`
+	Name          string        `json:"name"`
+	BaseURL       string        `json:"baseURL"`
+	Protocol      string        `json:"protocol"`
+	HasAPIKey     bool          `json:"hasAPIKey"`
+	APIKeyPreview string        `json:"apiKeyPreview"`
+	Models        []store.Model `json:"models"`
+}
+
+// ListProviders 返回供应商及其模型列表。
+func (a *App) ListProviders() ([]ProviderView, error) {
+	providers, err := a.store.ListProviders(a.ctx)
+	if err != nil {
+		return nil, err
+	}
+	models, err := a.store.ListAllModels(a.ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	views := make([]ProviderView, 0, len(providers))
+	for _, p := range providers {
+		view := ProviderView{
+			ID:            p.ID,
+			Name:          p.Name,
+			BaseURL:       p.BaseURL,
+			Protocol:      config.Protocol(p.Protocol),
+			HasAPIKey:     strings.TrimSpace(p.APIKey) != "",
+			APIKeyPreview: maskKey(p.APIKey),
+		}
+		for _, m := range models {
+			if m.ProviderID == p.ID {
+				view.Models = append(view.Models, m)
+			}
+		}
+		views = append(views, view)
+	}
+	return views, nil
+}
+
+// CreateProvider 新建供应商，可同时登记首个模型。
+//
+// protocol 决定请求形状与推理参数，必须是 config.Protocols() 里的取值。
+// 内置离线供应商 mock 不需要真实凭据，apiKey 允许为空。
+func (a *App) CreateProvider(name, baseURL, apiKey, modelName, protocol string) (ProviderView, error) {
+	name = strings.TrimSpace(name)
+	baseURL = strings.TrimSpace(baseURL)
+	if name == "" {
+		return ProviderView{}, errors.New("app: provider name is required")
+	}
+	if !config.IsValidProtocol(protocol) {
+		return ProviderView{}, fmt.Errorf("app: 不支持的协议%q，可选：%s",
+			protocol, strings.Join(config.Protocols(), "|"))
+	}
+	protocol = config.Protocol(protocol)
+	isMock := name == provider.MockProviderName
+	if baseURL == "" {
+		if protocol == config.ProtocolAnthropic {
+			baseURL = config.DefaultAnthropicBaseURL
+		} else {
+			baseURL = config.DefaultBaseURL
+		}
+	}
+	if !isMock && strings.TrimSpace(apiKey) == "" {
+		return ProviderView{}, errors.New("app: api key is required")
+	}
+
+	p, err := a.store.CreateProvider(a.ctx, store.Provider{
+		ID:       uuid.NewString(),
+		Name:     name,
+		BaseURL:  baseURL,
+		APIKey:   strings.TrimSpace(apiKey),
+		Protocol: protocol,
+	})
+	if err != nil {
+		return ProviderView{}, err
+	}
+
+	modelName = strings.TrimSpace(modelName)
+	if modelName == "" {
+		switch {
+		case isMock:
+			modelName = provider.MockModelName
+		case protocol == config.ProtocolAnthropic:
+			modelName = config.DefaultAnthropicModelName
+		default:
+			modelName = config.DefaultModelName
+		}
+	}
+	// 离线供应商一次登记全部内置模型，便于在同一会话里切换演示与审批两条路径。
+	modelNames := []string{modelName}
+	if isMock {
+		modelNames = append(mockmodel.Names(), modelName)
+	}
+	created := make([]store.Model, 0, len(modelNames))
+	seen := make(map[string]struct{}, len(modelNames))
+	for _, name := range modelNames {
+		if _, ok := seen[name]; ok {
+			continue
+		}
+		seen[name] = struct{}{}
+		model, err := a.store.CreateModel(a.ctx, store.Model{
+			ID:            uuid.NewString(),
+			ProviderID:    p.ID,
+			Name:          name,
+			Label:         name,
+			ContextWindow: config.DefaultContextTokens,
+			Capabilities:  config.DefaultCapabilities,
+			Reasoning:     defaultReasoningFor(protocol),
+		})
+		if err != nil {
+			return ProviderView{}, err
+		}
+		created = append(created, model)
+	}
+
+	return ProviderView{
+		ID:            p.ID,
+		Name:          p.Name,
+		BaseURL:       p.BaseURL,
+		Protocol:      p.Protocol,
+		HasAPIKey:     strings.TrimSpace(p.APIKey) != "",
+		APIKeyPreview: maskKey(p.APIKey),
+		Models:        created,
+	}, nil
+}
+
+// defaultReasoningFor 返回新登记模型的默认推理级别。
+//
+// 两个协议都从 none 起步：用户没有主动选档位时不应默默开思考。
+func defaultReasoningFor(string) string {
+	return config.ReasoningNone
+}
+
+// UpdateProvider 更新供应商。apiKey 为空表示保留原凭据。
+//
+// 协议同样可改：改了协议后旧模型上不合法的推理级别由 SetSessionModel 拦下。
+func (a *App) UpdateProvider(providerID, name, baseURL, apiKey, protocol string) error {
+	name = strings.TrimSpace(name)
+	baseURL = strings.TrimSpace(baseURL)
+	if name == "" || baseURL == "" {
+		return errors.New("app: provider name and base url are required")
+	}
+	if !config.IsValidProtocol(protocol) {
+		return fmt.Errorf("app: 不支持的协议%q，可选：%s",
+			protocol, strings.Join(config.Protocols(), "|"))
+	}
+	return a.store.UpdateProvider(a.ctx, store.Provider{
+		ID:       providerID,
+		Name:     name,
+		BaseURL:  baseURL,
+		APIKey:   strings.TrimSpace(apiKey),
+		Protocol: config.Protocol(protocol),
+	})
+}
+
+// DeleteProvider 删除供应商及其模型。
+func (a *App) DeleteProvider(providerID string) error {
+	return a.store.DeleteProvider(a.ctx, providerID)
+}
+
+// ClearProviderKey 清除供应商的 API 密钥（清除后该供应商失去认证）。
+func (a *App) ClearProviderKey(providerID string) error {
+	return a.store.ClearProviderKey(a.ctx, providerID)
+}
+
+// TestProvider 验证供应商凭据可用，并返回可用模型 ID。
+func (a *App) TestProvider(providerID string) ([]string, error) {
+	p, err := a.store.GetProvider(a.ctx, providerID)
+	if err != nil {
+		return nil, err
+	}
+	if p.Name == provider.MockProviderName {
+		// 离线供应商直接返回内置模型清单，不走 HTTP。
+		return mockmodel.Names(), nil
+	}
+	ids, err := provider.ProbeModels(a.ctx, p.Protocol, p.BaseURL, p.APIKey)
+	if err != nil {
+		return nil, fmt.Errorf("app: test provider %q: %w", p.Name, err)
+	}
+	return ids, nil
+}
+
+// SyncModels 把探测到的模型写入数据库，已存在的模型跳过。
+func (a *App) SyncModels(providerID string, modelNames []string) ([]store.Model, error) {
+	existing, err := a.store.ListModels(a.ctx, providerID)
+	if err != nil {
+		return nil, err
+	}
+	known := make(map[string]struct{}, len(existing))
+	for _, m := range existing {
+		known[m.Name] = struct{}{}
+	}
+
+	for _, name := range modelNames {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			continue
+		}
+		if _, ok := known[name]; ok {
+			continue
+		}
+		if _, err := a.store.CreateModel(a.ctx, store.Model{
+			ID:            uuid.NewString(),
+			ProviderID:    providerID,
+			Name:          name,
+			Label:         name,
+			ContextWindow: config.DefaultContextTokens,
+			Capabilities:  config.DefaultCapabilities,
+		}); err != nil {
+			return nil, err
+		}
+		known[name] = struct{}{}
+	}
+	return a.store.ListModels(a.ctx, providerID)
+}
+
+// CreateModel 手动新增一个模型。
+//
+// capabilities 决定请求怎么组装：声明了 image 的模型才会收到 base64 图片部分。
+func (a *App) CreateModel(
+	providerID, modelName, label string,
+	contextWindow int,
+	capabilities []string,
+) (store.Model, error) {
+	modelName = strings.TrimSpace(modelName)
+	if modelName == "" {
+		return store.Model{}, errors.New("app: model name is required")
+	}
+	if contextWindow <= 0 {
+		contextWindow = config.DefaultContextTokens
+	}
+	label = strings.TrimSpace(label)
+	if label == "" {
+		label = modelName
+	}
+	normalized, err := config.NormalizeCapabilities(capabilities)
+	if err != nil {
+		return store.Model{}, err
+	}
+	return a.store.CreateModel(a.ctx, store.Model{
+		ID:            uuid.NewString(),
+		ProviderID:    providerID,
+		Name:          modelName,
+		Label:         label,
+		ContextWindow: contextWindow,
+		Capabilities:  normalized,
+	})
+}
+
+// UpdateModel 调整模型的显示名、上下文窗口、默认推理级别与输入能力。
+//
+// 推理级别按模型所属供应商的协议校验：Anthropic 没有 minimal，却有 xhigh/max。
+func (a *App) UpdateModel(
+	modelID, label string,
+	contextWindow int,
+	reasoning string,
+	capabilities []string,
+) error {
+	protocol, err := a.protocolOfModel(modelID)
+	if err != nil {
+		return err
+	}
+	if !config.IsValidReasoningFor(protocol, reasoning) {
+		return fmt.Errorf("app: 推理级别%q不适用于%s协议，可选：%s",
+			reasoning, config.Protocol(protocol), strings.Join(config.ReasoningLevelsFor(protocol), "|"))
+	}
+	if contextWindow <= 0 {
+		contextWindow = config.DefaultContextTokens
+	}
+	normalized, err := config.NormalizeCapabilities(capabilities)
+	if err != nil {
+		return err
+	}
+	return a.store.UpdateModel(a.ctx, store.Model{
+		ID:            modelID,
+		Label:         strings.TrimSpace(label),
+		ContextWindow: contextWindow,
+		Reasoning:     strings.TrimSpace(reasoning),
+		Capabilities:  normalized,
+	})
+}
+
+// protocolOfModel 查出模型所属供应商的协议。
+func (a *App) protocolOfModel(modelID string) (string, error) {
+	m, err := a.store.GetModel(a.ctx, modelID)
+	if err != nil {
+		return "", err
+	}
+	p, err := a.store.GetProvider(a.ctx, m.ProviderID)
+	if err != nil {
+		return "", err
+	}
+	return config.Protocol(p.Protocol), nil
+}
+
+// DeleteModel 删除模型。
+func (a *App) DeleteModel(modelID string) error {
+	return a.store.DeleteModel(a.ctx, modelID)
+}
+
+// --- 会话 ---
+
+// CreateSession 新建会话。
+//
+// workDir 为空表示沿用当前默认值；非空则作为该会话的工作目录快照。
+// 创建后该目录不可修改：工具历史里全是相对路径，中途换根会让上下文失效。
+func (a *App) CreateSession(title, workDir string) (store.Session, error) {
+	service, err := a.chatService()
+	if err != nil {
+		return store.Session{}, err
+	}
+	return service.CreateSession(a.ctx, title, workDir)
+}
+
+// ListSessions 按更新时间倒序列出会话。
+func (a *App) ListSessions() ([]store.Session, error) {
+	service, err := a.chatService()
+	if err != nil {
+		return nil, err
+	}
+	return service.ListSessions(a.ctx)
+}
+
+// GetSession 返回会话设置。
+func (a *App) GetSession(sessionID string) (store.Session, error) {
+	service, err := a.chatService()
+	if err != nil {
+		return store.Session{}, err
+	}
+	return service.GetSession(a.ctx, sessionID)
+}
+
+// ListMessages 列出会话的持久化消息。
+func (a *App) ListMessages(sessionID string) ([]store.Message, error) {
+	service, err := a.chatService()
+	if err != nil {
+		return nil, err
+	}
+	return service.ListMessages(a.ctx, sessionID)
+}
+
+// RenameSession 重命名会话。
+func (a *App) RenameSession(sessionID, title string) error {
+	title = strings.TrimSpace(title)
+	if title == "" {
+		return errors.New("app: session title is required")
+	}
+	return a.store.UpdateTitle(a.ctx, sessionID, title)
+}
+
+// DeleteSession 删除会话及其消息。
+func (a *App) DeleteSession(sessionID string) error {
+	service, err := a.chatService()
+	if err != nil {
+		return err
+	}
+	return service.DeleteSession(a.ctx, sessionID)
+}
+
+// SetSessionModel 切换会话使用的供应商、模型与推理级别。
+func (a *App) SetSessionModel(sessionID, providerID, modelID, reasoning string) error {
+	service, err := a.chatService()
+	if err != nil {
+		return err
+	}
+	return service.SetSessionModel(a.ctx, sessionID, providerID, modelID, reasoning)
+}
+
+// SendMessage 发送一条用户消息。输出通过 agent:* 事件推送。
+//
+// files 为空表示纯文本消息；非空时每个文件的模态都必须被模型声明支持。
+// 附件只落盘并记录元信息，正文不内联 base64。
+func (a *App) SendMessage(sessionID, content, reasoning string, files []chat.Attachment) error {
+	return a.SendTrackedMessage(sessionID, content, reasoning, "", files)
+}
+
+// SendTrackedMessage 发送一条消息，并带上前端生成的本地占位 id。
+//
+// 会话忙时（排队、引导插队）后端无法把参数里的占位 id 与回执一一对应，
+// 只能原样透传；前端靠它把 agent:user 回执贴回正确的气泡。
+func (a *App) SendTrackedMessage(sessionID, content, reasoning, localID string, files []chat.Attachment) error {
+	service, err := a.chatService()
+	if err != nil {
+		return err
+	}
+	return service.SendTracked(a.ctx, sessionID, content, reasoning, localID, files, false)
+}
+
+// SendQueuedMessage 会话忙时排队或插队发送，而不是直接报错。
+//
+// steer 为真时先停掉当前回合，把本条排在队头——「打断并转向」的语义。
+func (a *App) SendQueuedMessage(
+	sessionID, content, reasoning string,
+	files []chat.Attachment,
+	steer bool,
+) error {
+	return a.SendTrackedQueuedMessage(sessionID, content, reasoning, "", files, steer)
+}
+
+// SendTrackedQueuedMessage 排队/插队发送，并带上前端生成的本地占位 id。
+func (a *App) SendTrackedQueuedMessage(
+	sessionID, content, reasoning, localID string,
+	files []chat.Attachment,
+	steer bool,
+) error {
+	service, err := a.chatService()
+	if err != nil {
+		return err
+	}
+	return service.SendTracked(a.ctx, sessionID, content, reasoning, localID, files, steer)
+}
+
+// SteerQueuedMessage 把队列里指定的一条提到队头，并打断当前回合。
+//
+// 与 SendQueued 的区别：那条是「发一条新消息并顺便插队」，
+// 这里是对已经在排队的消息重新排位——界面上的「引导」按钮就点在这条上。
+func (a *App) SteerQueuedMessage(sessionID, localID string) error {
+	service, err := a.chatService()
+	if err != nil {
+		return err
+	}
+	return service.SteerQueued(a.ctx, sessionID, localID)
+}
+
+// CancelQueuedMessage 把一条排队中的消息撤单（尚未开始执行的那一条）。
+func (a *App) CancelQueuedMessage(sessionID, localID string) error {
+	service, err := a.chatService()
+	if err != nil {
+		return err
+	}
+	return service.CancelQueued(a.ctx, sessionID, localID)
+}
+
+// EditQueuedMessage 原地替换一条排队消息的正文与附件。
+//
+// files 是整组替换：用户删掉的附件不应因为「后端没收到删除信号」而复活。
+func (a *App) EditQueuedMessage(
+	sessionID, localID, content string,
+	files []chat.Attachment,
+) error {
+	service, err := a.chatService()
+	if err != nil {
+		return err
+	}
+	return service.EditQueued(a.ctx, sessionID, localID, content, files)
+}
+
+// QueuedMessageDetail 返回一条排队消息的完整内容（含附件 base64）。
+//
+// 只在用户点「编辑」时调：列表快照不带图片数据，否则每次队列变化都要搬运几 MB。
+func (a *App) QueuedMessageDetail(sessionID, localID string) (events.QueuedItem, error) {
+	service, err := a.chatService()
+	if err != nil {
+		return events.QueuedItem{}, err
+	}
+	return service.QueuedDetail(sessionID, localID)
+}
+
+// SessionRunState 是会话真实的后台执行状态。
+//
+// 前端在切换会话时会把面板整体卸载重建，本地 running 会归 false；
+// 重新挂载后必须能问到这里，否则会出现「界面空闲、后端仍在跑」。
+type SessionRunState struct {
+	Running bool `json:"running"`
+	// Pending 是排队中的消息条数。
+	Pending int `json:"pending"`
+	// Queued 是排队消息的快照，供界面渲染可展开的队列列表。
+	Queued []events.QueuedItem `json:"queued,omitempty"`
+}
+
+// SessionRunState 读取会话的执行与排队状态。
+func (a *App) SessionRunState(sessionID string) (SessionRunState, error) {
+	service, err := a.chatService()
+	if err != nil {
+		return SessionRunState{}, err
+	}
+	id := strings.TrimSpace(sessionID)
+	queued := service.QueuedMessages(id)
+	return SessionRunState{
+		Running: service.IsRunning(id),
+		Pending: service.PendingMessages(id),
+		Queued:  queued,
+	}, nil
+}
+
+// PendingInteractions 返回会话当前挂起中的审批与提问。
+//
+// 前端切换会话时面板整体重建，本地 state 归零；
+// 没有这个查询入口就会出现「回合仍在阻塞，但审批/提问卡片消失了」。
+func (a *App) PendingInteractions(sessionID string) (events.Interaction, error) {
+	service, err := a.chatService()
+	if err != nil {
+		return events.Interaction{}, err
+	}
+	return service.PendingInteractions(strings.TrimSpace(sessionID)), nil
+}
+
+// AttachmentPath 返回附件在磁盘上的绝对路径。
+//
+// 供界面上的「复制文件路径」与「在系统中打开」使用。
+// 路径越界（绝对路径或带 ..）由 attachments 包报错，不在这里额外判断。
+func (a *App) AttachmentPath(path string) (string, error) {
+	service, err := a.chatService()
+	if err != nil {
+		return "", err
+	}
+	return service.AttachmentPath(path)
+}
+
+// RevealAttachment 在系统文件管理器中定位该附件。
+//
+// Wails 没有内置的「在目录中选中文件」，因此按平台用系统命令实现
+// （见 reveal_*.go）。
+func (a *App) RevealAttachment(path string) error {
+	abs, err := a.AttachmentPath(path)
+	if err != nil {
+		return err
+	}
+	return revealInFileManager(abs)
+}
+
+// ReadAttachment 把图片附件读成 data URL，供消息气泡显示缩略图。
+//
+// 只有 MIME、大小与相对路径落库，二进制在数据目录里按需读回；
+// 路径越界由 attachments 包拒绝，这里不再额外做沙箱判断。
+func (a *App) ReadAttachment(path, mimeType string) (string, error) {
+	service, err := a.chatService()
+	if err != nil {
+		return "", err
+	}
+	return service.ReadAttachment(store.Attachment{Path: path, MimeType: mimeType})
+}
+
+// StopMessage 取消会话中正在执行的回合。
+func (a *App) StopMessage(sessionID string) error {
+	service, err := a.chatService()
+	if err != nil {
+		return err
+	}
+	service.Stop(sessionID)
+	return nil
+}
+
+// CancelToolCall 单独取消本轮里的一次工具调用，回合本身继续跑。
+//
+// 与 StopMessage 的区别是“停一次”与“停下整轮”：
+// 用户只想拦住那个卡住的命令（例如一条写得不对的 run_command），
+// 不应该连模型后面要说的话一起丢掉。
+func (a *App) CancelToolCall(sessionID, callID string) error {
+	service, err := a.chatService()
+	if err != nil {
+		return err
+	}
+	return service.CancelTool(sessionID, callID)
+}
+
+// RegenerateMessage 丢弃上一轮输出并基于最后一条用户消息重跑。
+func (a *App) RegenerateMessage(sessionID string) error {
+	service, err := a.chatService()
+	if err != nil {
+		return err
+	}
+	return service.Regenerate(a.ctx, sessionID)
+}
+
+// SearchMessages 按关键词跨会话检索消息正文。
+func (a *App) SearchMessages(keyword string, limit int) ([]store.MessageHit, error) {
+	service, err := a.chatService()
+	if err != nil {
+		return nil, err
+	}
+	return service.SearchMessages(a.ctx, keyword, limit)
+}
+
+// ExportSessionMarkdown 把会话导出为 Markdown 文本，由前端负责写盘或复制。
+func (a *App) ExportSessionMarkdown(sessionID string) (string, error) {
+	service, err := a.chatService()
+	if err != nil {
+		return "", err
+	}
+	return service.ExportMarkdown(a.ctx, sessionID)
+}
+
+// SetMessageFeedback 记录用户对某条消息的评价（good / bad / 空串清除）。
+func (a *App) SetMessageFeedback(messageID, feedback string) error {
+	service, err := a.chatService()
+	if err != nil {
+		return err
+	}
+	return service.SetMessageFeedback(a.ctx, messageID, feedback)
+}
+
+// DeleteMessage 删除一条消息及其配对的工具消息。
+func (a *App) DeleteMessage(sessionID, messageID string) error {
+	service, err := a.chatService()
+	if err != nil {
+		return err
+	}
+	return service.DeleteMessage(a.ctx, sessionID, messageID)
+}
+
+// BranchSession 把会话历史（可截到 untilSeq）复制为新会话并返回它。
+func (a *App) BranchSession(sessionID string, untilSeq int64) (store.Session, error) {
+	service, err := a.chatService()
+	if err != nil {
+		return store.Session{}, err
+	}
+	return service.BranchSession(a.ctx, sessionID, untilSeq)
+}
+
+// CompactSession 手动压缩会话历史，返回新的摘要边界与摘要字符数。
+//
+// 与自动压缩共用同一套摘要模型与落库路径，区别只在触发时机：
+// 用户明确要求时立即执行，不等 token 阀值。
+func (a *App) CompactSession(sessionID string) (chat.CompactResult, error) {
+	service, err := a.chatService()
+	if err != nil {
+		return chat.CompactResult{}, err
+	}
+	return service.Compact(a.ctx, sessionID)
+}
+
+// ClearSessionMessages 清空会话的聊天记录与摘要，保留标题与模型设置。
+func (a *App) ClearSessionMessages(sessionID string) error {
+	service, err := a.chatService()
+	if err != nil {
+		return err
+	}
+	return service.ClearMessages(a.ctx, sessionID)
+}
+
+// SetSessionCompactionModel 设置压缩摘要专用的供应商与模型。
+//
+// 两者传空表示跟随会话当前模型，这是新建会话的默认值。
+func (a *App) SetSessionCompactionModel(sessionID, providerID, modelID string) error {
+	service, err := a.chatService()
+	if err != nil {
+		return err
+	}
+	return service.SetSessionCompactionModel(a.ctx, sessionID, providerID, modelID)
+}
+
+// ResolveAsk 把用户对带选项提问的回答回传给挂起的工具。
+func (a *App) ResolveAsk(requestID, answer string) error {
+	service, err := a.chatService()
+	if err != nil {
+		return err
+	}
+	return service.ResolveAsk(a.ctx, requestID, answer)
+}
+
+// --- 子代理与后台命令 ---
+
+// ListSubAgents 返回全部子代理定义。
+func (a *App) ListSubAgents() ([]store.SubAgent, error) {
+	service, err := a.chatService()
+	if err != nil {
+		return nil, err
+	}
+	return service.ListSubAgents(a.ctx)
+}
+
+// SaveSubAgent 新建或更新一条子代理定义。
+func (a *App) SaveSubAgent(item store.SubAgent) (store.SubAgent, error) {
+	service, err := a.chatService()
+	if err != nil {
+		return store.SubAgent{}, err
+	}
+	return service.SaveSubAgent(a.ctx, item)
+}
+
+// DeleteSubAgent 删除子代理定义及其会话关联。
+func (a *App) DeleteSubAgent(id string) error {
+	service, err := a.chatService()
+	if err != nil {
+		return err
+	}
+	return service.DeleteSubAgent(a.ctx, id)
+}
+
+// SessionSubAgents 返回会话可用的全部子代理与已启用集合。
+func (a *App) SessionSubAgents(sessionID string) (chat.SessionSubAgentView, error) {
+	service, err := a.chatService()
+	if err != nil {
+		return chat.SessionSubAgentView{}, err
+	}
+	agents, enabled, err := service.SessionSubAgents(a.ctx, sessionID)
+	if err != nil {
+		return chat.SessionSubAgentView{}, err
+	}
+	return chat.SessionSubAgentView{Agents: agents, Enabled: enabled}, nil
+}
+
+// SetSessionSubAgents 整体替换会话启用的子代理集合。
+func (a *App) SetSessionSubAgents(sessionID string, ids []string) error {
+	service, err := a.chatService()
+	if err != nil {
+		return err
+	}
+	return service.SetSessionSubAgents(a.ctx, sessionID, ids)
+}
+
+// BackgroundTasks 返回会话工作目录下的后台命令任务。
+func (a *App) BackgroundTasks(sessionID string) ([]chat.BackgroundTaskView, error) {
+	service, err := a.chatService()
+	if err != nil {
+		return nil, err
+	}
+	return service.BackgroundTasks(a.ctx, sessionID)
+}
+
+// StopBackgroundTask 终止一条后台命令。
+func (a *App) StopBackgroundTask(sessionID, taskID string) error {
+	service, err := a.chatService()
+	if err != nil {
+		return err
+	}
+	return service.StopBackgroundTask(a.ctx, sessionID, taskID)
+}
+
+// ReasoningLevels 返回 OpenAI 兼容协议下的可用推理级别。
+func (a *App) ReasoningLevels() []string {
+	return config.ReasoningLevels()
+}
+
+// Protocols 返回可选协议。
+func (a *App) Protocols() []string {
+	return config.Protocols()
+}
+
+// ProtocolReasoningLevels 返回「协议 → 可选推理级别」。
+//
+// 推理档位由协议决定（Anthropic 没有 minimal，有 xhigh/max），
+// 界面需要一次拿全才能把选择器开对，不用按供应商逐个请求。
+func (a *App) ProtocolReasoningLevels() map[string][]string {
+	return config.ProtocolReasoningLevels()
+}
+
+// ReasoningLevelsForProtocol 返回某个协议可用的推理级别。
+func (a *App) ReasoningLevelsForProtocol(protocol string) ([]string, error) {
+	if !config.IsValidProtocol(protocol) {
+		return nil, fmt.Errorf("app: 不支持的协议%q", protocol)
+	}
+	return config.ReasoningLevelsFor(protocol), nil
+}
+
+// ApprovalModes 返回可选的审批模式。
+func (a *App) ApprovalModes() []string {
+	return config.ApprovalModes()
+}
+
+// SetSessionApproval 切换会话的审批模式。
+func (a *App) SetSessionApproval(sessionID, approval string) error {
+	service, err := a.chatService()
+	if err != nil {
+		return err
+	}
+	return service.SetSessionApproval(a.ctx, sessionID, approval)
+}
+
+// ResolveApproval 回应一次工具调用审批请求。
+func (a *App) ResolveApproval(requestID string, approved, alwaysAllow bool, reason string) error {
+	service, err := a.chatService()
+	if err != nil {
+		return err
+	}
+	return service.ResolveApproval(a.ctx, requestID, approved, alwaysAllow, reason)
+}
+
+// SetSessionPinned 设置会话是否置顶。
+func (a *App) SetSessionPinned(sessionID string, pinned bool) error {
+	service, err := a.chatService()
+	if err != nil {
+		return err
+	}
+	return service.SetSessionPinned(a.ctx, sessionID, pinned)
+}
+
+// SetSessionArchived 设置会话是否归档。
+func (a *App) SetSessionArchived(sessionID string, archived bool) error {
+	service, err := a.chatService()
+	if err != nil {
+		return err
+	}
+	return service.SetSessionArchived(a.ctx, sessionID, archived)
+}
+
+// ListApprovals 返回审批审计记录。sessionID 为空表示跨会话读取，limit <= 0 不限条数。
+func (a *App) ListApprovals(sessionID string, limit int) ([]store.ApprovalRecord, error) {
+	service, err := a.chatService()
+	if err != nil {
+		return nil, err
+	}
+	return service.ListApprovals(a.ctx, sessionID, limit)
+}
+
+// SessionUsage 返回会话累计 token 用量。
+func (a *App) SessionUsage(sessionID string) (store.SessionUsage, error) {
+	service, err := a.chatService()
+	if err != nil {
+		return store.SessionUsage{}, err
+	}
+	return service.Usage(a.ctx, sessionID)
+}
+
+// UsageTotals 返回全部会话累计 token 用量。
+func (a *App) UsageTotals() (store.SessionUsage, error) {
+	service, err := a.chatService()
+	if err != nil {
+		return store.SessionUsage{}, err
+	}
+	return service.UsageTotalsAll(a.ctx)
+}
+
+// UsageBySession 返回各会话的用量明细，按总量倒序。
+func (a *App) UsageBySession(limit int) ([]store.SessionUsageRow, error) {
+	service, err := a.chatService()
+	if err != nil {
+		return nil, err
+	}
+	return service.UsageBySession(a.ctx, limit)
+}
+
+// WorkDir 返回默认工作目录，供界面展示与新建会话时参考。
+//
+// 这是「新建会话的默认值」，不代表已有关话的实际目录：
+// 会话目录在创建时已快照，要用 RuntimeInfo(sessionID) 查询。
+func (a *App) WorkDir() string {
+	service, err := a.chatService()
+	if err != nil {
+		return a.cfg.WorkDir
+	}
+	info, err := service.RuntimeInfo(a.ctx, "")
+	if err != nil {
+		return a.cfg.WorkDir
+	}
+	return info.WorkDir
+}
+
+// GetSettings 返回全局偏好。
+func (a *App) GetSettings() (store.Settings, error) {
+	service, err := a.chatService()
+	if err != nil {
+		return store.Settings{}, err
+	}
+	return service.Settings(a.ctx)
+}
+
+// SaveSettings 保存全局偏好。
+//
+// 工作目录在此语义上降为「新建会话的默认值」，已有关话的目录不受影响。
+func (a *App) SaveSettings(in store.Settings) error {
+	service, err := a.chatService()
+	if err != nil {
+		return err
+	}
+	return service.SaveSettings(a.ctx, in)
+}
+
+// ShellCatalog 返回当前平台可用的命令 shell 目录。
+//
+// 设置页据此渲染下拉：不可用项置灰并给出原因，配置项失效时
+// Fallback 为真，界面必须提示「已回落到某个 shell」。
+func (a *App) ShellCatalog() (shell.Catalog, error) {
+	service, err := a.chatService()
+	if err != nil {
+		return shell.Catalog{}, err
+	}
+	return service.ShellCatalog(a.ctx)
+}
+
+// RuntimeInfo 返回当前生效的运行期参数（工作目录、AGENTS.md 注入、压缩阈值）。
+func (a *App) RuntimeInfo(sessionID string) (chat.RuntimeInfo, error) {
+	service, err := a.chatService()
+	if err != nil {
+		return chat.RuntimeInfo{}, err
+	}
+	return service.RuntimeInfo(a.ctx, sessionID)
+}
+
+// BrowseDir 列出工作区内目录内容，供「工作区」页只读浏览。
+//
+// 根目录取自会话自身的 work_dir：工作区页展示的必须是与当前对话同一个目录，
+// 否则用户看到的是另一份文件树。path 为空表示该会话的工作区根。
+func (a *App) BrowseDir(sessionID, path string) (tools.DirListing, error) {
+	browser, err := a.browserFor(sessionID)
+	if err != nil {
+		return tools.DirListing{}, err
+	}
+	return browser.List(path)
+}
+
+// ReadWorkspaceFile 读取工作区内的文本文件，超过上限会截断。
+func (a *App) ReadWorkspaceFile(sessionID, path string) (tools.FileContent, error) {
+	browser, err := a.browserFor(sessionID)
+	if err != nil {
+		return tools.FileContent{}, err
+	}
+	return browser.Read(path)
+}
+
+// ReadWorkspaceBinary 读取工作区内的文件并编码成 data URL，供界面预览。
+//
+// 与 ReadWorkspaceFile 的分工：后者只返回文本、遇到二进制就置 binary，
+// 预览图片/视频/音频必须拿到原始字节。两者共用同一个工作区边界，
+// 因此这里不会成为「从界面读宿主任意文件」的通道。
+func (a *App) ReadWorkspaceBinary(sessionID, path string) (tools.BinaryContent, error) {
+	browser, err := a.browserFor(sessionID)
+	if err != nil {
+		return tools.BinaryContent{}, err
+	}
+	return browser.ReadBinary(path)
+}
+
+// BrowseDirectories 列出任意路径下的子目录，供目录选择器使用。
+//
+// 不受工作区沙箱限制：用户要选的正是一个尚未成为工作区的目录。
+// 它只返回目录名与路径，不读取文件内容。
+func (a *App) BrowseDirectories(path string) (tools.DirTree, error) {
+	return tools.BrowseDirectories(path)
+}
+
+// CreateDirectory 在指定父目录下新建子目录，返回新目录的绝对路径。
+//
+// 与 BrowseDirectories 一样不受工作区沙箱限制：用户正在挑的是一个
+// 尚未成为工作区的目录。
+func (a *App) CreateDirectory(parentPath, name string) (string, error) {
+	return tools.CreateDirectory(parentPath, name)
+}
+
+// PickDirectory 调起系统原生目录选择框。
+//
+// 取消时返回空串且不报错：取消是用户的正常操作，不是失败。
+func (a *App) PickDirectory() (string, error) {
+	path, err := runtime.OpenDirectoryDialog(a.ctx, runtime.OpenDialogOptions{
+		Title: "选择工作目录",
+	})
+	if err != nil {
+		return "", fmt.Errorf("打开目录选择框失败: %w", err)
+	}
+	return path, nil
+}
+
+// browserFor 按会话的工作目录临时构造只读浏览器。
+//
+// 不再缓存单个 browser 字段：缓存会让「当前会话」这个概念泄漏到全局状态里，
+// 切会话后忘了重建就会静默读写到上一个会话的目录。
+func (a *App) browserFor(sessionID string) (*tools.Browser, error) {
+	service, err := a.chatService()
+	if err != nil {
+		return nil, err
+	}
+	info, err := service.RuntimeInfo(a.ctx, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	if info.WorkDir == "" {
+		return nil, errors.New("会话没有工作目录，无法浏览文件")
+	}
+	return tools.NewBrowser(info.WorkDir), nil
+}
+
+// SessionTodos 返回会话当前的待办清单。
+//
+// 清单只在内存中，重启后为空；界面打开会话时用它回填。
+func (a *App) SessionTodos(sessionID string) ([]events.TodoItem, error) {
+	service, err := a.chatService()
+	if err != nil {
+		return nil, err
+	}
+	items := service.TodoList(sessionID)
+	out := make([]events.TodoItem, 0, len(items))
+	for _, item := range items {
+		out = append(out, events.TodoItem{
+			ID:         item.ID,
+			Content:    item.Content,
+			ActiveForm: item.ActiveForm,
+			Status:     item.Status,
+		})
+	}
+	return out, nil
+}
+
+// chatService 返回已装配的对话服务。
+func (a *App) chatService() (*chat.Service, error) {
+	if a.service == nil {
+		return nil, errors.New("app: chat service is not attached")
+	}
+	return a.service, nil
+}
+
+// --- MCP 与 Skills ---
+//
+// 定位参数统一是工作目录，不是会话：项目级配置属于目录，
+// 侧栏按目录进入时没有「当前会话」。未指定目录时回落到默认目录，
+// 与 effectiveWorkDir 的回落链保持一致。
+
+// resolveProjectDir 把前端传来的项目目录解析成实际使用值。
+//
+// 只在**项目作用域**调用：全局配置写在数据目录下，与工作目录无关。
+// 曾无条件解析，导致全局页也会去读默认目录的 .mcp.json，
+// 把某个项目的配置错误显示到全局页上。
+func (a *App) resolveProjectDir(workDir string) (string, error) {
+	trimmed := strings.TrimSpace(workDir)
+	if trimmed != "" {
+		return trimmed, nil
+	}
+	service, err := a.chatService()
+	if err != nil {
+		return "", err
+	}
+	info, err := service.RuntimeInfo(a.ctx, "")
+	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(info.WorkDir) == "" {
+		return "", errors.New("尚未确定工作目录：先在设置里指定默认目录，或从侧栏的项目分组进入")
+	}
+	return info.WorkDir, nil
+}
+
+// MCPStatus 返回某个工作目录下的 MCP 服务器、工具与故障。
+//
+// workDir 为空表示只看全局配置（不读任何项目的 .mcp.json）。
+// MCPStatus 返回某个工作目录下的 MCP 配置与运行状态。
+//
+// retry 为 true 时清掉失败缓存重新探测，供界面的「重新连接」按钮使用。
+func (a *App) MCPStatus(workDir string, retry bool) (chat.MCPStatus, error) {
+	service, err := a.chatService()
+	if err != nil {
+		return chat.MCPStatus{}, err
+	}
+	return service.MCPStatus(a.ctx, strings.TrimSpace(workDir), retry)
+}
+
+// SaveMCPServer 写入或更新一台 MCP 服务器。
+//
+// env 与 headers 为 nil 表示保持原值：界面不回传凭据，
+// 不应因为「这次没填」就把上次填的密钥抹掉。
+// scopeDir 返回目标作用域对应的工作目录：只有项目作用域需要它。
+//
+// 全局配置写在数据目录下，与项目无关；若对全局写操作也去解析目录，
+// 在没配默认目录时会因为一个不相关的原因失败。
+func (a *App) scopeDir(workDir, scope string) (string, error) {
+	if mcps.Scope(strings.TrimSpace(scope)) == mcps.ScopeGlobal {
+		return "", nil
+	}
+	return a.resolveProjectDir(workDir)
+}
+
+func (a *App) SaveMCPServer(
+	workDir, scope, name, transport, command string,
+	args []string,
+	url string,
+	env map[string]string,
+	headers map[string]string,
+) error {
+	service, err := a.chatService()
+	if err != nil {
+		return err
+	}
+	dir, err := a.scopeDir(workDir, scope)
+	if err != nil {
+		return err
+	}
+	return service.SaveMCPServer(a.ctx, dir, mcps.ServerConfig{
+		Name:      name,
+		Transport: transport,
+		Command:   command,
+		Args:      args,
+		URL:       url,
+		Env:       env,
+		Headers:   headers,
+	}, scope)
+}
+
+// DeleteMCPServer 删除某台 MCP 服务器。
+func (a *App) DeleteMCPServer(workDir, scope, name string) error {
+	service, err := a.chatService()
+	if err != nil {
+		return err
+	}
+	dir, err := a.scopeDir(workDir, scope)
+	if err != nil {
+		return err
+	}
+	return service.DeleteMCPServer(a.ctx, dir, name, scope)
+}
+
+// SkillStatus 返回某个工作目录下的技能包清单。
+func (a *App) SkillStatus(workDir string) (chat.SkillStatus, error) {
+	service, err := a.chatService()
+	if err != nil {
+		return chat.SkillStatus{}, err
+	}
+	return service.SkillStatus(a.ctx, strings.TrimSpace(workDir))
+}
+
+// SaveSkill 写入或更新一个技能包。
+func (a *App) SaveSkill(workDir, scope, name, description, body string) error {
+	service, err := a.chatService()
+	if err != nil {
+		return err
+	}
+	dir, err := a.scopeDir(workDir, scope)
+	if err != nil {
+		return err
+	}
+	return service.SaveSkill(a.ctx, dir, scope, name, description, body)
+}
+
+// DeleteSkill 删除一个技能包。
+func (a *App) DeleteSkill(workDir, scope, name string) error {
+	service, err := a.chatService()
+	if err != nil {
+		return err
+	}
+	dir, err := a.scopeDir(workDir, scope)
+	if err != nil {
+		return err
+	}
+	return service.DeleteSkill(a.ctx, dir, scope, name)
+}
+
+// ImportSkills 把来源目录下的一整批技能复制进指定作用域。
+func (a *App) ImportSkills(workDir, scope, sourceDir string) ([]chat.SkillImportResult, error) {
+	service, err := a.chatService()
+	if err != nil {
+		return nil, err
+	}
+	dir, err := a.scopeDir(workDir, scope)
+	if err != nil {
+		return nil, err
+	}
+	return service.ImportSkills(a.ctx, dir, scope, sourceDir)
+}
+
+// PickSkillSourceDir 调起系统原生目录选择框，用于挑选技能来源目录。
+//
+// 取消时返回空串且不报错：取消是用户的正常操作，不是失败。
+func (a *App) PickSkillSourceDir() (string, error) {
+	path, err := runtime.OpenDirectoryDialog(a.ctx, runtime.OpenDialogOptions{
+		Title: "选择技能来源目录（其下的每个子目录应含 SKILL.md）",
+	})
+	if err != nil {
+		return "", fmt.Errorf("打开目录选择框失败: %w", err)
+	}
+	return path, nil
+}
+
+// maskKey 生成凭据的展示用摘要，绝不返回完整明文。
+func maskKey(key string) string {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return ""
+	}
+	if len(key) <= 8 {
+		return "••••"
+	}
+	return key[:4] + "••••" + key[len(key)-4:]
+}

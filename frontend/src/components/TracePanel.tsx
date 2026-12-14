@@ -1,0 +1,246 @@
+import { useMemo, useState } from 'react'
+import { Empty, Input } from 'antd'
+import { CaretDownOutlined, CaretRightOutlined, SearchOutlined } from '@ant-design/icons'
+import { looksLikeDiff } from './DiffBlock'
+import DiffBlock from './DiffBlock'
+import {
+  formatDuration,
+  summarizeToolArguments,
+  toolLabel,
+  turnNumberOf,
+  type ChatItem,
+  type ChatRole,
+  type ToolCallView,
+} from '../types/chat'
+
+interface Props {
+  items: ChatItem[]
+}
+
+/** 轨迹中的一行：一轮里的一条请求 / 一次工具调用。 */
+interface TraceRow {
+  key: string
+  turn: number
+  kind: 'request' | 'tool'
+  role: ChatRole
+  /** 请求：助手正文摘要；工具：工具名。 */
+  title: string
+  /** 工具参数摘要。 */
+  subtitle: string
+  status: string
+  durationMs: number
+  /** 展开后展示的原始载荷。 */
+  detail: string
+  /** 是否为 diff 形式的结果，决定是否走 DiffBlock。 */
+  diff: boolean
+}
+
+const STATUS_TEXT: Record<string, string> = {
+  running: '运行中',
+  ok: '完成',
+  denied: '已拒绝',
+  error: '失败',
+  interrupted: '已中断',
+}
+
+/**
+ * 轨迹视图：把整段会话压成「轮次 + 请求 + 工具调用」的表格。
+ *
+ * 与对话视图的关系：同一个数据源（ListMessages 组装出的 ChatItem），
+ * 只换一种排布——对话视图看结论，轨迹视图看过程。
+ */
+export default function TracePanel({ items }: Props) {
+  const [keyword, setKeyword] = useState('')
+  const [expanded, setExpanded] = useState<Record<string, boolean>>({})
+
+  const rows = useMemo(() => buildRows(items), [items])
+
+  const filtered = useMemo(() => {
+    const needle = keyword.trim().toLowerCase()
+    if (!needle) return rows
+    return rows.filter(
+      (row) =>
+        row.title.toLowerCase().includes(needle) ||
+        row.subtitle.toLowerCase().includes(needle) ||
+        row.detail.toLowerCase().includes(needle),
+    )
+  }, [rows, keyword])
+
+  if (items.length === 0) {
+    return (
+      <div className="trace-pane">
+        <Empty
+          image={Empty.PRESENTED_IMAGE_SIMPLE}
+          description={<span style={{ fontSize: 12 }}>还没有轨迹，先发一条消息</span>}
+        />
+      </div>
+    )
+  }
+
+  return (
+    <div className="trace-pane">
+      <div className="trace-toolbar">
+        <span className="trace-count">
+          {rows.length} 条记录{keyword ? ` · 命中 ${filtered.length}` : ''}
+        </span>
+        <Input
+          allowClear
+          size="small"
+          value={keyword}
+          onChange={(e) => setKeyword(e.target.value)}
+          placeholder="搜索轨迹"
+          prefix={<SearchOutlined style={{ color: 'var(--text-muted)', fontSize: 12 }} />}
+          style={{ width: 200 }}
+        />
+      </div>
+
+      <div className="trace-scroll">
+        {filtered.length === 0 ? (
+          <div className="trace-empty">没有匹配的轨迹记录</div>
+        ) : (
+          filtered.map((row) => {
+            const open = Boolean(expanded[row.key])
+            return (
+              <div key={row.key} className={`trace-row ${row.kind} ${row.status}`}>
+                <button
+                  type="button"
+                  className="trace-head"
+                  onClick={() => setExpanded((prev) => ({ ...prev, [row.key]: !open }))}
+                >
+                  {open ? (
+                    <CaretDownOutlined style={{ fontSize: 10 }} />
+                  ) : (
+                    <CaretRightOutlined style={{ fontSize: 10 }} />
+                  )}
+                  <span className="trace-turn">第 {row.turn} 轮</span>
+                  <span className={`trace-kind ${row.kind}`}>
+                    {row.kind === 'tool' ? row.title : '请求'}
+                  </span>
+                  <span className="trace-subtitle">{row.subtitle}</span>
+                  {row.durationMs > 0 ? (
+                    <span className="trace-duration">{formatDuration(row.durationMs)}</span>
+                  ) : null}
+                  {row.kind === 'tool' ? (
+                    <span className={`tool-badge ${row.status}`}>
+                      {STATUS_TEXT[row.status] ?? row.status}
+                    </span>
+                  ) : null}
+                </button>
+                {open ? (
+                  <div className="trace-detail">
+                    {row.diff ? (
+                      <DiffBlock text={row.detail} />
+                    ) : (
+                      <pre className="trace-output">{row.detail || '（无内容）'}</pre>
+                    )}
+                  </div>
+                ) : null}
+              </div>
+            )
+          })
+        )}
+      </div>
+    </div>
+  )
+}
+
+/** 把对话项摊平成轨迹行：每次工具调用单独一行，与 dsh 的 Trajectory 一致。 */
+function buildRows(items: ChatItem[]): TraceRow[] {
+  const rows: TraceRow[] = []
+
+  items.forEach((item, index) => {
+    const turn = turnNumberOf(items, index)
+    if (item.role === 'user') {
+      rows.push({
+        key: `${item.id}-request`,
+        turn,
+        kind: 'request',
+        role: 'user',
+        title: '用户',
+        subtitle: firstLine(item.content),
+        status: 'ok',
+        durationMs: 0,
+        detail: item.content,
+        diff: false,
+      })
+      return
+    }
+    if (item.role === 'system') {
+      return
+    }
+
+    if (item.reasoning) {
+      rows.push({
+        key: `${item.id}-reasoning`,
+        turn,
+        kind: 'request',
+        role: 'assistant',
+        title: '思考',
+        subtitle: firstLine(item.reasoning),
+        status: 'ok',
+        durationMs: 0,
+        detail: item.reasoning,
+        diff: false,
+      })
+    }
+
+    item.tools.forEach((tool) => {
+      rows.push(toolRow(turn, item.id, tool))
+    })
+
+    if (item.content) {
+      rows.push({
+        key: `${item.id}-answer`,
+        turn,
+        kind: 'request',
+        role: 'assistant',
+        title: '回答',
+        subtitle: firstLine(item.content),
+        status: 'ok',
+        durationMs: item.durationMs,
+        detail: item.content,
+        diff: false,
+      })
+    }
+  })
+
+  return rows
+}
+
+/** 单次工具调用转成一行轨迹。 */
+function toolRow(turn: number, itemID: string, tool: ToolCallView): TraceRow {
+  const detail = tool.error
+    ? `错误：${tool.error}`
+    : tool.content || '（无输出）'
+  return {
+    // 与 MessageList 的卡片 key 保持一致：索引在同一气泡内可能重复（多段消息合并），
+    // callId 才是唯一标识。
+    key: `${itemID}-tool-${tool.callId || tool.index}`,
+    turn,
+    kind: 'tool',
+    role: 'assistant',
+    title: tool.name,
+    subtitle: summarizeToolArguments(tool.arguments) || toolLabel(tool.name),
+    status: tool.status,
+    durationMs: tool.durationMs,
+    detail,
+    diff: !tool.error && looksLikeDiff(tool.content),
+  }
+}
+
+/** 取首行做摘要，避免表格被长正文撑破。 */
+function firstLine(text: string): string {
+  const line = text.trim().split('\n')[0] ?? ''
+  return line.length > 80 ? `${line.slice(0, 80)}…` : line
+}
+
+/** 供父组件在头部展示轮次跳转用：返回每一轮的起始 id 与序号。 */
+export function traceTurnAnchors(items: ChatItem[]): { turn: number; index: number }[] {
+  const anchors: { turn: number; index: number }[] = []
+  items.forEach((item, index) => {
+    if (item.role === 'user') {
+      anchors.push({ turn: anchors.length + 1, index })
+    }
+  })
+  return anchors
+}

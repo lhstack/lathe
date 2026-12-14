@@ -1,0 +1,959 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { App as AntApp, Button, Drawer, Input, Spin, Tooltip } from 'antd'
+import {
+  ApiOutlined,
+  InboxOutlined,
+  BarChartOutlined,
+  CaretDownOutlined,
+  CaretRightOutlined,
+  CheckOutlined,
+  CheckSquareOutlined,
+  CloseOutlined,
+  DeleteOutlined,
+  EditOutlined,
+  FolderOutlined,
+  MessageOutlined,
+  PlusOutlined,
+  PushpinFilled,
+  PushpinOutlined,
+  ReadOutlined,
+  SearchOutlined,
+  SettingOutlined,
+  ToolOutlined,
+} from '@ant-design/icons'
+import { backend, type MessageHit, type ProviderView, type RuntimeInfo, type Session } from './api/backend'
+import ChatPanel from './pages/ChatPanel'
+import TasksPanel from './pages/TasksPanel'
+import ProvidersPage from './pages/ProvidersPage'
+import MCPServersPage from './pages/MCPServersPage'
+import SkillsPage from './pages/SkillsPage'
+import MCPServersPanel from './pages/MCPServersPanel'
+import SkillsPanel from './pages/SkillsPanel'
+import UsagePanel from './pages/UsagePanel'
+import SettingsPage from './pages/SettingsPage'
+import ContextPanel from './components/ContextPanel'
+import SessionConfigPanel from './components/SessionConfigPanel'
+import DirectoryPicker from './components/DirectoryPicker'
+import CommandPalette from './components/CommandPalette'
+import { approvalLabel } from './components/labels'
+import { actionError, humanizeError } from './lib/errors'
+import {
+  formatRelativeTime,
+  formatTokens,
+  VIEW_LABELS,
+  type ChatContextState,
+  type ViewKey,
+} from './types/chat'
+
+/** 左侧图标轨道的入口，顺序即视觉顺序。 */
+const NAV_ITEMS: { key: ViewKey; icon: React.ReactNode }[] = [
+  { key: 'chat', icon: <MessageOutlined /> },
+  { key: 'providers', icon: <ApiOutlined /> },
+  { key: 'mcp', icon: <ToolOutlined /> },
+  { key: 'skills', icon: <ReadOutlined /> },
+  { key: 'tasks', icon: <CheckSquareOutlined /> },
+  { key: 'usage', icon: <BarChartOutlined /> },
+  { key: 'settings', icon: <SettingOutlined /> },
+]
+
+/** 只在这些视图下展示右侧上下文面板。 */
+const CONTEXT_VIEWS: ViewKey[] = ['chat']
+
+/**
+ * 只在这些视图下展示第二列会话列表。
+ *
+ * 第二列装的始终是会话（新建、搜索、会话行），其余视图的主区已经自带内容面板，
+ * 留着会话列既占宽度又与页头标题矛盾。
+ */
+const SIDEBAR_VIEWS: ViewKey[] = ['chat']
+
+/** 空上下文：没有会话时右侧面板与状态条都按空值渲染。 */
+const EMPTY_CONTEXT: ChatContextState = {
+  todos: [],
+  running: false,
+  promptTokens: 0,
+  completionTokens: 0,
+  contextUsed: 0,
+}
+
+/** 侧栏折叠偏好的存储键。 */
+const COLLAPSED_DIRS_KEY = 'lathe.collapsed-workdirs'
+
+/** 右侧上下文面板的展开偏好：默认收起，避免挤占对话宽度。 */
+const CONTEXT_OPEN_KEY = 'lathe.context-open'
+
+/** 每个目录组默认最多展示的会话数，超出后展开。 */
+const SESSIONS_PER_GROUP = 5
+
+/** 读取折叠偏好；格式不对或读失败时当作全部展开。 */
+function loadCollapsedDirs(): string[] {
+  try {
+    const raw = window.localStorage.getItem(COLLAPSED_DIRS_KEY)
+    if (!raw) return []
+    const parsed: unknown = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return []
+    return parsed.filter((item): item is string => typeof item === 'string')
+  } catch {
+    // 本地偏好只是体验优化，读不出来就按默认展开，不影响会话数据。
+    return []
+  }
+}
+
+/** 写入折叠偏好；写失败（如禁用存储）不影响本次操作。 */
+function saveCollapsedDirs(dirs: string[]): void {
+  try {
+    window.localStorage.setItem(COLLAPSED_DIRS_KEY, JSON.stringify(dirs))
+  } catch {
+    // 同上：存储不可用只是丢了偏好，不应当成业务错误。
+  }
+}
+
+/** 读取右栏展开偏好；默认收起。 */
+function loadContextOpen(): boolean {
+  try {
+    return window.localStorage.getItem(CONTEXT_OPEN_KEY) === '1'
+  } catch {
+    return false
+  }
+}
+
+/** 写入右栏展开偏好。 */
+function saveContextOpen(open: boolean): void {
+  try {
+    window.localStorage.setItem(CONTEXT_OPEN_KEY, open ? '1' : '0')
+  } catch {
+    // 存储不可用只丢偏好。
+  }
+}
+
+export default function App() {
+  const [view, setView] = useState<ViewKey>('chat')
+  const [sessions, setSessions] = useState<Session[]>([])
+  const [providers, setProviders] = useState<ProviderView[]>([])
+  const [protocolLevels, setProtocolLevels] = useState<Record<string, string[]>>({})
+  const [activeId, setActiveId] = useState('')
+  const [bootstrapping, setBootstrapping] = useState(true)
+  const [query, setQuery] = useState('')
+  const [renamingId, setRenamingId] = useState('')
+  const [renameDraft, setRenameDraft] = useState('')
+  const [showArchived, setShowArchived] = useState(false)
+  const [context, setContext] = useState<ChatContextState>(EMPTY_CONTEXT)
+  const [runtime, setRuntime] = useState<RuntimeInfo | null>(null)
+  const [hits, setHits] = useState<MessageHit[]>([])
+  const [paletteOpen, setPaletteOpen] = useState(false)
+  // 项目级 MCP / 技能抽屉：直接记目标目录，不依赖「当前选中会话」。
+  const [projectPanel, setProjectPanel] = useState<{
+    workDir: string
+    kind: 'mcp' | 'skills'
+  } | null>(null)
+  // 新建会话必须先选目录，选择器不再区分入口。
+  const [newSessionPickerOpen, setNewSessionPickerOpen] = useState(false)
+  // 审批记录与右侧面板的刷新信号。
+  const [refreshKey, setRefreshKey] = useState(0)
+  // 侧栏工作目录组的折叠状态，按目录路径存进本地偏好。
+  const [collapsedDirs, setCollapsedDirs] = useState<string[]>(() => loadCollapsedDirs())
+  // 已展开全部会话的目录组；不进本地偏好，刷新后回到默认折叠。
+  const [expandedDirs, setExpandedDirs] = useState<string[]>([])
+  // 右侧面板默认收起：只留一条窄栏，把宽度让给对话。
+  const [contextOpen, setContextOpen] = useState(() => loadContextOpen())
+  const searchRef = useRef<HTMLInputElement | null>(null)
+  const { message, modal } = AntApp.useApp()
+
+  // 拉取会话列表；失败时返回 null 并提示，调用方可据此跳过后续动作。
+  const refreshSessions = useCallback(async (): Promise<Session[] | null> => {
+    try {
+      const list = await backend.listSessions()
+      setSessions(list)
+      setActiveId((current) =>
+        list.some((s) => s.id === current) ? current : (list[0]?.id ?? ''),
+      )
+      return list
+    } catch (err) {
+      message.error(actionError('加载会话失败', err))
+      return null
+    }
+  }, [message])
+
+  const refreshProviders = useCallback(async () => {
+    try {
+      setProviders(await backend.listProviders())
+    } catch (err) {
+      message.error(actionError('加载供应商失败', err))
+    }
+  }, [message])
+
+  /** 重新读取运行期生效参数：工作目录、AGENTS.md 注入与压缩阈值。 */
+  const refreshRuntime = useCallback(async (sessionId: string) => {
+    try {
+      setRuntime(await backend.runtimeInfo(sessionId))
+    } catch (err) {
+      message.error(actionError('读取运行状态失败', err))
+    }
+  }, [message])
+
+  // 首次启动：拉取供应商、会话、推理级别与运行期参数。
+  useEffect(() => {
+    let cancelled = false
+    const bootstrap = async () => {
+      try {
+        const [providersData, sessionsData, levelData, info] = await Promise.all([
+          backend.listProviders(),
+          backend.listSessions(),
+          backend.protocolReasoningLevels(),
+          backend.runtimeInfo(''),
+        ])
+        if (cancelled) return
+        setProviders(providersData)
+        setSessions(sessionsData)
+        setProtocolLevels(levelData)
+        setRuntime(info)
+        setActiveId(sessionsData[0]?.id ?? '')
+        // 没有任何供应商时直接进供应商页，避免用户对着空界面无从下手。
+        if (providersData.length === 0) {
+          setView('providers')
+        }
+      } catch (err) {
+        if (!cancelled) message.error(actionError('初始化失败', err))
+      } finally {
+        if (!cancelled) setBootstrapping(false)
+      }
+    }
+    void bootstrap()
+    return () => {
+      cancelled = true
+    }
+  }, [message])
+
+  // 会话切换、审批完成或设置保存后重新读取生效参数。
+  useEffect(() => {
+    if (bootstrapping) return
+    void refreshRuntime(activeId)
+  }, [activeId, refreshKey, bootstrapping, refreshRuntime])
+
+  // 关键词达到 2 个字符后检索正文：标题过滤在本地完成，正文命中需要后端查询。
+  useEffect(() => {
+    const keyword = query.trim()
+    if (keyword.length < 2) {
+      setHits([])
+      return
+    }
+    let cancelled = false
+    const timer = window.setTimeout(() => {
+      void backend
+        .searchMessages(keyword, 20)
+        .then((list) => {
+          if (!cancelled) setHits(list)
+        })
+        .catch(() => {
+          if (!cancelled) setHits([])
+        })
+    }, 250)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [query])
+
+  // Ctrl+K / Cmd+K 唤起命令面板，Ctrl+N 新建对话。
+  useEffect(() => {
+    const handler = (event: KeyboardEvent) => {
+      const meta = event.ctrlKey || event.metaKey
+      if (meta && event.key.toLowerCase() === 'k') {
+        event.preventDefault()
+        setPaletteOpen((prev) => !prev)
+      }
+    }
+    window.addEventListener('keydown', handler)
+    return () => window.removeEventListener('keydown', handler)
+  }, [])
+
+  const activeSession = sessions.find((s) => s.id === activeId) ?? null
+  const workDir = runtime?.workDir ?? ''
+
+  const handleCreate = useCallback(
+    async (dir = '') => {
+      // 会话的工作目录在创建时快照且不可改，所以必须先选目录再建会话。
+      if (!dir) {
+        setNewSessionPickerOpen(true)
+        return
+      }
+      try {
+        const session = await backend.createSession('新对话', dir)
+        setSessions((prev) => [session, ...prev])
+        setActiveId(session.id)
+        setView('chat')
+        setRefreshKey((prev) => prev + 1)
+      } catch (err) {
+        message.warning(humanizeError(err, '创建会话失败'))
+        // 没有供应商/模型时后端会拒绝建会话，只有这种情况才引导去供应商页。
+        // 若已配好供应商，失败就是其他原因，不能把用户甩到无关页面。
+        if (providers.length === 0) setView('providers')
+      }
+    },
+    [message, providers.length],
+  )
+
+  const handleDelete = useCallback(
+    (session: Session) => {
+      modal.confirm({
+        title: `删除会话「${session.title || '未命名'}」？`,
+        content: '该会话的消息记录与审批记录会一并删除，无法恢复。',
+        okText: '删除',
+        okButtonProps: { danger: true },
+        cancelText: '取消',
+        onOk: async () => {
+          try {
+            await backend.deleteSession(session.id)
+            await refreshSessions()
+            setRefreshKey((prev) => prev + 1)
+            message.success('已删除')
+          } catch (err) {
+            message.error(actionError('删除失败', err))
+          }
+        },
+      })
+    },
+    [message, modal, refreshSessions],
+  )
+
+  /** 进入重命名态，预填当前标题。 */
+  const startRename = (session: Session) => {
+    setRenamingId(session.id)
+    setRenameDraft(session.title || '')
+  }
+
+  /** 提交重命名；空标题视为放弃，不做静默改名。 */
+  const commitRename = async () => {
+    const id = renamingId
+    const title = renameDraft.trim()
+    setRenamingId('')
+    if (!id || !title) return
+    try {
+      await backend.renameSession(id, title)
+      setSessions((prev) => prev.map((s) => (s.id === id ? { ...s, title } : s)))
+    } catch (err) {
+      message.error(actionError('重命名失败', err))
+    }
+  }
+
+  const togglePinned = async (session: Session) => {
+    try {
+      await backend.setSessionPinned(session.id, !session.pinned)
+      await refreshSessions()
+    } catch (err) {
+      message.error(actionError('置顶失败', err))
+    }
+  }
+
+  const toggleArchived = async (session: Session) => {
+    try {
+      await backend.setSessionArchived(session.id, !session.archived)
+      await refreshSessions()
+      message.success(session.archived ? '已取消归档' : '已归档')
+    } catch (err) {
+      message.error(actionError('归档失败', err))
+    }
+  }
+
+  // 切换会话。必须同时重拉会话列表：分支会在库里新建一个会话，
+  // 只改 activeId 而不刷新列表的话，侧栏要到下一次别的操作（例如删会话）才把它带出来。
+  // 先刷新再切：直连一个列表里不存在的 id 会让主区落到空状态，
+  // 因此刷新后找不到目标时明确报错，不假裝切换成功。
+  const handleSelectSession = useCallback(
+    async (sessionId: string) => {
+      setView('chat')
+      setRefreshKey((prev) => prev + 1)
+      const list = await refreshSessions()
+      if (!list) return
+      if (!list.some((s) => s.id === sessionId)) {
+        message.warning('会话列表里没有这个会话，请刷新后重试')
+        return
+      }
+      setActiveId(sessionId)
+    },
+    [refreshSessions, message],
+  )
+
+  const handleFinished = useCallback(() => {
+    void refreshSessions()
+    setRefreshKey((prev) => prev + 1)
+  }, [refreshSessions])
+
+  const handleSessionChanged = useCallback(() => {
+    void refreshSessions()
+    setRefreshKey((prev) => prev + 1)
+  }, [refreshSessions])
+
+  /** 切换工作目录组的折叠状态，并落盘到本地偏好。 */
+  const toggleDirGroup = (key: string) => {
+    setCollapsedDirs((prev) => {
+      const next = prev.includes(key)
+        ? prev.filter((item) => item !== key)
+        : [...prev, key]
+      saveCollapsedDirs(next)
+      return next
+    })
+  }
+
+  /** 展开某个目录组被折起的其余会话。 */
+  const expandDirGroup = (key: string) => {
+    setExpandedDirs((prev) => (prev.includes(key) ? prev : [...prev, key]))
+  }
+
+  /** 置顶会话单独成组，其余按工作目录分组；归档会话默认折叠。 */
+  const { pinned, workDirGroups, archived } = useMemo(() => {
+    const keyword = query.trim().toLowerCase()
+    const visible = sessions.filter(
+      (s) => !keyword || (s.title || '未命名').toLowerCase().includes(keyword),
+    )
+    const pinnedList = visible.filter((s) => s.pinned && !s.archived)
+    const archivedList = visible.filter((s) => s.archived)
+    return {
+      pinned: pinnedList,
+      archived: archivedList,
+      workDirGroups: groupByWorkDir(
+        visible.filter((s) => !s.pinned && !s.archived),
+      ),
+    }
+  }, [sessions, query])
+
+  const currentModel = useMemo(() => {
+    if (!activeSession) return ''
+    const provider = providers.find((p) => p.id === activeSession.providerId)
+    const model = provider?.models?.find((m) => m.id === activeSession.modelId)
+    return model?.label || model?.name || ''
+  }, [activeSession, providers])
+
+  const totalTokens = context.promptTokens + context.completionTokens
+  // 会话列只在对话视图出现，其余视图为全宽主区。
+  const showSidebar = SIDEBAR_VIEWS.includes(view)
+
+  if (bootstrapping) {
+    return (
+      <div className="app-shell boot-screen">
+        <Spin />
+      </div>
+    )
+  }
+
+  /** 渲染单条会话行，置顶/归档状态影响图标而非布局。 */
+  const renderSessionRow = (session: Session) => {
+    const active = session.id === activeId && view === 'chat'
+    if (session.id === renamingId) {
+      return (
+        <div key={session.id} className="session-row active">
+          <input
+            className="session-rename"
+            autoFocus
+            value={renameDraft}
+            onChange={(e) => setRenameDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') void commitRename()
+              if (e.key === 'Escape') setRenamingId('')
+            }}
+            onBlur={() => void commitRename()}
+          />
+          <button
+            type="button"
+            className="icon-btn"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => void commitRename()}
+          >
+            <CheckOutlined />
+          </button>
+          <button
+            type="button"
+            className="icon-btn"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => setRenamingId('')}
+          >
+            <CloseOutlined />
+          </button>
+        </div>
+      )
+    }
+    return (
+      <div
+        key={session.id}
+        className={`session-row${active ? ' active' : ''}${session.archived ? ' archived' : ''}`}
+        onClick={() => handleSelectSession(session.id)}
+        onDoubleClick={() => startRename(session)}
+      >
+        <span className="session-row-title" title={session.title || '未命名'}>
+          {session.pinned ? (
+            <PushpinFilled style={{ fontSize: 10, marginRight: 5, color: 'var(--accent)' }} />
+          ) : null}
+          {session.title || '未命名'}
+        </span>
+        <span className="session-row-time">{formatRelativeTime(session.createdAt)}</span>
+        <span className="session-row-actions">
+          <Tooltip title={session.pinned ? '取消置顶' : '置顶'}>
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={(e) => {
+                e.stopPropagation()
+                void togglePinned(session)
+              }}
+            >
+              {session.pinned ? <PushpinFilled /> : <PushpinOutlined />}
+            </button>
+          </Tooltip>
+          <Tooltip title={session.archived ? '取消归档' : '归档'}>
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={(e) => {
+                e.stopPropagation()
+                void toggleArchived(session)
+              }}
+            >
+              <InboxOutlined />
+            </button>
+          </Tooltip>
+          <Tooltip title="重命名">
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={(e) => {
+                e.stopPropagation()
+                startRename(session)
+              }}
+            >
+              <EditOutlined />
+            </button>
+          </Tooltip>
+          <Tooltip title="删除">
+            <button
+              type="button"
+              className="icon-btn danger"
+              onClick={(e) => {
+                e.stopPropagation()
+                handleDelete(session)
+              }}
+            >
+              <DeleteOutlined />
+            </button>
+          </Tooltip>
+        </span>
+      </div>
+    )
+  }
+
+  return (
+    <div
+      className={`app-shell shell${CONTEXT_VIEWS.includes(view) ? ' with-context' : ''}${
+        CONTEXT_VIEWS.includes(view) && !contextOpen ? ' context-collapsed' : ''
+      }${showSidebar ? '' : ' no-sidebar'}`}
+    >
+      {/* 第一列：图标轨道 */}
+      <nav className="rail">
+        <div className="rail-brand" title="Lathe">
+          <span className="brand-dot" />
+        </div>
+        {NAV_ITEMS.map((item) => (
+          <Tooltip key={item.key} title={VIEW_LABELS[item.key]} placement="right">
+            <button
+              type="button"
+              className={`rail-btn${view === item.key ? ' active' : ''}`}
+              onClick={() => setView(item.key)}
+            >
+              {item.icon}
+            </button>
+          </Tooltip>
+        ))}
+        <div className="rail-spacer" />
+        <Tooltip title="搜索与命令 (Ctrl+K)" placement="right">
+          <button type="button" className="rail-btn" onClick={() => setPaletteOpen(true)}>
+            <SearchOutlined />
+          </button>
+        </Tooltip>
+      </nav>
+
+      {/* 第二列：会话列表，仅在对话视图出现 */}
+      {showSidebar ? (
+      <aside className="sidebar">
+        <div className="sidebar-head">
+          <div className="sidebar-title">
+            {VIEW_LABELS.chat}
+          </div>
+          <Button
+            type="primary"
+            block
+            icon={<PlusOutlined />}
+            onClick={() => void handleCreate()}
+            style={{ height: 32 }}
+          >
+            新建对话
+          </Button>
+          <Input
+            ref={(node) => {
+              searchRef.current = node?.input ?? null
+            }}
+            allowClear
+            size="small"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="搜索标题与正文（Ctrl+K 全局搜索）"
+            prefix={<SearchOutlined style={{ color: 'var(--text-muted)', fontSize: 12 }} />}
+            style={{ background: 'var(--bg-input)' }}
+          />
+        </div>
+
+        <div className="sidebar-body">
+          {pinned.length === 0 && workDirGroups.length === 0 && archived.length === 0 && hits.length === 0 ? (
+            <div className="sidebar-empty">
+              {query ? '没有匹配的会话' : '还没有会话，点上方新建'}
+            </div>
+          ) : null}
+
+          {/* 正文命中：标题不匹配但内容命中的会话也能从搜索里找到 */}
+          {hits.length > 0 ? (
+            <div>
+              <div className="session-group-label">正文命中 ({hits.length})</div>
+              {hits.map((hit) => (
+                <button
+                  key={hit.messageId}
+                  type="button"
+                  className="session-row hit-row"
+                  title={hit.snippet}
+                  onClick={() => handleSelectSession(hit.sessionId)}
+                >
+                  <span className="session-row-title">
+                    {hit.sessionTitle || '未命名'}
+                    <span className="hit-role">{hit.role === 'user' ? '我' : '助手'}</span>
+                  </span>
+                  <span className="hit-snippet">{hit.snippet}</span>
+                </button>
+              ))}
+            </div>
+          ) : null}
+
+          {pinned.length > 0 ? (
+            <div>
+              <div className="session-group-label">置顶</div>
+              {pinned.map(renderSessionRow)}
+            </div>
+          ) : null}
+
+          {workDirGroups.map((group) => {
+            const collapsed = collapsedDirs.includes(group.key)
+            const expanded = expandedDirs.includes(group.key)
+            const shown = expanded ? group.items : group.items.slice(0, SESSIONS_PER_GROUP)
+            const hidden = group.items.length - shown.length
+            return (
+              <div key={group.key} className="dir-group">
+                <div className="dir-group-head">
+                  <button
+                    type="button"
+                    className="dir-group-toggle"
+                    title={group.key || '创建时未指定目录的会话'}
+                    onClick={() => toggleDirGroup(group.key)}
+                  >
+                    {collapsed ? (
+                      <CaretRightOutlined style={{ fontSize: 10 }} />
+                    ) : (
+                      <CaretDownOutlined style={{ fontSize: 10 }} />
+                    )}
+                    <FolderOutlined style={{ fontSize: 11 }} />
+                    <span className="dir-group-name">{group.label}</span>
+                    <span className="dir-group-count">{group.items.length}</span>
+                  </button>
+                  {group.key ? (
+                    <>
+                      <Tooltip title="这个项目的 MCP 服务器">
+                        <button
+                          type="button"
+                          className="icon-btn dir-group-action"
+                          onClick={() => setProjectPanel({ workDir: group.key, kind: 'mcp' })}
+                        >
+                          <ToolOutlined />
+                        </button>
+                      </Tooltip>
+                      <Tooltip title="这个项目的技能包">
+                        <button
+                          type="button"
+                          className="icon-btn dir-group-action"
+                          onClick={() => setProjectPanel({ workDir: group.key, kind: 'skills' })}
+                        >
+                          <ReadOutlined />
+                        </button>
+                      </Tooltip>
+                      <Tooltip title="在这个目录新建会话">
+                        <button
+                          type="button"
+                          className="icon-btn dir-group-action"
+                          onClick={() => void handleCreate(group.key)}
+                        >
+                          <PlusOutlined />
+                        </button>
+                      </Tooltip>
+                    </>
+                  ) : null}
+                </div>
+                {collapsed ? null : (
+                  <>
+                    {shown.map(renderSessionRow)}
+                    {hidden > 0 ? (
+                      <button
+                        type="button"
+                        className="dir-group-more"
+                        onClick={() => expandDirGroup(group.key)}
+                      >
+                        展开其余 {hidden} 条
+                      </button>
+                    ) : null}
+                  </>
+                )}
+              </div>
+            )
+          })}
+
+          {archived.length > 0 ? (
+            <div>
+              <button
+                type="button"
+                className="session-group-toggle"
+                onClick={() => setShowArchived((prev) => !prev)}
+              >
+                <InboxOutlined style={{ fontSize: 11 }} /> 已归档 ({archived.length})
+              </button>
+              {showArchived ? archived.map(renderSessionRow) : null}
+            </div>
+          ) : null}
+        </div>
+
+        <div className="sidebar-foot">
+          <button type="button" className="sidebar-foot-btn" onClick={() => setView('settings')}>
+            <SettingOutlined />
+            设置
+          </button>
+        </div>
+      </aside>
+      ) : null}
+
+      {/* 主区：随视图切换 */}
+      {view === 'chat' ? (
+        activeSession ? (
+          <ChatPanel
+            key={activeSession.id}
+            session={activeSession}
+            providers={providers}
+            protocolLevels={protocolLevels}
+            onFinished={handleFinished}
+            onSessionChanged={handleSessionChanged}
+            onSelectSession={handleSelectSession}
+            onCreateSession={() => void handleCreate()}
+            onOpenPalette={() => setPaletteOpen(true)}
+            onOpenSettings={() => setView('settings')}
+            onContext={setContext}
+          />
+        ) : (
+          <div className="main-pane empty-center">
+            <div className="empty-state">
+              <div className="empty-title">Lathe</div>
+              <div style={{ fontSize: 12.5 }}>
+                {providers.length === 0
+                  ? '先在「供应商」页添加一个供应商，或添加离线 Mock 供应商试用'
+                  : '点击「新建对话」并先选一个工作目录，或按 Ctrl+K 搜索'}
+              </div>
+              <div style={{ display: 'flex', gap: 8, marginTop: 6 }}>
+                <Button type="primary" icon={<PlusOutlined />} onClick={() => void handleCreate()}>
+                  新建对话
+                </Button>
+                {providers.length === 0 ? (
+                  <Button icon={<ApiOutlined />} onClick={() => setView('providers')}>
+                    打开供应商页
+                  </Button>
+                ) : null}
+              </div>
+            </div>
+          </div>
+        )
+      ) : view === 'tasks' ? (
+        <TasksPanel
+          sessions={sessions}
+          activeSessionId={activeId}
+          todos={context.todos}
+          refreshKey={refreshKey}
+        />
+      ) : view === 'usage' ? (
+        <UsagePanel />
+      ) : view === 'providers' ? (
+        <ProvidersPage
+          onChanged={() => {
+            void refreshProviders()
+            void refreshSessions()
+            void refreshRuntime(activeId)
+          }}
+        />
+      ) : view === 'mcp' ? (
+        <MCPServersPage />
+      ) : view === 'skills' ? (
+        <SkillsPage />
+      ) : (
+        <SettingsPage
+          onChanged={() => {
+            void refreshProviders()
+            void refreshSessions()
+            void refreshRuntime(activeId)
+          }}
+        />
+      )}
+
+      {/* 第三列：右侧上下文面板（默认收起，展开后额外挂会话配置） */}
+      {CONTEXT_VIEWS.includes(view) ? (
+        <ContextPanel
+          session={activeSession}
+          context={context}
+          workDir={workDir}
+          runtime={runtime}
+          refreshKey={refreshKey}
+          collapsed={!contextOpen}
+          onToggle={() => {
+            const next = !contextOpen
+            setContextOpen(next)
+            saveContextOpen(next)
+          }}
+        >
+          {contextOpen && activeSession ? (
+            <SessionConfigPanel
+              session={activeSession}
+              providers={providers}
+              onChanged={handleSessionChanged}
+            />
+          ) : null}
+        </ContextPanel>
+      ) : null}
+
+      {/* 底部状态条 */}
+      <footer className="status-strip">
+        <span className="strip-item" title={workDir}>
+          <span className="strip-key">工作目录</span>
+          {shortPath(workDir)}
+        </span>
+        <span className="strip-divider" />
+        <span className="strip-item">
+          <span className="strip-key">审批</span>
+          {activeSession ? approvalLabel(activeSession.approval) : '—'}
+        </span>
+        <span className="strip-divider" />
+        <span className="strip-item">
+          <span className="strip-key">模型</span>
+          {currentModel || '未配置'}
+        </span>
+        <span className="strip-divider" />
+        <span className="strip-item">
+          <span className="strip-key">累计</span>
+          {totalTokens ? `${formatTokens(totalTokens)} tokens` : '—'}
+        </span>
+        <span className="strip-grow" />
+        <span className={`strip-state${context.running ? ' running' : ''}`}>
+          {context.running ? '执行中' : '空闲'}
+        </span>
+        <span className="strip-item strip-hint">Ctrl+K</span>
+      </footer>
+
+      <CommandPalette
+        open={paletteOpen}
+        sessions={sessions.filter((s) => !s.archived)}
+        onClose={() => setPaletteOpen(false)}
+        onSelectView={setView}
+        onSelectSession={handleSelectSession}
+        onCreateSession={() => void handleCreate()}
+      />
+
+      {/*
+       * 项目级 MCP / 技能：从侧栏的目录分组进入。
+       * 作用域锁在 project 上，工作目录由入口位置决定，
+       * 不再隐含地去猜「当前会话用的是哪个目录」。
+       */}
+      <Drawer
+        title={
+          <span className="project-panel-title">
+            {projectPanel?.kind === 'mcp' ? 'MCP（项目）' : '技能（项目）'}
+            <code title={projectPanel?.workDir}>{projectPanel?.workDir ?? ''}</code>
+          </span>
+        }
+        placement="right"
+        width={760}
+        open={projectPanel !== null}
+        onClose={() => setProjectPanel(null)}
+        destroyOnClose
+        styles={{ body: { padding: 0, display: 'flex', flexDirection: 'column', minHeight: 0 } }}
+      >
+        {projectPanel ?
+          projectPanel.kind === 'mcp' ? (
+            <MCPServersPanel workDir={projectPanel.workDir} lockScope="project" />
+          ) : (
+            <SkillsPanel workDir={projectPanel.workDir} lockScope="project" />
+          )
+        : null}
+      </Drawer>
+
+      <DirectoryPicker
+        open={newSessionPickerOpen}
+        initialPath={workDir}
+        title="新建对话：选择工作目录"
+        confirmText="用这个目录新建"
+        onCancel={() => setNewSessionPickerOpen(false)}
+        onConfirm={(path) => {
+          setNewSessionPickerOpen(false)
+          // 目录合法性已在选择器里校验过；这里失败属于后端侧问题（如未配供应商），
+          // 由 handleCreate 统一提示，不重弹选择器。
+          void handleCreate(path)
+        }}
+      />
+    </div>
+  )
+}
+
+/** 路径过长时保留尾部两级目录，供状态条展示。 */
+function shortPath(path: string): string {
+  if (!path) return '未配置'
+  const parts = path.split(/[\\/]/).filter(Boolean)
+  if (parts.length <= 3) return path
+  return `…/${parts.slice(-2).join('/')}`
+}
+
+/** 侧栏单个工作目录组。 */
+interface WorkDirGroup {
+  /** 分组键：工作目录绝对路径；空串代表创建时没拿到目录的旧会话。 */
+  key: string
+  /** 组名取 basename，完整路径走 tooltip。 */
+  label: string
+  items: Session[]
+}
+
+/** 目录名：取路径最后一段；空目录归为「未指定目录」。 */
+function workDirLabel(path: string): string {
+  if (!path) return '未指定目录'
+  const parts = path.split(/[\\/]/).filter(Boolean)
+  return parts[parts.length - 1] || path
+}
+
+/**
+ * 把会话按工作目录分组。
+ *
+ * 组内与组间都按**创建时间**降序（新的在上），与后端 ListSessions 一致。
+ * 不能用 updatedAt：模型一回复它就会变，会话会在列表里跳位置。
+ */
+function groupByWorkDir(sessions: Session[]): WorkDirGroup[] {
+  const groups = new Map<string, Session[]>()
+  for (const session of sessions) {
+    const key = session.workDir || ''
+    const bucket = groups.get(key)
+    if (bucket) {
+      bucket.push(session)
+    } else {
+      groups.set(key, [session])
+    }
+  }
+  return [...groups.entries()]
+    .map(([key, items]) => ({
+      key,
+      label: workDirLabel(key),
+      items: [...items].sort((a, b) => b.createdAt - a.createdAt),
+    }))
+    .sort((a, b) => (b.items[0]?.createdAt ?? 0) - (a.items[0]?.createdAt ?? 0))
+}

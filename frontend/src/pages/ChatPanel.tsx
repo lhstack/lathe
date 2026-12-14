@@ -1,0 +1,1898 @@
+import { useCallback, useEffect, useRef, useState } from 'react'
+import type { ClipboardEvent } from 'react'
+import { Input, App as AntApp, Drawer, Segmented, Tooltip } from 'antd'
+import {
+  ArrowDownOutlined,
+  ArrowUpOutlined,
+  BulbOutlined,
+  ClearOutlined,
+  ExportOutlined,
+  FolderOutlined,
+  PictureOutlined,
+  PlusOutlined,
+  RedoOutlined,
+  LoadingOutlined,
+  StopOutlined,
+} from '@ant-design/icons'
+import { backend, type Message, type ProviderView, type Session } from '../api/backend'
+import {
+  EVENT_APPROVAL,
+  EVENT_ASK,
+  EVENT_COMPACTING,
+  EVENT_DELTA,
+  EVENT_DONE,
+  EVENT_ERROR,
+  EVENT_QUEUED,
+  EVENT_RETRY,
+  EVENT_RETRY_OK,
+  EVENT_SUMMARIZE,
+  EVENT_TODOS,
+  EVENT_TOOL,
+  EVENT_USAGE,
+  EVENT_USER,
+  onEvent,
+  type ApprovalPayload,
+  type AskPayload,
+  type CompactingPayload,
+  type DeltaPayload,
+  type DonePayload,
+  type ErrorPayload,
+  type QueuedPayload,
+  type QueuedItem,
+  type RetryPayload,
+  type SummarizePayload,
+  type TodoItem as TodoPayloadItem,
+  type TodosPayload,
+  type ToolPayload,
+  type UsagePayload,
+  type UserPayload,
+} from '../api/events'
+import MessageList from '../components/MessageList'
+import FilePreview from '../components/FilePreview'
+import ModelPicker, { type PickerSection } from '../components/ModelPicker'
+import SessionFiles from '../components/SessionFiles'
+import ApprovalDrawer from '../components/ApprovalDrawer'
+import QueueDrawer from '../components/QueueDrawer'
+import AskDrawer from '../components/AskDrawer'
+import QueuedEditor from '../components/QueuedEditor'
+import RetryDrawer from '../components/RetryDrawer'
+import TracePanel from '../components/TracePanel'
+import ComposerCompletion, {
+  completionRange,
+  detectCompletion,
+  type CompletionState,
+  type SlashCommand,
+} from '../components/ComposerCompletion'
+import TodoPanel from '../components/TodoPanel'
+import { actionError, humanizeError } from '../lib/errors'
+import { checkAttachmentFile, draftToAttachment, imagesFromClipboard, kindOf, readAttachmentFile } from '../lib/images'
+import { CANCELLED_TOOL_RESULT, INTERRUPTED_TOOL_RESULT, TOOL_FAILURE_RESULT, turnStarts } from '../types/chat'
+import type {
+  AttachmentDraft,
+  AttachmentView,
+  ChatContextState,
+  ChatItem,
+  MessageFeedback,
+  ToolCallView,
+  ToolStatus,
+} from '../types/chat'
+
+interface Props {
+  session: Session
+  providers: ProviderView[]
+  /** 协议 → 可选推理级别。档位跟着供应商协议走，不是全局一份枚举。 */
+  protocolLevels: Record<string, string[]>
+  onFinished: (title?: string) => void
+  onSessionChanged: () => void
+  /** 分支会话创建后切换到新会话。 */
+  onSelectSession: (sessionId: string) => void
+  /** 新建会话，供 `/new` 命令使用。 */
+  onCreateSession: () => void
+  /** 命令面板与设置页入口，供 `/search` `/settings` 使用。 */
+  onOpenPalette: () => void
+  onOpenSettings: () => void
+  /** 空状态里选中一条建议时，把它填进输入框。 */
+  onSuggest?: (text: string) => void
+  /** 把待办、运行状态与会话用量回报给外层，供右侧面板与状态条使用。 */
+  onContext?: (state: ChatContextState) => void
+}
+
+/** 会话主区的两个视图：对话与轨迹。 */
+type ChatTab = 'chat' | 'trace'
+
+/** 空状态展示的起步建议，覆盖工具链的主要入口。 */
+const SUGGESTIONS = [
+  '帮我看看当前工作目录里有什么，并总结项目结构',
+  '列出所有 Go 文件，找出入口函数的位置',
+  '搜索代码里所有 TODO 注释，按文件归类',
+  '读取 AGENTS.md，告诉我这个项目有哪些约定',
+]
+
+/** 单会话对话面板：订阅 agent:* 事件做流式渲染。 */
+export default function ChatPanel({
+  session,
+  providers,
+  protocolLevels,
+  onFinished,
+  onSessionChanged,
+  onSelectSession,
+  onCreateSession,
+  onOpenPalette,
+  onOpenSettings,
+  onSuggest,
+  onContext,
+}: Props) {
+  const [items, setItems] = useState<ChatItem[]>([])
+  const [input, setInput] = useState('')
+  const [running, setRunning] = useState(false)
+  const [loading, setLoading] = useState(false)
+  // 待裁决的审批：并行工具调用会同时产生多个，必须全部保留。
+  // 单槽 state 会被后到的覆盖，第一个永远收不到裁决 → 它所在分支被收尾成「已中断」。
+  const [approvals, setApprovals] = useState<ApprovalPayload[]>([])
+  // 模型发起的带选项提问：可能同时存在多个，按 requestId 区分。
+  // 单槽 state 会让后到的 agent:ask 直接覆盖前一个，用户只能回答最后一个，
+  // 而其余几个会让对应的 run_subagent/ask_user 永远阻塞。
+  const [asks, setAsks] = useState<AskPayload[]>([])
+  const [usage, setUsage] = useState<UsagePayload | null>(null)
+  const [todos, setTodos] = useState<TodoPayloadItem[]>([])
+  // 用户向上滚动后不再自动跟随，改为显示「回到底部」。
+  const [pinned, setPinned] = useState(true)
+  // 排队中的消息条数：>0 时输入区显示「已排队 N 条」。
+  const [pending, setPending] = useState(0)
+  // 排队消息的快照：展开的抽屉直接渲染它，顺序即后端执行顺序。
+  const [queued, setQueued] = useState<QueuedItem[]>([])
+  // 本轮已发生的重试记录：成功（retry-ok）后立即清空，
+  // 因为抽屉的语义是「当前这一轮」，不是历史累积。
+  const [retries, setRetries] = useState<RetryPayload[]>([])
+  // 正在编辑的排队消息；null 表示编辑器关闭。
+  const [editingQueued, setEditingQueued] = useState<QueuedItem | null>(null)
+  // 压缩进行中的提示；null 表示当前没在压缩。
+  const [compacting, setCompacting] = useState('')
+  // 对话与轨迹是两个独立视图，轨迹有自己的滚动区，因此分开记录 tab。
+  const [tab, setTab] = useState<ChatTab>('chat')
+  // 补全弹层的派生状态；null 表示未触发。
+  const [completion, setCompletion] = useState<CompletionState | null>(null)
+  // 当前查看的轮次（1 起）；0 表示跟随最新一轮。
+  const [turnCursor, setTurnCursor] = useState(0)
+  // 本会话文件浏览抽屉；文件浏览跟着会话走，不再是独立视图。
+  const [filesOpen, setFilesOpen] = useState(false)
+  // 正文里的路径引用打开后要预览的路径；空表示弹层关闭。
+  // 正文链接打开的预览目标；path 为空表示弹层关闭。
+  // line 来自 `[x](a.go#L22)` 这类行号锚点，0 表示从头显示。
+  const [previewPath, setPreviewPath] = useState<{ path: string; line: number } | null>(null)
+  // 模型弹层：斜杠命令直接把它打开并高亮对应分区。
+  const [pickerOpen, setPickerOpen] = useState(false)
+  const [pickerFocus, setPickerFocus] = useState<PickerSection | undefined>(undefined)
+  // 待发送的附件草稿：已读成 data URL，随消息一起送后端落盘。
+  const [drafts, setDrafts] = useState<AttachmentDraft[]>([])
+  // 文件选择框：点「图片」按钮时触发。
+  const fileInputRef = useRef<HTMLInputElement | null>(null)
+  const { message, modal } = AntApp.useApp()
+
+  const sessionId = session.id
+  const threadRef = useRef<HTMLDivElement>(null)
+  const bottomRef = useRef<HTMLDivElement>(null)
+  const inputRef = useRef<HTMLTextAreaElement | null>(null)
+  // 当前轮的起始时间，用于计算「用时」。
+  const turnStartedAtRef = useRef(0)
+  // 本轮是否被用户主动停止，决定尾部显示「已停止」还是「完成」。
+  const stoppedRef = useRef(false)
+  // 当前正在累积的助手消息 id。
+  const streamIdRef = useRef('')
+  // 本轮用户气泡的本地占位 id，等后端回传落库 id/seq 后消掉。
+  // 忙时可能连发多条：后端按落库顺序推 agent:user，因此这里必须按队列保存，
+  // 只留最后一个会让先发的那几条永远拿不到真实 id（删除/分支被前端拦）。
+  const pendingUserIdsRef = useRef<string[]>([])
+  // 占位 id → 待落库消息内容。
+  //
+  // 排队期间不往消息流插气泡（只在队列抽屉里展示），
+  // 因此 agent:user 回执到达时要从这里取出正文/附件才能把气泡补进去；
+  // 回执本身只带 id 与 seq。
+  const pendingUserDraftsRef = useRef<
+    Map<string, { content: string; attachments: AttachmentView[] }>
+  >(new Map())
+  // 流式消息逐字显示的目标缓冲。
+  const bufferRef = useRef('')
+  const timerRef = useRef<number | null>(null)
+
+  /** 清空打字机缓冲与定时器。 */
+  const resetTypewriter = useCallback(() => {
+    if (timerRef.current !== null) {
+      window.clearInterval(timerRef.current)
+      timerRef.current = null
+    }
+    bufferRef.current = ''
+  }, [])
+
+  /** 把缓冲内容逐步写入目标消息，形成打字机效果。 */
+  const startTypewriter = useCallback((id: string) => {
+    if (timerRef.current !== null) return
+    timerRef.current = window.setInterval(() => {
+      const pending = bufferRef.current
+      if (!pending) {
+        // 缓冲区排空后立刻停表，避免空转定时器累积。
+        resetTypewriter()
+        return
+      }
+      const take = Math.min(3, pending.length)
+      const chunk = pending.slice(0, take)
+      bufferRef.current = pending.slice(take)
+      setItems((prev) =>
+        prev.map((it) => (it.id === id ? { ...it, content: it.content + chunk } : it)),
+      )
+    }, 16)
+  }, [resetTypewriter])
+
+  /** 刷新整个缓冲到目标消息（结束后立刻补齐，避免还在慢慢打字）。 */
+  const flushTypewriter = useCallback((id: string) => {
+    const rest = bufferRef.current
+    bufferRef.current = ''
+    if (!rest) return
+    setItems((prev) =>
+      prev.map((it) => (it.id === id ? { ...it, content: it.content + rest } : it)),
+    )
+  }, [])
+
+  /**
+   * 回读历史并重建消息流。
+   *
+   * inFlight 表示后端回合仍在跑（卡在审批/工具执行）：
+   * 这时历史里「已声明但没结果」的工具调用必须显示「运行中」而不是「已中断」，
+   * 否则用户看到的就是「工具失败了」，而实际上只是在等审批。
+   *
+   * 返回重建后的完整列表，供挂载流程接回正在累积的气泡。
+   */
+  const loadHistory = useCallback(async (inFlight = false): Promise<ChatItem[]> => {
+    setLoading(true)
+    try {
+      const history = await backend.listMessages(sessionId)
+      const loaded = groupHistory(history, inFlight)
+      setItems((prev) => {
+        // 挂载时后端回合可能还在跑：已累积的流式气泡与流式缓冲不在库里，
+        // 直接覆盖会丢掉在飞文字，随后的 delta 用新 id 重建气泡，
+        // 看起来就是「历史回放后消息乱了」。
+        // 因此只保留本地占位/流式项，其余以库为准。
+        //
+        // 但重挂载后流式气泡可能已经挂在库里的真实消息 id 上（见挂载流程），
+        // 无脑拼接就会出现两个同 id 条目（React 重复 key，界面上同一轮画两次）。
+        // 因此按 id 去重：库里的新快照优先，本地只额外提供库里还没有的条目。
+        const inflight = prev.filter((it) => it.pending || it.id.startsWith('stream-'))
+        if (inflight.length === 0) return loaded
+        const known = new Set(loaded.map((it) => it.id))
+        const extra = inflight.filter((it) => !known.has(it.id))
+        return extra.length === 0 ? loaded : [...loaded, ...extra]
+      })
+      return loaded
+    } catch (err) {
+      message.error(actionError('加载消息失败', err))
+      return []
+    } finally {
+      setLoading(false)
+    }
+  }, [sessionId, message])
+
+  const loadUsage = useCallback(async () => {
+    try {
+      const [totals, state] = await Promise.all([
+        backend.sessionUsage(sessionId),
+        backend.getSession(sessionId),
+      ])
+      if (totals.promptTokens === 0 && totals.completionTokens === 0 && state.contextUsed === 0) {
+        setUsage(null)
+        return
+      }
+      // 历史回放时没有本轮用量，只展示会话累计值与库里的占用水位。
+      setUsage({
+        sessionId,
+        promptTokens: 0,
+        completionTokens: 0,
+        totalPromptTokens: totals.promptTokens,
+        totalCompletionTokens: totals.completionTokens,
+        contextUsed: state.contextUsed,
+      })
+    } catch {
+      setUsage(null)
+    }
+  }, [sessionId])
+
+  /** 回填会话当前的待办清单：清单只在后端内存里，切换会话后需要重新拉取。 */
+  const loadTodos = useCallback(async () => {
+    try {
+      const list = await backend.sessionTodos(sessionId)
+      setTodos(
+        list.map((item) => ({
+          id: item.id,
+          content: item.content,
+          activeForm: item.activeForm,
+          status: normalizeTodoStatus(item.status),
+        })),
+      )
+    } catch {
+      setTodos([])
+    }
+  }, [sessionId])
+
+  useEffect(() => {
+    resetTypewriter()
+    streamIdRef.current = ''
+    pendingUserIdsRef.current = []
+    setRunning(false)
+    setPending(0)
+    setQueued([])
+    pendingUserIdsRef.current = []
+    pendingUserDraftsRef.current.clear()
+    setCompacting('')
+    setPinned(true)
+    setTab('chat')
+    setCompletion(null)
+    setTurnCursor(0)
+    setAsks([])
+    setApprovals([])
+    // 先问运行状态再回读历史：回合可能仍在跑（例如卡在审批），
+    // 这时未配对的工具调用要画成「运行中」而不是「已中断」。
+    void (async () => {
+      let runningNow = false
+      let state: Awaited<ReturnType<typeof backend.sessionRunState>> | null = null
+      try {
+        state = await backend.sessionRunState(sessionId)
+        runningNow = state.running
+        setRunning(state.running)
+        setPending(state.pending)
+        setQueued(state.queued ?? [])
+      } catch {
+        // 查不到就按空闲处理：宁可不显示停止按钮，也不要凭空报错。
+      }
+      const loaded = await loadHistory(runningNow)
+      if (!runningNow) return
+      // 回合还在跑：把流式气泡接回已有的回合气泡。
+      //
+      // 不接的话，后续 delta / tool 事件会 ensureStreamId() 新建一个
+      // `stream-*` 气泡，而历史里那一条助手消息已经画了同一轮，
+      // 于是同一轮出现两个气泡——其中一个永远停在「已中断」。
+      // 末尾项必定是助手消息（库以 user 开头、后续都是它的输出）。
+      const tail = loaded[loaded.length - 1]
+      if (!tail || tail.role !== 'assistant') return
+      streamIdRef.current = tail.id
+      turnStartedAtRef.current = Date.now()
+      setItems((prev) =>
+        prev.map((it) => (it.id === tail.id ? { ...it, pending: true } : it)),
+      )
+    })()
+    void loadUsage()
+    void loadTodos()
+    // 审批与提问同样只在后端内存里，切回来必须查回去：
+    // 否则回合仍在阻塞，界面上却既没卡片也无法推进。
+    void backend
+      .pendingInteractions(sessionId)
+      .then((value) => {
+        // 全部回填：并行工具调用可能同时挂起多个审批，
+        // 只取第一个会让其余永远收不到裁决。
+        setApprovals(value.approvals ?? [])
+        setAsks(value.asks ?? [])
+      })
+      .catch(() => {})
+  }, [loadHistory, loadUsage, loadTodos, resetTypewriter, sessionId])
+
+  // 事件只在当前会话内生效。
+  useEffect(() => {
+    const isCurrent = (id: string) => id === sessionId
+
+    /** 取得（必要时创建）当前正在累积的助手消息 id。 */
+    const ensureStreamId = () => {
+      if (streamIdRef.current) return streamIdRef.current
+      const id = `stream-${Date.now()}`
+      streamIdRef.current = id
+      setItems((prev) => [
+        ...prev,
+        {
+          id,
+          seq: 0,
+          role: 'assistant',
+          content: '',
+          reasoning: '',
+          tools: [],
+          attachments: [],
+          pending: true,
+          error: '',
+          createdAt: Date.now(),
+          promptTokens: 0,
+          completionTokens: 0,
+          feedback: '',
+          durationMs: 0,
+          stopped: false,
+          continued: false,
+        },
+      ])
+      return id
+    }
+
+    const offDelta = onEvent<DeltaPayload>(EVENT_DELTA, (payload) => {
+      if (!isCurrent(payload.sessionId)) return
+      // 首个增量就是「这一轮真的开始了」的权威信号：
+      // 发送后到首个 delta 之间可能有一段空窗（排队、建连、模型预热），
+      // 那条路径上界面不能先变成空闲，否则停止按钮会消失、用户以为发丢了。
+      setRunning(true)
+      if (payload.content) {
+        const id = ensureStreamId()
+        bufferRef.current += payload.content
+        startTypewriter(id)
+      }
+      if (payload.reasoning) {
+        const id = ensureStreamId()
+        setItems((prev) =>
+          prev.map((it) =>
+            it.id === id ? { ...it, reasoning: it.reasoning + payload.reasoning } : it,
+          ),
+        )
+      }
+    })
+
+    // 工具事件发两次快照（running → 结束），按 index 原地替换。
+    const offUser = onEvent<UserPayload>(EVENT_USER, (payload) => {
+      if (!isCurrent(payload.sessionId)) return
+      // 按后端回传的占位 id 配对：引导插队会改变落库顺序，
+      // 按到达顺序认领会把真实 id/seq 贴到错的用户气泡上。
+      const localId = payload.localId || pendingUserIdsRef.current[0]
+      if (!localId || payload.seq <= 0) return
+      pendingUserIdsRef.current = pendingUserIdsRef.current.filter((id) => id !== localId)
+      // 后排期间没有预插气泡，回执是「这条终于被消费」的唯一信号：
+      // 到这里才把用户气泡加进消息流（包含正文与附件）。
+      const draft = pendingUserDraftsRef.current.get(localId)
+      pendingUserDraftsRef.current.delete(localId)
+      setItems((prev) => {
+        // 若已有占位项（例如重生成等路径），仍按 id 原地替换。
+        const replaced = prev.map((it) =>
+          it.id === localId ? { ...it, id: payload.messageId, seq: payload.seq } : it,
+        )
+        if (!draft) return replaced
+        if (replaced.some((it) => it.id === payload.messageId)) return replaced
+        return [
+          ...replaced,
+          {
+            id: payload.messageId,
+            seq: payload.seq,
+            role: 'user',
+            content: draft.content,
+            reasoning: '',
+            tools: [],
+            attachments: draft.attachments,
+            pending: false,
+            error: '',
+            createdAt: Date.now(),
+            promptTokens: 0,
+            completionTokens: 0,
+            feedback: '',
+            durationMs: 0,
+            stopped: false,
+            continued: false,
+          },
+        ]
+      })
+    })
+
+    const offTool = onEvent<ToolPayload>(EVENT_TOOL, (payload) => {
+      if (!isCurrent(payload.sessionId)) return
+      const next: ToolCallView = {
+        callId: payload.callId ?? '',
+        index: payload.index,
+        name: payload.toolName,
+        arguments: payload.arguments ?? '',
+        content: payload.content ?? '',
+        status: normalizeToolStatus(payload.status),
+        durationMs: payload.durationMs ?? 0,
+        error: payload.error ?? '',
+      }
+      setItems((prev) => {
+        // 先在全部条目里按 callId 找已有卡片：回合卡在审批时重挂载会话，
+        // 历史回放已经把这张卡片画出来了（占位 running），
+        // 此时必须回到那个气泡上更新，而不是新建一个流式气泡再画一张。
+        // 只找 callId 非空且相等的：空串表示后端未提供，不能互相配对。
+        if (next.callId) {
+          const owner = prev.findIndex((it) =>
+            it.tools.some((tool) => tool.callId === next.callId),
+          )
+          if (owner >= 0) {
+            return prev.map((it, i) =>
+              i === owner
+                ? {
+                    ...it,
+                    tools: it.tools.map((tool) =>
+                      tool.callId === next.callId ? next : tool,
+                    ),
+                  }
+                : it,
+            )
+          }
+        }
+        // 没有可认回的卡片：落进当前流式气泡（必要时新建）。
+        const id = ensureStreamId()
+        return prev.map((it) => {
+          if (it.id !== id) return it
+          // 无 callId 时退回 index 兜底：同一轮内 index 由后端唯一分配。
+          const exists = it.tools.some((tool) =>
+            next.callId ? tool.callId === next.callId : tool.index === next.index,
+          )
+          const tools = exists
+            ? it.tools.map((tool) =>
+                (next.callId ? tool.callId === next.callId : tool.index === next.index)
+                  ? next
+                  : tool,
+              )
+            : [...it.tools, next]
+          return { ...it, tools }
+        })
+      })
+    })
+
+    const offDone = onEvent<DonePayload>(EVENT_DONE, (payload) => {
+      if (!isCurrent(payload.sessionId)) return
+      const id = streamIdRef.current
+      const elapsed = turnStartedAtRef.current ? Date.now() - turnStartedAtRef.current : 0
+      if (id) {
+        flushTypewriter(id)
+        setItems((prev) =>
+          prev.map((it) =>
+            it.id === id
+              ? {
+                  ...it,
+                  // 流式期间用的是本地占位 id，必须换成落库后的真实 id，
+                  // 否则评价与分支会用不存在的 id 去写库。
+                  id: payload.messageId || it.id,
+                  seq: payload.seq ?? it.seq,
+                  pending: false,
+                  durationMs: elapsed,
+                  // 停止是后端事实：重启后前端本地标记早已不存在，
+                  // 只靠 stoppedRef 会让真正被停的回合显示成「完成」。
+                  stopped: payload.stopped || stoppedRef.current,
+                  // 队列里还有下一条：这不是整段结束，
+                  // 不能用「已停止/完成」收尾，也不要显示尾部结论。
+                  continued: payload.more || false,
+                  // 失败信息落到同一个气泡：后端已把错误与内容并进同一条事件，
+                  // 这里再当成独立错误另建气泡就会变成两张。
+                  error: payload.error
+                    ? humanizeError(payload.error, '这一轮执行失败了')
+                    : it.error,
+                }
+              : it,
+          ),
+        )
+      } else if (payload.error) {
+        // 没拿到流式气泡但又真的报错了：建一条只带错误的气泡，
+        // 不能静默（否则用户看不到任何失败反馈）。
+        setItems((prev) => [
+          ...prev,
+          {
+            id: `err-${Date.now()}`,
+            seq: 0,
+            role: 'assistant',
+            content: '',
+            reasoning: '',
+            tools: [],
+            attachments: [],
+            pending: false,
+            error: humanizeError(payload.error, '这一轮执行失败了'),
+            createdAt: Date.now(),
+            promptTokens: 0,
+            completionTokens: 0,
+            feedback: '',
+            durationMs: elapsed,
+            stopped: false,
+            continued: false,
+          },
+        ])
+      }
+      // 不再为「本轮没有文本输出」造一条假消息：
+      //
+      // 它从不落库（id 是 done-<时间戳>、seq 为 0），切会话必然消失，
+      // 于是用户看到「同一次停止，切回来就少了一张卡」——本人报的就是这个。
+      // 停止/空输出的语义由轮次状态（已停止）与工具卡片承载，
+      // 不需要一条只在内存里闪一下的占位消息。
+      resetTypewriter()
+      streamIdRef.current = ''
+      turnStartedAtRef.current = 0
+      stoppedRef.current = false
+      if (payload.more) {
+        // 队列里还有下一轮：保持「执行中」，不结算、不报完成。
+        // 下一轮的 delta 会重新建/复用流式气泡。
+        turnStartedAtRef.current = Date.now()
+        setCompacting('')
+        onFinished(payload.title)
+        return
+      }
+      setRunning(false)
+      setCompacting('')
+      onFinished(payload.title)
+    })
+
+    const offError = onEvent<ErrorPayload>(EVENT_ERROR, (payload) => {
+      if (!isCurrent(payload.sessionId)) return
+      const id = streamIdRef.current
+      const elapsed = turnStartedAtRef.current ? Date.now() - turnStartedAtRef.current : 0
+      // 流式错误同样是后端原文，统一走收口函数后再展示。
+      const reason = humanizeError(payload.message, '这一轮执行失败了')
+      if (id) {
+        flushTypewriter(id)
+        setItems((prev) =>
+          prev.map((it) =>
+            it.id === id
+              ? { ...it, pending: false, error: reason, durationMs: elapsed }
+              : it,
+          ),
+        )
+      } else {
+        setItems((prev) => [
+          ...prev,
+          {
+            id: `err-${Date.now()}`,
+            seq: 0,
+            role: 'assistant',
+            content: '',
+            reasoning: '',
+            tools: [],
+            attachments: [],
+            pending: false,
+            error: reason,
+            createdAt: Date.now(),
+            promptTokens: 0,
+            completionTokens: 0,
+            feedback: '',
+            durationMs: elapsed,
+            stopped: false,
+            continued: false,
+          },
+        ])
+      }
+      resetTypewriter()
+      streamIdRef.current = ''
+      turnStartedAtRef.current = 0
+      stoppedRef.current = false
+      setRunning(false)
+    })
+
+    const offSummarize = onEvent<SummarizePayload>(EVENT_SUMMARIZE, (payload) => {
+      if (!isCurrent(payload.sessionId)) return
+      setCompacting('')
+      // 压缩会改写历史，重新回读才是实事（本地拼接会与摘要边界错位）。
+      void loadHistory()
+    })
+
+    // 压缩可能跑很久：没有开始事件时整段时间界面毫无反馈，
+    // 用户无法区分「在压缩」与「卡住了」。自动压缩也会走这条。
+    const offCompacting = onEvent<CompactingPayload>(EVENT_COMPACTING, (payload) => {
+      if (!isCurrent(payload.sessionId)) return
+      setCompacting(payload.manual ? '正在压缩历史…' : '上下文过长，正在自动压缩…')
+    })
+
+    // 重试不回答就永远看不到：失败-等待-再试可能持续很久，
+    // 没有这条订阅用户只能看到界面停在「正在生成」然后突然报错。
+    const offRetry = onEvent<RetryPayload>(EVENT_RETRY, (payload) => {
+      if (!isCurrent(payload.sessionId)) return
+      // 累加而不是替换：抽屉要能看到本轮每一次失败。
+      setRetries((prev) => [...prev, payload])
+    })
+
+    // 重试成功：本轮重试结束，抽屉必须销毁。
+    // 若把它留到下一轮，新一轮的抽屉就会带着上一轮的旧异常，
+    // 与「重新出现且只含新异常」相反。
+    const offRetryOK = onEvent<{ sessionId: string }>(EVENT_RETRY_OK, (payload) => {
+      if (!isCurrent(payload.sessionId)) return
+      setRetries([])
+    })
+
+    // 提问不回答就永远挂起：没有这条订阅，界面既看不到问题也无法推进。
+    // 多条提问可以同时存在（模型一轮里多次 ask_user），因此追加而不是覆盖。
+    const offAsk = onEvent<AskPayload>(EVENT_ASK, (payload) => {
+      if (!isCurrent(payload.sessionId)) return
+      setAsks((prev) =>
+        prev.some((item) => item.requestId === payload.requestId) ? prev : [...prev, payload],
+      )
+    })
+
+    const offQueued = onEvent<QueuedPayload>(EVENT_QUEUED, (payload) => {
+      if (!isCurrent(payload.sessionId)) return
+      setPending(payload.pending)
+      setQueued(payload.items ?? [])
+    })
+
+    const offApproval = onEvent<ApprovalPayload>(EVENT_APPROVAL, (payload) => {
+      if (!isCurrent(payload.sessionId)) return
+      // 并行工具调用会同时挂起多个审批：追加而不是覆盖。
+      setApprovals((prev) =>
+        prev.some((item) => item.requestId === payload.requestId) ? prev : [...prev, payload],
+      )
+    })
+
+    const offUsage = onEvent<UsagePayload>(EVENT_USAGE, (payload) => {
+      if (!isCurrent(payload.sessionId)) return
+      setUsage(payload)
+    })
+
+    const offTodos = onEvent<TodosPayload>(EVENT_TODOS, (payload) => {
+      if (!isCurrent(payload.sessionId)) return
+      setTodos(
+        (payload.items ?? []).map((item) => ({
+          ...item,
+          status: normalizeTodoStatus(item.status),
+        })),
+      )
+    })
+
+    return () => {
+      offDelta()
+      offUser()
+      offTool()
+      offDone()
+      offError()
+      offSummarize()
+      offCompacting()
+      offQueued()
+      offRetry()
+      offRetryOK()
+      offAsk()
+      offApproval()
+      offUsage()
+      offTodos()
+    }
+  }, [sessionId, onFinished, resetTypewriter, startTypewriter, flushTypewriter, loadHistory])
+
+  // 只有用户停在底部时才自动跟随，否则保持阅读位置。
+  useEffect(() => {
+    if (!pinned) return
+    const node = threadRef.current
+    if (node) {
+      // 直接改容器滚动位置：scrollIntoView 会连带滚动文档层，造成整页位移。
+      node.scrollTop = node.scrollHeight
+    }
+  }, [items, running, pinned])
+
+  useEffect(() => {
+    return () => {
+      resetTypewriter()
+    }
+  }, [resetTypewriter])
+
+  /** 判断当前是否已滚到底部附近。
+   *
+   * 三个条件同时成立才算「在底部」：
+   *  1. 剩余可滚距离小于阈值；
+   *  2. 内容真的溢出（`scrollHeight` 明显大于 `clientHeight`）——
+   *     内容不足一屏时本来就在底部，不该显示「回到底部」；
+   *  3. 滚动条真的存在（`offsetWidth - clientWidth` 大于 0），
+   *     否则在未溢出/滚动条被隐藏时剩余距离恒为 0 但仍会反复抖。
+   * 只靠第 1 条时，图片后置加载把 `scrollHeight` 改小会瞬间满足条件，
+   * 把用户从阅读位置强行拽回底部。
+   */
+  const handleScroll = useCallback(() => {
+    const node = threadRef.current
+    if (!node) return
+    const distance = node.scrollHeight - node.scrollTop - node.clientHeight
+    const overflowing = node.scrollHeight - node.clientHeight > 24
+    const hasScrollbar = node.offsetWidth - node.clientWidth > 0
+    setPinned(distance < 60 || (!overflowing && !hasScrollbar))
+  }, [])
+
+  const scrollToBottom = useCallback(() => {
+    setPinned(true)
+    const node = threadRef.current
+    if (node) node.scrollTop = node.scrollHeight
+  }, [])
+
+  /** 回传审批裁决；裁决一个少一个，失败则把它放回列表。 */
+  const handleDecide = useCallback(
+    (request: ApprovalPayload, approved: boolean, alwaysAllow: boolean, reason: string) => {
+      setApprovals((prev) => prev.filter((item) => item.requestId !== request.requestId))
+      void backend
+        .resolveApproval(request.requestId, approved, alwaysAllow, reason)
+        .catch((err: unknown) => {
+          setApprovals((prev) =>
+            prev.some((item) => item.requestId === request.requestId) ? prev : [...prev, request],
+          )
+          message.error(actionError('提交审批结果失败', err))
+        })
+    },
+    [message],
+  )
+
+  /** 回传提问的回答；失败时把卡片放回列表，用户可重试。 */
+  const handleAnswer = useCallback(
+    (request: AskPayload, answer: string) => {
+      // 先移除再请求：确认一个消失一个，失败才加回去。
+      setAsks((prev) => prev.filter((item) => item.requestId !== request.requestId))
+      void backend.resolveAsk(request.requestId, answer).catch((err: unknown) => {
+        setAsks((prev) =>
+          prev.some((item) => item.requestId === request.requestId) ? prev : [...prev, request],
+        )
+        message.error(actionError('提交回答失败', err))
+      })
+    },
+    [message],
+  )
+
+  /** 切换审批模式。 */
+  const handleApprovalModeChange = useCallback(
+    async (mode: string) => {
+      try {
+        await backend.setSessionApproval(sessionId, mode)
+        onSessionChanged()
+      } catch (err) {
+        message.error(actionError('切换审批模式失败', err))
+      }
+    },
+    [sessionId, onSessionChanged, message],
+  )
+
+  const handleSend = useCallback(
+    async () => {
+      const text = input.trim()
+      // 允许只发图：图片本身也是内容，不必强迫用户再打一行字。
+      if (!text && drafts.length === 0) return
+
+      // 发送永远只是「入队」：空闲时后端立即开始，忙时排到队尾。
+      // 「插队引导」是队列里另一条消息上的独立动作，不再由发送入口携带。
+      const pendingFiles = drafts
+      setInput('')
+      setDrafts([])
+      const localUserId = `user-${Date.now()}`
+      // 记住这个占位 id：后端把用户消息落库后会推 agent:user 回来。
+      // 注意：这里**不**先插本地气泡。排队期间消息只应出现在队列抽屉里，
+      // 真正被消费（落库）后才由 agent:user 回执把它加进消息流。
+      // 先插再“还原”会让同一条消息在抽屉与消息流各出现一次，
+      // 而且位置在回执到达时跳一下。
+      pendingUserIdsRef.current = [...pendingUserIdsRef.current, localUserId]
+      // 回执只带 id/seq，正文与附件先暂存在这里，等它到达时才能补气泡。
+      pendingUserDraftsRef.current.set(localUserId, {
+        content: text,
+        attachments: pendingFiles.map(draftToAttachment),
+      })
+      inputRef.current?.focus()
+
+      const files = pendingFiles.map((item) => ({
+        name: item.name,
+        mimeType: item.mimeType,
+        base64Data: item.dataUrl,
+      }))
+
+      try {
+        await backend.sendTrackedMessage(sessionId, text, '', localUserId, files)
+        // 进入执行态：空闲时后端会立即开始，首条 delta 之前也要能看到停止按钮。
+        // 忙时这次只是排队，不置 running（真正的开始信号来自 delta 或队列变化）。
+        if (!running && pending === 0) {
+          setRunning(true)
+          turnStartedAtRef.current = Date.now()
+          stoppedRef.current = false
+        }
+      } catch (err) {
+        // 这条没发出去：后端不会再推它的 agent:user，把占位 id 与草稿清掉即可。
+        pendingUserIdsRef.current = pendingUserIdsRef.current.filter((id) => id !== localUserId)
+        pendingUserDraftsRef.current.delete(localUserId)
+        message.error(actionError('发送失败', err))
+      }
+    },
+    [input, drafts, sessionId, message, running, pending],
+  )
+
+  /** 把队列里的某一条提到队头并打断当前回合（引导）。 */
+  const handleSteerQueued = useCallback(
+    async (item: QueuedItem) => {
+      if (!item.localId) {
+        message.warning('这条排队消息缺少标识，无法引导；可以等它自然执行')
+        return
+      }
+      try {
+        await backend.steerQueuedMessage(sessionId, item.localId)
+        message.success('已插入引导，正在切换方向')
+      } catch (err) {
+        message.error(actionError('插入引导失败', err))
+      }
+    },
+    [sessionId, message],
+  )
+
+  /** 取消一条尚未开始执行的排队消息。队列快照由后端重推，这里不改本地 state。 */
+  const handleCancelQueued = useCallback(
+    async (item: QueuedItem) => {
+      if (!item.localId) {
+        message.warning('这条排队消息缺少标识，无法取消')
+        return
+      }
+      try {
+        await backend.cancelQueuedMessage(sessionId, item.localId)
+        message.success('已取消这条排队消息')
+      } catch (err) {
+        message.error(actionError('取消排队消息失败', err))
+      }
+    },
+    [sessionId, message],
+  )
+
+  /** 打开排队消息编辑器。详情只在点开时按需取（快照不带附件 base64）。 */
+  const handleEditQueued = useCallback((item: QueuedItem) => {
+    if (!item.localId) {
+      message.warning('这条排队消息缺少标识，无法编辑')
+      return
+    }
+    setEditingQueued(item)
+  }, [message])
+
+  /** 把一批附件文件加入草稿：逐个校验，坏文件单独提示后跳过。 */
+  const addAttachmentFiles = useCallback(
+    async (files: File[]) => {
+      if (files.length === 0) return
+      const accepted: AttachmentDraft[] = []
+      for (const file of files) {
+        const reason = checkAttachmentFile(file)
+        if (reason) {
+          message.warning(reason)
+          continue
+        }
+        try {
+          accepted.push(await readAttachmentFile(file))
+        } catch (err) {
+          message.error(actionError('读取文件失败', err))
+        }
+      }
+      if (accepted.length > 0) {
+        setDrafts((prev) => [...prev, ...accepted])
+      }
+    },
+    [message],
+  )
+
+  /** 粘贴时优先挿图片；纯文本粘贴仍交给输入框自己处理。 */
+  const handlePaste = useCallback(
+    (event: ClipboardEvent<HTMLTextAreaElement>) => {
+      const files = imagesFromClipboard(event.clipboardData)
+      if (files.length === 0) return
+      // 不阻止默认：图片不会被当成文本插入，但保留其它内容的行为更自然。
+      event.preventDefault()
+      void addAttachmentFiles(files)
+    },
+    [addAttachmentFiles],
+  )
+
+  /** 移除一个待发送的附件。 */
+  const removeDraft = useCallback((id: string) => {
+    setDrafts((prev) => prev.filter((item) => item.id !== id))
+  }, [])
+
+  /**
+   * 取消一次正在执行的工具调用。
+   *
+   * 与 handleStop 的区别：整轮停止会丢掉模型后面要说的话，
+   * 这里只止住那个卡住的调用，模型拿到「用户手动取消」后自己继续。
+   * 因此这里不改 running 与 streamId，只等后端推回 cancelled 快照。
+   */
+  const handleCancelTool = useCallback(
+    (tool: ToolCallView) => {
+      void backend.cancelToolCall(sessionId, tool.callId).catch((err: unknown) => {
+        message.error(actionError('取消失败', err))
+      })
+    },
+    [sessionId, message],
+  )
+
+  const handleStop = useCallback(() => {
+    const id = streamIdRef.current
+    const elapsed = turnStartedAtRef.current ? Date.now() - turnStartedAtRef.current : 0
+    // 主动停止不是失败：标记 stopped，尾部显式区分「已停止」与「完成」。
+    stoppedRef.current = true
+    if (id) {
+      flushTypewriter(id)
+      setItems((prev) =>
+        prev.map((it) =>
+          it.id === id ? { ...it, pending: false, stopped: true, durationMs: elapsed } : it,
+        ),
+      )
+    }
+    resetTypewriter()
+    streamIdRef.current = ''
+    setRunning(false)
+    // 后端停止会一并释放挂起的审批与提问，但它们的卡片只活在前端 state 里。
+    // 不在这里清掉，界面会留着一张永远无法推进的卡：点下去只会拿到
+    // 「审批请求已失效」，而行又不会再跑——看起来就是「点了没反应」。
+    //
+    // 清空放在发请求之前：界面的「已停止」是用户的意图，不应该因为 RPC
+    // 失败而留在「运行中 + 审批卡」的旧画面上。失败已经由下面的提示告知。
+    setApprovals([])
+    setAsks([])
+
+    void backend.stopMessage(sessionId).catch((err: unknown) => {
+      message.error(actionError('停止失败', err))
+    })
+  }, [sessionId, message, resetTypewriter, flushTypewriter])
+
+  /**
+   * 手动压缩：把历史摘要成一条系统消息，返回新的摘要边界。
+   *
+   * 压缩后这些轮次不再回放原文，因此不能再用「重新生成」。
+   * 前端不自行改历史：摘要已落库，刷新消息列表才是真实状态。
+   */
+  const handleCompact = useCallback(async () => {
+    if (running) {
+      message.warning('当前正在执行，先停止再压缩')
+      return
+    }
+    // 本地先亮起：后端事件要等连接建好才到，中间会有一段完全无反馈的空白。
+    setCompacting('正在压缩历史…')
+    try {
+      const result = await backend.compactSession(sessionId)
+      message.success(
+        `已压缩到第 ${result.summarizedUntil} 条消息，摘要 ${result.summaryRunes} 字`,
+      )
+      // 重新拉取消息：边界前的内容已在列表里显示为历史，刷新后与数据库一致。
+      const history = await backend.listMessages(sessionId)
+      setItems(groupHistory(history))
+      setTurnCursor(0)
+      onFinished(session.title)
+    } catch (err) {
+      message.error(actionError('压缩历史失败', err))
+    } finally {
+      setCompacting('')
+    }
+  }, [running, sessionId, session.title, message, onFinished])
+
+  /** 清空会话的聊天记录与摘要，保留标题、工作目录与模型设置。 */
+  const handleClear = useCallback(() => {
+    if (running) {
+      message.warning('当前正在执行，先停止再清空')
+      return
+    }
+    modal.confirm({
+      title: '清空聊天记录？',
+      content: '本会话的消息与压缩摘要会被删除，不可恢复；标题、工作目录与模型设置保留。',
+      okText: '清空',
+      okButtonProps: { danger: true },
+      cancelText: '取消',
+      onOk: async () => {
+        try {
+          await backend.clearSessionMessages(sessionId)
+          setItems([])
+          // 待办清单随历史一起清掉（后端已删，这里同步本地）：
+          // 只清 items 不补这一行，面板会继续挂着上一份清单，
+          // 而那正是用户报的「清空会话了，待办还有」。
+          setTodos([])
+          setTurnCursor(0)
+          message.success('聊天记录已清空')
+          setPending(0)
+          onFinished(session.title)
+        } catch (err) {
+          message.error(actionError('清空聊天记录失败', err))
+        }
+      },
+    })
+  }, [running, sessionId, session.title, message, modal, onFinished])
+
+  /**
+   * 重新生成：后端删掉上一轮输出后重跑，前端丢弃最后一条用户消息之后的所有项。
+   *
+   * 工具结果可能占了多行 item，因此按最后一条用户消息为界截断，而不是只删一条。
+   */
+  const handleRegenerate = useCallback(async () => {
+    if (running) return
+    const lastUser = items.map((it) => it.role).lastIndexOf('user')
+    if (lastUser < 0 || lastUser === items.length - 1) {
+      message.warning('最后一轮没有可重做的回答')
+      return
+    }
+    setRunning(true)
+    setPinned(true)
+    setTab('chat')
+    streamIdRef.current = ''
+    resetTypewriter()
+    setItems((prev) => prev.slice(0, lastUser + 1))
+    // 重跑是新一轮：耗时与停止标记都必须重置，否则会沿用上一轮的旧值。
+    turnStartedAtRef.current = Date.now()
+    stoppedRef.current = false
+    try {
+      await backend.regenerateMessage(sessionId)
+    } catch (err) {
+      setRunning(false)
+      turnStartedAtRef.current = 0
+      // 后端拒绝时把历史重新拉一遍，避免界面与存储不一致。
+      void loadHistory()
+      message.error(actionError('重新生成失败', err))
+    }
+  }, [running, items, sessionId, message, resetTypewriter, loadHistory])
+
+  /** 记录用户对一条回复的评价；同一评价再点一次视为撤销。 */
+  const handleFeedback = useCallback(
+    (item: ChatItem, feedback: MessageFeedback) => {
+      const previous = item.feedback
+      setItems((prev) =>
+        prev.map((it) => (it.id === item.id ? { ...it, feedback } : it)),
+      )
+      void backend.setMessageFeedback(item.id, feedback).catch((err: unknown) => {
+        // 写库失败就把界面改回原值，不留下假的已评价状态。
+        setItems((prev) =>
+          prev.map((it) => (it.id === item.id ? { ...it, feedback: previous } : it)),
+        )
+        message.error(actionError('提交评价失败', err))
+      })
+    },
+    [message],
+  )
+
+  /** 从某一轮分支出新会话，成功后直接切过去。 */
+  const handleBranchRow = useCallback(
+    async (turn: number, untilSeq: number) => {
+      if (untilSeq <= 0) {
+        message.warning('这一轮还没落库，暂时不能分支')
+        return
+      }
+      try {
+        const branch = await backend.branchSession(sessionId, untilSeq)
+        message.success(`已从第 ${turn} 轮分支`)
+        onSelectSession(branch.id)
+      } catch (err) {
+        message.error(actionError('分支失败', err))
+      }
+    },
+    [sessionId, message, onSelectSession],
+  )
+
+  /** 删除一整轮（提问 + 全部回复）；二次确认后重新拉取历史，不在本地拼接。 */
+  const handleDeleteMessage = useCallback(
+    (item: ChatItem) => {
+      if (running) {
+        message.warning('这一轮还在生成，请先停止再删除')
+        return
+      }
+      if (item.seq <= 0) {
+        message.warning('这条消息还没落库，暂时不能删除')
+        return
+      }
+      modal.confirm({
+        title: '删除这一轮？',
+        content: '这一轮的提问与全部回复（含工具调用记录）会一并删除，且不可恢复。',
+        okText: '删除',
+        okButtonProps: { danger: true },
+        cancelText: '取消',
+        onOk: async () => {
+          try {
+            await backend.deleteMessage(sessionId, item.id)
+            // 删除会影响工具消息配对与轮次编号，必须回读真实历史。
+            await loadHistory()
+            message.success('已删除')
+          } catch (err) {
+            message.error(actionError('删除消息失败', err))
+          }
+        },
+      })
+    },
+    [running, sessionId, message, modal, loadHistory],
+  )
+
+  /** 导出会话为 Markdown 文件；空会话直接拒绝，不生成空文件。 */
+  const handleExport = useCallback(async () => {
+    try {
+      const markdown = await backend.exportSessionMarkdown(sessionId)
+      if (!markdown.trim()) {
+        message.warning('当前会话还没有可导出的内容')
+        return
+      }
+      const blob = new Blob([markdown], { type: 'text/markdown;charset=utf-8' })
+      const url = URL.createObjectURL(blob)
+      const anchor = document.createElement('a')
+      anchor.href = url
+      anchor.download = `${(session.title || 'session').replace(/[\\/:*?"<>|]/g, '_')}.md`
+      anchor.click()
+      // 立即 revoke 在部分浏览器会取消下载，等下一帧再释放。
+      window.setTimeout(() => URL.revokeObjectURL(url), 0)
+      message.success('已导出 Markdown')
+    } catch (err) {
+      message.error(actionError('导出失败', err))
+    }
+  }, [sessionId, session.title, message])
+
+  /** 打开模型弹层并高亮指定分区；不带分区就是普通打开。 */
+  const openPicker = useCallback((section: PickerSection) => {
+    setPickerFocus(section)
+    setPickerOpen(true)
+  }, [])
+
+  /** 把补全触发词与已输入的关键词替换成选定内容。 */
+  const applyCompletion = useCallback(
+    (state: CompletionState, text: string) => {
+      const [start, end] = completionRange(state)
+      setInput((prev) => prev.slice(0, start) + text + prev.slice(end))
+      setCompletion(null)
+      inputRef.current?.focus()
+    },
+    [],
+  )
+
+  /** 斜杠命令：先替换文本，再执行对应动作。 */
+  const handlePickSlash = useCallback(
+    (command: SlashCommand) => {
+      const state = completion
+      if (state) {
+        // 命令本身不留在输入框里：它不是要发给模型的内容。
+        const [start, end] = completionRange(state)
+        setInput((prev) => prev.slice(0, start) + prev.slice(end))
+        setCompletion(null)
+      }
+      switch (command.name) {
+        case 'model':
+          openPicker('model')
+          break
+        case 'mode':
+          openPicker('approval')
+          break
+        case 'reasoning':
+          openPicker('reasoning')
+          break
+        case 'compact':
+          void handleCompact()
+          break
+        case 'new':
+          onCreateSession()
+          break
+        case 'export':
+          void handleExport()
+          break
+        case 'regenerate':
+          void handleRegenerate()
+          break
+        case 'settings':
+          onOpenSettings()
+          break
+        case 'search':
+          onOpenPalette()
+          break
+      }
+      inputRef.current?.focus()
+    },
+    [
+      completion,
+      handleCompact,
+      handleExport,
+      handleRegenerate,
+      onOpenPalette,
+      onOpenSettings,
+      onCreateSession,
+    ],
+  )
+
+  /** 文件引用：把 `@关键词` 换成 `@相对路径`，便于模型自己读文件。 */
+  const handlePickFile = useCallback(
+    (entry: { path: string; isDir: boolean }) => {
+      const state = completion
+      if (!state) return
+      // 目录以斜杠结尾，继续补全下一级。
+      const inserted = `@${entry.path}${entry.isDir ? '/' : ' '}`
+      applyCompletion(state, inserted)
+    },
+    [completion, applyCompletion],
+  )
+
+  const handleSuggestion = (text: string) => {
+    if (onSuggest) {
+      onSuggest(text)
+      return
+    }
+    setInput(text)
+    inputRef.current?.focus()
+  }
+
+  const canSend = (input.trim().length > 0 || drafts.length > 0) && !running
+  const showEmpty = !loading && items.length === 0
+  // 历史末尾存在助手输出时才允许重新生成。
+  const lastUserIndex = items.map((it) => it.role).lastIndexOf('user')
+  const canRegenerate = lastUserIndex >= 0 && lastUserIndex < items.length - 1
+  // 轮次列表：用于头部「第 N / M 轮」与跳到指定轮。
+  const turns = turnStarts(items)
+  const currentTurn = turnCursor > 0 ? turnCursor : turns.length
+
+  // 把实时状态上报给外层：待办、运行中、会话累计用量。
+  useEffect(() => {
+    if (!onContext) return
+    onContext({
+      todos,
+      running,
+      promptTokens: usage?.totalPromptTokens ?? 0,
+      completionTokens: usage?.totalCompletionTokens ?? 0,
+      contextUsed: usage?.contextUsed ?? 0,
+    })
+  }, [onContext, todos, running, usage])
+
+  /** 跳到指定轮：滚到该轮用户消息的位置，切换回对话视图。 */
+  const jumpToTurn = useCallback(
+    (turn: number) => {
+      const index = turns[turn - 1]
+      if (index === undefined) return
+      setTurnCursor(turn)
+      setTab('chat')
+      // 等目录切换与渲染完成后再定位，否则量到的是切换前的高度。
+      window.setTimeout(() => {
+        const node = threadRef.current
+        const target = node?.querySelector<HTMLElement>(`[data-index="${index}"]`)
+        if (!node || !target) return
+        node.scrollTop = target.offsetTop - node.offsetTop - 12
+        setPinned(false)
+      }, 0)
+    },
+    [turns],
+  )
+
+  /**
+   * 待办跳转：找到正文提到这一项的最后一轮并滚过去。
+   *
+   * 待办本身不带轮次号，因此只能按文本匹配定位；都匹配不上时退到最后一轮，
+   * 而不是静默无反应——用户点了就必须有可见的位移。
+   */
+  const jumpToTodo = useCallback(
+    (item: TodoPayloadItem) => {
+      setTab('chat')
+      const needles = [item.activeForm, item.content].filter(Boolean)
+      let target = -1
+      items.forEach((entry, index) => {
+        if (!entry.content) return
+        if (needles.some((needle) => entry.content.includes(needle))) {
+          target = index
+        }
+      })
+      window.setTimeout(() => {
+        const node = threadRef.current
+        if (!node) return
+        const index = target >= 0 ? target : items.length - 1
+        const el = node.querySelector<HTMLElement>(`[data-index="${index}"]`)
+        if (el) {
+          node.scrollTop = el.offsetTop - node.offsetTop - 12
+          setPinned(false)
+          return
+        }
+        // 找不到锚点时至少滚到底部（最新进度所在处）。
+        node.scrollTop = node.scrollHeight
+        setPinned(true)
+      }, 0)
+    },
+    [items],
+  )
+
+  return (
+    <div className="main-pane" style={{ position: 'relative' }}>
+      {/* 顶部：会话标题 + 视图切换 + 模型/审批选择器 */}
+      <div className="chat-head">
+        <span className="chat-head-title" title={session.title || '未命名'}>
+          {session.title || '未命名'}
+        </span>
+        <Segmented
+          size="small"
+          value={tab}
+          onChange={(value) => setTab(value as ChatTab)}
+          options={[
+            { label: '对话', value: 'chat' },
+            { label: '轨迹', value: 'trace' },
+          ]}
+        />
+        {turns.length > 0 ? (
+          <span className="chat-turn-nav">
+            <button
+              type="button"
+              className="icon-btn"
+              disabled={currentTurn <= 1}
+              title="上一轮"
+              onClick={() => jumpToTurn(Math.max(currentTurn - 1, 1))}
+            >
+              ‹
+            </button>
+            <span className="chat-turn-label">
+              第 {currentTurn} / {turns.length} 轮
+            </span>
+            <button
+              type="button"
+              className="icon-btn"
+              disabled={currentTurn >= turns.length}
+              title="下一轮"
+              onClick={() => jumpToTurn(Math.min(currentTurn + 1, turns.length))}
+            >
+              ›
+            </button>
+          </span>
+        ) : null}
+        <div className="chat-head-actions">
+          <Tooltip title="浏览本会话文件">
+            <button
+              type="button"
+              className="composer-icon-btn"
+              onClick={() => setFilesOpen(true)}
+            >
+              <FolderOutlined />
+            </button>
+          </Tooltip>
+          <Tooltip title="导出为 Markdown">
+            <button type="button" className="composer-icon-btn" onClick={() => void handleExport()}>
+              <ExportOutlined />
+            </button>
+          </Tooltip>
+          <Tooltip title="清空本会话聊天记录">
+            <button type="button" className="composer-icon-btn" onClick={handleClear}>
+              <ClearOutlined />
+            </button>
+          </Tooltip>
+          <ModelPicker
+            sessionId={sessionId}
+            providers={providers}
+            protocolLevels={protocolLevels}
+            approval={session.approval}
+            disabled={running}
+            onSessionChanged={onSessionChanged}
+            onApprovalChange={(mode) => void handleApprovalModeChange(mode)}
+            open={pickerOpen}
+            onOpenChange={(next) => {
+              setPickerOpen(next)
+              // 关闭时清掉高亮，下次普通打开不能还带着上次的命令痕迹。
+              if (!next) setPickerFocus(undefined)
+            }}
+            focus={pickerFocus}
+          />
+        </div>
+      </div>
+
+      {tab === 'trace' ? (
+        <TracePanel items={items} />
+      ) : (
+        <>
+          {/* 消息流 */}
+          <div className="thread" ref={threadRef} onScroll={handleScroll}>
+            {loading ? (
+              <div style={{ textAlign: 'center', marginTop: 60, color: 'var(--text-muted)' }}>
+                正在加载…
+              </div>
+            ) : showEmpty ? (
+              <div className="empty-state">
+                <div className="empty-title">开始一段新对话</div>
+                <div style={{ fontSize: 12.5 }}>
+                  助手可以读写工作区文件、搜索代码、执行命令，每一步都会先问你
+                </div>
+                <div className="suggestion-grid">
+                  {SUGGESTIONS.map((text) => (
+                    <button
+                      key={text}
+                      type="button"
+                      className="suggestion"
+                      onClick={() => handleSuggestion(text)}
+                    >
+                      <BulbOutlined style={{ marginRight: 6, color: 'var(--text-muted)' }} />
+                      {text}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            ) : (
+              <MessageList
+                items={items}
+                onRegenerate={() => void handleRegenerate()}
+                onFeedback={handleFeedback}
+                onBranch={handleBranchRow}
+                onDelete={handleDeleteMessage}
+                onCancelTool={handleCancelTool}
+                onOpenPath={(path, line) => setPreviewPath({ path, line: line ?? 0 })}
+                sessionId={sessionId}
+              />
+            )}
+            {running ? (
+              <div
+                className="thread-inner"
+                style={{ paddingTop: 0, paddingBottom: 10, color: 'var(--text-muted)', fontSize: 11.5 }}
+              >
+                <span>正在生成…</span>
+              </div>
+            ) : null}
+            <div ref={bottomRef} style={{ height: 1 }} />
+          </div>
+
+          {!pinned ? (
+            <button type="button" className="scroll-bottom" onClick={scrollToBottom}>
+              <ArrowDownOutlined /> 回到底部
+            </button>
+          ) : null}
+
+          <TodoPanel items={todos} onJump={jumpToTodo} />
+        </>
+      )}
+
+      {compacting ? (
+        <div className="status-bar">
+          <span className="status-chip working">
+            <LoadingOutlined className="spin" /> {compacting}
+          </span>
+        </div>
+      ) : null}
+
+      {/* 排队与提问都是可展开的抽屉：不抢输入区，多重提问也能同时存在。 */}
+      <QueueDrawer
+        items={queued}
+        onSteer={handleSteerQueued}
+        onEdit={handleEditQueued}
+        onCancel={handleCancelQueued}
+      />
+      <QueuedEditor
+        sessionId={sessionId}
+        item={editingQueued}
+        onClose={() => setEditingQueued(null)}
+        onSaved={() => {
+          setEditingQueued(null)
+          message.success('已更新这条排队消息')
+        }}
+      />
+      <AskDrawer asks={asks} onAnswer={handleAnswer} />
+      <ApprovalDrawer approvals={approvals} onDecide={handleDecide} />
+
+      {/* 重试抽屉：必须紧贴输入区上方而不是消息流末尾。
+          消息很长时那个位置在视野外，用户就看不到「正在重试」，
+          只能感觉界面卡住然后突然报错。
+          只在「本轮正在重试」时出现，成功后销毁。 */}
+      <RetryDrawer items={retries} active={running} />
+
+      {/* 输入区不再被审批卡替换：审批可能多个并存，放在抽屉里
+          既不遮挡上下文，也不会让用户以为必须先裁决才能输入。 */}
+      <div className="composer-wrap">
+          {completion ? (
+            <ComposerCompletion
+              state={completion}
+              sessionId={sessionId}
+              onPickSlash={handlePickSlash}
+              onPickFile={handlePickFile}
+              onClose={() => setCompletion(null)}
+            />
+          ) : null}
+          <div className="composer">
+            {drafts.length > 0 ? (
+              <div className="composer-drafts">
+                {drafts.map((item) => (
+                  <div key={item.id} className="composer-draft">
+                    {kindOf(item.mimeType) === 'image' ? (
+                      <img src={item.dataUrl} alt={item.name} />
+                    ) : (
+                      // 视频/音频不内嵌播放器：开稿只需要认出是哪个文件。
+                      <span className="composer-draft-name">{item.name || item.mimeType}</span>
+                    )}
+                    <button
+                      type="button"
+                      className="composer-draft-remove"
+                      title="移除"
+                      onClick={() => removeDraft(item.id)}
+                    >
+                      ×
+                    </button>
+                  </div>
+                ))}
+              </div>
+            ) : null}
+            <Input.TextArea
+              ref={(node) => {
+                inputRef.current = node?.resizableTextArea?.textArea ?? null
+              }}
+              value={input}
+              onChange={(e) => {
+                setInput(e.target.value)
+                const caret = e.target.selectionStart ?? e.target.value.length
+                setCompletion(detectCompletion(e.target.value, caret))
+              }}
+              placeholder="发消息，/ 命令，@ 引用文件，可粘贴图片或添加文件"
+              autoSize={{ minRows: 1, maxRows: 10 }}
+              variant="borderless"
+              style={{ padding: 0, background: 'transparent', fontSize: 14 }}
+              onPaste={handlePaste}
+              onPressEnter={(e) => {
+                if (!e.shiftKey) {
+                  e.preventDefault()
+                  setCompletion(null)
+                  // Enter 一律只是发送/排队：插队是队列表上的独立动作。
+                  void handleSend()
+                }
+              }}
+            />
+            <div className="composer-bar">
+              <span className="composer-hint">
+                {running
+                  ? pending > 0
+                    ? `正在执行 · 已排队 ${pending} 条 · 可在队列里选择「引导」插队`
+                    : '正在执行 · Enter 排到队尾'
+                  : 'Shift+Enter 换行 · / 命令 · @ 文件 · 可粘贴图片或添加文件'}
+              </span>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept="image/png,image/jpeg,image/gif,image/webp,video/mp4,video/webm,video/quicktime,audio/mpeg,audio/wav,audio/ogg,audio/mp4"
+                  multiple
+                  style={{ display: 'none' }}
+                  onChange={(event) => {
+                    const files = Array.from(event.target.files ?? [])
+                    // 清空 value：同一个文件连续选两次也要能触发 change。
+                    event.target.value = ''
+                    void addAttachmentFiles(files)
+                  }}
+                />
+                {!running ? (
+                  <Tooltip title="添加附件">
+                    <button
+                      type="button"
+                      className="composer-icon-btn"
+                      onClick={() => fileInputRef.current?.click()}
+                    >
+                      <PictureOutlined />
+                    </button>
+                  </Tooltip>
+                ) : null}
+                {!running && canRegenerate ? (
+                  <Tooltip title="重新生成上一轮回答">
+                    <button
+                      type="button"
+                      className="composer-icon-btn"
+                      onClick={() => void handleRegenerate()}
+                    >
+                      <RedoOutlined />
+                    </button>
+                  </Tooltip>
+                ) : null}
+                {running ? (
+                  <>
+                    {/* 忙时的发送就是「排到队尾」；插队是队列表中某一条上的独立动作。 */}
+                    <Tooltip title="排到队尾：当前回合结束后依次发送">
+                      <button
+                        type="button"
+                        className="stop-btn"
+                        disabled={input.trim().length === 0 && drafts.length === 0}
+                        onClick={() => void handleSend()}
+                      >
+                        <PlusOutlined /> 排队
+                      </button>
+                    </Tooltip>
+                    <button type="button" className="stop-btn" onClick={handleStop}>
+                      <StopOutlined /> 停止
+                    </button>
+                  </>
+                ) : (
+                  <Tooltip title="发送 (Enter)">
+                    <button
+                      type="button"
+                      className="send-btn"
+                      disabled={!canSend}
+                      onClick={() => void handleSend()}
+                    >
+                      <ArrowUpOutlined />
+                    </button>
+                  </Tooltip>
+                )}
+              </div>
+            </div>
+          </div>
+      </div>
+
+      <Drawer
+        title="本会话文件"
+        placement="right"
+        width={720}
+        open={filesOpen}
+        onClose={() => setFilesOpen(false)}
+        styles={{ body: { padding: 0, display: 'flex', minHeight: 0 } }}
+      >
+        <SessionFiles sessionId={sessionId} open={filesOpen} />
+      </Drawer>
+      {/* 预览必须单独挂在 Drawer 之外：Drawer 关闭时不会挂载子节点，
+          放在里面会让「点击正文路径」永远打不开弹层（这正是真实报障）。 */}
+      <FilePreview
+        path={previewPath?.path ?? null}
+        line={previewPath?.line}
+        sessionId={sessionId}
+        onClose={() => setPreviewPath(null)}
+      />
+    </div>
+  )
+}
+
+/**
+ * 把落库的工具结果正文折成界面状态。
+ *
+ * 停止 / 单次取消 / 工具自身失败都带有固定前缀，历史回放靠它还原结局：
+ * 没有这段判定，重启一次后失败的调用会被画成「完成」。
+ */
+function toolStatusOfResult(content: string): ToolStatus {
+  if (content.startsWith(INTERRUPTED_TOOL_RESULT)) return 'interrupted'
+  if (content.startsWith(CANCELLED_TOOL_RESULT)) return 'cancelled'
+  if (content.startsWith(TOOL_FAILURE_RESULT)) return 'error'
+  return 'ok'
+}
+
+/** 把持久化消息组装成界面项：一轮模型输出只占一个气泡，工具结果按 id 回填。 */
+function groupHistory(history: Message[], inFlight = false): ChatItem[] {
+  const items: ChatItem[] = []
+  // toolCallId → 该调用在 items 中的落点，用于回填工具结果。
+  const pending = new Map<string, { itemIndex: number; toolIndex: number }>()
+  // 当前轮助手气泡在 items 中的下标；-1 表示还没有。
+  // 一轮会落多行（助手发起调用 → 工具结果 → 助手最终回答），
+  // 它们必须合成一个气泡，否则删除时看起来只删掉了一段。
+  let bubbleIndex = -1
+
+  for (const msg of history) {
+    if (msg.role === 'user') {
+      bubbleIndex = -1
+      items.push({
+        id: msg.id,
+        seq: msg.seq,
+        role: 'user',
+        content: msg.content,
+        reasoning: '',
+        tools: [],
+        attachments: (msg.attachments ?? []).map((item) => ({
+          id: item.id,
+          name: item.name,
+          mimeType: item.mimeType,
+          path: item.path,
+          bytes: item.bytes,
+        })),
+        pending: false,
+        error: '',
+        createdAt: msg.createdAt,
+        promptTokens: 0,
+        completionTokens: 0,
+        feedback: '',
+        durationMs: 0,
+        stopped: false,
+        continued: false,
+      })
+      continue
+    }
+
+    if (msg.role === 'tool') {
+      const target = pending.get(msg.toolCallId)
+      if (!target) {
+        // 找不到配对的调用结果单独成行，避免信息丢失；
+        // 断开的行之后不能再往旧气泡里追加，否则展示顺序会错位。
+        bubbleIndex = -1
+        items.push({
+          id: msg.id,
+          seq: msg.seq,
+          role: 'assistant',
+          content: '',
+          reasoning: '',
+          tools: [
+            {
+              callId: msg.toolCallId,
+              index: 0,
+              name: msg.toolName || '工具',
+              arguments: '',
+              // 失败文本已回传给模型、也落库了，但界面上只放在「错误」区：
+              // 两处显示同一句话只会增噪。
+              content: toolStatusOfResult(msg.content) === 'error' ? '' : msg.content,
+              status: toolStatusOfResult(msg.content),
+              durationMs: 0,
+              error: toolStatusOfResult(msg.content) === 'error' ? msg.content : '',
+            },
+          ],
+          attachments: [],
+          pending: false,
+          error: '',
+          createdAt: msg.createdAt,
+          promptTokens: 0,
+          completionTokens: 0,
+          feedback: '',
+          durationMs: 0,
+          stopped: false,
+          continued: false,
+        })
+        continue
+      }
+      const item = items[target.itemIndex]
+      const tools = item.tools.map((tool, i) => {
+        if (i !== target.toolIndex) return tool
+        const status = toolStatusOfResult(msg.content)
+        return {
+          ...tool,
+          content: status === 'error' ? '' : msg.content,
+          error: status === 'error' ? msg.content : tool.error,
+          // 后端为中止的回合补写了占位结果：它不是真实输出，
+          // 历史回放时必须仍然显示「已中断」而不是「完成」。
+          // 单次取消同理：取消文案也落库了，回放时要显示「已取消」，
+          // 否则重启一次，被取消的工具看上去就执行成功了。
+          // 工具自身失败也落库了（失败文本回传给模型），同样要还原成「失败」。
+          status,
+        }
+      })
+      items[target.itemIndex] = { ...item, tools }
+      pending.delete(msg.toolCallId)
+      continue
+    }
+
+    // assistant
+    const baseIndex = bubbleIndex >= 0 ? items[bubbleIndex].tools.length : 0
+    const tools: ToolCallView[] = (msg.toolCalls ?? []).map((call, offset) => {
+      const index = baseIndex + offset
+      pending.set(call.id, { itemIndex: bubbleIndex >= 0 ? bubbleIndex : items.length, toolIndex: index })
+      return {
+        callId: call.id,
+        index,
+        name: call.name,
+        arguments: call.arguments,
+        content: '',
+        // 历史里的 tool_call 只有在「回合已经结束」时才给定局：
+        // 未配对上就保持「已中断」。
+        // 回合仍在跑（重挂载撞上审批挂起）时它还没拿到结果，
+        // 必须显示「运行中」——否则用户会看到「失败」而误以为工具挂了。
+        status: (inFlight ? 'running' : 'interrupted') as ToolStatus,
+        durationMs: 0,
+        error: '',
+      }
+    })
+
+    if (bubbleIndex >= 0) {
+      // 同一轮的后续段落：并入已有气泡，序号取最后一条（它是分支与删除的边界）。
+      const prev = items[bubbleIndex]
+      items[bubbleIndex] = {
+        ...prev,
+        id: msg.id,
+        seq: msg.seq,
+        content: joinParagraphs(prev.content, msg.content),
+        reasoning: joinParagraphs(prev.reasoning, msg.reasoning || ''),
+        tools: [...prev.tools, ...tools],
+        promptTokens: prev.promptTokens + msg.promptTokens,
+        completionTokens: prev.completionTokens + msg.completionTokens,
+        feedback: normalizeFeedback(msg.feedback) || prev.feedback,
+      }
+      continue
+    }
+
+    bubbleIndex = items.length
+    items.push({
+      id: msg.id,
+      seq: msg.seq,
+      role: 'assistant',
+      content: msg.content,
+      reasoning: msg.reasoning || '',
+      tools,
+      attachments: [],
+      pending: false,
+      error: '',
+      createdAt: msg.createdAt,
+      promptTokens: msg.promptTokens,
+      completionTokens: msg.completionTokens,
+      feedback: normalizeFeedback(msg.feedback),
+      // 历史消息没有 recorded 耗时：从相邻时间戳推算会引入噪声，直接置 0。
+      durationMs: 0,
+      // 停止是数据库事实：由后端随消息写入，回放时直接读回，
+      // 不能靠 done 事件或本地变量——两者都活不过面板重挂载。
+      stopped: msg.stopped || false,
+      continued: false,
+    })
+  }
+
+  return items
+}
+
+/** 拼接同一轮内的多段文本：空串不引入多余空行。 */
+function joinParagraphs(prev: string, next: string): string {
+  if (!next) return prev
+  if (!prev) return next
+  return `${prev}\n\n${next}`
+}
+
+/** 后端返回的待办状态是字符串，归一化成界面联合类型；未知值按 pending 处理。 */
+function normalizeTodoStatus(status: string): 'pending' | 'in_progress' | 'completed' {
+  if (status === 'completed' || status === 'in_progress') {
+    return status
+  }
+  return 'pending'
+}
+
+/** 后端工具状态是字符串，归一化成界面联合类型。 */
+function normalizeToolStatus(status: string): ToolStatus {
+  if (
+    status === 'ok' ||
+    status === 'denied' ||
+    status === 'error' ||
+    status === 'interrupted' ||
+    status === 'cancelled'
+  ) {
+    return status
+  }
+  return 'running'
+}
+
+/** 后端评价字段是字符串，只接受 good / bad，其余一律按未评价处理。 */
+function normalizeFeedback(feedback: string): MessageFeedback {
+  if (feedback === 'good' || feedback === 'bad') return feedback
+  return ''
+}

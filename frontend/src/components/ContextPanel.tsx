@@ -1,0 +1,242 @@
+import { useEffect, useState } from 'react'
+import type { ReactNode } from 'react'
+import { Empty, Tag, Tooltip } from 'antd'
+import {
+  ClockCircleOutlined,
+  FolderOutlined,
+  CheckCircleOutlined,
+  DoubleLeftOutlined,
+  DoubleRightOutlined,
+  LoadingOutlined,
+  MinusCircleOutlined,
+} from '@ant-design/icons'
+import { backend, type ApprovalRecord, type RuntimeInfo, type Session } from '../api/backend'
+import { formatRelativeTime, formatTokens, type ChatContextState } from '../types/chat'
+import { APPROVAL_LABELS } from './labels'
+
+interface Props {
+  session: Session | null
+  context: ChatContextState
+  workDir: string
+  /** 运行期生效参数：压缩阈值与 AGENTS.md 注入情况。 */
+  runtime: RuntimeInfo | null
+  /** 会话切换或审批完成后的刷新计数，变化时重拉审批记录。 */
+  refreshKey: number
+  /** 收起时只留一条窄栏，把宽度让给对话。 */
+  collapsed: boolean
+  onToggle: () => void
+  /** 展开后追加的会话级配置（压缩模型、子代理、后台任务）。 */
+  children?: ReactNode
+}
+
+/** 右侧上下文面板：本轮用量、上下文占用、工作区信息与最近审批。 */
+export default function ContextPanel({
+  session,
+  context,
+  workDir,
+  runtime,
+  refreshKey,
+  collapsed,
+  onToggle,
+  children,
+}: Props) {
+  const [approvals, setApprovals] = useState<ApprovalRecord[]>([])
+
+  useEffect(() => {
+    if (!session) {
+      setApprovals([])
+      return
+    }
+    let cancelled = false
+    void backend
+      .listApprovals(session.id, 5)
+      .then((list) => {
+        if (!cancelled) setApprovals(list)
+      })
+      .catch(() => {
+        if (!cancelled) setApprovals([])
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [session, refreshKey])
+
+  const done = context.todos.filter((todo) => todo.status === 'completed').length
+  const total = context.todos.length
+  const tokens = context.promptTokens + context.completionTokens
+  // 占用水位只看输入侧：输出 token 不进入下一轮的提示词，
+  // 而且水位是「最近一次请求」，压缩后会归零，不会像累计值那样只增不减。
+  const used = context.contextUsed
+  const limit = runtime?.contextTokens ?? 0
+  const ratio = limit > 0 ? Math.min(used / limit, 1) : 0
+
+  return (
+    <aside className={collapsed ? 'context-panel collapsed' : 'context-panel'}>
+      <div className="context-panel-head">
+        {collapsed ? null : <span className="context-panel-title">会话状态</span>}
+        <Tooltip title={collapsed ? '展开会话状态栏' : '收起会话状态栏'} placement="left">
+          <button
+            type="button"
+            className="context-toggle-btn"
+            aria-label={collapsed ? '展开会话状态栏' : '收起会话状态栏'}
+            onClick={onToggle}
+          >
+            {collapsed ? <DoubleLeftOutlined /> : <DoubleRightOutlined />}
+          </button>
+        </Tooltip>
+      </div>
+
+      {collapsed ? null : (
+        <div className="context-panel-body">
+          <section className="context-section">
+            <div className="context-head">本轮状态</div>
+        <div className="context-kv">
+          <span>运行状态</span>
+          <span className={context.running ? 'context-value accent' : 'context-value'}>
+            {context.running ? '执行中' : '空闲'}
+          </span>
+        </div>
+        <div className="context-kv">
+          <span>待办进度</span>
+          <span className="context-value">
+            {total ? `${done}/${total}` : '—'}
+          </span>
+        </div>
+        <div className="context-kv">
+          <span>上下文占用</span>
+          <span className="context-value">
+            {used ? formatTokens(used) : '—'}
+            {limit > 0 ? ` / ${formatTokens(limit)}` : ''}
+          </span>
+        </div>
+        {limit > 0 ? (
+          <div className="context-meter" title={`${used} / ${limit} tokens 后触发压缩`}>
+            <span
+              className={`context-meter-fill${ratio > 0.85 ? ' warn' : ''}`}
+              style={{ width: `${Math.max(ratio * 100, used > 0 ? 2 : 0)}%` }}
+            />
+          </div>
+        ) : null}
+        <div className="context-kv">
+          <span>累计 token</span>
+          <span className="context-value">{tokens ? formatTokens(tokens) : '—'}</span>
+        </div>
+        <div className="context-kv">
+          <span>审批模式</span>
+          <span className="context-value">
+            {session ? (APPROVAL_LABELS[session.approval] ?? session.approval) : '—'}
+          </span>
+        </div>
+      </section>
+
+      <section className="context-section">
+        <div className="context-head">
+          待办清单
+          {total ? <span className="context-count">{done}/{total}</span> : null}
+        </div>
+        {total === 0 ? (
+          <div className="context-hint">暂无待办，多步骤任务时助手会自动拆分</div>
+        ) : (
+          <ul className="context-todos">
+            {context.todos.slice(0, 8).map((todo) => (
+              <li key={todo.id} className={`context-todo ${todo.status}`}>
+                {todo.status === 'completed' ? (
+                  <CheckCircleOutlined />
+                ) : todo.status === 'in_progress' ? (
+                  <LoadingOutlined />
+                ) : (
+                  <MinusCircleOutlined />
+                )}
+                <span>{todo.status === 'in_progress' ? todo.activeForm : todo.content}</span>
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+
+      <section className="context-section">
+        <div className="context-head">工作目录</div>
+        <Tooltip title={workDir} placement="left">
+          <div className="context-path">
+            <FolderOutlined />
+            <span>{shortenPath(workDir)}</span>
+          </div>
+        </Tooltip>
+        <div className="context-kv">
+          <span>目录来源</span>
+          <span className="context-value">{workDirSourceLabel(runtime?.workDirSource)}</span>
+        </div>
+        <div className="context-kv">
+          <span>AGENTS.md</span>
+          <span className="context-value">
+            {runtime?.agentsMDInjected ? `已注入 ${formatTokens(runtime.agentsMDRunes)} 字符` : '未注入'}
+          </span>
+        </div>
+        {session ? (
+          <div className="context-kv">
+            <span>最后更新</span>
+            <span className="context-value">{formatRelativeTime(session.updatedAt)}</span>
+          </div>
+        ) : null}
+      </section>
+
+      <section className="context-section">
+        <div className="context-head">最近审批</div>
+        {approvals.length === 0 ? (
+          <div className="context-hint">本次会话还没有需要裁决的工具调用</div>
+        ) : (
+          <div className="context-approvals">
+            {approvals.map((record) => (
+              <div key={record.id} className="context-approval">
+                <div className="context-approval-head">
+                  <span className="context-approval-tool">{record.toolName}</span>
+                  <Tag
+                    bordered={false}
+                    color={record.approved ? 'success' : 'error'}
+                    style={{ marginInlineEnd: 0, fontSize: 10.5, lineHeight: '16px' }}
+                  >
+                    {record.approved ? '放行' : '拒绝'}
+                  </Tag>
+                </div>
+                <div className="context-approval-meta">
+                  <ClockCircleOutlined /> {formatRelativeTime(record.createdAt)}
+                  {record.alwaysAllow ? ' · 总是允许' : ''}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
+      {session ? null : (
+        <div style={{ padding: '4px 14px' }}>
+          <Empty
+            image={Empty.PRESENTED_IMAGE_SIMPLE}
+            description={<span style={{ fontSize: 12 }}>未选中会话</span>}
+          />
+        </div>
+      )}
+
+          {/* 会话级配置：压缩模型、子代理、后台任务 */}
+          {children}
+        </div>
+      )}
+    </aside>
+  )
+}
+
+/** 路径过长时保留尾部两级目录，避免撑破面板宽度。 */
+function shortenPath(path: string): string {
+  if (!path) return '未配置'
+  const parts = path.split(/[\\/]/).filter(Boolean)
+  if (parts.length <= 3) return path
+  return `…/${parts.slice(-2).join('/')}`
+}
+
+/** 目录来源的展示文案：会话自身的目录优先于全局默认。 */
+function workDirSourceLabel(source?: string): string {
+  if (source === 'session') return '本会话'
+  if (source === 'settings') return '设置'
+  if (source === 'env') return '启动参数'
+  return '—'
+}

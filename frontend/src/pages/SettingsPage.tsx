@@ -1,0 +1,420 @@
+import { useCallback, useEffect, useState } from 'react'
+import {
+  App as AntApp,
+  Button,
+  Input,
+  InputNumber,
+  Modal,
+  Segmented,
+  Select,
+  Space,
+  Spin,
+} from 'antd'
+import { FolderOpenOutlined, ReloadOutlined } from '@ant-design/icons'
+import { actionError } from '../lib/errors'
+import {
+  backend,
+  type RuntimeInfo,
+  type Settings,
+  type ShellCatalog,
+  type Settings as SettingsType,
+} from '../api/backend'
+import DirectoryPicker from '../components/DirectoryPicker'
+import {
+  APPROVAL_HINTS,
+  APPROVAL_LABELS,
+  PROTOCOL_HINTS,
+  PROTOCOL_LABELS,
+  REASONING_LABELS,
+  reasoningHint,
+} from '../components/labels'
+
+interface Props {
+  onChanged: () => void
+}
+
+const EMPTY_SETTINGS: SettingsType = {
+  defaultApproval: 'suggest',
+  contextTokens: 0,
+  workDir: '',
+  retryMax: 3,
+  retryDelayMs: 1000,
+  commandShell: '',
+}
+
+/**
+ * 设置页：全局运行设置。
+ *
+ * 供应商与模型已拆到独立的「供应商」页，这里不再放任何入口卡片：
+ * 顶级导航已有「供应商」，再给一个跳转按钮只是重复的第二个入口。
+ *
+ * 工作目录、默认审批档位、压缩阈值都落 SQLite，保存后立即生效。
+ * 工作目录的语义是「新建会话的默认值」：已有关话在创建时已快照自己的目录，
+ * 改这里不会静默改变历史会话的路径边界。
+ */
+export default function SettingsPage({ onChanged }: Props) {
+  const [settings, setSettings] = useState<SettingsType>(EMPTY_SETTINGS)
+  const [runtime, setRuntime] = useState<RuntimeInfo | null>(null)
+  const [shells, setShells] = useState<ShellCatalog | null>(null)
+  const [levels, setLevels] = useState<Record<string, string[]>>({})
+  const [modes, setModes] = useState<string[]>([])
+  const [loading, setLoading] = useState(true)
+  const [saving, setSaving] = useState(false)
+  const [pickerOpen, setPickerOpen] = useState(false)
+  const { message } = AntApp.useApp()
+
+  const load = useCallback(async () => {
+    setLoading(true)
+    try {
+      const [stored, info, levelList, modeList, shellList] = await Promise.all([
+        backend.getSettings(),
+        backend.runtimeInfo(''),
+        backend.protocolReasoningLevels(),
+        backend.approvalModes(),
+        backend.shellCatalog(),
+      ])
+      setSettings(stored)
+      setRuntime(info)
+      setLevels(levelList)
+      setModes(modeList)
+      setShells(shellList)
+    } catch (err) {
+      message.error(actionError('加载设置失败', err))
+    } finally {
+      setLoading(false)
+    }
+  }, [message])
+
+  useEffect(() => {
+    void load()
+  }, [load])
+
+  const save = async (next: Settings) => {
+    setSaving(true)
+    try {
+      await backend.saveSettings(next)
+      // 保存后重新读取：后端会补全绝对路径，前端必须展示生效值。
+      const [stored, info, shellList] = await Promise.all([
+        backend.getSettings(),
+        backend.runtimeInfo(''),
+        backend.shellCatalog(),
+      ])
+      setSettings(stored)
+      setRuntime(info)
+      setShells(shellList)
+      onChanged()
+      message.success('设置已生效')
+    } catch (err) {
+      message.error(actionError('保存失败', err))
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const handleQuit = () => {
+    // 二次确认：这是不可撤销的动作，误点会直接终止正在跑的一轮对话。
+    Modal.confirm({
+      title: '退出 Lathe？',
+      content: '正在进行的对话会被中断。退出会正常关闭数据库，不影响历史数据。',
+      okText: '退出',
+      okButtonProps: { danger: true },
+      cancelText: '取消',
+      onOk: () => {
+        void backend.quit().catch((err: unknown) => {
+          message.error(actionError('退出失败', err))
+        })
+      },
+    })
+  }
+
+  if (loading) {
+    return (
+      <div className="page-pane">
+        <div className="page-head">
+          <div>
+            <div className="page-title">设置</div>
+            <div className="page-sub">正在读取本地配置…</div>
+          </div>
+        </div>
+        <div className="settings-body">
+          <Spin />
+        </div>
+      </div>
+    )
+  }
+
+  return (
+    <div className="page-pane">
+      <div className="page-head">
+        <div>
+          <div className="page-title">设置</div>
+          <div className="page-sub">
+            运行设置保存在本地 SQLite；供应商与模型在「供应商」页维护
+          </div>
+        </div>
+        <Button
+          size="small"
+          icon={<ReloadOutlined />}
+          loading={saving}
+          onClick={() => void load()}
+        >
+          重新读取
+        </Button>
+      </div>
+
+      <div className="settings-body">
+        <div className="settings-column">
+          <section className="settings-card">
+            <div className="settings-card-head">
+              <FolderOpenOutlined />
+              <span>新建会话的默认工作目录</span>
+            </div>
+            <div className="settings-card-desc">
+              只影响此后新建的会话；每个会话在创建时快照自己的目录，此后不可更改。
+              留空表示沿用启动参数（<code>AGENT_WORK_DIR</code>）或进程当前目录。
+            </div>
+            <Space.Compact style={{ width: '100%' }}>
+              <Input
+                value={settings.workDir}
+                placeholder={runtime?.workDir || '未设置'}
+                onChange={(e) => setSettings((prev) => ({ ...prev, workDir: e.target.value }))}
+              />
+              <Button icon={<FolderOpenOutlined />} onClick={() => setPickerOpen(true)}>
+                浏览
+              </Button>
+              <Button
+                type="primary"
+                loading={saving}
+                onClick={() => void save({ ...settings, workDir: settings.workDir.trim() })}
+              >
+                应用
+              </Button>
+            </Space.Compact>
+            <div className="settings-hint">
+              当前默认：<code>{runtime?.workDir || '未确定'}</code>
+              {runtime
+                ? `（来源：${runtime.workDirSource === 'settings' ? '设置' : '启动参数'}）`
+                : ''}
+            </div>
+          </section>
+
+          <section className="settings-card">
+            <div className="settings-card-head">新建会话的默认审批档位</div>
+            <div className="settings-card-desc">
+              只影响此后新建的会话；已有会话在对话页顶部单独切换。
+            </div>
+            <Segmented
+              size="small"
+              value={settings.defaultApproval}
+              onChange={(value) => void save({ ...settings, defaultApproval: value as string })}
+              options={modes.map((mode) => ({
+                value: mode,
+                label: APPROVAL_LABELS[mode] ?? mode,
+              }))}
+            />
+            <div className="settings-hint">
+              {APPROVAL_HINTS[settings.defaultApproval] ?? ''}
+            </div>
+          </section>
+
+          <section className="settings-card">
+            <div className="settings-card-head">历史压缩阈值</div>
+            <div className="settings-card-desc">
+              会话历史超过该 token 数时触发 L2 摘要压缩。设为 0 表示跟随模型自身的上下文窗口
+              （当前生效{' '}
+              {runtime?.contextTokens ? runtime.contextTokens.toLocaleString() : '—'}）。
+            </div>
+            <Space>
+              <InputNumber
+                min={0}
+                max={2000000}
+                step={8000}
+                style={{ width: 200 }}
+                value={settings.contextTokens}
+                addonAfter="tokens"
+                onChange={(value) =>
+                  setSettings((prev) => ({ ...prev, contextTokens: value ?? 0 }))
+                }
+              />
+              <Button
+                type="primary"
+                loading={saving}
+                onClick={() => void save({ ...settings, contextTokens: settings.contextTokens })}
+              >
+                保存
+              </Button>
+            </Space>
+          </section>
+
+          <section className="settings-card">
+            <div className="settings-card-head">请求重试</div>
+            <div className="settings-card-desc">
+              模型请求失败后自动重试。重试次数为 0 表示不重试，首次失败即报错；
+              重试间隔是两次请求之间的等待时间。重试过程会在对话区展开一个抽屉，
+              逐条记录本轮每次失败的原始错误。
+            </div>
+            <Space>
+              <InputNumber
+                min={0}
+                max={20}
+                step={1}
+                style={{ width: 140 }}
+                value={settings.retryMax}
+                addonAfter="次"
+                onChange={(value) =>
+                  setSettings((prev) => ({ ...prev, retryMax: value ?? 0 }))
+                }
+              />
+              <InputNumber
+                min={0}
+                max={30000}
+                step={200}
+                style={{ width: 160 }}
+                value={settings.retryDelayMs}
+                addonAfter="毫秒"
+                onChange={(value) =>
+                  setSettings((prev) => ({ ...prev, retryDelayMs: value ?? 0 }))
+                }
+              />
+              <Button type="primary" loading={saving} onClick={() => void save(settings)}>
+                保存
+              </Button>
+            </Space>
+          </section>
+
+          <section className="settings-card">
+            <div className="settings-card-head">命令 shell</div>
+            <div className="settings-card-desc">
+              <code>bash</code> 工具用哪个 shell 执行命令。不可用的项会置灰并写明原因；
+              选中的 shell 装不上时自动回落到第一个可用项，并在下方提示。
+              这里的改动不影响后台任务与正在进行的轮次。
+            </div>
+            <Space wrap>
+              <Select
+                style={{ width: 260 }}
+                value={settings.commandShell || undefined}
+                placeholder="跟随平台默认"
+                onChange={(value) =>
+                  setSettings((prev) => ({ ...prev, commandShell: value ?? '' }))
+                }
+                options={(shells?.choices ?? []).map((item) => ({
+                  value: item.id,
+                  disabled: !item.available,
+                  label: item.isDefault ? `${item.label}（默认）` : item.label,
+                }))}
+              />
+              <Button type="primary" loading={saving} onClick={() => void save(settings)}>
+                保存
+              </Button>
+            </Space>
+            <div className="settings-kv">
+              <span>生效 shell</span>
+              <span>
+                {shells?.effective
+                  ? `${shells.effective.label}${shells.fallback ? '（已回落）' : ''}`
+                  : '没有可用的 shell'}
+              </span>
+            </div>
+            {shells?.fallback ? (
+              <div className="settings-card-desc">
+                选中的 shell 当前不可用，已回落到生效 shell。原因：
+                {shells.choices.find((item) => item.id === shells.configuredId)?.detail ?? '未找到'}
+              </div>
+            ) : null}
+            {(shells?.choices ?? [])
+              .filter((item) => !item.available)
+              .map((item) => (
+                <div key={item.id} className="settings-kv">
+                  <span>{item.label}</span>
+                  <span>{item.detail}</span>
+                </div>
+              ))}
+          </section>
+        </div>
+
+        <div className="settings-column">
+          <section className="settings-card">
+            <div className="settings-card-head">项目规则注入</div>
+            <div className="settings-card-desc">
+              工作目录根部的 <code>AGENTS.md</code> 会自动拼进系统提示词，最多 8 KiB。
+            </div>
+            <div className="settings-kv">
+              <span>状态</span>
+              <span>{runtime?.agentsMDInjected ? '已注入' : '未找到或为空'}</span>
+            </div>
+            <div className="settings-kv">
+              <span>路径</span>
+              <code>{runtime?.agentsMDPath || '—'}</code>
+            </div>
+            <div className="settings-kv">
+              <span>注入字符数</span>
+              <span>
+                {runtime?.agentsMDInjected ? runtime.agentsMDRunes.toLocaleString() : '0'}
+              </span>
+            </div>
+          </section>
+
+          <section className="settings-card">
+            <div className="settings-card-head">协议、推理级别与审批档位</div>
+            <div className="settings-card-desc">
+              三张枚举表都由后端定义，界面只做展示；对话页顶部可逐会话切换。
+              推理档位按协议分组：Anthropic 没有 minimal，多了 xhigh/max。
+            </div>
+            {Object.entries(PROTOCOL_LABELS).map(([protocol, label]) => (
+              <div key={protocol} className="settings-enum">
+                <div className="settings-enum-label">
+                  {label}
+                  <span className="settings-enum-hint"> {PROTOCOL_HINTS[protocol] ?? ''}</span>
+                </div>
+                {(levels[protocol] ?? []).map((level) => (
+                  <div key={level} className="settings-enum-row">
+                    <span className="settings-enum-name">{REASONING_LABELS[level] ?? level}</span>
+                    <span className="settings-enum-hint">{reasoningHint(protocol, level)}</span>
+                  </div>
+                ))}
+              </div>
+            ))}
+            <div className="settings-enum">
+              <div className="settings-enum-label">审批档位</div>
+              {modes.map((mode) => (
+                <div key={mode} className="settings-enum-row">
+                  <span className="settings-enum-name">{APPROVAL_LABELS[mode] ?? mode}</span>
+                  <span className="settings-enum-hint">{APPROVAL_HINTS[mode] ?? ''}</span>
+                </div>
+              ))}
+            </div>
+            <div className="settings-note">
+              文件与命令工具都被限制在工作目录内；命令以当前用户身份执行，不提供沙箱，
+              审批是唯一防线。
+            </div>
+          </section>
+
+          <section className="settings-card">
+            <div className="settings-card-head">退出应用</div>
+            <div className="settings-card-desc">
+              点关闭只会收进托盘，不会退出；托盘图标被 Windows 收进溢出浮层或因故不可见时，
+              可以用这里退出。退出会正常关闭数据库（合并 WAL），不会丢弃正在进行的写库。
+            </div>
+            <div className="settings-actions">
+              <Button danger onClick={handleQuit}>
+                退出应用
+              </Button>
+            </div>
+          </section>
+        </div>
+      </div>
+
+      <DirectoryPicker
+        open={pickerOpen}
+        initialPath={settings.workDir.trim() || runtime?.workDir || ''}
+        title="选择默认工作目录"
+        confirmText="用作默认目录"
+        onCancel={() => setPickerOpen(false)}
+        onConfirm={(path) => {
+          setSettings((prev) => ({ ...prev, workDir: path }))
+          setPickerOpen(false)
+        }}
+      />
+    </div>
+  )
+}

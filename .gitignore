@@ -1,0 +1,31 @@
+# 构建产物
+build/bin/
+*.exe
+new-agent
+
+# 冒烟运行数据（build/smoke 下的 agent.db 是运行期数据，不是源码）
+build/smoke/
+
+# 前端
+frontend/node_modules/
+frontend/dist/
+
+# IDE
+.idea/
+
+# 临时排查、预览与参考目录
+# .tmp-preview 里是 Edge 无头 profile（数万个文件、上 GB），.tmp-ref 是参考项目浅克隆，
+# 都不属于本项目源码，一律不入库。
+.tmp-*/
+
+# 项目根下那个叫 `...` 的目录是一整份项目副本（数 GB），不是源码。
+.../
+
+# 运行时数据
+.tmp-run/
+.tmp-run-*/
+.tmp-out.txt
+.tmp-err.txt
+*.db
+*.db-shm
+*.db-wal

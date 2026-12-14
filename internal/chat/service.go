@@ -1,0 +1,2986 @@
+// Package chat 编排一轮对话：读取历史、驱动 Agent、持久化、发布事件。
+package chat
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/cloudwego/eino/adk"
+	"github.com/cloudwego/eino/adk/middlewares/summarization"
+	"github.com/cloudwego/eino/schema"
+	"github.com/google/uuid"
+
+	"lathe/internal/agent"
+	"lathe/internal/attachments"
+	"lathe/internal/config"
+	"lathe/internal/events"
+	"lathe/internal/mcps"
+	"lathe/internal/media"
+	"lathe/internal/process"
+	"lathe/internal/provider"
+	"lathe/internal/shell"
+	"lathe/internal/skills"
+	"lathe/internal/store"
+	"lathe/internal/subagent"
+	"lathe/internal/tools"
+)
+
+// Instruction 是默认系统提示词。
+const Instruction = "你是一个乐于助人的桌面助手。回答简洁、准确，必要时使用工具。"
+
+// DefaultTitle 是新建会话的初始标题。
+const DefaultTitle = "新对话"
+
+// maxContextTokens 限制压缩阈值的上限，避免用户把阈值调到模型窗口之外。
+const maxContextTokens = 2_000_000
+
+// quoteValue 把用户可见取值包成引号，空值给出可读占位。
+//
+// 错误文案直接面向用户，%q 在空串时只会给出两个引号，看起来像排版错误。
+func quoteValue(value string) string {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return "「空值」"
+	}
+	return "「" + value + "」"
+}
+
+// Emitter 是向前端推送事件的出口。
+type Emitter interface {
+	Emit(name string, payload any)
+}
+
+// Service 是对话用例的入口。
+type Service struct {
+	store    *store.Store
+	emitter  Emitter
+	cfg      *config.Config
+	approver *approvalRequester
+	// files 负责把附件落盘与回读，二进制不进数据库。
+	files *attachments.Store
+	// asker 管理带选项的提问：模型问、用户答，答案作为工具结果回传。
+	asker *asker
+	// subagents 管理后台运行的子代理任务。
+	subagents *subagent.Manager
+	// mcp 按会话缓存 MCP 注册表：项目级配置跟着会话的工作目录走，
+	// 同目录的会话共用一个注册表，避免为每个会话重复拉起子进程。
+	mcp map[string]*mcps.Registry
+	// mcpMu 保护 mcp 的惰性构建：不同会话可能同时发第一轮。
+	mcpMu sync.Mutex
+
+	mu       sync.Mutex
+	sessions map[string]*runningSession
+	// queue 按会话保存等待执行的消息（排队与引导插队）。
+	// 后台 runner 结束时从队头取下一条继续跑，因此同一会话始终至多一轮在执行。
+	queue map[string][]QueuedMessage
+	// todos 按会话保存待办清单，只在内存中，不落库。
+	todos map[string]*tools.TodoList
+	// procs 按工作目录管理后台命令，与 run_command 的同步执行互不影响。
+	procs map[string]*process.Manager
+}
+
+// runningSession 保存单个会话正在执行中的取消函数。
+type runningSession struct {
+	cancel context.CancelFunc
+	// cancels 记录本轮正在执行的工具调用，供界面按 callID 单独取消。
+	//
+	// 跟着回合走而不是放在 Service 全局：回合结束后旧 callID 必须立即失效，
+	// 否则用户点上一轮的卡片上的取消按钮会命中一次已经结束的调用。
+	cancels *agent.ToolCancels
+	// stopped 标记本轮是被用户主动停止的（而不是自然结束或报错），
+	// 收尾时据此决定发出去的 done 事件是否带 Stopped。
+	stopped bool
+}
+
+// NewService 构造对话服务。
+func NewService(st *store.Store, emitter Emitter, cfg *config.Config) *Service {
+	return &Service{
+		store:     st,
+		emitter:   emitter,
+		cfg:       cfg,
+		approver:  newApprovalRequester(emitter, st),
+		files:     attachments.NewStore(cfg.DataDir),
+		asker:     newAsker(emitter),
+		subagents: subagent.NewManager(),
+		mcp:       make(map[string]*mcps.Registry),
+		sessions:  make(map[string]*runningSession),
+		queue:     make(map[string][]QueuedMessage),
+		todos:     make(map[string]*tools.TodoList),
+		procs:     make(map[string]*process.Manager),
+	}
+}
+
+// CreateSession 新建会话，并继承默认供应商与模型。
+func (s *Service) CreateSession(ctx context.Context, title, workDir string) (store.Session, error) {
+	title = strings.TrimSpace(title)
+	if title == "" {
+		title = DefaultTitle
+	}
+	defaults, err := s.defaultSelection(ctx)
+	if err != nil {
+		return store.Session{}, err
+	}
+	// 新建会话的审批档位取全局设置，而不是硬编码 suggest。
+	approvalMode, err := s.defaultApproval(ctx)
+	if err != nil {
+		return store.Session{}, err
+	}
+	// 工作目录在创建时快照：此后改全局默认值不会静默改变已有关话的路径边界。
+	snapshot, err := s.createWorkDirSnapshot(ctx, workDir)
+	if err != nil {
+		return store.Session{}, err
+	}
+	return s.store.CreateSession(ctx, store.Session{
+		ID:         uuid.NewString(),
+		Title:      title,
+		ProviderID: defaults.ProviderID,
+		ModelID:    defaults.ModelID,
+		Reasoning:  defaults.Reasoning,
+		Approval:   approvalMode,
+		WorkDir:    snapshot,
+	})
+}
+
+// createWorkDirSnapshot 解析并校验新建会话要快照的目录。
+//
+// 显式传入时必须是存在且真实的绝对目录；显式传入非法目录直接报错，
+// 不能默默回落到默认值——用户明确选了目录，静默换掉会让人以为选对了。
+func (s *Service) createWorkDirSnapshot(ctx context.Context, workDir string) (string, error) {
+	workDir = strings.TrimSpace(workDir)
+	if workDir == "" {
+		return s.defaultWorkDir(ctx)
+	}
+	abs, err := filepath.Abs(workDir)
+	if err != nil {
+		return "", fmt.Errorf("无法解析目录%s：%w", quoteValue(workDir), err)
+	}
+	info, err := os.Stat(abs)
+	if err != nil {
+		return "", fmt.Errorf("目录%s不存在或无法访问：%w", quoteValue(abs), err)
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("%s 不是目录，请选一个文件夹", quoteValue(abs))
+	}
+	return abs, nil
+}
+
+// ListSessions 列出全部会话。
+func (s *Service) ListSessions(ctx context.Context) ([]store.Session, error) {
+	return s.store.ListSessions(ctx)
+}
+
+// ListMessages 列出会话的持久化消息。
+func (s *Service) ListMessages(ctx context.Context, sessionID string) ([]store.Message, error) {
+	return s.store.ListMessages(ctx, sessionID)
+}
+
+// GetSession 读取会话设置。
+func (s *Service) GetSession(ctx context.Context, sessionID string) (store.Session, error) {
+	return s.store.GetSession(ctx, sessionID)
+}
+
+// SetSessionModel 切换会话使用的供应商、模型与推理级别。
+//
+// 推理级别的合法取值取决于供应商协议（Anthropic 没有 minimal、多了 xhigh/max），
+// 所以必须先读到供应商再校验，不能用一个全局枚举提前拦下。
+func (s *Service) SetSessionModel(ctx context.Context, sessionID, providerID, modelID, reasoning string) error {
+	if _, err := s.store.GetSession(ctx, sessionID); err != nil {
+		return err
+	}
+	if err := s.verifySelection(ctx, providerID, modelID); err != nil {
+		return err
+	}
+	if err := s.verifyReasoning(ctx, providerID, reasoning); err != nil {
+		return err
+	}
+	return s.store.SetSessionModel(ctx, sessionID, providerID, modelID, reasoning)
+}
+
+// DeleteSession 删除会话。
+func (s *Service) DeleteSession(ctx context.Context, sessionID string) error {
+	s.mu.Lock()
+	running, busy := s.sessions[sessionID]
+	s.mu.Unlock()
+	if busy {
+		running.cancel()
+	}
+	s.approver.forgetSession(sessionID)
+	s.asker.forgetSession(sessionID)
+	s.clearTodos(sessionID)
+	return s.store.DeleteSession(ctx, sessionID)
+}
+
+// SetSessionApproval 切换会话的审批模式。
+func (s *Service) SetSessionApproval(ctx context.Context, sessionID, approval string) error {
+	if !config.IsValidApprovalMode(approval) {
+		return fmt.Errorf("审批档位%s不可用，请重新选择", quoteValue(approval))
+	}
+	if _, err := s.store.GetSession(ctx, sessionID); err != nil {
+		return err
+	}
+	return s.store.SetSessionApproval(ctx, sessionID, config.NormalizeApproval(approval))
+}
+
+// ResolveApproval 把用户对一次工具调用的裁决交给挂起的请求，并写入审计记录。
+func (s *Service) ResolveApproval(ctx context.Context, requestID string, approved, alwaysAllow bool, reason string) error {
+	return s.approver.resolve(ctx, requestID, agent.Decision{
+		Approved:    approved,
+		AlwaysAllow: alwaysAllow,
+		Reason:      reason,
+	})
+}
+
+// ApprovalModes 返回可用的审批模式。
+func (s *Service) ApprovalModes() []string {
+	return config.ApprovalModes()
+}
+
+// Usage 返回会话累计 token 用量。
+func (s *Service) Usage(ctx context.Context, sessionID string) (store.SessionUsage, error) {
+	return s.store.UsageTotals(ctx, sessionID)
+}
+
+// UsageTotalsAll 返回全部会话累计 token 用量。
+func (s *Service) UsageTotalsAll(ctx context.Context) (store.SessionUsage, error) {
+	return s.store.UsageTotalsAll(ctx)
+}
+
+// UsageBySession 返回各会话的用量明细，按总量倒序。
+func (s *Service) UsageBySession(ctx context.Context, limit int) ([]store.SessionUsageRow, error) {
+	return s.store.UsageBySession(ctx, limit)
+}
+
+// SetSessionPinned 设置会话是否置顶。
+func (s *Service) SetSessionPinned(ctx context.Context, sessionID string, pinned bool) error {
+	if _, err := s.store.GetSession(ctx, sessionID); err != nil {
+		return err
+	}
+	return s.store.SetSessionPinned(ctx, sessionID, pinned)
+}
+
+// SetSessionArchived 设置会话是否归档。
+func (s *Service) SetSessionArchived(ctx context.Context, sessionID string, archived bool) error {
+	if _, err := s.store.GetSession(ctx, sessionID); err != nil {
+		return err
+	}
+	return s.store.SetSessionArchived(ctx, sessionID, archived)
+}
+
+// ListApprovals 返回审批审计记录，sessionID 为空表示跨会话读取。
+func (s *Service) ListApprovals(ctx context.Context, sessionID string, limit int) ([]store.ApprovalRecord, error) {
+	return s.store.ListApprovals(ctx, sessionID, limit)
+}
+
+// TodoList 返回会话的待办清单，供界面在打开会话时回填。
+func (s *Service) TodoList(sessionID string) []tools.TodoItem {
+	s.mu.Lock()
+	list, ok := s.todos[sessionID]
+	s.mu.Unlock()
+	if !ok {
+		return nil
+	}
+	return list.Snapshot()
+}
+
+// SearchMessages 在会话正文中检索关键词，供左侧搜索框跨会话检索。
+func (s *Service) SearchMessages(ctx context.Context, keyword string, limit int) ([]store.MessageHit, error) {
+	return s.store.SearchMessages(ctx, keyword, limit)
+}
+
+// SetMessageFeedback 记录用户对某条消息的评价。
+//
+// 只接受 good / bad / 空串（清除已有评价），其它值直接拒绝。
+func (s *Service) SetMessageFeedback(ctx context.Context, messageID, feedback string) error {
+	return s.store.SetMessageFeedback(ctx, messageID, feedback)
+}
+
+// DeleteMessage 删除一条消息及其配对的工具消息。
+//
+// 两条拒绝是硬约束，不做兼容处理：
+//   - 会话正在跑：历史会在收尾时被回写，并发删会把两边的状态搅在一起；
+//   - 消息不存在：直接报错，不静默成功。
+//
+// 已被摘要覆盖的消息**允许删除**：摘要是压缩后的叙述，不是原文的镜像，
+// 覆盖区的原文本来就不会再发给模型；删掉它既不改模型可见历史（仍只有摘要），
+// 也不会让边界失效（边界是序号，不依赖某条消息存在）。
+// 早前这里直接拒绝，等于让「压缩过一次的会话永远删不掉任何旧消息」。
+func (s *Service) DeleteMessage(ctx context.Context, sessionID, messageID string) error {
+	if _, release, err := s.beginRun(ctx, sessionID); err != nil {
+		return err
+	} else {
+		defer release()
+	}
+
+	messages, err := s.store.ListMessages(ctx, sessionID)
+	if err != nil {
+		return err
+	}
+	var target *store.Message
+	for i := range messages {
+		if messages[i].ID == messageID {
+			target = &messages[i]
+			break
+		}
+	}
+	if target == nil {
+		return fmt.Errorf("要删除的消息已不存在，刷新后重试")
+	}
+
+	deleted, err := s.store.DeleteMessage(ctx, sessionID, messageID)
+	if err != nil {
+		return err
+	}
+	if deleted == 0 {
+		return fmt.Errorf("要删除的消息已不存在，刷新后重试")
+	}
+	return nil
+}
+
+// ClearMessages 清空一个会话的聊天记录与摘要。
+//
+// 与 /compact 的区别：压缩保留结论、丢弃原文；清空是两者都不要。
+// 因此标题、工作目录、模型选择都保留，只把消息与摘要一并抹掉。
+//
+// **待办清单一并清掉**：待办是这一会话对话过程的工作记忆，只在内存里。
+// 不清的话「清空聊天记录」之后待办面板里还挂着一份已完成/进行中的清单，
+// 而对话原文早就不在了（用户报障）。清空必须与 DeleteSession 一致地
+// 把 s.todos 里那一份也删掉，否则下一次 loadTodos 又原样拉回来。
+func (s *Service) ClearMessages(ctx context.Context, sessionID string) error {
+	if _, release, err := s.beginRun(ctx, sessionID); err != nil {
+		return err
+	} else {
+		defer release()
+	}
+	if _, err := s.store.GetSession(ctx, sessionID); err != nil {
+		return err
+	}
+	if _, err := s.store.ClearMessages(ctx, sessionID); err != nil {
+		return err
+	}
+	s.clearTodos(sessionID)
+	// 清空后上下文占用水位不再有意义，一并归零。
+	s.resetContextUsage(ctx, sessionID)
+	return nil
+}
+
+// clearTodos 删除会话的待办清单并推一条空快照。
+//
+// 必须推事件而不仅是删 map：前端可能还挂着上一次的清单，
+// 事件是两端唯一的同步契约（与 todo_write 改动清单后的推送同一条）。
+func (s *Service) clearTodos(sessionID string) {
+	s.mu.Lock()
+	_, existed := s.todos[sessionID]
+	delete(s.todos, sessionID)
+	s.mu.Unlock()
+	// 从未有过清单时不必发事件：空清单的推送只会让界面闪一下。
+	if existed {
+		s.emitTodos(sessionID, nil)
+	}
+}
+
+// SetSessionCompactionModel 设置压缩摘要使用的供应商与模型。
+//
+// 两者都传空表示跟随会话当前模型；只传一个属于调用方错误，
+// 因为「用 A 供应商的模型 B 做摘要」必须成对给出。
+func (s *Service) SetSessionCompactionModel(ctx context.Context, sessionID, providerID, modelID string) error {
+	providerID = strings.TrimSpace(providerID)
+	modelID = strings.TrimSpace(modelID)
+	if (providerID == "") != (modelID == "") {
+		return fmt.Errorf("压缩模型必须同时指定供应商与模型，或两者都留空表示跟随会话模型")
+	}
+	if providerID != "" {
+		if err := s.verifySelection(ctx, providerID, modelID); err != nil {
+			return err
+		}
+	}
+	return s.store.SetSessionCompactionModel(ctx, sessionID, providerID, modelID)
+}
+
+// ListSubAgents 返回全部子代理定义。
+func (s *Service) ListSubAgents(ctx context.Context) ([]store.SubAgent, error) {
+	return s.store.ListSubAgents(ctx)
+}
+
+// SaveSubAgent 新建或更新一条子代理定义。
+func (s *Service) SaveSubAgent(ctx context.Context, item store.SubAgent) (store.SubAgent, error) {
+	item.Name = strings.TrimSpace(item.Name)
+	item.Description = strings.TrimSpace(item.Description)
+	item.ProviderID = strings.TrimSpace(item.ProviderID)
+	item.ModelID = strings.TrimSpace(item.ModelID)
+	item.Instruction = strings.TrimSpace(item.Instruction)
+	if item.Name == "" {
+		return store.SubAgent{}, fmt.Errorf("子代理名称不能为空")
+	}
+	if item.ProviderID == "" || item.ModelID == "" {
+		return store.SubAgent{}, fmt.Errorf("子代理必须指定供应商与模型")
+	}
+	if err := s.verifySelection(ctx, item.ProviderID, item.ModelID); err != nil {
+		return store.SubAgent{}, err
+	}
+	if strings.TrimSpace(item.ID) == "" {
+		item.ID = uuid.NewString()
+		return s.store.CreateSubAgent(ctx, item)
+	}
+	if err := s.store.UpdateSubAgent(ctx, item); err != nil {
+		return store.SubAgent{}, err
+	}
+	return s.store.GetSubAgent(ctx, item.ID)
+}
+
+// DeleteSubAgent 删除子代理定义及其会话关联。
+func (s *Service) DeleteSubAgent(ctx context.Context, id string) error {
+	return s.store.DeleteSubAgent(ctx, strings.TrimSpace(id))
+}
+
+// SessionSubAgents 返回会话可用的子代理清单与已启用集合。
+func (s *Service) SessionSubAgents(ctx context.Context, sessionID string) ([]store.SubAgent, []string, error) {
+	all, err := s.store.ListSubAgents(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	enabled, err := s.store.ListSessionSubAgents(ctx, sessionID)
+	if err != nil {
+		return nil, nil, err
+	}
+	return all, enabled, nil
+}
+
+// SetSessionSubAgents 替换会话启用的子代理集合。
+func (s *Service) SetSessionSubAgents(ctx context.Context, sessionID string, ids []string) error {
+	if _, err := s.store.GetSession(ctx, sessionID); err != nil {
+		return err
+	}
+	return s.store.SetSessionSubAgents(ctx, sessionID, ids)
+}
+
+// ResolveAsk 把用户对提问的选择回传给挂起的工具。
+func (s *Service) ResolveAsk(_ context.Context, requestID, answer string) error {
+	answer = strings.TrimSpace(answer)
+	if answer == "" {
+		return fmt.Errorf("回答不能为空")
+	}
+	return s.asker.resolve(requestID, answer)
+}
+
+// SessionSubAgentView 是会话子代理选择器的返回形状。
+//
+// 一次把「可选项」与「已启用」都交回，避免前端两次往返后出现短暂不一致。
+type SessionSubAgentView struct {
+	Agents  []store.SubAgent `json:"agents"`
+	Enabled []string         `json:"enabled"`
+}
+
+// BackgroundTaskView 是后台任务在前端的展示形状。
+//
+// 直接用 process.Task 会把 internal/process 的类型泄露给前端，
+// 因此在这里显式声明一份独立契约。
+type BackgroundTaskView struct {
+	ID         string `json:"id"`
+	Command    string `json:"command"`
+	Status     string `json:"status"`
+	ExitCode   int    `json:"exitCode"`
+	StartedAt  int64  `json:"startedAt"`
+	FinishedAt int64  `json:"finishedAt"`
+	Output     string `json:"output"`
+}
+
+// BackgroundTasks 返回某个会话工作目录下的后台任务。
+func (s *Service) BackgroundTasks(ctx context.Context, sessionID string) ([]BackgroundTaskView, error) {
+	workDir, err := s.effectiveWorkDir(ctx, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	tasks := s.processManagerFor(workDir).List()
+	out := make([]BackgroundTaskView, 0, len(tasks))
+	for _, task := range tasks {
+		out = append(out, BackgroundTaskView{
+			ID:         task.ID,
+			Command:    task.Command,
+			Status:     task.Status,
+			ExitCode:   task.ExitCode,
+			StartedAt:  task.StartedAt,
+			FinishedAt: task.FinishedAt,
+			Output:     task.Output,
+		})
+	}
+	return out, nil
+}
+
+// StopBackgroundTask 终止一条后台命令。
+func (s *Service) StopBackgroundTask(ctx context.Context, sessionID, taskID string) error {
+	workDir, err := s.effectiveWorkDir(ctx, sessionID)
+	if err != nil {
+		return err
+	}
+	return s.processManagerFor(workDir).Stop(strings.TrimSpace(taskID))
+}
+
+// BranchSession 从 sourceID 中序号不超过 untilSeq 的历史分支出一个新会话。
+//
+// untilSeq 为 0 表示取整个会话；分支必须至少含一条用户消息，
+// 否则新会话没有可继续的上下文，属于调用方错误。
+func (s *Service) BranchSession(ctx context.Context, sourceID string, untilSeq int64) (store.Session, error) {
+	source, err := s.store.GetSession(ctx, sourceID)
+	if err != nil {
+		return store.Session{}, err
+	}
+	if untilSeq <= 0 {
+		history, err := s.store.ListMessages(ctx, sourceID)
+		if err != nil {
+			return store.Session{}, err
+		}
+		if len(history) == 0 {
+			return store.Session{}, errors.New("这个会话还没有任何消息，无法分支")
+		}
+		untilSeq = history[len(history)-1].Seq
+	}
+
+	title := branchTitle(source.Title)
+	return s.store.BranchSession(ctx, sourceID, uuid.NewString(), title, untilSeq)
+}
+
+// branchTitle 给分支会话一个可辨认的标题。
+func branchTitle(title string) string {
+	title = strings.TrimSpace(title)
+	if title == "" {
+		title = DefaultTitle
+	}
+	title = strings.TrimSuffix(title, "…")
+	const suffix = " · 分支"
+	runes := []rune(title)
+	// 标题上限 24 字符（与 deriveTitle 一致），扣掉后缀保证不超长。
+	limit := 24 - len([]rune(suffix))
+	if len(runes) > limit {
+		runes = runes[:limit]
+	}
+	return string(runes) + suffix
+}
+
+// ExportMarkdown 把全会话导出为 Markdown 文本（含工具调用摘要）。
+//
+// 只导出可读的内容：工具参数与结果按代码块包裹，思考过程不导出。
+func (s *Service) ExportMarkdown(ctx context.Context, sessionID string) (string, error) {
+	session, err := s.store.GetSession(ctx, sessionID)
+	if err != nil {
+		return "", err
+	}
+	messages, err := s.store.ListMessages(ctx, sessionID)
+	if err != nil {
+		return "", err
+	}
+
+	var out strings.Builder
+	title := session.Title
+	if title == "" {
+		title = "未命名"
+	}
+	fmt.Fprintf(&out, "# %s\n\n", title)
+	if session.CreatedAt > 0 {
+		fmt.Fprintf(&out, "> 创建于 %s\n\n", time.UnixMilli(session.CreatedAt).Format("2006-01-02 15:04"))
+	}
+
+	for _, msg := range messages {
+		switch schema.RoleType(msg.Role) {
+		case schema.User:
+			fmt.Fprintf(&out, "## 用户\n\n%s\n\n", strings.TrimSpace(msg.Content))
+		case schema.Assistant:
+			for _, call := range msg.ToolCalls {
+				fmt.Fprintf(&out, "### 工具调用 `%s`\n\n```json\n%s\n```\n\n", call.Name, prettyJSON(call.Arguments))
+			}
+			if content := strings.TrimSpace(msg.Content); content != "" {
+				fmt.Fprintf(&out, "## 助手\n\n%s\n\n", content)
+			}
+		case schema.Tool:
+			fmt.Fprintf(&out, "### 工具结果 `%s`\n\n```\n%s\n```\n\n", msg.ToolName, strings.TrimSpace(msg.Content))
+		}
+	}
+	return out.String(), nil
+}
+
+// prettyJSON 尝试缩进 JSON 参数，失败时原样返回。
+func prettyJSON(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	var buf bytes.Buffer
+	if err := json.Indent(&buf, []byte(raw), "", "  "); err != nil {
+		return raw
+	}
+	return buf.String()
+}
+
+// ReasoningLevels 返回可用的推理级别。
+func (s *Service) ReasoningLevels() []string {
+	return config.ReasoningLevels()
+}
+
+// ReasoningLevelsFor 返回某个供应商可用的推理级别。
+//
+// 界面按当前供应商的协议取档位：Anthropic 没有 minimal，多了 xhigh/max。
+func (s *Service) ReasoningLevelsFor(ctx context.Context, providerID string) ([]string, error) {
+	protocol := config.ProtocolOpenAIChat
+	if strings.TrimSpace(providerID) != "" {
+		p, err := s.store.GetProvider(ctx, providerID)
+		if err != nil {
+			return nil, err
+		}
+		protocol = config.Protocol(p.Protocol)
+	}
+	return config.ReasoningLevelsFor(protocol), nil
+}
+
+// CompactResult 是一次手动压缩的结果。
+type CompactResult struct {
+	// SummarizedUntil 是压缩后的摘要边界，此前的消息不再回放原文。
+	SummarizedUntil int64 `json:"summarizedUntil"`
+	// SummaryRunes 是摘要的字符数，供界面提示工作量。
+	SummaryRunes int `json:"summaryRunes"`
+}
+
+// Compact 手动压缩会话历史。
+//
+// 与自动压缩共用同一套摘要模型与提示词，区别只在于触发时机：
+// 用户明确要求时立即执行，不等 token 阀值。
+// 顺序仍是「先落库、后替换内存历史」：摘要未落库就丢原文，
+// 一旦写库失败会永久丢失上下文。
+func (s *Service) Compact(ctx context.Context, sessionID string) (CompactResult, error) {
+	session, err := s.store.GetSession(ctx, sessionID)
+	if err != nil {
+		return CompactResult{}, err
+	}
+
+	// 压缩会重写历史，不能在模型正在写同一条会话时并发进行。
+	// 压缩期间发来的消息会入队等待；收尾必须走 finishRun 才能把队列排空。
+	runCtx, release, err := s.beginRun(ctx, sessionID)
+	if err != nil {
+		return CompactResult{}, err
+	}
+	defer func() {
+		release()
+		s.finishRun(sessionID, context.WithoutCancel(ctx))
+	}()
+
+	// 摘要可能跑很久，先告诉界面开始了，否则整段时间里看起来就像卡住。
+	s.emitter.Emit(events.NameAgentCompacting, events.Compacting{SessionID: sessionID, Manual: true})
+
+	history, err := s.loadHistory(runCtx, sessionID)
+	if err != nil {
+		return CompactResult{}, err
+	}
+	if len(history) == 0 {
+		return CompactResult{}, errors.New("这个会话还没有可压缩的历史消息")
+	}
+
+	before, err := s.store.LoadSummary(ctx, sessionID)
+	if err != nil {
+		return CompactResult{}, err
+	}
+
+	opts, err := s.compactOptions(runCtx, session)
+	if err != nil {
+		return CompactResult{}, err
+	}
+
+	// 摘要可能引用完整 transcript 回读，先把它落成最新快照。
+	if err := s.WriteTranscript(runCtx, sessionID); err != nil {
+		return CompactResult{}, err
+	}
+
+	summary, err := agent.Compact(runCtx, opts, history)
+	if err != nil {
+		return CompactResult{}, err
+	}
+
+	until, err := s.store.MarkSummarized(runCtx, sessionID, summary)
+	if err != nil {
+		return CompactResult{}, fmt.Errorf("压缩摘要写库失败，历史未变动：%w", err)
+	}
+
+	// 回读真实落库结果再推事件，不用局部变量推测。
+	// emitSummaryIfChanged 已包含占用水位归零，这里不重复调用。
+	s.emitSummaryIfChanged(runCtx, sessionID, before)
+
+	return CompactResult{
+		SummarizedUntil: until,
+		SummaryRunes:    len([]rune(summary)),
+	}, nil
+}
+
+// resetContextUsage 把上下文占用水位归零并推一条用量事件。
+func (s *Service) resetContextUsage(ctx context.Context, sessionID string) {
+	if err := s.store.SetSessionContextUsed(ctx, sessionID, 0); err != nil {
+		s.emitError(sessionID, err)
+		return
+	}
+	totals, err := s.store.UsageTotals(ctx, sessionID)
+	if err != nil {
+		s.emitError(sessionID, err)
+		return
+	}
+	s.emitter.Emit(events.NameAgentUsage, events.Usage{
+		SessionID:             sessionID,
+		TotalPromptTokens:     totals.PromptTokens,
+		TotalCompletionTokens: totals.CompletionTokens,
+		ContextUsed:           0,
+	})
+}
+
+// compactOptions 组装手动压缩所需的 Agent 参数。
+//
+// 只填摘要真正用到的字段：手动压缩不跑模型对话，因此不需要工具与审批人。
+// 摘要模型可以与会话模型不同：用户在右栏选了专用模型时以它为准，
+// 未选才回落会话当前的供应商与模型。
+func (s *Service) compactOptions(ctx context.Context, session store.Session) (agent.Options, error) {
+	providerID, modelID := session.ProviderID, session.ModelID
+	if session.CompactionProviderID != "" || session.CompactionModelID != "" {
+		providerID, modelID = session.CompactionProviderID, session.CompactionModelID
+	}
+	creds, _, err := s.credentials(ctx, providerID, modelID, session.Reasoning)
+	if err != nil {
+		return agent.Options{}, err
+	}
+	chatModel, err := provider.NewChatModel(ctx, creds)
+	if err != nil {
+		return agent.Options{}, err
+	}
+	return agent.Options{
+		Model:          chatModel,
+		SummaryModel:   chatModel,
+		TranscriptPath: s.transcriptPath(session.ID),
+	}, nil
+}
+
+// Settings 返回全局偏好。
+func (s *Service) Settings(ctx context.Context) (store.Settings, error) {
+	return s.store.LoadSettings(ctx)
+}
+
+// SaveSettings 校验并保存全局偏好。
+//
+// 工作目录会影响文件与命令工具的边界，因此必须是非空的绝对路径且真实存在。
+func (s *Service) SaveSettings(ctx context.Context, in store.Settings) error {
+	if !config.IsValidApprovalMode(in.DefaultApproval) {
+		return fmt.Errorf("默认审批档位%s不可用，请重新选择", quoteValue(in.DefaultApproval))
+	}
+	if in.ContextTokens < 0 || in.ContextTokens > maxContextTokens {
+		return fmt.Errorf("压缩阀值必须在 0 到 %d 之间，当前 %d", maxContextTokens, in.ContextTokens)
+	}
+	if in.WorkDir != "" {
+		abs, err := filepath.Abs(in.WorkDir)
+		if err != nil {
+			return fmt.Errorf("无法解析目录%s：%w", quoteValue(in.WorkDir), err)
+		}
+		info, err := os.Stat(abs)
+		if err != nil {
+			return fmt.Errorf("目录%s不存在或无法访问：%w", quoteValue(abs), err)
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("%s 不是目录，请选一个文件夹", quoteValue(abs))
+		}
+		in.WorkDir = abs
+	}
+	if in.RetryMax < 0 || in.RetryMax > store.MaxRetryMax {
+		return fmt.Errorf("重试次数必须在 0 到 %d 之间，当前 %d", store.MaxRetryMax, in.RetryMax)
+	}
+	if in.RetryDelayMs < 0 || in.RetryDelayMs > store.MaxRetryDelayMs {
+		return fmt.Errorf("重试间隔必须在 0 到 %d 毫秒之间，当前 %d", store.MaxRetryDelayMs, in.RetryDelayMs)
+	}
+	// shell 白名单在写入处校验：ID 会落库，允许任意字符串等于允许拼错后静默回落。
+	in.CommandShell = strings.TrimSpace(in.CommandShell)
+	if in.CommandShell != "" && !shell.KnownID(in.CommandShell) {
+		return fmt.Errorf("命令 shell%s不可用，请重新选择", quoteValue(in.CommandShell))
+	}
+	if err := s.store.SaveSettings(ctx, in); err != nil {
+		return err
+	}
+	return nil
+}
+
+// Attachment 是一次发送要携带的附件。
+//
+// 只用作「送到磁盘的载体」：Base64Data 落盘后立即丢弃，
+// 数据库与消息正文里只有文件名、MIME、体积与路径。
+type Attachment struct {
+	Name       string `json:"name"`
+	MimeType   string `json:"mimeType"`
+	Base64Data string `json:"base64Data"`
+}
+
+// Send 发起一轮对话。方法在后台执行，事件通过 Emitter 推送。
+//
+// 供应商与模型取自会话设置；reasoning 非空时覆盖会话级设置。
+// 附件只做 MIME 白名单校验，**不按模型能力校验**：发送的内容只是元数据清单，
+// 模型没声明某个模态时只是不注册对应的读取工具，不影响本轮消息送达。
+func (s *Service) Send(ctx context.Context, sessionID, content, reasoning string, files []Attachment) error {
+	return s.send(ctx, sessionID, content, reasoning, "", files, false)
+}
+
+// SendQueued 发送一条消息：会话忙时进入排队，或作为「引导」插队。
+//
+// steer 为真的语义是「我已改变主意，先停下当前回合，按我说的做」：
+// 它会设置停止标记并取消当前回合，然后把本条消息排在队头。
+// 两者都不再报「上一轮还没结束」：那是把并发限制泄露成了用户操作失败。
+func (s *Service) SendQueued(ctx context.Context, sessionID, content, reasoning string, files []Attachment, steer bool) error {
+	return s.send(ctx, sessionID, content, reasoning, "", files, steer)
+}
+
+// SendTracked 与 SendQueued 语义相同，额外带上前端生成的本地占位 id。
+//
+// 占位 id 会随 agent:user 回执原样返回，因此无论引导插队如何改变落库顺序，
+// 前端都能把真实 id/seq 贴回正确的气泡。
+func (s *Service) SendTracked(ctx context.Context, sessionID, content, reasoning, localID string,
+	files []Attachment, steer bool) error {
+	return s.send(ctx, sessionID, content, reasoning, localID, files, steer)
+}
+
+func (s *Service) send(ctx context.Context, sessionID, content, reasoning, localID string, files []Attachment, steer bool) error {
+	content = strings.TrimSpace(content)
+	if content == "" && len(files) == 0 {
+		return errors.New("消息内容不能为空")
+	}
+
+	session, err := s.store.GetSession(ctx, sessionID)
+	if err != nil {
+		return err
+	}
+	if err := s.verifySelection(ctx, session.ProviderID, session.ModelID); err != nil {
+		return err
+	}
+	// 推理级别的合法取值跟着供应商协议走，因此校验放在拿到会话与供应商之后。
+	if err := s.verifyReasoning(ctx, session.ProviderID, reasoning); err != nil {
+		return err
+	}
+	if err := verifyAttachmentKinds(files); err != nil {
+		return err
+	}
+
+	// 调用方未显式指定时，回落到会话级保存的推理级别。
+	if reasoning == "" {
+		reasoning = session.Reasoning
+	}
+
+	message := QueuedMessage{
+		Content:   content,
+		Reasoning: reasoning,
+		Files:     files,
+		LocalID:   localID,
+		Steer:     steer,
+		CreatedAt: time.Now(),
+	}
+
+	// 引导必须先把当前回合停掉，否则它只会在后面排队，失去「插队」的含义。
+	if steer {
+		s.interrupt(sessionID)
+	}
+
+	if s.enqueueIfBusy(sessionID, message) {
+		return nil
+	}
+
+	// 会话空闲：同步完成「校验后的准备工作」，错误才能返回给调用方。
+	if err := s.persistAndStart(ctx, session, message); err != nil {
+		// 准备失败必须把登记清掉，否则会话会卡在「执行中」而永远无人·
+		s.releaseRun(sessionID)
+		return err
+	}
+	return nil
+}
+
+// QueuedMessage 是一条已通过校验、等待执行的消息。
+type QueuedMessage struct {
+	Content   string
+	Reasoning string
+	Files     []Attachment
+	// LocalID 是前端为这条消息生成的占位 id，落库后原样回传。
+	// 引导插队会改变落库顺序，因此配对不能只依赖到达顺序。
+	// 同时它也是队列里这条消息的唯一身份（尚未落库，没有真实 id）。
+	LocalID string
+	// Steer 为真时本条会打断当前回合（仅对入队时的判定有意义）。
+	Steer bool
+	// CreatedAt 是入队时间，用于稳定队列顺序与界面展示。
+	//
+	// 不用会话的 updated_at 当排序依据：后者会被设置变更（换模型、改审批）撑动，
+	// 队列顺序必须只跟“谁先排队”有关。
+	CreatedAt time.Time
+}
+
+// enqueueIfBusy 在会话忙时把消息入队并返回 true。
+//
+// 引导消息排在队头：用户说「换成这个」时，希望的是下一轮就是它。
+func (s *Service) enqueueIfBusy(sessionID string, message QueuedMessage) bool {
+	s.mu.Lock()
+	if _, busy := s.sessions[sessionID]; !busy && len(s.queue[sessionID]) == 0 {
+		s.mu.Unlock()
+		return false
+	}
+	if message.CreatedAt.IsZero() {
+		message.CreatedAt = time.Now()
+	}
+	if message.Steer {
+		s.queue[sessionID] = append([]QueuedMessage{message}, s.queue[sessionID]...)
+	} else {
+		s.queue[sessionID] = append(s.queue[sessionID], message)
+	}
+	s.mu.Unlock()
+
+	// 先解锁再发事件：事件同步走到底层，持锁期间发会让回调里再查状态时死锁。
+	s.emitQueue(sessionID, message.Steer)
+	return true
+}
+
+// emitQueue 推送队列快照。
+//
+// 队列完全在内存里，切走再切回就看不到；因此每次变化都推全量快照，
+// 界面不需要自己猜“还剩几条”。steer 只用于让界面区分本次变化的语义。
+func (s *Service) emitQueue(sessionID string, steer bool) {
+	s.mu.Lock()
+	items := make([]events.QueuedItem, 0, len(s.queue[sessionID]))
+	for _, message := range s.queue[sessionID] {
+		items = append(items, events.QueuedItem{
+			LocalID:     message.LocalID,
+			Content:     summarizeQueuedContent(message.Content),
+			Attachments: queueAttachments(message.Files),
+		})
+	}
+	pending := len(items)
+	s.mu.Unlock()
+
+	s.emitter.Emit(events.NameAgentQueued, events.Queued{
+		SessionID: sessionID,
+		Pending:   pending,
+		Steer:     steer,
+		Items:     items,
+	})
+}
+
+// queueAttachments 把附件转成队列快照用的元数据。
+//
+// **刻意不携带 DataURL**：队列每次变化都要推全量快照，
+// 而一张 8MB 的图 base64 后近 11MB，几轮下来会把桥樁压垮。
+// 列表只需要“带了几个附件、分别是什么”，真要编辑回显时走 QueuedDetail。
+func queueAttachments(files []Attachment) []events.QueuedAttachment {
+	if len(files) == 0 {
+		return nil
+	}
+	out := make([]events.QueuedAttachment, 0, len(files))
+	for _, file := range files {
+		out = append(out, events.QueuedAttachment{
+			Name:     file.Name,
+			MimeType: file.MimeType,
+			Bytes:    base64ApproxBytes(file.Base64Data),
+		})
+	}
+	return out
+}
+
+// base64ApproxBytes 用 base64 字符串长度反推原始字节数。
+//
+// 只用于界面展示大小，不用于任何校验：
+// 四字节编码成四字符，去掉可能的 data URL 前缀与 padding 后乘 3/4。
+func base64ApproxBytes(data string) int {
+	if data == "" {
+		return 0
+	}
+	payload := data
+	if index := strings.Index(payload, ","); index >= 0 {
+		payload = payload[index+1:]
+	}
+	payload = strings.TrimRight(payload, "=")
+	if payload == "" {
+		return 0
+	}
+	return len(payload) * 3 / 4
+}
+
+// maxQueuedContentRunes 是队列项在界面上展示的正文长度上限。
+//
+// 队列列表只用于辨认“排队的是哪一条”，完整正文会在发送后落到气泡里；
+// 不截断会让一条长消息把整个列表撑满。
+const maxQueuedContentRunes = 120
+
+// summarizeQueuedContent 把正文压成单行短文本。
+func summarizeQueuedContent(content string) string {
+	flat := strings.Join(strings.Fields(content), " ")
+	runes := []rune(flat)
+	if len(runes) <= maxQueuedContentRunes {
+		return flat
+	}
+	return string(runes[:maxQueuedContentRunes]) + "…"
+}
+
+// persistAndStart 落库用户消息、准备历史并启动后台回合。
+func (s *Service) persistAndStart(ctx context.Context, session store.Session, message QueuedMessage) error {
+	sessionID := session.ID
+	runCtx, err := s.claimRun(ctx, sessionID)
+	if err != nil {
+		return err
+	}
+
+	saved, err := s.saveAttachments(message.Files)
+	if err != nil {
+		s.releaseRun(sessionID)
+		return err
+	}
+
+	history, err := s.loadHistory(runCtx, sessionID)
+	if err != nil {
+		s.releaseRun(sessionID)
+		return err
+	}
+	stored, err := s.store.AppendMessage(runCtx, store.Message{
+		ID:          uuid.NewString(),
+		SessionID:   sessionID,
+		Role:        string(schema.User),
+		Content:     message.Content,
+		Attachments: saved,
+	})
+	if err != nil {
+		s.releaseRun(sessionID)
+		return err
+	}
+	// 回传落库后的真实 id/seq：前端发出时只有本地占位项，
+	// 没有这个回执就无法把气泡对齐到数据库里的那条消息。
+	// LocalID 原样回传前端占位 id：引导插队会改变落库顺序，
+	// 只靠到达顺序配对会把真实 id 配给错的用户气泡。
+	s.emitter.Emit(events.NameAgentUser, events.User{
+		SessionID: sessionID,
+		MessageID: stored.ID,
+		Seq:       stored.Seq,
+		LocalID:   message.LocalID,
+	})
+	userMessage, err := s.toSchemaMessage(stored)
+	if err != nil {
+		s.releaseRun(sessionID)
+		return err
+	}
+	history = append(history, userMessage)
+
+	// 首个用户消息是天然的会话标题：标题仍为默认值时自动改名，
+	// 之后不再覆盖，避免用户手动改名被覆盖。
+	title, err := s.autoTitle(runCtx, session, message.Content)
+	if err != nil {
+		s.releaseRun(sessionID)
+		return err
+	}
+
+	s.launch(runCtx, session, message.Reasoning, title, history)
+	return nil
+}
+
+// launch 在已登记的前提下启动后台回合，并在结束后拉起排队。
+//
+// 登记（claimRun）与启动分开：准备工作可能失败，失败时必须能回退登记，
+// 否则会话会永久卡在「执行中」而没有任何人在跑。
+func (s *Service) launch(runCtx context.Context, session store.Session, reasoning, title string, history []*schema.Message) {
+	go func() {
+		s.run(runCtx, session, reasoning, title, history)
+		s.finishRun(session.ID, context.WithoutCancel(runCtx))
+	}()
+}
+
+// claimRun 登记一轮即将开始的执行，返回可取消的上下文。
+//
+// 所有入口（发送、重新生成、压缩）都必须先过这一关：同一会话任何时候只有一轮在跑，
+// 否则历史会互相覆写。
+func (s *Service) claimRun(ctx context.Context, sessionID string) (context.Context, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, busy := s.sessions[sessionID]; busy {
+		return nil, errors.New("这个会话上一轮还没结束，请等它完成或先停止")
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	s.sessions[sessionID] = &runningSession{cancel: cancel, cancels: agent.NewToolCancels()}
+	return runCtx, nil
+}
+
+// releaseRun 在启动失败时清理登记，避免会话卡在忙状态。
+func (s *Service) releaseRun(sessionID string) {
+	s.mu.Lock()
+	entry, ok := s.sessions[sessionID]
+	if ok {
+		delete(s.sessions, sessionID)
+	}
+	s.mu.Unlock()
+	if ok {
+		entry.cancel()
+	}
+}
+
+// finishRun 在一轮结束后清理登记，并拉起排队的下一条。
+//
+// 这是「回合收尾」的唯一入口：任何占用了回合锁的操作（发送、重新生成、手动压缩）
+// 结束时都必须走这里，否则排队中的消息会永久滞留——
+// 压缩期间发的消息就是这样丢的（之前压缩收尾调了 releaseRun，只删登记、不取队头）。
+func (s *Service) finishRun(sessionID string, base context.Context) {
+	s.releaseRun(sessionID)
+
+	s.mu.Lock()
+	queue := s.queue[sessionID]
+	if len(queue) == 0 {
+		delete(s.queue, sessionID)
+		s.mu.Unlock()
+		// 队列空了也要推一次快照，否则界面会一直卡着最后一条「待发送」。
+		s.emitQueue(sessionID, false)
+		return
+	}
+	next := queue[0]
+	s.queue[sessionID] = queue[1:]
+	s.mu.Unlock()
+
+	// 队列缩短了：先把新快照推出去，界面才能立即把已取出的那条从列表里去掉。
+	s.emitQueue(sessionID, false)
+
+	session, err := s.store.GetSession(base, sessionID)
+	if err != nil {
+		s.emitError(sessionID, err)
+		s.finishRun(sessionID, base)
+		return
+	}
+	if err := s.persistAndStart(base, session, next); err != nil {
+		s.emitError(sessionID, fmt.Errorf("排队中的消息无法发送：%w", err))
+		s.finishRun(sessionID, base)
+	}
+}
+
+// SteerQueued 把队列里指定的一条提到队头，并打断当前回合。
+//
+// 「引导」的语义是“把这条插到前面、并且不等当前这段跑完”，
+// 因此它同时做两件事：重排队列与取消当前回合。
+// 找不到对应消息时返回错误，不静默当成成功。
+func (s *Service) SteerQueued(ctx context.Context, sessionID, localID string) error {
+	localID = strings.TrimSpace(localID)
+	if localID == "" {
+		return errors.New("这条排队消息缺少标识，无法引导")
+	}
+	if _, err := s.store.GetSession(ctx, sessionID); err != nil {
+		return err
+	}
+
+	s.mu.Lock()
+	queue := s.queue[sessionID]
+	index := -1
+	for i, message := range queue {
+		if message.LocalID == localID {
+			index = i
+			break
+		}
+	}
+	if index < 0 {
+		s.mu.Unlock()
+		// 已经开跑了或者根本不存在：两种情况都不该当成引导成功。
+		return errors.New("这条消息已经不在队列里（可能已开始执行）")
+	}
+	picked := queue[index]
+	rest := make([]QueuedMessage, 0, len(queue)-1)
+	rest = append(rest, queue[:index]...)
+	rest = append(rest, queue[index+1:]...)
+	s.queue[sessionID] = append([]QueuedMessage{picked}, rest...)
+	s.mu.Unlock()
+
+	// 先重排再打断：打断会让当前回合立即收尾，收尾时会取队头，
+	// 顺序反了会把旧队头先拉起来。
+	s.interrupt(sessionID)
+	s.emitQueue(sessionID, true)
+	return nil
+}
+
+// CancelQueued 把一条排队中的消息从队列里移除。
+//
+// 与 SteerQueued 的区别：那个是把消息提到队头并打断当前回合，
+// 这个只是撤单——用户发错了、或者干脆不想发了。
+//
+// **队列里的每一条（含队头）都是等待态**：正在执行的那条不住在队列里
+// （它已被 finishRun 取走并 persistAndStart），因此队头也能取消。
+// 早前把 index==0 当成「正在执行」而拒绝，是错的。
+//
+// 删除后必须重推队列快照：队列是纯内存态，界面靠快照渲染，
+// 不同步的话抽屉里会一直留一个已删掉的条目。
+func (s *Service) CancelQueued(ctx context.Context, sessionID, localID string) error {
+	localID = strings.TrimSpace(localID)
+	if localID == "" {
+		return errors.New("这条排队消息缺少标识，无法取消")
+	}
+	if _, err := s.store.GetSession(ctx, sessionID); err != nil {
+		return err
+	}
+
+	s.mu.Lock()
+	queue := s.queue[sessionID]
+	index := -1
+	for i, message := range queue {
+		if message.LocalID == localID {
+			index = i
+			break
+		}
+	}
+	if index < 0 {
+		s.mu.Unlock()
+		// 不在队列里：可能已经被取走开始执行了，不能当成取消成功。
+		return errors.New("这条消息已经不在队列里（可能已开始执行）")
+	}
+
+	rest := make([]QueuedMessage, 0, len(queue)-1)
+	rest = append(rest, queue[:index]...)
+	rest = append(rest, queue[index+1:]...)
+	s.queue[sessionID] = rest
+	s.mu.Unlock()
+
+	s.emitQueue(sessionID, false)
+	return nil
+}
+
+// EditQueued 原地替换一条排队消息的内容与附件。
+//
+// 为什么是原地替换而不是「删掉再入队」：后者会把这条消息扔到队尾，
+// 失去它原本的排队位置，而用户点「编辑」想改的是文字，不是排队次序。
+//
+// 附件按整组替换（不是增量合并）：界面上编辑时看到的就是完整草稿，
+// 用户删掉的那张不应该因为「后端没收到删除信号」而复活。
+// files 为空也可以：用户可能把附件全删了，只留文字。
+//
+// 校验与首次发送完全一致（内容/附件至少一样、MIME 白名单），
+// 否则会出现「编辑时能存进去、执行时才报错」的不一致。
+func (s *Service) EditQueued(ctx context.Context, sessionID, localID, content string, files []Attachment) error {
+	localID = strings.TrimSpace(localID)
+	if localID == "" {
+		return errors.New("这条排队消息缺少标识，无法编辑")
+	}
+	content = strings.TrimSpace(content)
+	if content == "" && len(files) == 0 {
+		return errors.New("消息内容不能为空")
+	}
+	if _, err := s.store.GetSession(ctx, sessionID); err != nil {
+		return err
+	}
+	if err := verifyAttachmentKinds(files); err != nil {
+		return err
+	}
+
+	s.mu.Lock()
+	queue := s.queue[sessionID]
+	index := -1
+	for i, message := range queue {
+		if message.LocalID == localID {
+			index = i
+			break
+		}
+	}
+	if index < 0 {
+		s.mu.Unlock()
+		return errors.New("这条消息已经不在队列里（可能已开始执行），无法编辑")
+	}
+
+	// 只换正文与附件，其余字段全部保留：
+	// LocalID 是身份、CreatedAt 决定排队位置、Steer 是入队时的意图，
+	// 编辑正文不应顺手改掉这三样。
+	edited := queue[index]
+	edited.Content = content
+	edited.Files = files
+	s.queue[sessionID] = append(queue[:index], append([]QueuedMessage{edited}, queue[index+1:]...)...)
+	s.mu.Unlock()
+
+	s.emitQueue(sessionID, false)
+	return nil
+}
+
+// QueuedDetail 返回一条排队消息的完整内容（含附件 base64）。
+//
+// 与 QueuedMessages 的分工：
+//   - 快照（QueuedMessages / 事件）每次都推全量，只适合放元数据；
+//   - 详情在用户点「编辑」时按需取一次，才带得动图片的 data URL。
+//
+// 找不到说明它已经被取走执行了，直接报错而不是返回空值：
+// 返回空值会让编辑器打开一个空表单，用户一保存就把别人的消息覆盖掉。
+func (s *Service) QueuedDetail(sessionID, localID string) (events.QueuedItem, error) {
+	localID = strings.TrimSpace(localID)
+	if localID == "" {
+		return events.QueuedItem{}, errors.New("这条排队消息缺少标识，无法编辑")
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, message := range s.queue[sessionID] {
+		if message.LocalID != localID {
+			continue
+		}
+		item := events.QueuedItem{
+			LocalID: message.LocalID,
+			Content: message.Content,
+		}
+		for _, file := range message.Files {
+			item.Attachments = append(item.Attachments, events.QueuedAttachment{
+				Name:     file.Name,
+				MimeType: file.MimeType,
+				Bytes:    base64ApproxBytes(file.Base64Data),
+				DataURL:  file.Base64Data,
+			})
+		}
+		return item, nil
+	}
+	return events.QueuedItem{}, errors.New("这条消息已经不在队列里（可能已开始执行），无法编辑")
+}
+
+// PendingMessages 返回会话排队中的消息条数，供界面判断是否显示「已排队」。
+func (s *Service) PendingMessages(sessionID string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.queue[sessionID])
+}
+
+// QueuedMessages 返回会话排队中的消息快照（不含正在执行的那条）。
+//
+// 队列只在内存里，界面切换会话后必须能查回去，否则「已排队 N 条」无从展开。
+// QueuedMessages 返回会话排队中的消息快照（不含正在执行的那条）。
+//
+// 队列只在内存里，界面切换会话后必须能查回去，否则「已排队 N 条」无从展开。
+//
+// **必须与 emitQueue 保持同一形状**：两处都是「把队列转成快照」，
+// 只改一处会让切会话后的列表少掉附件（手上就踩过这个坑）。
+func (s *Service) QueuedMessages(sessionID string) []events.QueuedItem {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	items := make([]events.QueuedItem, 0, len(s.queue[sessionID]))
+	for _, message := range s.queue[sessionID] {
+		items = append(items, events.QueuedItem{
+			LocalID:     message.LocalID,
+			Content:     summarizeQueuedContent(message.Content),
+			Attachments: queueAttachments(message.Files),
+		})
+	}
+	return items
+}
+
+// PendingInteractions 汇总会话当前挂起中的审批与提问。
+//
+// 界面切换会话时会把面板整体卸载重建，本地 state 归零；
+// 不提供这个查询入口，就会出现「回合还在阻塞，但卡片消失了」。
+func (s *Service) PendingInteractions(sessionID string) events.Interaction {
+	return events.Interaction{
+		SessionID: sessionID,
+		Approvals: s.approver.pendingApprovals(sessionID),
+		Asks:      s.asker.list(sessionID),
+	}
+}
+
+// IsRunning 返回会话是否有一轮正在执行。
+//
+// 界面重新挂载时必须能问到这一事实：前端本地状态在切会话时就丢了。
+func (s *Service) IsRunning(sessionID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, busy := s.sessions[sessionID]
+	return busy
+}
+
+// interrupt 标记当前回合为用户主动停止，并取消它。
+func (s *Service) interrupt(sessionID string) {
+	s.mu.Lock()
+	running, ok := s.sessions[sessionID]
+	if ok {
+		running.stopped = true
+	}
+	s.mu.Unlock()
+	if ok {
+		running.cancel()
+	}
+}
+
+// Regenerate 丢弃上一轮的全部输出并基于同一条用户消息重跑。
+//
+// 只在最后一轮上生效：历史末尾必须是助手（或工具）输出，否则没有可重做的内容。
+func (s *Service) Regenerate(ctx context.Context, sessionID string) error {
+	session, err := s.store.GetSession(ctx, sessionID)
+	if err != nil {
+		return err
+	}
+	if err := s.verifySelection(ctx, session.ProviderID, session.ModelID); err != nil {
+		return err
+	}
+
+	messages, err := s.store.ListMessages(ctx, sessionID)
+	if err != nil {
+		return err
+	}
+	// 从尾部往前找最后一条用户消息，它就是重跑的起点。
+	lastUser := -1
+	for i := len(messages) - 1; i >= 0; i-- {
+		if messages[i].Role == string(schema.User) {
+			lastUser = i
+			break
+		}
+	}
+	if lastUser < 0 {
+		return errors.New("这个会话还没有提问，没有可重新生成的内容")
+	}
+	if lastUser == len(messages)-1 {
+		return errors.New("最后一条消息还没得到回答，没有可重新生成的内容")
+	}
+	boundary := messages[lastUser].Seq
+
+	// 被摘要覆盖的历史不再回放原文，此时重跑会丢失这一条用户消息。
+	summary, err := s.store.LoadSummary(ctx, sessionID)
+	if err != nil {
+		return err
+	}
+	if summary.SummarizedUntil >= boundary {
+		return errors.New("这一轮已被压缩进程摘要覆盖，无法重新生成")
+	}
+
+	runCtx, err := s.claimRun(ctx, sessionID)
+	if err != nil {
+		return err
+	}
+	if err := s.store.DeleteMessagesAfter(runCtx, sessionID, boundary); err != nil {
+		s.releaseRun(sessionID)
+		return err
+	}
+
+	history, err := s.loadHistory(runCtx, sessionID)
+	if err != nil {
+		s.releaseRun(sessionID)
+		return err
+	}
+	if len(history) == 0 {
+		s.releaseRun(sessionID)
+		return errors.New("裁剪后没有可用的历史消息，无法重新生成")
+	}
+
+	s.launch(runCtx, session, session.Reasoning, "", history)
+	return nil
+}
+
+// autoTitle 在会话标题仍为默认值时，用首条用户消息生成标题。
+//
+// 返回新的标题；标题不变时返回空字符串。
+func (s *Service) autoTitle(ctx context.Context, session store.Session, content string) (string, error) {
+	if session.Title != "" && session.Title != DefaultTitle {
+		return "", nil
+	}
+	title := deriveTitle(content)
+	if title == "" || title == session.Title {
+		return "", nil
+	}
+	if err := s.store.UpdateTitle(ctx, session.ID, title); err != nil {
+		return "", err
+	}
+	return title, nil
+}
+
+// deriveTitle 从首条用户消息生成有限长度的标题。
+func deriveTitle(content string) string {
+	// 多行输入只看第一行，避免标题里带换行。
+	line := strings.TrimSpace(strings.SplitN(content, "\n", 2)[0])
+	if line == "" {
+		return ""
+	}
+	const limit = 24
+	runes := []rune(line)
+	if len(runes) <= limit {
+		return line
+	}
+	return string(runes[:limit]) + "…"
+}
+
+// Stop 取消会话中正在执行的回合，并让它记成「用户主动停止」。
+func (s *Service) Stop(sessionID string) {
+	s.interrupt(sessionID)
+}
+
+// CancelTool 单独取消本次回合里的一次工具调用，回合本身继续。
+//
+// 工具会收到自己的可取消 context，并在结束时把 agent.CancelledOutput
+// 作为结果回传给模型；模型据此调整策略而不是重试同一个调用。
+func (s *Service) CancelTool(sessionID, callID string) error {
+	callID = strings.TrimSpace(callID)
+	if callID == "" {
+		return errors.New("这次工具调用缺少标识，无法单独取消")
+	}
+
+	s.mu.Lock()
+	entry, ok := s.sessions[sessionID]
+	s.mu.Unlock()
+	if !ok {
+		// 回合已结束：界面上的按钮属于呈旧状态，不能假装取消成功。
+		return errors.New("本轮对话已经结束，这次工具调用不需要再取消")
+	}
+	if entry.cancels == nil || !entry.cancels.Cancel(callID) {
+		return errors.New("这次工具调用已经结束，无法取消")
+	}
+	return nil
+}
+
+// cancelsFor 返回会话当前回合的工具取消登记表。
+//
+// 回合已不在时返回 nil：工具装配发生在 run() 里，此时回合必然在案；
+// 返回 nil 只会让该轮工具退化成不可单独取消，而不会送错信号。
+func (s *Service) cancelsFor(sessionID string) *agent.ToolCancels {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry, ok := s.sessions[sessionID]
+	if !ok {
+		return nil
+	}
+	return entry.cancels
+}
+
+// beginRun 登记一个运行中的回合，返回可取消的上下文与释放函数。
+//
+// 供「只占锁不跑回合」的同步操作使用（删除、清空、压缩）；
+// 真正要跑回合的入口用 claimRun + launch，这样才能在启动失败时回退登记。
+func (s *Service) beginRun(ctx context.Context, sessionID string) (context.Context, func(), error) {
+	runCtx, err := s.claimRun(ctx, sessionID)
+	if err != nil {
+		return nil, nil, err
+	}
+	return runCtx, func() { s.releaseRun(sessionID) }, nil
+}
+
+// run 在后台驱动 Agent 并把事件写入存储与前端。
+func (s *Service) run(
+	ctx context.Context,
+	session store.Session,
+	reasoning, updatedTitle string,
+	history []*schema.Message,
+) {
+	sessionID := session.ID
+	before, err := s.store.LoadSummary(ctx, sessionID)
+	if err != nil {
+		s.emitError(sessionID, err)
+		return
+	}
+
+	// transcript 先落盘：摘要文本会引用该路径供模型回读原始历史。
+	if err := s.WriteTranscript(ctx, sessionID); err != nil {
+		s.emitError(sessionID, err)
+		return
+	}
+
+	a, err := s.buildAgent(ctx, session, reasoning)
+	if err != nil {
+		s.emitError(sessionID, err)
+		return
+	}
+
+	runner := adk.NewRunner(ctx, adk.RunnerConfig{Agent: a, EnableStreaming: true})
+	iter := runner.Run(ctx, history)
+
+	// turn 累积当前这条助手消息的片段；它必须整条落库，
+	// 否则 tool_calls 与随后的 tool 消息会失去配对。
+	var turn assistantTurn
+	var answer strings.Builder
+	// usage 汇总本轮模型回报的 token 用量。
+	var usage turnUsage
+	// runErr 保存「非用户停止」的失败。
+	//
+	// 不能直接 return：那时已流式输出的内容还在 turn 里没落库，
+	// 直接退出会把用户已经看到的那段回答一起丢掉（切会话后凭空消失）。
+	// 因此所有退出路径都要走下面的统一收尾。
+	var runErr error
+
+	for {
+		event, ok := iter.Next()
+		if !ok {
+			break
+		}
+		if event.Err != nil {
+			// 用户主动停止不是异常：收尾已生成的内容并正常结束。
+			if !isCanceled(event.Err) {
+				runErr = event.Err
+			}
+			break
+		}
+		// 压缩是中间件内部行为：不转发它的事件，界面就看不到任何进度，
+		// 也无法判断「自动压缩」到底有没有发生。
+		s.watchSummarizeAction(sessionID, event)
+		if event.Output == nil || event.Output.MessageOutput == nil {
+			continue
+		}
+		if err := s.consumeVariant(ctx, sessionID, event.Output.MessageOutput, &turn, &answer, &usage); err != nil {
+			if !isCanceled(err) {
+				runErr = err
+			}
+			break
+		}
+	}
+
+	// 收尾落库使用脱离取消的上下文：用户主动停止时也要保留已生成的部分回答。
+	// 停止标记必须在落库前读出：它要随这条消息写进库里，
+	// 否则回放时无从得知这一轮是被停的。
+	finalizeCtx := context.WithoutCancel(ctx)
+	stopped := s.takeStopped(sessionID)
+	last, err := s.flushAssistant(finalizeCtx, sessionID, &turn, &usage, stopped)
+	if err != nil {
+		s.emitError(sessionID, err)
+		return
+	}
+	// 流式助手消息已在流结束时落库（stopped=false），那时无人知道用户会否停止。
+	// 没东西可冲时就用这一轮已落库的助手消息回填标记，否则回放会把被停的回合当完成。
+	if last.ID == "" && stopped {
+		last = s.markLastAssistantStopped(finalizeCtx, sessionID)
+	}
+	// 回合提前结束（停止 / 报错）时，所有已声明但没拿到结果的工具调用必须补一条结果，
+	// 否则：1) 界面会把它们永久显示成「运行中」；2) 下一轮历史发给模型会被直接拒掉。
+	s.repairDanglingToolCalls(finalizeCtx, sessionID)
+
+	s.emitUsage(finalizeCtx, sessionID, usage)
+	s.emitter.Emit(events.NameAgentDone, events.Done{
+		SessionID: sessionID,
+		Content:   answer.String(),
+		Title:     updatedTitle,
+		// 前端靠这两个值把流式占位项对齐到已落库的消息。
+		MessageID: last.ID,
+		Seq:       last.Seq,
+		// 停止是后端事实，必须随事件回传，前端本地变量无法跨挂载存活。
+		Stopped: stopped,
+		// 队列里还有下一条：前端不能把「本轮结束」渲染成整段结束。
+		More: s.PendingMessages(sessionID) > 0,
+		// 失败与已生成内容同一条事件：内容已先落库，
+		// 拆成两个事件会让前端画两个气泡（一段正文 + 一个错误卡）。
+		Error: errorText(runErr),
+	})
+	s.emitSummaryIfChanged(finalizeCtx, sessionID, before)
+}
+
+// errorText 把错误转成事件文本；nil 返回空串。
+func errorText(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
+// markLastAssistantStopped 把「本回合被停止」回填到该轮最后一条助手消息。
+//
+// 返回被回填的消息，供 done 事件对齐 messageId/seq。
+// 找不到助手消息不报错：空回合（一发就停）本来就没有助手行，
+// 这时 done 不带 id，前端也不会去建一条假消息。
+func (s *Service) markLastAssistantStopped(ctx context.Context, sessionID string) store.Message {
+	msgs, err := s.store.ListMessages(ctx, sessionID)
+	if err != nil {
+		return store.Message{}
+	}
+	for index := len(msgs) - 1; index >= 0; index-- {
+		if msgs[index].Role != "assistant" {
+			continue
+		}
+		if err := s.store.SetMessageStopped(ctx, msgs[index].ID, true); err != nil {
+			return store.Message{}
+		}
+		msgs[index].Stopped = true
+		return msgs[index]
+	}
+	return store.Message{}
+}
+
+// takeStopped 读出并清掉「本轮被用户停止」的标记。
+func (s *Service) takeStopped(sessionID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry, ok := s.sessions[sessionID]
+	if !ok {
+		return false
+	}
+	return entry.stopped
+}
+
+// watchSummarizeAction 把中间件的压缩内部事件翻译成界面事件。
+//
+// 自动压缩与手动压缩共用同一中间件，但只有手动压缩会在 Compact 里显式发事件，
+// 自动压缩若不转发，用户就只能看到「上下文突然不长了」而无法归因。
+func (s *Service) watchSummarizeAction(sessionID string, event *adk.AgentEvent) {
+	if event == nil || event.Action == nil || event.Action.CustomizedAction == nil {
+		return
+	}
+	action, ok := event.Action.CustomizedAction.(*summarization.CustomizedAction)
+	if !ok || action == nil {
+		return
+	}
+	switch action.Type {
+	case summarization.ActionTypeBeforeSummarize:
+		s.emitter.Emit(events.NameAgentCompacting, events.Compacting{SessionID: sessionID, Manual: false})
+	}
+}
+
+// repairDanglingToolCalls 为已声明但无结果的工具调用补写一条「已中断」结果。
+//
+// 只按出现顺序配对：助手消息里的 tool_calls 与随后的 tool 消息是用 callID 关联的，
+// 因此这里只查缺失的 id，并不重写已有的任何一条。
+func (s *Service) repairDanglingToolCalls(ctx context.Context, sessionID string) {
+	messages, err := s.store.ListMessages(ctx, sessionID)
+	if err != nil {
+		s.emitError(sessionID, err)
+		return
+	}
+	answered := make(map[string]struct{}, len(messages))
+	for _, msg := range messages {
+		if msg.Role == string(schema.Tool) && msg.ToolCallID != "" {
+			answered[msg.ToolCallID] = struct{}{}
+		}
+	}
+	for _, msg := range messages {
+		if msg.Role != string(schema.Assistant) {
+			continue
+		}
+		for _, call := range msg.ToolCalls {
+			if call.ID == "" {
+				continue
+			}
+			if _, ok := answered[call.ID]; ok {
+				continue
+			}
+			answered[call.ID] = struct{}{}
+			if _, err := s.store.AppendMessage(ctx, store.Message{
+				ID:         uuid.NewString(),
+				SessionID:  sessionID,
+				Role:       string(schema.Tool),
+				Content:    interruptedToolResult,
+				ToolName:   call.Name,
+				ToolCallID: call.ID,
+			}); err != nil {
+				s.emitError(sessionID, fmt.Errorf("补写中断的工具结果失败：%w", err))
+				return
+			}
+		}
+	}
+}
+
+// interruptedToolResult 是补写的工具结果正文。
+//
+// 维护须知：前端 types/chat.ts 的 INTERRUPTED_TOOL_RESULT 必须与之等值。
+// 历史回放靠这条固定文本把「已中止」与「完成」区分开：一旦两边飘开，
+// 中止的调用会被画成成功。
+//
+// 文本分两段：首句是给界面的标记，后半句是给模型的语义提示。
+// 界面只比对首句（marker），因此两边共同的前缀必须完全一致。
+const interruptedToolResult = interruptedToolMarker + " 不要假设它已经执行完成。"
+
+// interruptedToolMarker 是前后端共享的判定前缀。
+//
+// 语义：整轮被用户停止，正在执行的工具随之终止。
+// 与「用户手动取消」（CancelledOutput）区分：后者只取消这一次调用、回合继续。
+const interruptedToolMarker = "本轮已停止，正在进行中的工具调用被一并终止。"
+
+// assistantTurn 累积一条助手消息的全部流式片段。
+//
+// 流式模式下模型以增量片段给出内容与 tool_calls，必须整条合并后再落库，
+// 才能保证历史回放时 ConcatMessages 的 toolCallID 配对成立。
+type assistantTurn struct {
+	chunks []*schema.Message
+}
+
+// add 追加一个片段。
+func (t *assistantTurn) add(msg *schema.Message) {
+	if msg == nil {
+		return
+	}
+	t.chunks = append(t.chunks, msg)
+}
+
+// pending 判断是否存在尚未落库的片段。
+func (t *assistantTurn) pending() bool {
+	return len(t.chunks) > 0
+}
+
+// consumeVariant 处理一个消息事件。
+//
+// 工具消息总是先冲刷尚未落库的助手消息，保证存储顺序与协议顺序一致。
+//
+// 落库一律使用脱离取消的上下文：用户点停止后 ctx 已经被取消，
+// 拿它写库会失败，于是「已流完的助手正文 + 已拿到的工具结果」全部丢失——
+// 表现就是切走再切回，那一轮的工具记录整条消失。
+func (s *Service) consumeVariant(
+	ctx context.Context,
+	sessionID string,
+	variant *adk.MessageVariant,
+	turn *assistantTurn,
+	answer *strings.Builder,
+	usage *turnUsage,
+) error {
+	storeCtx := context.WithoutCancel(ctx)
+	if variant.Role == schema.Tool {
+		if _, err := s.flushAssistant(storeCtx, sessionID, turn, usage, false); err != nil {
+			return err
+		}
+		return s.consumeTool(storeCtx, sessionID, variant)
+	}
+	return s.consumeAssistant(ctx, storeCtx, sessionID, variant, turn, answer, usage)
+}
+
+// consumeAssistant 处理助手消息：累积片段、推送增量、必要时立即落库。
+//
+// readCtx 用于读流（会被取消打断），storeCtx 用于落库（必须活过取消）。
+func (s *Service) consumeAssistant(
+	readCtx context.Context,
+	storeCtx context.Context,
+	sessionID string,
+	variant *adk.MessageVariant,
+	turn *assistantTurn,
+	answer *strings.Builder,
+	usage *turnUsage,
+) error {
+	if variant.IsStreaming {
+		reader := variant.MessageStream
+		if reader == nil {
+			return nil
+		}
+		reader.SetAutomaticClose()
+		defer reader.Close()
+
+		for {
+			chunk, err := reader.Recv()
+			if err != nil {
+				// 流结束就是这条助手消息完整了，必须立即落库。
+				//
+				// 不在这里落库的话，这一轮的 tool_calls 只活在内存 turn.chunks 里：
+				// 工具执行（尤其卡在审批）期间用户切走再切回，重挂载只能按库重建，
+				// 而库里只有用户消息，于是工具卡片凭空消失，过上几秒才冒出来。
+				// 必须先写完再返回，返回后调用方才可能去执行工具。
+				if _, flushErr := s.flushAssistant(storeCtx, sessionID, turn, usage, false); flushErr != nil {
+					return flushErr
+				}
+				return endOfStream(err)
+			}
+			if chunk == nil {
+				continue
+			}
+			turn.add(chunk)
+			answer.WriteString(chunk.Content)
+			if chunk.Content != "" || chunk.ReasoningContent != "" {
+				s.emitter.Emit(events.NameAgentDelta, events.Delta{
+					SessionID: sessionID,
+					Content:   chunk.Content,
+					Reasoning: chunk.ReasoningContent,
+				})
+			}
+		}
+	}
+
+	// 非流式事件本身就是一条完整消息，可以立刻落库：
+	// ReAct 循环里它后面紧跟着 tool 消息，顺序不能颠倒。
+	msg := variant.Message
+	if msg == nil {
+		return nil
+	}
+	turn.add(msg)
+	answer.WriteString(msg.Content)
+	if msg.Content != "" || msg.ReasoningContent != "" {
+		s.emitter.Emit(events.NameAgentDelta, events.Delta{
+			SessionID: sessionID,
+			Content:   msg.Content,
+			Reasoning: msg.ReasoningContent,
+		})
+	}
+	if _, err := s.flushAssistant(storeCtx, sessionID, turn, usage, false); err != nil {
+		return err
+	}
+	return nil
+}
+
+// flushAssistant 合并并落库累积的助手消息。
+//
+// stopped 表示这一轮是被用户主动停止的；它随消息落库，
+// 这样切会话/重启后仍能显示「已停止」，而不是默认成「完成」。
+// 返回零值表示本轮没有需要落库的内容，调用方需自行区分。
+func (s *Service) flushAssistant(
+	ctx context.Context,
+	sessionID string,
+	turn *assistantTurn,
+	usage *turnUsage,
+	stopped bool,
+) (store.Message, error) {
+	if turn == nil || !turn.pending() {
+		return store.Message{}, nil
+	}
+
+	merged, err := schema.ConcatMessages(turn.chunks)
+	if err != nil {
+		return store.Message{}, fmt.Errorf("合并助手消息失败：%w", err)
+	}
+	if merged == nil {
+		return store.Message{}, nil
+	}
+	// 模型用量属于这一条消息，随它一起落库。
+	usage.collect(merged.ResponseMeta)
+	if merged.Content == "" && merged.ReasoningContent == "" && len(merged.ToolCalls) == 0 {
+		return store.Message{}, nil
+	}
+
+	stored, err := s.store.AppendMessage(ctx, store.Message{
+		ID:               uuid.NewString(),
+		SessionID:        sessionID,
+		Role:             string(schema.Assistant),
+		Content:          merged.Content,
+		Reasoning:        merged.ReasoningContent,
+		ToolCalls:        toStoreToolCalls(merged.ToolCalls),
+		PromptTokens:     usage.prompt,
+		CompletionTokens: usage.completion,
+		Stopped:          stopped,
+	})
+	if err != nil {
+		// 不清空 chunks：写失败时保留内容，调用方还能在收尾阶段重试一次。
+		return store.Message{}, err
+	}
+	// 只有真的写进去才可以丢弃累积片段。
+	turn.chunks = nil
+	return stored, nil
+}
+
+// turnUsage 汇总本轮模型回报的 token 用量。
+type turnUsage struct {
+	prompt     int64
+	completion int64
+	// context 是最近一次请求的输入侧 token，用于算上下文占用水位。
+	context int64
+}
+
+// collect 累加一条回复的用量；未回报时不做任何改动。
+func (u *turnUsage) collect(meta *schema.ResponseMeta) {
+	if meta == nil || meta.Usage == nil {
+		return
+	}
+	u.prompt += int64(meta.Usage.PromptTokens)
+	u.completion += int64(meta.Usage.CompletionTokens)
+	// 同一轮可能有多次模型调用（ReAct 循环），最后那次才反映充实的上下文。
+	if int64(meta.Usage.PromptTokens) > u.context {
+		u.context = int64(meta.Usage.PromptTokens)
+	}
+}
+
+// empty 判断本轮是否没有用量信息。
+func (u turnUsage) empty() bool {
+	return u.prompt == 0 && u.completion == 0
+}
+
+// emitUsage 推送本轮与会话累计的 token 用量。
+func (s *Service) emitUsage(ctx context.Context, sessionID string, usage turnUsage) {
+	if usage.empty() {
+		return
+	}
+	totals, err := s.store.UsageTotals(ctx, sessionID)
+	if err != nil {
+		s.emitError(sessionID, err)
+		return
+	}
+	// 先用本轮上下文覆盖水位，再回读真实值：界面展示的必须是库里的值。
+	if usage.context > 0 {
+		if err := s.store.SetSessionContextUsed(ctx, sessionID, int(usage.context)); err != nil {
+			s.emitError(sessionID, err)
+			return
+		}
+	}
+	session, err := s.store.GetSession(ctx, sessionID)
+	if err != nil {
+		s.emitError(sessionID, err)
+		return
+	}
+	s.emitter.Emit(events.NameAgentUsage, events.Usage{
+		SessionID:             sessionID,
+		PromptTokens:          usage.prompt,
+		CompletionTokens:      usage.completion,
+		TotalPromptTokens:     totals.PromptTokens,
+		TotalCompletionTokens: totals.CompletionTokens,
+		ContextUsed:           int64(session.ContextUsed),
+	})
+}
+
+// toStoreToolCalls 把内核的工具调用转成持久化表示。
+func toStoreToolCalls(calls []schema.ToolCall) []store.ToolCall {
+	if len(calls) == 0 {
+		return nil
+	}
+	out := make([]store.ToolCall, 0, len(calls))
+	for _, call := range calls {
+		out = append(out, store.ToolCall{
+			ID:        call.ID,
+			Name:      call.Function.Name,
+			Arguments: call.Function.Arguments,
+		})
+	}
+	return out
+}
+
+// consumeTool 处理工具结果：流式结果合并成一条消息再落库。
+func (s *Service) consumeTool(ctx context.Context, sessionID string, variant *adk.MessageVariant) error {
+	if !variant.IsStreaming {
+		if variant.Message == nil {
+			return nil
+		}
+		return s.persistTool(ctx, sessionID, variant.Message)
+	}
+
+	reader := variant.MessageStream
+	if reader == nil {
+		return nil
+	}
+	reader.SetAutomaticClose()
+	defer reader.Close()
+
+	var chunks []*schema.Message
+	for {
+		chunk, err := reader.Recv()
+		if err != nil {
+			if endErr := endOfStream(err); endErr != nil {
+				return endErr
+			}
+			break
+		}
+		if chunk == nil {
+			continue
+		}
+		chunks = append(chunks, chunk)
+	}
+	if len(chunks) == 0 {
+		return nil
+	}
+
+	merged, err := schema.ConcatMessages(chunks)
+	if err != nil {
+		return fmt.Errorf("chat: merge tool message: %w", err)
+	}
+	return s.persistTool(ctx, sessionID, merged)
+}
+
+// endOfStream 区分正常结束与真实错误。
+func endOfStream(err error) error {
+	if errors.Is(err, io.EOF) {
+		return nil
+	}
+	return err
+}
+
+// isCanceled 判断错误是否来自用户主动停止。
+func isCanceled(err error) bool {
+	return errors.Is(err, context.Canceled)
+}
+
+// persistTool 持久化一次工具执行结果。
+//
+// 工具进度已由 agent 层的回调实时推送给前端，这里不再重复发事件。
+func (s *Service) persistTool(ctx context.Context, sessionID string, msg *schema.Message) error {
+	if _, err := s.store.AppendMessage(ctx, store.Message{
+		ID:         uuid.NewString(),
+		SessionID:  sessionID,
+		Role:       string(schema.Tool),
+		Content:    msg.Content,
+		ToolName:   msg.ToolName,
+		ToolCallID: msg.ToolCallID,
+	}); err != nil {
+		return err
+	}
+	return nil
+}
+
+// emitToolStart 推送工具开始执行的快照。
+//
+// 审批弹窗会在随后弹出，因此这里先让界面出现一行「运行中」，
+// 用户就能看出卡住的是哪一次调用。
+// CallID 必须原样带上：前端会用它把快照对回历史里的那次调用，
+// 重挂载后 Index 不再可靠。
+func (s *Service) emitToolStart(ctx context.Context, sessionID string, call agent.ToolCallEvent) {
+	s.emitter.Emit(events.NameAgentTool, events.Tool{
+		SessionID: sessionID,
+		CallID:    call.CallID,
+		Index:     call.Index,
+		ToolName:  call.Name,
+		Arguments: call.Arguments,
+		Status:    events.ToolStatusRunning,
+	})
+}
+
+// emitToolEnd 推送工具结束的快照，包含输出与结局。
+func (s *Service) emitToolEnd(ctx context.Context, sessionID string, call agent.ToolCallEvent) {
+	snapshot := events.Tool{
+		SessionID:  sessionID,
+		CallID:     call.CallID,
+		Index:      call.Index,
+		ToolName:   call.Name,
+		Arguments:  call.Arguments,
+		Content:    call.Output,
+		Status:     events.ToolStatusOK,
+		DurationMs: call.Duration.Milliseconds(),
+	}
+	switch {
+	case call.Stopped:
+		// 整轮被停止导致工具终止：不是工具自己的失败，也不是单次取消。
+		// 快照为 interrupted，与落库的 interruptedToolResult 语义一致，
+		// 这样界面当下与重挂载后看到的都是「已中断」。
+		snapshot.Status = events.ToolStatusInterrupted
+		snapshot.Content = ""
+		snapshot.Error = ""
+	case call.Err != nil || call.Failed:
+		snapshot.Status = events.ToolStatusError
+		snapshot.Error = toolErrorText(call)
+		// 报错时 Content 留空：失败文本已以 ToolFailureMarker 前缀回传给模型，
+		// 界面上只需要一处原因，两处显示同一句话只会增噪。
+		snapshot.Content = ""
+	case call.Cancelled:
+		// 单次取消不是失败：内容就是固定文案，不必另外报错。
+		snapshot.Status = events.ToolStatusCancelled
+	case call.Denied:
+		snapshot.Status = events.ToolStatusDenied
+	}
+	s.emitter.Emit(events.NameAgentTool, snapshot)
+}
+
+// toolErrorText 把一次失败的结局折成界面可读的一句原因。
+//
+// 工具自失败时 Err 与 Output 都有（后者是回传给模型的文本），取 Err 更短；
+// 只有 Err 缺失时才用 Output，避免界面出现一张没有任何原因的失败卡片。
+func toolErrorText(call agent.ToolCallEvent) string {
+	if call.Err != nil {
+		return call.Err.Error()
+	}
+	return call.Output
+}
+
+// emitSummaryIfChanged 仅在摘要边界确实前移时推送压缩事件。
+//
+// 摘要由中间件负责写入存储，这里只回读真实落库结果，不做任何推测。
+func (s *Service) emitSummaryIfChanged(ctx context.Context, sessionID string, before store.SessionSummary) {
+	after, err := s.store.LoadSummary(ctx, sessionID)
+	if err != nil {
+		s.emitError(sessionID, err)
+		return
+	}
+	if after.SummarizedUntil <= before.SummarizedUntil {
+		return
+	}
+	s.emitter.Emit(events.NameAgentSummarize, events.Summarize{
+		SessionID:       sessionID,
+		Summary:         after.Summary,
+		SummarizedUntil: after.SummarizedUntil,
+	})
+	// 自动压缩与手动压缩都必须让占用水位回落：摘要取代了被覆盖的原文，
+	// 沿用旧水位会让用户看到「压缩成功了但占用没变」——即本轮报告的问题。
+	s.resetContextUsage(ctx, sessionID)
+}
+
+// commandShell 读取持久化的 shell ID。
+//
+// 读失败不阻断本轮：shell 目录为空时工具会回落到平台默认。
+// 但 shell 目录真正为空（一个都解析不到）时，bash 工具会直接报错，
+// 不会静默拿一个不存在的路径去 spawn。
+func (s *Service) commandShell(ctx context.Context) string {
+	settings, err := s.store.LoadSettings(ctx)
+	if err != nil {
+		return ""
+	}
+	return settings.CommandShell
+}
+
+// ShellCatalog 返回当前平台可用的 shell 目录及生效项。
+//
+// 每次调用都重新探测（不缓存）：装/卸 shell 后打开设置页就应当看到真实状态。
+func (s *Service) ShellCatalog(ctx context.Context) (shell.Catalog, error) {
+	return shell.CatalogQuery(s.commandShell(ctx)), nil
+}
+
+// buildAgent 按会话选择的供应商与模型装配 Agent。
+func (s *Service) buildAgent(ctx context.Context, session store.Session, reasoning string) (adk.Agent, error) {
+	creds, model, err := s.credentials(ctx, session.ProviderID, session.ModelID, reasoning)
+	if err != nil {
+		return nil, err
+	}
+
+	chatModel, err := provider.NewChatModel(ctx, creds)
+	if err != nil {
+		return nil, err
+	}
+	// 重试包在模型外层：它只负责「一次请求失败后再试」，
+	// Agent 与工具链对此无感知。设置读不出来时不重试（按静态失败处理），
+	// 而不是默默用一套默认值掩盖读库错误。
+	settings, err := s.store.LoadSettings(ctx)
+	if err != nil {
+		return nil, err
+	}
+	chatModel = provider.WithRetry(chatModel, provider.RetryPolicy{
+		Max:   settings.RetryMax,
+		Delay: time.Duration(settings.RetryDelayMs) * time.Millisecond,
+		OnRetry: func(attempt, max int, err error, wait time.Duration) {
+			s.emitRetry(session.ID, attempt, max, err, wait)
+		},
+		OnRecovered: func() {
+			s.emitter.Emit(events.NameAgentRetryOK, events.RetryOK{SessionID: session.ID})
+		},
+	})
+
+	workDir, err := s.effectiveWorkDir(ctx, session.ID)
+	if err != nil {
+		return nil, err
+	}
+	contextTokens, err := s.contextTokens(ctx, model.ContextWindow)
+	if err != nil {
+		return nil, err
+	}
+	instruction, err := s.instruction(ctx, session.ID)
+	if err != nil {
+		return nil, err
+	}
+
+	// 工具集：内置工具 + 因项目/全局配置而生效的 MCP 工具 + read_skill
+	// + 按模型能力动态注册的 read_img / read_video / read_audio。
+	// MCP 注册表在这里才加载，保证新写的配置文件下一次发送就生效。
+	registry, configErrs := s.mcpRegistryFor(workDir)
+	for _, configErr := range configErrs {
+		// 坏配置文件只影响它自己，但不能默默咽下。
+		s.emitError(session.ID, configErr)
+	}
+	agentTools := tools.Builtin(tools.BuiltinOptions{
+		WorkDir:        workDir,
+		ShellID:        s.commandShell(ctx),
+		Todos:          s.todoListFor(session.ID),
+		OnTodosChanged: func(items []tools.TodoItem) { s.emitTodos(session.ID, items) },
+	})
+	agentTools = append(agentTools, registry.AgentTools(ctx)...)
+
+	skillList, skillErrs := s.loadSkills(workDir)
+	if len(skillErrs) > 0 {
+		// 坏技能只跳过它自己，但必须让用户看见，不能静静失效。
+		for _, skillErr := range skillErrs {
+			s.emitError(session.ID, skillErr)
+		}
+	}
+	if len(skillList) > 0 {
+		agentTools = append(agentTools, skills.Tool(skillList))
+		instruction = instruction + "\n\n" + skills.Catalog(skillList)
+	}
+
+	// 管理端工具：让模型自己增删改 MCP 配置与技能包（含整块导入）。
+	// 它们改的是用户环境里的配置，因此全部按 PolicyWrite 走审批。
+	agentTools = append(agentTools, s.managementTools(ctx, session.ID)...)
+
+	// 后台命令：与 run_command 共用审批档位，但不阻塞本轮对话。
+	agentTools = append(agentTools, tools.BackgroundTools(workDir, s.processManagerFor(workDir))...)
+
+	// 问答选项与子代理：都是让模型能主动向「外部」请求信息或扩展算力。
+	agentTools = append(agentTools, askTool(s.asker, session.ID))
+	agentTools = append(agentTools, s.subAgentTools(ctx, session, workDir)...)
+
+	// 媒体工具只根据模型声明的能力注册：不支持的模态连工具名都不会出现。
+	//
+	// 还要再按协议收窄：Anthropic 适配器只处理图片（ImageURL）部分，
+	// 视频与音频部分它不认识，注进去只会换来一个请求失败。
+	loader := media.NewLoader()
+	agentTools = append(agentTools, media.Tools(narrowCapabilities(creds.Protocol, model.Capabilities), media.Options{
+		Loader:      loader,
+		Attachments: s.turnAttachments(ctx, session.ID),
+		Workspace:   workspaceReader{workDir: workDir},
+	})...)
+
+	return agent.Build(ctx, agent.Options{
+		Model:          chatModel,
+		SummaryModel:   chatModel,
+		Instruction:    instruction,
+		ContextTokens:  contextTokens,
+		TranscriptPath: s.transcriptPath(session.ID),
+		Tools:          agentTools,
+		Approver:       s.approverFor(session),
+		Cancels:        s.cancelsFor(session.ID),
+		// 模态内容只在本轮请求前注入，不落库、不回放。
+		Middlewares: []adk.ChatModelAgentMiddleware{media.NewInjectionHandler(loader)},
+		// 摘要必须先落库，随后才允许中间件用它替换内存历史。
+		OnSummarized: func(callbackCtx context.Context, summary string) error {
+			if _, err := s.store.MarkSummarized(callbackCtx, session.ID, summary); err != nil {
+				return err
+			}
+			return nil
+		},
+		// 工具进度实时推送：开始→运行中，结束→带结局与耗时。
+		OnToolStart: func(callbackCtx context.Context, call agent.ToolCallEvent) {
+			s.emitToolStart(callbackCtx, session.ID, call)
+		},
+		OnToolEnd: func(callbackCtx context.Context, call agent.ToolCallEvent) {
+			s.emitToolEnd(callbackCtx, session.ID, call)
+		},
+	})
+}
+
+// narrowCapabilities 按协议去掉该适配器不支持的输入模态。
+//
+// 只做「减去」，不新增：能力声明仍以 models.capabilities 为准，
+// 这里只把协议层根本发不出去的模态过滤掉，避免注册一个注定失败的工具。
+func narrowCapabilities(protocol, capabilities string) []string {
+	supported := config.SplitCapabilities(capabilities)
+	if config.Protocol(protocol) != config.ProtocolAnthropic {
+		return supported
+	}
+	out := make([]string, 0, len(supported))
+	for _, name := range supported {
+		if name == config.CapabilityVideo || name == config.CapabilityAudio {
+			continue
+		}
+		out = append(out, name)
+	}
+	return out
+}
+
+// processManagerFor 返回某个工作目录的后台命令管理器，必要时创建。
+func (s *Service) processManagerFor(workDir string) *process.Manager {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if manager, ok := s.procs[workDir]; ok {
+		return manager
+	}
+	manager := process.NewManager()
+	s.procs[workDir] = manager
+	return manager
+}
+
+// mcpRegistryFor 返回（必要时构造）某个工作目录的 MCP 注册表。
+//
+// 按目录缓存而不是按会话：同目录的多个会话共享一套子进程，
+// 否则每开一个会话就多拉一组 MCP 服务器。配置在构造时读一次，
+// 因此改了配置文件只需重开一轮对话（新目录不复用旧注册表）就生效。
+//
+// 注册表内部按服务器降级：某台服务器起不来不会阻断整个 Agent。
+// 配置解析错误作为返回值交给调用方：它们必须带回具体的 sessionID 才能被界面展示，
+// 这里拿不到会话，不能自己发事件。
+func (s *Service) mcpRegistryFor(workDir string) (*mcps.Registry, []error) {
+	s.mcpMu.Lock()
+	defer s.mcpMu.Unlock()
+
+	if registry, ok := s.mcp[workDir]; ok {
+		return registry, nil
+	}
+	configs, errs := mcps.Load(s.cfg.DataDir, workDir)
+	registry := mcps.NewRegistry(configs, s.cfg.DataDir)
+	s.mcp[workDir] = registry
+	return registry, errs
+}
+
+// loadSkills 读取全局与项目技能。
+//
+// 技能不缓存：用户编辑 SKILL.md 后应该下一轮就生效，
+// 读盘开销远小于一次模型调用。
+func (s *Service) loadSkills(workDir string) ([]skills.Skill, []error) {
+	items, errs := skills.Load(s.cfg.DataDir, workDir)
+	return items, errs
+}
+
+// workspaceReader 把工作区文件暴露给 read_img/read_video/read_audio。
+//
+// 每次读现构造一个 Browser，而不是共享一个实例：
+// Browser 把「当前工作目录」固化在字段里，共享会把会话目录泄漏成全局可变状态。
+// 路径边界完全复用 tools.Browser，它自己会拒绝越界路径。
+type workspaceReader struct {
+	workDir string
+}
+
+// ReadRaw 读取工作区内的文件并返回原始字节。
+func (w workspaceReader) ReadRaw(path string) (media.RawFile, error) {
+	if strings.TrimSpace(w.workDir) == "" {
+		return media.RawFile{}, fmt.Errorf("会话没有工作目录，无法读取工作区文件")
+	}
+	file, err := tools.NewBrowser(w.workDir).ReadRaw(path)
+	if err != nil {
+		return media.RawFile{}, err
+	}
+	return media.RawFile{
+		Path:      file.Path,
+		MimeType:  file.MimeType,
+		Data:      file.Data,
+		Size:      file.Size,
+		Truncated: file.Truncated,
+	}, nil
+}
+
+// turnAttachments 返回本论可被 read_* 工具读取的附件。
+//
+// 只取「最后一条用户消息」的附件：模型只能看到自己这一轮被给到的东西，
+// 不应该能翻出历史里早已过去的文件。文件仍在，只是不再属于当前上下文。
+func (s *Service) turnAttachments(ctx context.Context, sessionID string) media.AttachmentProvider {
+	history, err := s.store.ListMessages(ctx, sessionID)
+	if err != nil {
+		s.emitError(sessionID, err)
+		return nil
+	}
+	for i := len(history) - 1; i >= 0; i-- {
+		if history[i].Role != string(schema.User) {
+			continue
+		}
+		return &turnAttachments{files: s.files, items: history[i].Attachments}
+	}
+	return nil
+}
+
+// turnAttachments 是一次对话轮次里可供 read_* 工具读取的附件集合。
+type turnAttachments struct {
+	files *attachments.Store
+	items []store.Attachment
+}
+
+// AttachmentByPath 按消息里列出的路径查附件。
+//
+// 同时接受存储路径与文件名：模型可能把 path 写成展示用的文件名，
+// 这只是一种寻址宽容，不扩大可读范围——两者都只在本轮附件内匹配。
+func (t *turnAttachments) AttachmentByPath(want string) (store.Attachment, bool) {
+	want = strings.TrimSpace(want)
+	if want == "" {
+		return store.Attachment{}, false
+	}
+	for _, item := range t.items {
+		if item.Path == want {
+			return item, true
+		}
+	}
+	for _, item := range t.items {
+		if item.Name == want || filepath.Base(filepath.FromSlash(item.Path)) == want {
+			return item, true
+		}
+	}
+	return store.Attachment{}, false
+}
+
+// ReadAttachmentBytes 读出附件的原始字节。
+func (t *turnAttachments) ReadAttachmentBytes(item store.Attachment) ([]byte, error) {
+	return t.files.Read(item)
+}
+
+// todoListFor 取得或创建会话的待办清单。
+//
+// 清单只在内存中按会话隔离：它是模型的短期工作记忆，
+// 重启后由模型在新的对话中重新建立。
+func (s *Service) todoListFor(sessionID string) *tools.TodoList {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	list, ok := s.todos[sessionID]
+	if !ok {
+		list = tools.NewTodoList()
+		s.todos[sessionID] = list
+	}
+	return list
+}
+
+// emitTodos 把待办清单推送给前端。
+func (s *Service) emitTodos(sessionID string, items []tools.TodoItem) {
+	payload := make([]events.TodoItem, 0, len(items))
+	for _, item := range items {
+		payload = append(payload, events.TodoItem{
+			ID:         item.ID,
+			Content:    item.Content,
+			ActiveForm: item.ActiveForm,
+			Status:     item.Status,
+		})
+	}
+	s.emitter.Emit(events.NameAgentTodos, events.Todos{SessionID: sessionID, Items: payload})
+}
+
+// instruction 拼接系统提示词与工作区项目规则。
+//
+// 与 Claude Code 一样，工作区根目录的 AGENTS.md 会自动进入上下文；
+// 文件不存在时不报错，只是没有额外规则。
+func (s *Service) instruction(ctx context.Context, sessionID string) (string, error) {
+	base := Instruction
+	workDir, err := s.effectiveWorkDir(ctx, sessionID)
+	if err != nil {
+		return "", err
+	}
+	if workDir == "" {
+		return base, nil
+	}
+
+	path := filepath.Join(workDir, "AGENTS.md")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		// 规则文件缺失属于正常情况，不应阻断对话。
+		return base, nil
+	}
+	rules := strings.TrimSpace(string(raw))
+	if rules == "" {
+		return base, nil
+	}
+	if len(rules) > maxInstructionRunes {
+		rules = rules[:maxInstructionRunes] + "\n\n[项目规则过长，已截断]"
+	}
+	return base + "\n\n以下是当前工作区的项目约定，必须遵守：\n\n" + rules, nil
+}
+
+// maxInstructionRunes 限制注入的项目规则长度，避免规则文件吃掉上下文。
+const maxInstructionRunes = 8 * 1024
+
+// approverFor 构造绑定到具体会话的审批回调。
+func (s *Service) approverFor(session store.Session) agent.Approver {
+	return func(ctx context.Context, req agent.ApprovalRequest) (agent.Decision, error) {
+		return s.approver.request(ctx, session.ID, session.Approval, req)
+	}
+}
+
+// credentials 组合会话选择对应的供应商与模型凭据。
+func (s *Service) credentials(ctx context.Context, providerID, modelID, reasoning string) (provider.Credentials, store.Model, error) {
+	p, err := s.store.GetProvider(ctx, providerID)
+	if err != nil {
+		return provider.Credentials{}, store.Model{}, err
+	}
+	m, err := s.store.GetModel(ctx, modelID)
+	if err != nil {
+		return provider.Credentials{}, store.Model{}, err
+	}
+	if m.ProviderID != p.ID {
+		return provider.Credentials{}, store.Model{}, fmt.Errorf(
+			"chat: model %q does not belong to provider %q", modelID, providerID)
+	}
+	return provider.FromStore(p, m, reasoning), m, nil
+}
+
+// verifySelection 校验供应商与模型的组合是否存在且互相匹配。
+func (s *Service) verifySelection(ctx context.Context, providerID, modelID string) error {
+	if strings.TrimSpace(providerID) == "" {
+		return errors.New("这个会话还没有选择供应商，请在顶部选择模型")
+	}
+	if strings.TrimSpace(modelID) == "" {
+		return errors.New("这个会话还没有选择模型，请在顶部选择模型")
+	}
+	p, err := s.store.GetProvider(ctx, providerID)
+	if err != nil {
+		return err
+	}
+	m, err := s.store.GetModel(ctx, modelID)
+	if err != nil {
+		return err
+	}
+	if m.ProviderID != p.ID {
+		return fmt.Errorf("模型%s不属于供应商%s，请重新选择模型", quoteValue(modelID), quoteValue(providerID))
+	}
+	return nil
+}
+
+// verifyReasoning 按供应商协议校验推理级别。
+//
+// 空值合法（表示跟随默认）。非法值直接报错并列出该协议的可选值，
+// 不做「不认识就当默认」的降级：那会让用户以为选中的档位生效了。
+func (s *Service) verifyReasoning(ctx context.Context, providerID, reasoning string) error {
+	level := strings.TrimSpace(reasoning)
+	if level == "" {
+		return nil
+	}
+	protocol := config.ProtocolOpenAIChat
+	if strings.TrimSpace(providerID) != "" {
+		p, err := s.store.GetProvider(ctx, providerID)
+		if err != nil {
+			return err
+		}
+		protocol = config.Protocol(p.Protocol)
+	}
+	if config.IsValidReasoningFor(protocol, level) {
+		return nil
+	}
+	return fmt.Errorf("推理级别%s不适用于当前供应商，可选：%s",
+		quoteValue(level), strings.Join(config.ReasoningLevelsFor(protocol), " / "))
+}
+
+// verifyAttachmentKinds 校验每个附件的 MIME 是否落在受支持的模态白名单内。
+//
+// 只做「类型白名单」这一件事，不看模型能力：附件发给模型的内容只有一条文件清单，
+// 模型没有声明某个模态时只是不会注册 read_img / read_video / read_audio，
+// 用户仍然可以附上文件并正常提问。真正的白名单与体积上限在 attachments.Save 里，
+// 这里只是把它提前到开跑之前，避免先起一轮再失败。
+func verifyAttachmentKinds(files []Attachment) error {
+	for _, item := range files {
+		if attachments.KindOf(item.MimeType) == "" {
+			return fmt.Errorf("不支持的文件类型「%s」，只能附上图片、视频或音频", item.MimeType)
+		}
+	}
+	return nil
+}
+
+// ReadAttachment 把一条已落库的附件读成 data URL，供界面回放缩略图。
+func (s *Service) ReadAttachment(item store.Attachment) (string, error) {
+	return s.files.DataURL(item)
+}
+
+// AttachmentPath 返回附件在磁盘上的绝对路径。
+//
+// 供界面上的「复制文件路径」与「在系统中打开」使用；
+// 路径越界由 attachments 包拒绝。
+func (s *Service) AttachmentPath(path string) (string, error) {
+	return s.files.AbsolutePath(path)
+}
+
+// saveAttachments 把待发送的附件落盘，返回它们的元信息。
+//
+// 落盘失败时把已写入的文件删掉，不留无主附件。
+func (s *Service) saveAttachments(files []Attachment) ([]store.Attachment, error) {
+	if len(files) == 0 {
+		return nil, nil
+	}
+	saved := make([]store.Attachment, 0, len(files))
+	for _, item := range files {
+		stored, err := s.files.Save(attachments.Input{
+			Name:       item.Name,
+			MimeType:   item.MimeType,
+			Base64Data: item.Base64Data,
+		})
+		if err != nil {
+			for _, done := range saved {
+				_ = s.files.Remove(done)
+			}
+			return nil, err
+		}
+		saved = append(saved, stored)
+	}
+	return saved, nil
+}
+
+// defaultSelection 返回新建会话时应继承的供应商与模型。
+func (s *Service) defaultSelection(ctx context.Context) (store.Session, error) {
+	providers, err := s.store.ListProviders(ctx)
+	if err != nil {
+		return store.Session{}, err
+	}
+	if len(providers) == 0 {
+		return store.Session{}, errors.New("还没有配置任何供应商，请先在「供应商」页添加一个")
+	}
+	for _, p := range providers {
+		models, err := s.store.ListModels(ctx, p.ID)
+		if err != nil {
+			return store.Session{}, err
+		}
+		if len(models) == 0 {
+			continue
+		}
+		return store.Session{ProviderID: p.ID, ModelID: models[0].ID}, nil
+	}
+	return store.Session{}, errors.New("供应商下还没有可用模型，请先在「设置 → 供应商」里拉取或手动添加模型")
+}
+
+// transcriptPath 返回会话的完整历史落盘路径。
+func (s *Service) transcriptPath(sessionID string) string {
+	return filepath.Join(s.cfg.DataDir, "transcripts", sessionID+".jsonl")
+}
+
+// defaultApproval 返回新建会话使用的审批档位。
+func (s *Service) defaultApproval(ctx context.Context) (string, error) {
+	settings, err := s.store.LoadSettings(ctx)
+	if err != nil {
+		return "", err
+	}
+	return config.NormalizeApproval(settings.DefaultApproval), nil
+}
+
+// effectiveWorkDir 返回会话实际使用的工作目录。
+//
+// 优先取会话创建时快照的值；会话值为空（旧数据）时回落到全局默认值。
+// 目录被删除不是回落的理由：工具层必须显式报错，否则模型会静默操作到另一个目录。
+func (s *Service) effectiveWorkDir(ctx context.Context, sessionID string) (string, error) {
+	workDir, _, err := s.workDirWithSource(ctx, sessionID)
+	return workDir, err
+}
+
+// defaultWorkDir 返回新建会话使用的默认工作目录。
+//
+// 优先取设置里的用户指定值，未设置时回落到启动参数/进程目录，
+// 两者都为空时返回空串，由工具层拒绝所有路径操作。
+func (s *Service) defaultWorkDir(ctx context.Context) (string, error) {
+	workDir, _, err := s.workDirWithSource(ctx, "")
+	return workDir, err
+}
+
+// workDirWithSource 返回目录及其来源，供 RuntimeInfo 展示。
+//
+// 这是工作目录的**唯一**计算入口：新增消费方向时必须走这里，
+// 否则界面与工具会看到两份不一致的值。
+func (s *Service) workDirWithSource(ctx context.Context, sessionID string) (string, string, error) {
+	if sessionID != "" {
+		session, err := s.store.GetSession(ctx, sessionID)
+		if err != nil {
+			return "", "", err
+		}
+		if session.WorkDir != "" {
+			return session.WorkDir, "session", nil
+		}
+	}
+	settings, err := s.store.LoadSettings(ctx)
+	if err != nil {
+		return "", "", err
+	}
+	if settings.WorkDir != "" {
+		return settings.WorkDir, "settings", nil
+	}
+	return s.cfg.WorkDir, "env", nil
+}
+
+// contextTokens 返回压缩触发阈值：设置中大于 0 时优先，否则回落到模型窗口。
+func (s *Service) contextTokens(ctx context.Context, modelWindow int) (int, error) {
+	settings, err := s.store.LoadSettings(ctx)
+	if err != nil {
+		return 0, err
+	}
+	return effectiveContextTokens(settings.ContextTokens, modelWindow), nil
+}
+
+// effectiveContextTokens 统一计算生效的压缩阈值。
+//
+// 设置值优先，其次模型上下文窗口；两者都没给时回落到默认阈值。
+// 返回 0 会让 eino 的 TriggerCondition 在构造阶段直接报错，
+// 所以“模型窗口为 0”不能当成“不压缩”，必须有一个确定的阈值。
+// RuntimeInfo 也用这一函数，保证界面显示的就是真正生效的值。
+func effectiveContextTokens(settingsValue, modelWindow int) int {
+	if settingsValue > 0 {
+		return settingsValue
+	}
+	if modelWindow > 0 {
+		return modelWindow
+	}
+	return config.DefaultContextTokens
+}
+
+// RuntimeInfo 是界面可见的运行期生效状态。
+type RuntimeInfo struct {
+	// WorkDir 是工具真正使用的工作目录。
+	WorkDir string `json:"workDir"`
+	// WorkDirSource 说明工作目录来源：session | settings | env。
+	WorkDirSource string `json:"workDirSource"`
+	// AgentsMDInjected 表示本轮会把工作区 AGENTS.md 注入系统提示词。
+	AgentsMDInjected bool `json:"agentsMDInjected"`
+	// AgentsMDPath 是注入的规则文件路径。
+	AgentsMDPath string `json:"agentsMDPath"`
+	// AgentsMDRunes 是实际注入的字符数（截断后）。
+	AgentsMDRunes int `json:"agentsMDRunes"`
+	// ContextTokens 是压缩触发阈值。
+	ContextTokens int `json:"contextTokens"`
+}
+
+// RuntimeInfo 返回当前生效的运行期参数，供界面展示。
+//
+// 这些值无法从数据库直接读出（涉及截断与回落），因此在同一处计算，
+// 确保界面看到的就是工具与压缩真正使用的值。
+func (s *Service) RuntimeInfo(ctx context.Context, sessionID string) (RuntimeInfo, error) {
+	settings, err := s.store.LoadSettings(ctx)
+	if err != nil {
+		return RuntimeInfo{}, err
+	}
+
+	// 目录来源必须与 effectiveWorkDir 保持一致：界面显示的必须是工具真正使用的值。
+	workDir, source, err := s.workDirWithSource(ctx, sessionID)
+	if err != nil {
+		return RuntimeInfo{}, err
+	}
+
+	info := RuntimeInfo{
+		WorkDir:       workDir,
+		WorkDirSource: source,
+		ContextTokens: effectiveContextTokens(settings.ContextTokens, 0),
+	}
+	// 未显式设置阈值时，回落到会话模型的上下文窗口。
+	// 这一段不能放在 AGENTS.md 检查后面：规则文件缺失时阈值会白白显示为 0。
+	if settings.ContextTokens == 0 && sessionID != "" {
+		session, err := s.store.GetSession(ctx, sessionID)
+		if err != nil {
+			return RuntimeInfo{}, err
+		}
+		model, err := s.store.GetModel(ctx, session.ModelID)
+		if err != nil {
+			// 模型可能已被删除，此时保持设置值与默认阈值的回落结果。
+			return info, nil
+		}
+		info.ContextTokens = effectiveContextTokens(settings.ContextTokens, model.ContextWindow)
+	}
+
+	if workDir == "" {
+		return info, nil
+	}
+
+	path := filepath.Join(workDir, "AGENTS.md")
+	info.AgentsMDPath = path
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		// 规则文件缺失是正常情况，不算错误。
+		return info, nil
+	}
+	rules := strings.TrimSpace(string(raw))
+	if rules == "" {
+		return info, nil
+	}
+	info.AgentsMDInjected = true
+	if len(rules) > maxInstructionRunes {
+		info.AgentsMDRunes = maxInstructionRunes
+		return info, nil
+	}
+	info.AgentsMDRunes = len(rules)
+	return info, nil
+}
+
+// loadHistory 读取会话历史，并在存在摘要时把它放在历史最前面。
+func (s *Service) loadHistory(ctx context.Context, sessionID string) ([]*schema.Message, error) {
+	summary, err := s.store.LoadSummary(ctx, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	messages, err := s.store.ListMessages(ctx, sessionID)
+	if err != nil {
+		return nil, err
+	}
+
+	history := make([]*schema.Message, 0, len(messages)+1)
+	if summary.Summary != "" {
+		history = append(history, schema.SystemMessage(summary.Summary))
+	}
+	for _, msg := range messages {
+		if msg.Seq <= summary.SummarizedUntil {
+			continue
+		}
+		converted, err := s.toSchemaMessage(msg)
+		if err != nil {
+			return nil, err
+		}
+		history = append(history, converted)
+	}
+	return history, nil
+}
+
+// toSchemaMessage 把持久化消息还原为内核消息。
+//
+// 带附件的用户消息仍然是一条纯文本消息：正文不内联 base64，
+// 而是在末尾追加一行附件清单（文件名、MIME、大小），
+// 并把每个文件的路径写成 read_img / read_video / read_audio 可用的取值。
+// 真正的模态内容由 media 中间件在本轮请求前注入。
+func (s *Service) toSchemaMessage(msg store.Message) (*schema.Message, error) {
+	switch schema.RoleType(msg.Role) {
+	case schema.User:
+		return schema.UserMessage(withAttachmentList(msg.Content, msg.Attachments)), nil
+	case schema.Assistant:
+		return schema.AssistantMessage(msg.Content, toSchemaToolCalls(msg.ToolCalls)), nil
+	case schema.Tool:
+		return schema.ToolMessage(msg.Content, msg.ToolCallID), nil
+	default:
+		return schema.SystemMessage(msg.Content), nil
+	}
+}
+
+// withAttachmentList 在正文末尾追加本轮附件清单。
+//
+// 只写元数据：文件名、MIME、大小、路径，以及可调用的工具名。
+// 这段文本会落库、会被回放，因此绝不能包含 base64：
+// 一旦进库，整个会话历史都会被几十 MB 的字符撑爆。
+func withAttachmentList(content string, items []store.Attachment) string {
+	if len(items) == 0 {
+		return content
+	}
+
+	var b strings.Builder
+	b.WriteString(content)
+	if strings.TrimSpace(content) != "" {
+		b.WriteString("\n\n")
+	}
+	b.WriteString("附件（需要看内容时调用对应工具，参数 path 取下面的路径）：\n")
+	for _, item := range items {
+		name := item.Name
+		if strings.TrimSpace(name) == "" {
+			name = filepath.Base(filepath.FromSlash(item.Path))
+		}
+		fmt.Fprintf(&b, "- %s（%s，%s），path=%s，工具=%s\n",
+			name, item.MimeType, humanSize(item.Bytes), item.Path, toolNameForMime(item.MimeType))
+	}
+	return b.String()
+}
+
+// toolNameForMime 返回打开该类型附件应使用的工具名。
+func toolNameForMime(mimeType string) string {
+	switch attachments.KindOf(mimeType) {
+	case config.CapabilityImage:
+		return media.ToolReadImage
+	case config.CapabilityVideo:
+		return media.ToolReadVideo
+	case config.CapabilityAudio:
+		return media.ToolReadAudio
+	default:
+		return "（无）"
+	}
+}
+
+// humanSize 把字节数写成易读名字。
+func humanSize(bytes int64) string {
+	const unit = 1024
+	if bytes < unit {
+		return fmt.Sprintf("%d B", bytes)
+	}
+	if bytes < unit*unit {
+		return fmt.Sprintf("%.1f KB", float64(bytes)/unit)
+	}
+	return fmt.Sprintf("%.1f MB", float64(bytes)/(unit*unit))
+}
+
+// toSchemaToolCalls 把持久化的工具调用还原为内核表示。
+//
+// 回放历史时若丢掉 tool_calls，随后的 tool 消息将无法配对，
+// 上游模型接口会直接以协议错误拒绝请求。
+func toSchemaToolCalls(calls []store.ToolCall) []schema.ToolCall {
+	if len(calls) == 0 {
+		return nil
+	}
+	out := make([]schema.ToolCall, 0, len(calls))
+	for _, call := range calls {
+		out = append(out, schema.ToolCall{
+			ID:   call.ID,
+			Type: "function",
+			Function: schema.FunctionCall{
+				Name:      call.Name,
+				Arguments: call.Arguments,
+			},
+		})
+	}
+	return out
+}
+
+// WriteTranscript 把会话消息写入 jsonl，供摘要文本引用回读。
+func (s *Service) WriteTranscript(ctx context.Context, sessionID string) error {
+	messages, err := s.store.ListMessages(ctx, sessionID)
+	if err != nil {
+		return err
+	}
+
+	path := s.transcriptPath(sessionID)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return fmt.Errorf("chat: create transcript dir: %w", err)
+	}
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+	if err != nil {
+		return fmt.Errorf("chat: open transcript: %w", err)
+	}
+	defer file.Close()
+
+	encoder := json.NewEncoder(file)
+	for _, msg := range messages {
+		if err := encoder.Encode(msg); err != nil {
+			return fmt.Errorf("chat: write transcript: %w", err)
+		}
+	}
+	return nil
+}
+
+// emitError 推送错误事件。
+func (s *Service) emitError(sessionID string, err error) {
+	s.emitter.Emit(events.NameAgentError, events.Error{
+		SessionID: sessionID,
+		Message:   err.Error(),
+	})
+}
+
+// emitRetry 推送一次「请求失败、即将重试」。
+//
+// 重试成功后由 retryTracker 推 retry-ok 销毁抽屉；
+// 这里只描述「当前这一轮」的第几次重试。
+func (s *Service) emitRetry(sessionID string, attempt, max int, cause error, wait time.Duration) {
+	reason := "请求失败"
+	if cause != nil {
+		reason = cause.Error()
+	}
+	s.emitter.Emit(events.NameAgentRetry, events.Retry{
+		SessionID:   sessionID,
+		Attempt:     attempt,
+		MaxAttempts: max,
+		Error:       reason,
+		DelayMs:     wait.Milliseconds(),
+		At:          time.Now().UnixMilli(),
+	})
+}

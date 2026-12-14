@@ -1,0 +1,320 @@
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { App as AntApp, Button, Input, Modal, Spin, Tooltip } from 'antd'
+import {
+  ArrowUpOutlined,
+  CheckOutlined,
+  FolderAddOutlined,
+  FolderOutlined,
+  HomeOutlined,
+  ReloadOutlined,
+} from '@ant-design/icons'
+import { backend, type DirTree } from '../api/backend'
+import { actionError, humanizeError } from '../lib/errors'
+
+interface Props {
+  open: boolean
+  /** 打开时的起始目录；空串表示从用户主目录开始。 */
+  initialPath?: string
+  /** 标题与确认按钮文案，由调用方决定语义。 */
+  title?: string
+  confirmText?: string
+  onCancel: () => void
+  onConfirm: (path: string) => void
+}
+
+/** 面包屑的一段：显示名 + 该段自己的绝对路径。 */
+interface Crumb {
+  name: string
+  /** 点这一跳时传给后端的路径（绝对路径）。 */
+  path: string
+}
+
+/**
+ * 把路径拆成可点击的面包屑。
+ *
+ * 每段必须携带自己的完整路径：只管段名而无路径的话，
+ * 用户就只能用「上一级」逐级退，路径一深就非常低效。
+ *
+ * 同时处理 Windows（`D:\a\b`）与 POSIX（`/a/b`）两种形式：
+ * 盘符单独成段且带尾部反斜杠（`D:\` 才是合法绝对路径）。
+ */
+function pathCrumbs(path: string): Crumb[] {
+  if (!path) return []
+  const parts = path.split(/[\\/]+/).filter(Boolean)
+  if (parts.length === 0) return []
+
+  // POSIX 根目录：/a/b 的首段是绝对路径 /a。
+  const posix = path.startsWith('/')
+  const crumbs: Crumb[] = []
+
+  if (posix) {
+    let acc = ''
+    for (const part of parts) {
+      acc += `/${part}`
+      crumbs.push({ name: part, path: acc })
+    }
+    return crumbs
+  }
+
+  // Windows：首段是盘符，它自己的绝对路径是 `D:\`。
+  const [drive, ...rest] = parts
+  let acc = rest.length > 0 ? `${drive}\\` : drive
+  crumbs.push({ name: drive, path: acc })
+  for (const part of rest) {
+    // 第一段已经带尾部反斜杠，后续拼接时去掉多余的那个。
+    acc = acc.endsWith('\\') ? `${acc}${part}` : `${acc}\\${part}`
+    crumbs.push({ name: part, path: acc })
+  }
+  return crumbs
+}
+
+/**
+ * 通用目录选择器。
+ *
+ * 三种入口并存，按用户习惯自由切换：
+ * - 面包屑：逐级回退，路径长时可读性最好；
+ * - 列表：点开子目录，适合逐层浏览；
+ * - 原生选择器 + 手输：直接跳到已知路径，省掉层层点击。
+ *
+ * 组件只管「选路径」，不判断该路径是否合法可用；
+ * 校验属于调用方（例如工作目录必须是存在的绝对目录）。
+ */
+export default function DirectoryPicker({
+  open,
+  initialPath,
+  title = '选择目录',
+  confirmText = '选择此目录',
+  onCancel,
+  onConfirm,
+}: Props) {
+  const [tree, setTree] = useState<DirTree | null>(null)
+  const [current, setCurrent] = useState('')
+  const [manual, setManual] = useState('')
+  const [loading, setLoading] = useState(false)
+  const [error, setError] = useState('')
+  const { message, modal } = AntApp.useApp()
+  // 关闭后到达的响应不该再改状态，避免下次打开闪现旧目录。
+  const aliveRef = useRef(true)
+
+  const load = useCallback(
+    async (path: string) => {
+      setLoading(true)
+      setError('')
+      try {
+        const next = await backend.browseDirectories(path)
+        if (!aliveRef.current) return
+        setTree(next)
+        setCurrent(next.path)
+        setManual(next.path)
+      } catch (err) {
+        if (!aliveRef.current) return
+        // 失败时保留上一个成功的位置，不要把用户丢进空白弹窗。
+        setError(actionError('读取目录失败', err))
+      } finally {
+        if (aliveRef.current) setLoading(false)
+      }
+    },
+    [],
+  )
+
+  useEffect(() => {
+    aliveRef.current = open
+    if (!open) return
+    void load(initialPath ?? '')
+  }, [open, initialPath, load])
+
+  useEffect(() => {
+    return () => {
+      aliveRef.current = false
+    }
+  }, [])
+
+  const pickNative = async () => {
+    try {
+      const path = await backend.pickDirectory()
+      // 取消返回空串，属于正常操作，不提示也不改动当前目录。
+      if (!path) return
+      await load(path)
+    } catch (err) {
+      message.error(humanizeError(err, '系统选择框不可用'))
+    }
+  }
+
+  // 确认前先核实路径确实是个可读目录：
+  // 选错目录的反馈应该留在弹窗里，而不是关掉后到别处才报。
+  const confirm = async () => {
+    const path = manual.trim()
+    if (!path) {
+      setError('请先选择或输入一个目录')
+      return
+    }
+    setLoading(true)
+    setError('')
+    try {
+      const next = await backend.browseDirectories(path)
+      if (!aliveRef.current) return
+      // 顺手把用户输入统一成后端解析后的绝对路径。
+      onConfirm(next.path)
+    } catch (err) {
+      if (!aliveRef.current) return
+      setError(actionError('这个目录不可用', err))
+    } finally {
+      if (aliveRef.current) setLoading(false)
+    }
+  }
+
+  // 新建文件夹：在当前目录下建，成功后直接切过去，省得用户再找一遭。
+  const createFolder = () => {
+    let name = ''
+    modal.confirm({
+      title: '在当前目录新建文件夹',
+      width: 460,
+      content: (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+            建在：{current || '（尚未读取到目录）'}
+          </span>
+          <Input
+            autoFocus
+            placeholder="文件夹名称"
+            onChange={(e) => {
+              name = e.target.value
+            }}
+          />
+        </div>
+      ),
+      okText: '创建',
+      cancelText: '取消',
+      onOk: async () => {
+        if (!name.trim()) {
+          message.warning('文件夹名称不能为空')
+          throw new Error('name required')
+        }
+        try {
+          const created = await backend.createDirectory(current, name.trim())
+          await load(created)
+          message.success('已创建并切换到新目录')
+        } catch (err) {
+          // 失败不能关弹窗：用户要改的是名字，关掉就得重来。
+          message.error(actionError('新建文件夹失败', err))
+          throw err
+        }
+      },
+    })
+  }
+
+  return (
+    <Modal
+      open={open}
+      title={title}
+      onCancel={onCancel}
+      width={640}
+      destroyOnClose
+      footer={[
+        <Button key="mkdir" icon={<FolderAddOutlined />} onClick={createFolder}>
+          新建文件夹
+        </Button>,
+        <Button key="native" onClick={() => void pickNative()}>
+          系统选择框
+        </Button>,
+        <Button key="cancel" onClick={onCancel}>
+          取消
+        </Button>,
+        <Button key="ok" type="primary" icon={<CheckOutlined />} onClick={() => void confirm()}>
+          {confirmText}
+        </Button>,
+      ]}
+    >
+      <div className="dir-picker">
+        {/* 面包屑：路径长时逐级回退，比反复点「上一级」直观 */}
+        <div className="dir-picker-crumbs">
+          <Tooltip title="回上级">
+            <button
+              type="button"
+              className="dir-picker-crumb-btn"
+              disabled={!tree?.parent}
+              onClick={() => tree?.parent && void load(tree.parent)}
+            >
+              <ArrowUpOutlined />
+            </button>
+          </Tooltip>
+          <Tooltip title="用户主目录">
+            <button
+              type="button"
+              className="dir-picker-crumb-btn"
+              onClick={() => void load('')}
+            >
+              <HomeOutlined />
+            </button>
+          </Tooltip>
+          <span className="dir-picker-crumb-list" title={current}>
+            {pathCrumbs(current).map((crumb, index, all) => (
+              <span key={crumb.path} className="dir-picker-crumb-item">
+                {/* 每一级都是按钮：路径一深，逐级回退比反复点「上一级」快得多。
+                    最后一段是当前目录，点它没有意义，因此只做高亮不做按钮。 */}
+                {index < all.length - 1 ? (
+                  <button
+                    type="button"
+                    className="dir-picker-crumb"
+                    title={`跳到 ${crumb.path}`}
+                    onClick={() => void load(crumb.path)}
+                  >
+                    {crumb.name}
+                  </button>
+                ) : (
+                  <span className="dir-picker-crumb current">{crumb.name}</span>
+                )}
+                {index < all.length - 1 ? <span className="dir-picker-sep">/</span> : null}
+              </span>
+            ))}
+          </span>
+          <Tooltip title="刷新">
+            <button
+              type="button"
+              className="dir-picker-crumb-btn"
+              onClick={() => void load(current)}
+            >
+              <ReloadOutlined />
+            </button>
+          </Tooltip>
+        </div>
+
+        {error ? <div className="dir-picker-error">{error}</div> : null}
+
+        <div className="dir-picker-list">
+          {loading ? (
+            <div className="dir-picker-loading">
+              <Spin size="small" />
+            </div>
+          ) : tree && (tree.dirs ?? []).length > 0 ? (
+            (tree.dirs ?? []).map((dir) => (
+              <button
+                key={dir.path}
+                type="button"
+                className="dir-picker-row"
+                title={dir.path}
+                onClick={() => void load(dir.path)}
+              >
+                <FolderOutlined />
+                <span className="dir-picker-name">{dir.name}</span>
+              </button>
+            ))
+          ) : (
+            <div className="dir-picker-loading">没有子目录</div>
+          )}
+          {tree?.truncated ? (
+            <div className="dir-picker-hint">子目录过多，仅展示前 500 条</div>
+          ) : null}
+        </div>
+
+        <Input
+          value={manual}
+          onChange={(e) => setManual(e.target.value)}
+          onPressEnter={() => void confirm()}
+          placeholder="绝对路径，可直接输入"
+          prefix={<FolderOutlined style={{ color: 'var(--text-muted)', fontSize: 12 }} />}
+        />
+      </div>
+    </Modal>
+  )
+}

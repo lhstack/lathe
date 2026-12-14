@@ -1,0 +1,1872 @@
+// Package store 负责 SQLite 持久化：供应商、模型、会话、消息与压缩检查点。
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"lathe/internal/config"
+
+	"github.com/google/uuid"
+	_ "modernc.org/sqlite"
+)
+
+// schemaVersion 是当前数据库结构版本。
+//
+// 结构演进只做「加列 / 加表」这类向后兼容的增量变更，
+// 由 ensureColumns 与 schema 里的 CREATE TABLE IF NOT EXISTS 共同保证旧库可用；
+// 需要破坏性重建时才升级版本号并在迁移里显式处理。
+const schemaVersion = 12
+
+// schema 是数据库表结构。
+//
+// 设计要点：
+//   - providers 保存供应商的连接信息与凭据，protocol 记录请求协议
+//     （openai-chat / anthropic）；旧库的空串表示 OpenAI chat completions；
+//   - models 属于某个 provider，同一 provider 内 model_name 唯一；
+//   - sessions 记住供应商、模型、推理级别、审批模式与工作目录，切换后下一轮生效；
+//   - sessions.work_dir 是创建时快照的工作目录，为空时回落全局默认值；
+//   - sessions.summary 保存最近一次 LLM 摘要，摘要边界用 summarized_until 记录；
+//   - sessions.compaction_provider_id / compaction_model_id 记录压缩摘要专用的模型，
+//     空值表示与当前会话模型一致；
+//   - subagents 是可复用的子代理定义（各自的供应商、模型与系统提示词）；
+//   - messages 只增不改，seq 单调递增决定会话内顺序；
+//   - messages.tool_calls 保存助手消息发起的工具调用（JSON），
+//     回放历史时必须还原，否则 tool 消息失去对应的 tool_calls 会让协议校验失败；
+//   - messages.prompt_tokens / completion_tokens 记录模型回报的用量，
+//     用于展示上下文占用率与累计消耗；
+//   - sessions.pinned / archived 支撑侧栏置顶与归档，分别按布尔与时间排序；
+//   - approvals 是工具审批的审计记录，只增不改，用于「任务」页回顾被拒与放行；
+//   - settings 是全局偏好（默认审批档位、压缩阈值上限等）的键值表，键固定、值均为字符串。
+const schema = `
+CREATE TABLE IF NOT EXISTS providers (
+	id         TEXT PRIMARY KEY,
+	name       TEXT NOT NULL,
+	base_url   TEXT NOT NULL,
+	api_key    TEXT NOT NULL DEFAULT '',
+	protocol   TEXT NOT NULL DEFAULT '',
+	created_at INTEGER NOT NULL,
+	updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS models (
+	id             TEXT PRIMARY KEY,
+	provider_id    TEXT NOT NULL,
+	model_name     TEXT NOT NULL,
+	label          TEXT NOT NULL DEFAULT '',
+	context_window INTEGER NOT NULL DEFAULT 0,
+	reasoning      TEXT NOT NULL DEFAULT '',
+	capabilities   TEXT NOT NULL DEFAULT '',
+	created_at     INTEGER NOT NULL,
+	UNIQUE (provider_id, model_name)
+);
+
+CREATE INDEX IF NOT EXISTS idx_models_provider ON models (provider_id);
+
+CREATE TABLE IF NOT EXISTS sessions (
+	id               TEXT PRIMARY KEY,
+	title            TEXT NOT NULL DEFAULT '',
+	provider_id      TEXT NOT NULL DEFAULT '',
+	model_id         TEXT NOT NULL DEFAULT '',
+	reasoning        TEXT NOT NULL DEFAULT '',
+	approval         TEXT NOT NULL DEFAULT 'suggest',
+	work_dir         TEXT NOT NULL DEFAULT '',
+	pinned           INTEGER NOT NULL DEFAULT 0,
+	archived         INTEGER NOT NULL DEFAULT 0,
+	summary          TEXT NOT NULL DEFAULT '',
+	summarized_until INTEGER NOT NULL DEFAULT 0,
+	compaction_provider_id TEXT NOT NULL DEFAULT '',
+	compaction_model_id    TEXT NOT NULL DEFAULT '',
+	context_used     INTEGER NOT NULL DEFAULT 0,
+	created_at       INTEGER NOT NULL,
+	updated_at       INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS messages (
+	id                TEXT PRIMARY KEY,
+	session_id        TEXT NOT NULL,
+	seq               INTEGER NOT NULL,
+	role              TEXT NOT NULL,
+	content           TEXT NOT NULL DEFAULT '',
+	reasoning         TEXT NOT NULL DEFAULT '',
+	tool_name         TEXT NOT NULL DEFAULT '',
+	tool_call_id      TEXT NOT NULL DEFAULT '',
+	tool_calls        TEXT NOT NULL DEFAULT '[]',
+	attachments       TEXT NOT NULL DEFAULT '[]',
+	feedback          TEXT NOT NULL DEFAULT '',
+	-- stopped 标记这条助手消息所属的回合是被用户主动停止的。
+	-- 它是数据库事实而不是界面状态：切会话后回合登记已消失，
+	-- 只靠 done 事件回传的 Stopped 无法跨挂载存活。
+	stopped           INTEGER NOT NULL DEFAULT 0,
+	prompt_tokens     INTEGER NOT NULL DEFAULT 0,
+	completion_tokens INTEGER NOT NULL DEFAULT 0,
+	created_at        INTEGER NOT NULL,
+	UNIQUE (session_id, seq)
+);
+
+CREATE INDEX IF NOT EXISTS idx_messages_session_seq ON messages (session_id, seq);
+
+CREATE TABLE IF NOT EXISTS approvals (
+	id          TEXT PRIMARY KEY,
+	session_id  TEXT NOT NULL,
+	request_id  TEXT NOT NULL,
+	tool_name   TEXT NOT NULL,
+	policy      TEXT NOT NULL,
+	arguments   TEXT NOT NULL DEFAULT '',
+	approved    INTEGER NOT NULL DEFAULT 0,
+	always_allow INTEGER NOT NULL DEFAULT 0,
+	reason      TEXT NOT NULL DEFAULT '',
+	created_at  INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_approvals_session ON approvals (session_id, created_at);
+
+CREATE TABLE IF NOT EXISTS settings (
+	key   TEXT PRIMARY KEY,
+	value TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS subagents (
+	id          TEXT PRIMARY KEY,
+	name        TEXT NOT NULL,
+	description TEXT NOT NULL DEFAULT '',
+	provider_id TEXT NOT NULL DEFAULT '',
+	model_id    TEXT NOT NULL DEFAULT '',
+	instruction TEXT NOT NULL DEFAULT '',
+	created_at  INTEGER NOT NULL,
+	updated_at  INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS session_subagents (
+	session_id  TEXT NOT NULL,
+	subagent_id TEXT NOT NULL,
+	PRIMARY KEY (session_id, subagent_id)
+);
+`
+
+// ErrNotFound 表示目标记录不存在。
+var ErrNotFound = errors.New("store: record not found")
+
+// columnAddition 描述一次增量补列。
+//
+// 只允许追加带默认值的列：旧行不需要回填就能读出确定值。
+type columnAddition struct {
+	table  string
+	column string
+	def    string
+}
+
+// columnAdditions 是全部需要向后兼容的补列。
+//
+// 新库由 schema 直接建出这些列，旧库靠这里补齐，两边结果一致。
+var columnAdditions = []columnAddition{
+	{table: "models", column: "capabilities", def: "TEXT NOT NULL DEFAULT ''"},
+	{table: "messages", column: "attachments", def: "TEXT NOT NULL DEFAULT '[]'"},
+	// 旧库的供应商全部是 OpenAI 兼容协议，补列默认空串正好表示这一点。
+	{table: "providers", column: "protocol", def: "TEXT NOT NULL DEFAULT ''"},
+	// 压缩配置为空表示沿用会话当前模型。
+	{table: "sessions", column: "compaction_provider_id", def: "TEXT NOT NULL DEFAULT ''"},
+	{table: "sessions", column: "compaction_model_id", def: "TEXT NOT NULL DEFAULT ''"},
+	// 上下文占用需要单独存：累计 prompt_tokens 是历史总和，压缩后不会回落，
+	// 用它当占用水位会让用户看到压完不变。
+	{table: "sessions", column: "context_used", def: "INTEGER NOT NULL DEFAULT 0"},
+	// 旧库的历史消息无法回溯「当时是否被停止」，统一按未停止处理。
+	{table: "messages", column: "stopped", def: "INTEGER NOT NULL DEFAULT 0"},
+}
+
+// ensureColumns 把尚未存在的列补上。
+//
+// SQLite 没有 ADD COLUMN IF NOT EXISTS，所以先读 PRAGMA table_info 再决定。
+func ensureColumns(ctx context.Context, db *sql.DB, additions []columnAddition) error {
+	for _, add := range additions {
+		exists, err := columnExists(ctx, db, add.table, add.column)
+		if err != nil {
+			return err
+		}
+		if exists {
+			continue
+		}
+		stmt := fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", add.table, add.column, add.def)
+		if _, err := db.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("store: add column %s.%s: %w", add.table, add.column, err)
+		}
+	}
+	return nil
+}
+
+// columnExists 判断某个表是否已经有这一列。
+func columnExists(ctx context.Context, db *sql.DB, table, column string) (bool, error) {
+	rows, err := db.QueryContext(ctx, fmt.Sprintf("PRAGMA table_info(%s)", table))
+	if err != nil {
+		return false, fmt.Errorf("store: read table info of %s: %w", table, err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var (
+			cid        int
+			name       string
+			colType    string
+			notNull    int
+			defaultV   sql.NullString
+			primaryKey int
+		)
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &defaultV, &primaryKey); err != nil {
+			return false, fmt.Errorf("store: scan table info of %s: %w", table, err)
+		}
+		if name == column {
+			return true, nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return false, fmt.Errorf("store: iterate table info of %s: %w", table, err)
+	}
+	return false, nil
+}
+
+// clientParameters 是连接级参数，每一项都对应一个实测踩过的坑。
+//
+//   - journal_mode(WAL)：读写不互斥，让「边流式落库边读历史」不至于互相阻塞；
+//   - busy_timeout(10000)：并发写排队等锁的预算。用户可能同时开着几个会话，
+//     5s 在长事务前不够用，表现为「本地数据库正被占用」；
+//   - _txlock=immediate：**关键项**。deferred 事务的「先 SELECT 求边界、再 DELETE」
+//     在 WAL 下会撞 SQLITE_BUSY_SNAPSHOT：读时建立快照，期间别的连接提交了写，
+//     本事务升级为写时快照已过期，直接报 BUSY，且 busy_timeout 对它**无效**
+//     （它需要的不是等待而是回滚重试）。immediate 让事务一开始就取写锁，
+//     busy_timeout 才真正生效。回归测试：TestDeferredTransactionWriteConflict。
+const clientParameters = "_pragma=journal_mode(WAL)&_pragma=busy_timeout(10000)&_txlock=immediate"
+
+// Store 是持久化门面。
+type Store struct {
+	db *sql.DB
+}
+
+// Open 打开（并在缺失时创建）数据目录下的 SQLite 数据库。
+func Open(dataDir string) (*Store, error) {
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		return nil, fmt.Errorf("store: create data dir: %w", err)
+	}
+	dsn := fmt.Sprintf("file:%s?%s",
+		filepath.ToSlash(filepath.Join(dataDir, "agent.db")), clientParameters)
+
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("store: open database: %w", err)
+	}
+	if _, err := db.Exec(schema); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("store: apply schema: %w", err)
+	}
+	// 旧库的 CREATE TABLE IF NOT EXISTS 不会补列，需要逐列对齐一次。
+	if err := ensureColumns(context.Background(), db, columnAdditions); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if _, err := db.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, schemaVersion)); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("store: set schema version: %w", err)
+	}
+	return &Store{db: db}, nil
+}
+
+// Close 释放数据库连接。
+func (s *Store) Close() error {
+	return s.db.Close()
+}
+
+// Provider 是一个模型供应商。
+type Provider struct {
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	BaseURL string `json:"baseURL"`
+	APIKey  string `json:"-"`
+	// Protocol 是请求协议（openai-chat / anthropic），空串表示 OpenAI chat。
+	//
+	// 协议决定请求形状与推理参数，不能靠 BaseURL 推测。
+	Protocol  string `json:"protocol"`
+	CreatedAt int64  `json:"createdAt"`
+	UpdatedAt int64  `json:"updatedAt"`
+}
+
+// Model 是供应商下的一个可用模型。
+type Model struct {
+	ID            string `json:"id"`
+	ProviderID    string `json:"providerId"`
+	Name          string `json:"name"`
+	Label         string `json:"label"`
+	ContextWindow int    `json:"contextWindow"`
+	Reasoning     string `json:"reasoning"`
+	// Capabilities 记录该模型支持的输入模态，逗号分隔（text,image,audio）。
+	//
+	// 它直接决定请求怎么组装：勾了 image 才会把附件编成 base64 的
+	// image_url 部分发给模型；没勾就只发文本，避免给不支持的模型
+	// 塞图片而只拿到一个来自服务端的 400。
+	Capabilities string `json:"capabilities"`
+	CreatedAt    int64  `json:"createdAt"`
+}
+
+// Session 是会话元信息。
+type Session struct {
+	ID         string `json:"id"`
+	Title      string `json:"title"`
+	ProviderID string `json:"providerId"`
+	ModelID    string `json:"modelId"`
+	Reasoning  string `json:"reasoning"`
+	Approval   string `json:"approval"`
+	// CompactionProviderID / CompactionModelID 是压缩摘要专用的模型。
+	// 同时为空表示跟随会话当前模型（而不是“没有模型”）。
+	CompactionProviderID string `json:"compactionProviderId"`
+	CompactionModelID    string `json:"compactionModelId"`
+	// ContextUsed 是最近一次请求的上下文占用水位（token）。
+	//
+	// 不能用累计 prompt_tokens：它是历史总和，压缩后也不会回落，
+	// 用它当水位会让用户看到“压缩成功但占用没变”。
+	ContextUsed int `json:"contextUsed"`
+	// WorkDir 是创建会话时快照的工作目录。
+	// 空串表示沿用当时的全局默认值，读取时必须走 chat.Service.effectiveWorkDir 回落，
+	// 不能让调用方自行猜默认目录。
+	WorkDir   string `json:"workDir"`
+	Pinned    bool   `json:"pinned"`
+	Archived  bool   `json:"archived"`
+	CreatedAt int64  `json:"createdAt"`
+	UpdatedAt int64  `json:"updatedAt"`
+}
+
+// SubAgent 是一个可复用的子代理定义。
+//
+// 它只描述「用什么模型、什么系统提示词」，不持有运行期状态：
+// 同一份定义可以被任意会话重复使用，每次运行都在新上下文里启动。
+type SubAgent struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	ProviderID  string `json:"providerId"`
+	ModelID     string `json:"modelId"`
+	Instruction string `json:"instruction"`
+	CreatedAt   int64  `json:"createdAt"`
+	UpdatedAt   int64  `json:"updatedAt"`
+}
+
+// ApprovalRecord 是一次工具审批的审计记录。
+type ApprovalRecord struct {
+	ID          string `json:"id"`
+	SessionID   string `json:"sessionId"`
+	RequestID   string `json:"requestId"`
+	ToolName    string `json:"toolName"`
+	Policy      string `json:"policy"`
+	Arguments   string `json:"arguments"`
+	Approved    bool   `json:"approved"`
+	AlwaysAllow bool   `json:"alwaysAllow"`
+	Reason      string `json:"reason"`
+	CreatedAt   int64  `json:"createdAt"`
+}
+
+// ToolCall 是一条持久化的工具调用请求。
+//
+// 字段与模型协议中的 tool_calls 对齐，回放历史时据此重建助手消息。
+type ToolCall struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Arguments string `json:"arguments"`
+}
+
+// Message 是一条持久化的会话消息。
+type Message struct {
+	ID         string     `json:"id"`
+	SessionID  string     `json:"sessionId"`
+	Seq        int64      `json:"seq"`
+	Role       string     `json:"role"`
+	Content    string     `json:"content"`
+	Reasoning  string     `json:"reasoning"`
+	ToolName   string     `json:"toolName"`
+	ToolCallID string     `json:"toolCallId"`
+	ToolCalls  []ToolCall `json:"toolCalls"`
+	// Feedback 是用户对这条回复的评价：good / bad / 空串（未评价）。
+	Feedback string `json:"feedback"`
+	// PromptTokens 是模型回报的输入 token 数，0 表示未回报。
+	PromptTokens int64 `json:"promptTokens"`
+	// CompletionTokens 是模型回报的输出 token 数，0 表示未回报。
+	CompletionTokens int64 `json:"completionTokens"`
+	// Attachments 是随消息一起发送的图片附件（不存原始 base64）。
+	//
+	// 只存 MIME 类型与尺寸，二进制放在会话文件里，回放时按需读回来。
+	Attachments []Attachment `json:"attachments"`
+	// Stopped 标记这条助手消息所属的回合是被用户主动停止的。
+	//
+	// 它随消息落库，回放时用户能看到「已停止」而不是「完成」；
+	// 只靠内存里的运行登记或 done 事件都无法跨挂载/跨重启存活。
+	Stopped   bool  `json:"stopped"`
+	CreatedAt int64 `json:"createdAt"`
+}
+
+// Attachment 是一条附件的元信息。
+//
+// 只描述文件本身，不包含二进制：模型拿到的是名字、类型、大小与路径，
+// 具体内容由 media 工具按需读取，再由中间件在请求时注入上下文。
+// Path 是相对于数据目录的路径，避免库里写入绝对路径导致数据目录整体搬迁后失效。
+type Attachment struct {
+	// ID 是数据目录下的文件名（不含扩展名）。
+	ID string `json:"id"`
+	// Name 是用户附上时的原始文件名，仅用于展示与模型识别。
+	Name string `json:"name"`
+	// MimeType 是文件的实际 MIME 类型（image/png 等）。
+	MimeType string `json:"mimeType"`
+	// Path 是相对于数据目录的存储路径。
+	Path string `json:"path"`
+	// Bytes 是原始字节数，用于界面展示与体积上限校验。
+	Bytes int64 `json:"bytes"`
+}
+
+// CreateProvider 新建供应商。
+func (s *Store) CreateProvider(ctx context.Context, p Provider) (Provider, error) {
+	now := time.Now().UnixMilli()
+	p.CreatedAt = now
+	p.UpdatedAt = now
+	if _, err := s.db.ExecContext(ctx,
+		`INSERT INTO providers (id, name, base_url, api_key, protocol, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		p.ID, p.Name, p.BaseURL, p.APIKey, p.Protocol, p.CreatedAt, p.UpdatedAt); err != nil {
+		return Provider{}, fmt.Errorf("store: create provider: %w", err)
+	}
+	return p, nil
+}
+
+// UpdateProvider 更新供应商的名称、地址、协议与凭据。
+//
+// APIKey 为空表示保留原值，避免前端在只改名时把密钥清空。
+func (s *Store) UpdateProvider(ctx context.Context, p Provider) error {
+	now := time.Now().UnixMilli()
+	var err error
+	if p.APIKey == "" {
+		_, err = s.db.ExecContext(ctx,
+			`UPDATE providers SET name = ?, base_url = ?, protocol = ?, updated_at = ? WHERE id = ?`,
+			p.Name, p.BaseURL, p.Protocol, now, p.ID)
+	} else {
+		_, err = s.db.ExecContext(ctx,
+			`UPDATE providers SET name = ?, base_url = ?, protocol = ?, api_key = ?, updated_at = ? WHERE id = ?`,
+			p.Name, p.BaseURL, p.Protocol, p.APIKey, now, p.ID)
+	}
+	if err != nil {
+		return fmt.Errorf("store: update provider: %w", err)
+	}
+	return nil
+}
+
+// ClearProviderKey 清空供应商的 API 密钥。
+//
+// 单独成方法而不是复用 UpdateProvider：那里空密钥表示「保留原值」，
+// 用同一个入口表达完全相反的语义会看错。
+func (s *Store) ClearProviderKey(ctx context.Context, providerID string) error {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE providers SET api_key = '', updated_at = ? WHERE id = ?`,
+		time.Now().UnixMilli(), providerID)
+	if err != nil {
+		return fmt.Errorf("store: clear provider key: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("store: clear provider key: %w", err)
+	}
+	if affected == 0 {
+		return fmt.Errorf("store: provider %q: %w", providerID, ErrNotFound)
+	}
+	return nil
+}
+
+// DeleteProvider 删除供应商，并清理其模型与引用它的会话设置。
+func (s *Store) DeleteProvider(ctx context.Context, providerID string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("store: begin delete provider: %w", err)
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM models WHERE provider_id = ?`, providerID); err != nil {
+		return fmt.Errorf("store: delete provider models: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE sessions SET provider_id = '', model_id = '' WHERE provider_id = ?`,
+		providerID); err != nil {
+		return fmt.Errorf("store: detach sessions: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM providers WHERE id = ?`, providerID); err != nil {
+		return fmt.Errorf("store: delete provider: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("store: commit delete provider: %w", err)
+	}
+	return nil
+}
+
+// GetProvider 读取单个供应商。
+func (s *Store) GetProvider(ctx context.Context, providerID string) (Provider, error) {
+	var p Provider
+	err := s.db.QueryRowContext(ctx,
+		`SELECT id, name, base_url, api_key, protocol, created_at, updated_at FROM providers WHERE id = ?`,
+		providerID).Scan(&p.ID, &p.Name, &p.BaseURL, &p.APIKey, &p.Protocol, &p.CreatedAt, &p.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Provider{}, fmt.Errorf("store: provider %q: %w", providerID, ErrNotFound)
+	}
+	if err != nil {
+		return Provider{}, fmt.Errorf("store: get provider: %w", err)
+	}
+	return p, nil
+}
+
+// ListProviders 按创建时间正序返回供应商。
+func (s *Store) ListProviders(ctx context.Context) ([]Provider, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, name, base_url, api_key, protocol, created_at, updated_at FROM providers ORDER BY created_at ASC`)
+	if err != nil {
+		return nil, fmt.Errorf("store: list providers: %w", err)
+	}
+	defer rows.Close()
+
+	var out []Provider
+	for rows.Next() {
+		var p Provider
+		if err := rows.Scan(&p.ID, &p.Name, &p.BaseURL, &p.APIKey, &p.Protocol, &p.CreatedAt, &p.UpdatedAt); err != nil {
+			return nil, fmt.Errorf("store: scan provider: %w", err)
+		}
+		out = append(out, p)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: iterate providers: %w", err)
+	}
+	return out, nil
+}
+
+// CountProviders 返回供应商数量。
+func (s *Store) CountProviders(ctx context.Context) (int, error) {
+	var count int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM providers`).Scan(&count); err != nil {
+		return 0, fmt.Errorf("store: count providers: %w", err)
+	}
+	return count, nil
+}
+
+// CreateModel 新增模型。同一 provider 下 model_name 不可重复。
+func (s *Store) CreateModel(ctx context.Context, m Model) (Model, error) {
+	m.CreatedAt = time.Now().UnixMilli()
+	if _, err := s.db.ExecContext(ctx,
+		`INSERT INTO models (id, provider_id, model_name, label, context_window, reasoning, capabilities, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		m.ID, m.ProviderID, m.Name, m.Label, m.ContextWindow, m.Reasoning, m.Capabilities, m.CreatedAt); err != nil {
+		return Model{}, fmt.Errorf("store: create model: %w", err)
+	}
+	return m, nil
+}
+
+// UpdateModel 更新模型参数。
+func (s *Store) UpdateModel(ctx context.Context, m Model) error {
+	if _, err := s.db.ExecContext(ctx,
+		`UPDATE models SET label = ?, context_window = ?, reasoning = ?, capabilities = ? WHERE id = ?`,
+		m.Label, m.ContextWindow, m.Reasoning, m.Capabilities, m.ID); err != nil {
+		return fmt.Errorf("store: update model: %w", err)
+	}
+	return nil
+}
+
+// DeleteModel 删除模型，并把引用它的会话模型设置清空。
+func (s *Store) DeleteModel(ctx context.Context, modelID string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("store: begin delete model: %w", err)
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE sessions SET model_id = '' WHERE model_id = ?`, modelID); err != nil {
+		return fmt.Errorf("store: detach sessions from model: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM models WHERE id = ?`, modelID); err != nil {
+		return fmt.Errorf("store: delete model: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("store: commit delete model: %w", err)
+	}
+	return nil
+}
+
+// GetModel 读取单个模型。
+func (s *Store) GetModel(ctx context.Context, modelID string) (Model, error) {
+	var m Model
+	err := s.db.QueryRowContext(ctx,
+		`SELECT id, provider_id, model_name, label, context_window, reasoning, capabilities, created_at
+		 FROM models WHERE id = ?`, modelID).Scan(
+		&m.ID, &m.ProviderID, &m.Name, &m.Label, &m.ContextWindow, &m.Reasoning, &m.Capabilities, &m.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Model{}, fmt.Errorf("store: model %q: %w", modelID, ErrNotFound)
+	}
+	if err != nil {
+		return Model{}, fmt.Errorf("store: get model: %w", err)
+	}
+	return m, nil
+}
+
+// ListModels 返回某个供应商下的模型。
+func (s *Store) ListModels(ctx context.Context, providerID string) ([]Model, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, provider_id, model_name, label, context_window, reasoning, capabilities, created_at
+		 FROM models WHERE provider_id = ? ORDER BY created_at ASC`, providerID)
+	if err != nil {
+		return nil, fmt.Errorf("store: list models: %w", err)
+	}
+	defer rows.Close()
+	return scanModels(rows)
+}
+
+// ListAllModels 返回全部模型，按供应商聚合使用。
+func (s *Store) ListAllModels(ctx context.Context) ([]Model, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, provider_id, model_name, label, context_window, reasoning, capabilities, created_at
+		 FROM models ORDER BY created_at ASC`)
+	if err != nil {
+		return nil, fmt.Errorf("store: list all models: %w", err)
+	}
+	defer rows.Close()
+	return scanModels(rows)
+}
+
+// scanModels 把结果集扫描为模型切片。
+func scanModels(rows *sql.Rows) ([]Model, error) {
+	var out []Model
+	for rows.Next() {
+		var m Model
+		if err := rows.Scan(&m.ID, &m.ProviderID, &m.Name, &m.Label,
+			&m.ContextWindow, &m.Reasoning, &m.Capabilities, &m.CreatedAt); err != nil {
+			return nil, fmt.Errorf("store: scan model: %w", err)
+		}
+		out = append(out, m)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: iterate models: %w", err)
+	}
+	return out, nil
+}
+
+// CreateSession 新建会话。
+func (s *Store) CreateSession(ctx context.Context, sess Session) (Session, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Session{}, fmt.Errorf("store: begin create session: %w", err)
+	}
+	defer tx.Rollback()
+
+	created, err := s.createSessionTx(ctx, tx, sess)
+	if err != nil {
+		return Session{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return Session{}, fmt.Errorf("store: commit create session: %w", err)
+	}
+	return created, nil
+}
+
+// createSessionTx 在事务内插入会话，时间戳统一取当前时间。
+func (s *Store) createSessionTx(ctx context.Context, tx *sql.Tx, sess Session) (Session, error) {
+	now := time.Now().UnixMilli()
+	sess.CreatedAt = now
+	sess.UpdatedAt = now
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO sessions (id, title, provider_id, model_id, reasoning, approval, work_dir,
+		                      compaction_provider_id, compaction_model_id, context_used,
+		                      created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		sess.ID, sess.Title, sess.ProviderID, sess.ModelID, sess.Reasoning, sess.Approval,
+		sess.WorkDir, sess.CompactionProviderID, sess.CompactionModelID, sess.ContextUsed,
+		sess.CreatedAt, sess.UpdatedAt); err != nil {
+		return Session{}, fmt.Errorf("store: create session: %w", err)
+	}
+	return sess, nil
+}
+
+// ListSessions 按置顶优先、创建时间倒序（最新建的在最上面）列出会话。
+//
+// 排序基准是 created_at，**不是 updated_at**：模型回复会刷新 updated_at，
+// 用它排序会让会话列表在对话过程中不断跳位置，用户找不到刚刚那条。
+// 方向仍保持「新的在上面」（与原行为一致），只把排序键从活动时间换成创建时间。
+// 同一毫秒创建（批量导入）时用 id 兜底，保证顺序稳定可重复。
+func (s *Store) ListSessions(ctx context.Context) ([]Session, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, title, provider_id, model_id, reasoning, approval, work_dir, pinned, archived,
+		        compaction_provider_id, compaction_model_id, context_used, created_at, updated_at
+		 FROM sessions ORDER BY pinned DESC, created_at DESC, id DESC`)
+	if err != nil {
+		return nil, fmt.Errorf("store: list sessions: %w", err)
+	}
+	defer rows.Close()
+
+	var out []Session
+	for rows.Next() {
+		var sess Session
+		if err := rows.Scan(&sess.ID, &sess.Title, &sess.ProviderID, &sess.ModelID,
+			&sess.Reasoning, &sess.Approval, &sess.WorkDir, &sess.Pinned, &sess.Archived,
+			&sess.CompactionProviderID, &sess.CompactionModelID, &sess.ContextUsed,
+			&sess.CreatedAt, &sess.UpdatedAt); err != nil {
+			return nil, fmt.Errorf("store: scan session: %w", err)
+		}
+		out = append(out, sess)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: iterate sessions: %w", err)
+	}
+	return out, nil
+}
+
+// GetSession 读取单个会话。
+func (s *Store) GetSession(ctx context.Context, sessionID string) (Session, error) {
+	var sess Session
+	err := s.db.QueryRowContext(ctx,
+		`SELECT id, title, provider_id, model_id, reasoning, approval, work_dir, pinned, archived,
+		        compaction_provider_id, compaction_model_id, context_used, created_at, updated_at
+		 FROM sessions WHERE id = ?`, sessionID).Scan(&sess.ID, &sess.Title, &sess.ProviderID,
+		&sess.ModelID, &sess.Reasoning, &sess.Approval, &sess.WorkDir, &sess.Pinned, &sess.Archived,
+		&sess.CompactionProviderID, &sess.CompactionModelID, &sess.ContextUsed,
+		&sess.CreatedAt, &sess.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Session{}, fmt.Errorf("store: session %q: %w", sessionID, ErrNotFound)
+	}
+	if err != nil {
+		return Session{}, fmt.Errorf("store: get session: %w", err)
+	}
+	return sess, nil
+}
+
+// SessionExists 判断会话是否存在。
+func (s *Store) SessionExists(ctx context.Context, sessionID string) (bool, error) {
+	var count int
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(1) FROM sessions WHERE id = ?`, sessionID).Scan(&count); err != nil {
+		return false, fmt.Errorf("store: check session: %w", err)
+	}
+	return count > 0, nil
+}
+
+// SetSessionModel 更新会话使用的供应商、模型与推理级别。
+//
+// 刻意不写 updated_at：这是「设置变更」而不是「会话有新活动」。
+// 触碰它会让会话在列表里跳位（点开就跳），列表顺序应保持稳定。
+func (s *Store) SetSessionModel(ctx context.Context, sessionID, providerID, modelID, reasoning string) error {
+	if _, err := s.db.ExecContext(ctx,
+		`UPDATE sessions SET provider_id = ?, model_id = ?, reasoning = ? WHERE id = ?`,
+		providerID, modelID, reasoning, sessionID); err != nil {
+		return fmt.Errorf("store: set session model: %w", err)
+	}
+	return nil
+}
+
+// SetSessionApproval 更新会话的审批模式。同样不触碰 updated_at。
+func (s *Store) SetSessionApproval(ctx context.Context, sessionID, approval string) error {
+	if _, err := s.db.ExecContext(ctx,
+		`UPDATE sessions SET approval = ? WHERE id = ?`,
+		approval, sessionID); err != nil {
+		return fmt.Errorf("store: set session approval: %w", err)
+	}
+	return nil
+}
+
+// SetSessionPinned 设置会话是否置顶。同样不触碰 updated_at。
+func (s *Store) SetSessionPinned(ctx context.Context, sessionID string, pinned bool) error {
+	if _, err := s.db.ExecContext(ctx,
+		`UPDATE sessions SET pinned = ? WHERE id = ?`,
+		pinned, sessionID); err != nil {
+		return fmt.Errorf("store: set session pinned: %w", err)
+	}
+	return nil
+}
+
+// SetSessionArchived 设置会话是否归档。同样不触碰 updated_at。
+func (s *Store) SetSessionArchived(ctx context.Context, sessionID string, archived bool) error {
+	if _, err := s.db.ExecContext(ctx,
+		`UPDATE sessions SET archived = ? WHERE id = ?`,
+		archived, sessionID); err != nil {
+		return fmt.Errorf("store: set session archived: %w", err)
+	}
+	return nil
+}
+
+// SetSessionCompactionModel 设置压缩摘要专用的供应商与模型。
+//
+// 两者同时传空表示「跟会话当前模型一致」，这是默认语义，不是“未配置”。
+// 同样不触碰 updated_at。
+func (s *Store) SetSessionCompactionModel(ctx context.Context, sessionID, providerID, modelID string) error {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE sessions SET compaction_provider_id = ?, compaction_model_id = ? WHERE id = ?`,
+		providerID, modelID, sessionID)
+	if err != nil {
+		return fmt.Errorf("store: set session compaction model: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("store: set session compaction model: %w", err)
+	}
+	if affected == 0 {
+		return fmt.Errorf("store: session %q: %w", sessionID, ErrNotFound)
+	}
+	return nil
+}
+
+// SetSessionContextUsed 记录最近一次请求的上下文占用水位。
+//
+// 每次模型回报用量后回写，压缩后归零；界面直接读它，
+// 不需要再用累计 token 逆向推算。
+func (s *Store) SetSessionContextUsed(ctx context.Context, sessionID string, used int) error {
+	if _, err := s.db.ExecContext(ctx,
+		`UPDATE sessions SET context_used = ? WHERE id = ?`, used, sessionID); err != nil {
+		return fmt.Errorf("store: set session context used: %w", err)
+	}
+	return nil
+}
+
+// ClearMessages 清空会话的全部消息与摘要检查点，返回删除的消息条数。
+//
+// 摘要与消息必须在同一事务里一起清：只删消息会把摘要边界留在半空，
+// 回放时摘要仍然生效但原文早已不在，用户看到的内容与模型看到的历史会彻底不一。
+func (s *Store) ClearMessages(ctx context.Context, sessionID string) (int, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, fmt.Errorf("store: begin clear messages: %w", err)
+	}
+	defer tx.Rollback()
+
+	res, err := tx.ExecContext(ctx, `DELETE FROM messages WHERE session_id = ?`, sessionID)
+	if err != nil {
+		return 0, fmt.Errorf("store: clear messages: %w", err)
+	}
+	deleted, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("store: clear messages: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE sessions SET summary = '', summarized_until = 0, context_used = 0, updated_at = ? WHERE id = ?`,
+		time.Now().UnixMilli(), sessionID); err != nil {
+		return 0, fmt.Errorf("store: reset summary on clear: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("store: commit clear messages: %w", err)
+	}
+	return int(deleted), nil
+}
+
+// AppendApproval 记录一次工具审批裁决。
+func (s *Store) AppendApproval(ctx context.Context, rec ApprovalRecord) error {
+	rec.CreatedAt = time.Now().UnixMilli()
+	if _, err := s.db.ExecContext(ctx,
+		`INSERT INTO approvals (id, session_id, request_id, tool_name, policy, arguments,
+		                        approved, always_allow, reason, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		rec.ID, rec.SessionID, rec.RequestID, rec.ToolName, rec.Policy, rec.Arguments,
+		rec.Approved, rec.AlwaysAllow, rec.Reason, rec.CreatedAt); err != nil {
+		return fmt.Errorf("store: append approval: %w", err)
+	}
+	return nil
+}
+
+// ListApprovals 按时间倒序返回审批记录。
+//
+// sessionID 为空表示跨会话读取；limit <= 0 时不限制条数。
+func (s *Store) ListApprovals(ctx context.Context, sessionID string, limit int) ([]ApprovalRecord, error) {
+	query := `SELECT id, session_id, request_id, tool_name, policy, arguments,
+	                 approved, always_allow, reason, created_at
+	          FROM approvals`
+	args := make([]any, 0, 2)
+	if sessionID != "" {
+		query += ` WHERE session_id = ?`
+		args = append(args, sessionID)
+	}
+	query += ` ORDER BY created_at DESC, id DESC`
+	if limit > 0 {
+		query += ` LIMIT ?`
+		args = append(args, limit)
+	}
+
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("store: list approvals: %w", err)
+	}
+	defer rows.Close()
+
+	var out []ApprovalRecord
+	for rows.Next() {
+		var rec ApprovalRecord
+		if err := rows.Scan(&rec.ID, &rec.SessionID, &rec.RequestID, &rec.ToolName, &rec.Policy,
+			&rec.Arguments, &rec.Approved, &rec.AlwaysAllow, &rec.Reason, &rec.CreatedAt); err != nil {
+			return nil, fmt.Errorf("store: scan approval: %w", err)
+		}
+		out = append(out, rec)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: iterate approvals: %w", err)
+	}
+	return out, nil
+}
+
+// AppendMessage 追加一条消息并返回带序号的记录。
+func (s *Store) AppendMessage(ctx context.Context, msg Message) (Message, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Message{}, fmt.Errorf("store: begin append message: %w", err)
+	}
+	defer tx.Rollback()
+
+	stored, err := s.appendMessageTx(ctx, tx, msg)
+	if err != nil {
+		return Message{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return Message{}, fmt.Errorf("store: commit append message: %w", err)
+	}
+	return stored, nil
+}
+
+// appendMessageTx 在事务内写入一条消息并更新会话时间戳。
+//
+// seq 由调用方决定：新建消息取会话内最大值 +1，分支复制则按紧凑序号递增。
+func (s *Store) appendMessageTx(ctx context.Context, tx *sql.Tx, msg Message) (Message, error) {
+	if msg.Seq <= 0 {
+		if err := tx.QueryRowContext(ctx,
+			`SELECT COALESCE(MAX(seq), 0) + 1 FROM messages WHERE session_id = ?`,
+			msg.SessionID).Scan(&msg.Seq); err != nil {
+			return Message{}, fmt.Errorf("store: next message seq: %w", err)
+		}
+	}
+
+	encodedToolCalls, err := encodeToolCalls(msg.ToolCalls)
+	if err != nil {
+		return Message{}, err
+	}
+	encodedAttachments, err := encodeAttachments(msg.Attachments)
+	if err != nil {
+		return Message{}, err
+	}
+
+	now := time.Now().UnixMilli()
+	if msg.CreatedAt == 0 {
+		msg.CreatedAt = now
+	}
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO messages (id, session_id, seq, role, content, reasoning, tool_name, tool_call_id,
+		                       tool_calls, attachments, feedback, stopped, prompt_tokens, completion_tokens, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		msg.ID, msg.SessionID, msg.Seq, msg.Role, msg.Content, msg.Reasoning,
+		msg.ToolName, msg.ToolCallID, encodedToolCalls, encodedAttachments, msg.Feedback, msg.Stopped,
+		msg.PromptTokens, msg.CompletionTokens, msg.CreatedAt); err != nil {
+		return Message{}, fmt.Errorf("store: append message: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE sessions SET updated_at = ? WHERE id = ?`, now, msg.SessionID); err != nil {
+		return Message{}, fmt.Errorf("store: touch session: %w", err)
+	}
+	return msg, nil
+}
+
+// encodeToolCalls 把工具调用序列化为 JSON，nil 视为空数组。
+func encodeToolCalls(calls []ToolCall) (string, error) {
+	if len(calls) == 0 {
+		return "[]", nil
+	}
+	raw, err := json.Marshal(calls)
+	if err != nil {
+		return "", fmt.Errorf("store: encode tool calls: %w", err)
+	}
+	return string(raw), nil
+}
+
+// decodeToolCalls 把 JSON 还原为工具调用列表。
+func decodeToolCalls(raw string) ([]ToolCall, error) {
+	if raw == "" || raw == "[]" {
+		return nil, nil
+	}
+	var calls []ToolCall
+	if err := json.Unmarshal([]byte(raw), &calls); err != nil {
+		return nil, fmt.Errorf("store: decode tool calls: %w", err)
+	}
+	return calls, nil
+}
+
+// encodeAttachments 把附件元信息序列化为 JSON，nil 视为空数组。
+func encodeAttachments(items []Attachment) (string, error) {
+	if len(items) == 0 {
+		return "[]", nil
+	}
+	raw, err := json.Marshal(items)
+	if err != nil {
+		return "", fmt.Errorf("store: encode attachments: %w", err)
+	}
+	return string(raw), nil
+}
+
+// decodeAttachments 把 JSON 还原为附件列表。
+func decodeAttachments(raw string) ([]Attachment, error) {
+	if raw == "" || raw == "[]" {
+		return nil, nil
+	}
+	var items []Attachment
+	if err := json.Unmarshal([]byte(raw), &items); err != nil {
+		return nil, fmt.Errorf("store: decode attachments: %w", err)
+	}
+	return items, nil
+}
+
+// ListMessages 按序号正序返回会话消息。
+func (s *Store) ListMessages(ctx context.Context, sessionID string) ([]Message, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, session_id, seq, role, content, reasoning, tool_name, tool_call_id, tool_calls,
+		        attachments, feedback, stopped, prompt_tokens, completion_tokens, created_at
+		 FROM messages WHERE session_id = ? ORDER BY seq ASC`, sessionID)
+	if err != nil {
+		return nil, fmt.Errorf("store: list messages: %w", err)
+	}
+	defer rows.Close()
+
+	var out []Message
+	for rows.Next() {
+		var (
+			msg         Message
+			toolCall    string
+			attachments string
+		)
+		if err := rows.Scan(&msg.ID, &msg.SessionID, &msg.Seq, &msg.Role, &msg.Content,
+			&msg.Reasoning, &msg.ToolName, &msg.ToolCallID, &toolCall, &attachments, &msg.Feedback,
+			&msg.Stopped, &msg.PromptTokens, &msg.CompletionTokens, &msg.CreatedAt); err != nil {
+			return nil, fmt.Errorf("store: scan message: %w", err)
+		}
+		calls, err := decodeToolCalls(toolCall)
+		if err != nil {
+			return nil, err
+		}
+		if msg.Attachments, err = decodeAttachments(attachments); err != nil {
+			return nil, err
+		}
+		msg.ToolCalls = calls
+		out = append(out, msg)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: iterate messages: %w", err)
+	}
+	return out, nil
+}
+
+// 消息评价取值。
+const (
+	// FeedbackGood 表示用户认可这条回复。
+	FeedbackGood = "good"
+	// FeedbackBad 表示用户不认可这条回复。
+	FeedbackBad = "bad"
+)
+
+// SetMessageFeedback 记录用户对某条消息的评价。
+//
+// feedback 只允许 good / bad / 空串（清除评价）；空串以外的非法值一律报错，
+// 不允许静默写入垃圾值。
+func (s *Store) SetMessageFeedback(ctx context.Context, messageID, feedback string) error {
+	feedback = strings.TrimSpace(feedback)
+	if feedback != "" && feedback != FeedbackGood && feedback != FeedbackBad {
+		return fmt.Errorf("store: invalid feedback %q", feedback)
+	}
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE messages SET feedback = ? WHERE id = ?`, feedback, messageID)
+	if err != nil {
+		return fmt.Errorf("store: set message feedback: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("store: set message feedback: %w", err)
+	}
+	if affected == 0 {
+		return fmt.Errorf("store: message %q: %w", messageID, ErrNotFound)
+	}
+	return nil
+}
+
+// DeleteMessage 删除目标消息所属的整轮消息，返回实际删除条数。
+//
+// 一轮 = 一条用户消息，加上它之后、下一条用户消息之前的全部助手与工具消息。
+// 删除单位是整轮，提问也一起删：
+//   - 一次带工具的对话会落多行（助手发起调用 → 工具结果 → 助手最终回答），
+//     只删其中一行会留下半轮内容，界面上表现为「删了回复却还剩一段」；
+//   - 只删提问会留下没有提问的回答，回放时上下文直接错乱。
+//
+// 因此无论是点提问还是点回复，被删的都是同一条完整轮次。
+//
+// 调用方负责拒绝运行中的会话与已被摘要覆盖的消息。
+func (s *Store) DeleteMessage(ctx context.Context, sessionID, messageID string) (int, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, fmt.Errorf("store: begin delete message: %w", err)
+	}
+	defer tx.Rollback()
+
+	var (
+		role string
+		seq  int64
+	)
+	err = tx.QueryRowContext(ctx,
+		`SELECT role, seq FROM messages WHERE session_id = ? AND id = ?`,
+		sessionID, messageID).Scan(&role, &seq)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, fmt.Errorf("store: message %q: %w", messageID, ErrNotFound)
+	}
+	if err != nil {
+		return 0, fmt.Errorf("store: read message for delete: %w", err)
+	}
+
+	start, end, err := turnBounds(ctx, tx, sessionID, role, seq)
+	if err != nil {
+		return 0, err
+	}
+	deleted, err := deleteTurnTx(ctx, tx, sessionID, messageID, start, end)
+	if err != nil {
+		return 0, err
+	}
+	if deleted == 0 {
+		return 0, fmt.Errorf("store: message %q: %w", messageID, ErrNotFound)
+	}
+
+	// 标题、时间戳保持原样：删一轮消息不是新活动，不应把会话顶到列表最前。
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("store: commit delete message: %w", err)
+	}
+	return deleted, nil
+}
+
+// turnBounds 返回目标消息所在轮的闭开区间 [start, end)，end 为 0 表示开到末尾。
+//
+// start 是这一轮第一条消息的 seq：
+//   - 目标本身是用户消息时就是它自己的 seq（不能往前找：上一轮的提问不属于本轮）；
+//   - 目标不是用户消息时取「在它之前或就是它的最后一条用户消息」
+//     （会话开头就出现孤立助手消息时退回会话最小 seq）。
+//
+// end 是下一条用户消息的 seq。不能用 seq-1 之类的相邻值代替：
+// seq 由 MAX(seq)+1 生成，删过消息后会出现空洞，相邻假设会误删别的轮次。
+func turnBounds(ctx context.Context, tx *sql.Tx, sessionID, targetRole string, seq int64) (int64, int64, error) {
+	var (
+		start, end int64
+		wrong      error
+	)
+	if targetRole == "user" {
+		start = seq
+	} else {
+		if err := tx.QueryRowContext(ctx,
+			`SELECT COALESCE(MAX(seq), 0) FROM messages WHERE session_id = ? AND role = 'user' AND seq <= ?`,
+			sessionID, seq).Scan(&start); err != nil {
+			return 0, 0, fmt.Errorf("store: turn start: %w", err)
+		}
+		if start == 0 {
+			wrong = tx.QueryRowContext(ctx,
+				`SELECT COALESCE(MIN(seq), 0) FROM messages WHERE session_id = ?`,
+				sessionID).Scan(&start)
+			if wrong != nil {
+				return 0, 0, fmt.Errorf("store: turn start: %w", wrong)
+			}
+		}
+	}
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COALESCE(MIN(seq), 0) FROM messages WHERE session_id = ? AND role = 'user' AND seq > ?`,
+		sessionID, seq).Scan(&end); err != nil {
+		return 0, 0, fmt.Errorf("store: turn end: %w", err)
+	}
+	if start <= 0 {
+		return 0, 0, fmt.Errorf("store: message %q: %w", sessionID, ErrNotFound)
+	}
+	return start, end, nil
+}
+
+// deleteTurnTx 在事务内删掉 [start, end) 区间内的全部消息。
+func deleteTurnTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	sessionID, messageID string,
+	start, end int64,
+) (int, error) {
+	var (
+		res sql.Result
+		err error
+	)
+	if end > 0 {
+		res, err = tx.ExecContext(ctx,
+			`DELETE FROM messages WHERE session_id = ? AND seq >= ? AND seq < ?`, sessionID, start, end)
+	} else {
+		res, err = tx.ExecContext(ctx,
+			`DELETE FROM messages WHERE session_id = ? AND seq >= ?`, sessionID, start)
+	}
+	if err != nil {
+		return 0, fmt.Errorf("store: delete turn of %q: %w", messageID, err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("store: delete turn of %q: %w", messageID, err)
+	}
+	return int(affected), nil
+}
+
+// DeleteMessagesAfter 删除会话内序号大于 seq 的全部消息。
+//
+// 用于「重新生成」：丢弃上一轮的所有输出（含工具结果）后重跑，
+// 因此这些消息携带的 token 用量也会随之消失，累计统计会相应回退。
+func (s *Store) DeleteMessagesAfter(ctx context.Context, sessionID string, seq int64) error {
+	if _, err := s.db.ExecContext(ctx,
+		`DELETE FROM messages WHERE session_id = ? AND seq > ?`, sessionID, seq); err != nil {
+		return fmt.Errorf("store: delete messages after %d: %w", seq, err)
+	}
+	return nil
+}
+
+// BranchSession 把 sourceID 的前 untilSeq 条消息复制成一个新会话，返回新会话 ID。
+//
+// 复制而不是引用：分支后两个会话各自读写自己的消息，删一边不会影响另一边。
+// provider/model/reasoning/approval 从源会话继承，标题由调用方给出。
+func (s *Store) BranchSession(ctx context.Context, sourceID, newID, title string, untilSeq int64) (Session, error) {
+	source, err := s.GetSession(ctx, sourceID)
+	if err != nil {
+		return Session{}, err
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Session{}, fmt.Errorf("store: begin branch session: %w", err)
+	}
+	defer tx.Rollback()
+
+	created, err := s.createSessionTx(ctx, tx, Session{
+		ID:         newID,
+		Title:      title,
+		ProviderID: source.ProviderID,
+		ModelID:    source.ModelID,
+		Reasoning:  source.Reasoning,
+		Approval:   source.Approval,
+		// 分支会话与源会话同属一个工作区，否则复制过来的相对路径会指向别处。
+		WorkDir: source.WorkDir,
+	})
+	if err != nil {
+		return Session{}, err
+	}
+
+	rows, err := tx.QueryContext(ctx,
+		`SELECT id, seq, role, content, reasoning, tool_name, tool_call_id, tool_calls, feedback,
+		        stopped, prompt_tokens, completion_tokens, created_at
+		 FROM messages WHERE session_id = ? AND seq <= ? ORDER BY seq ASC`, sourceID, untilSeq)
+	if err != nil {
+		return Session{}, fmt.Errorf("store: list branch source messages: %w", err)
+	}
+	defer rows.Close()
+
+	var copies []Message
+	for rows.Next() {
+		var (
+			msg      Message
+			toolCall string
+		)
+		if err := rows.Scan(&msg.ID, &msg.Seq, &msg.Role, &msg.Content, &msg.Reasoning,
+			&msg.ToolName, &msg.ToolCallID, &toolCall, &msg.Feedback, &msg.Stopped,
+			&msg.PromptTokens, &msg.CompletionTokens, &msg.CreatedAt); err != nil {
+			return Session{}, fmt.Errorf("store: scan branch message: %w", err)
+		}
+		msg.SessionID = newID
+		msg.ToolCalls = nil
+		// 逐条解码而不是共享 JSON 文本：两者校验路径保持一致。
+		if msg.ToolCalls, err = decodeToolCalls(toolCall); err != nil {
+			return Session{}, err
+		}
+		msg.Seq = int64(len(copies) + 1)
+		// 复制出来的消息用新 ID，避免两个会话共享同一条消息的标识。
+		msg.ID = uuid.NewString()
+		copies = append(copies, msg)
+	}
+	if err := rows.Err(); err != nil {
+		return Session{}, fmt.Errorf("store: iterate branch messages: %w", err)
+	}
+
+	for _, msg := range copies {
+		if _, err := s.appendMessageTx(ctx, tx, msg); err != nil {
+			return Session{}, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return Session{}, fmt.Errorf("store: commit branch session: %w", err)
+	}
+	return created, nil
+}
+
+// MessageHit 是一条命中检索关键词的消息。
+type MessageHit struct {
+	MessageID    string `json:"messageId"`
+	SessionID    string `json:"sessionId"`
+	SessionTitle string `json:"sessionTitle"`
+	Role         string `json:"role"`
+	Snippet      string `json:"snippet"`
+	CreatedAt    int64  `json:"createdAt"`
+}
+
+// SearchMessages 在全部会话正文中检索关键词，按时间倒序返回命中片段。
+//
+// 只匹配正文 content：思考过程与工具结果往往是大段载荷，
+// 把它们纳入检索会让结果里充满无意义的命中。
+func (s *Store) SearchMessages(ctx context.Context, keyword string, limit int) ([]MessageHit, error) {
+	keyword = strings.TrimSpace(keyword)
+	if keyword == "" {
+		return nil, nil
+	}
+	if limit <= 0 || limit > 100 {
+		limit = 50
+	}
+
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT m.id, m.session_id, s.title, m.role, m.content, m.created_at
+		 FROM messages m JOIN sessions s ON s.id = m.session_id
+		 WHERE m.content LIKE ? ESCAPE '\'
+		 ORDER BY m.created_at DESC, m.seq DESC LIMIT ?`,
+		"%"+escapeLike(keyword)+"%", limit)
+	if err != nil {
+		return nil, fmt.Errorf("store: search messages: %w", err)
+	}
+	defer rows.Close()
+
+	var out []MessageHit
+	for rows.Next() {
+		var (
+			hit     MessageHit
+			content string
+		)
+		if err := rows.Scan(&hit.MessageID, &hit.SessionID, &hit.SessionTitle,
+			&hit.Role, &content, &hit.CreatedAt); err != nil {
+			return nil, fmt.Errorf("store: scan message hit: %w", err)
+		}
+		hit.Snippet = snippetAround(content, keyword)
+		out = append(out, hit)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: iterate message hits: %w", err)
+	}
+	return out, nil
+}
+
+// escapeLike 转义 LIKE 的通配符，避免用户输入的 % 与 _ 变成模式。
+func escapeLike(value string) string {
+	replacer := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return replacer.Replace(value)
+}
+
+// snippetAround 截取关键词附近的片段，两侧各保留 30 个字符。
+func snippetAround(content, keyword string) string {
+	runes := []rune(content)
+	lower := strings.ToLower(content)
+	index := strings.Index(lower, strings.ToLower(keyword))
+	if index < 0 {
+		return truncateRunes(runes, 70)
+	}
+	// Index 返回的是字节位置，换算成字符位置后才能安全切片。
+	start := len([]rune(content[:index]))
+	const window = 30
+	from := start - window
+	if from < 0 {
+		from = 0
+	}
+	to := start + len([]rune(keyword)) + window
+	if to > len(runes) {
+		to = len(runes)
+	}
+	text := string(runes[from:to])
+	if from > 0 {
+		text = "…" + text
+	}
+	if to < len(runes) {
+		text += "…"
+	}
+	return strings.TrimSpace(text)
+}
+
+// truncateRunes 保留前 limit 个字符，用于关键词没命中时兜底展示。
+func truncateRunes(runes []rune, limit int) string {
+	if len(runes) <= limit {
+		return strings.TrimSpace(string(runes))
+	}
+	return strings.TrimSpace(string(runes[:limit])) + "…"
+}
+
+// SessionSummary 是会话的摘要与摘要边界。
+type SessionSummary struct {
+	Summary         string
+	SummarizedUntil int64
+}
+
+// LoadSummary 读取会话摘要。
+func (s *Store) LoadSummary(ctx context.Context, sessionID string) (SessionSummary, error) {
+	var out SessionSummary
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT summary, summarized_until FROM sessions WHERE id = ?`,
+		sessionID).Scan(&out.Summary, &out.SummarizedUntil); err != nil {
+		return SessionSummary{}, fmt.Errorf("store: load summary: %w", err)
+	}
+	return out, nil
+}
+
+// MarkSummarized 把当前已落库的全部消息标记为被摘要覆盖，并保存摘要文本。
+//
+// 边界与摘要在同一事务内写入：摘要生效时，边界必然对应一个真实存在的消息序号。
+// 返回本次覆盖到的最大消息序号；会话没有消息时返回 0。
+func (s *Store) MarkSummarized(ctx context.Context, sessionID, summary string) (int64, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, fmt.Errorf("store: begin mark summarized: %w", err)
+	}
+	defer tx.Rollback()
+
+	var boundary int64
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COALESCE(MAX(seq), 0) FROM messages WHERE session_id = ?`,
+		sessionID).Scan(&boundary); err != nil {
+		return 0, fmt.Errorf("store: read summary boundary: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE sessions SET summary = ?, summarized_until = ?, updated_at = ? WHERE id = ?`,
+		summary, boundary, time.Now().UnixMilli(), sessionID); err != nil {
+		return 0, fmt.Errorf("store: mark summarized: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("store: commit mark summarized: %w", err)
+	}
+	return boundary, nil
+}
+
+// UpdateTitle 更新会话标题。
+func (s *Store) UpdateTitle(ctx context.Context, sessionID, title string) error {
+	if _, err := s.db.ExecContext(ctx,
+		`UPDATE sessions SET title = ?, updated_at = ? WHERE id = ?`,
+		title, time.Now().UnixMilli(), sessionID); err != nil {
+		return fmt.Errorf("store: update title: %w", err)
+	}
+	return nil
+}
+
+// SessionUsage 是会话累计的 token 用量。
+type SessionUsage struct {
+	PromptTokens     int64 `json:"promptTokens"`
+	CompletionTokens int64 `json:"completionTokens"`
+}
+
+// UsageTotals 汇总会话累计 token 用量。
+func (s *Store) UsageTotals(ctx context.Context, sessionID string) (SessionUsage, error) {
+	var out SessionUsage
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(completion_tokens), 0)
+		 FROM messages WHERE session_id = ?`, sessionID).
+		Scan(&out.PromptTokens, &out.CompletionTokens); err != nil {
+		return SessionUsage{}, fmt.Errorf("store: usage totals: %w", err)
+	}
+	return out, nil
+}
+
+// UsageTotalsAll 汇总全部会话的累计 token 用量。
+func (s *Store) UsageTotalsAll(ctx context.Context) (SessionUsage, error) {
+	var out SessionUsage
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(completion_tokens), 0)
+		 FROM messages`).
+		Scan(&out.PromptTokens, &out.CompletionTokens); err != nil {
+		return SessionUsage{}, fmt.Errorf("store: usage totals all: %w", err)
+	}
+	return out, nil
+}
+
+// SessionUsageRow 是某个会话的用量明细，供用量页跨会话聚合展示。
+type SessionUsageRow struct {
+	SessionID        string `json:"sessionId"`
+	Title            string `json:"title"`
+	PromptTokens     int64  `json:"promptTokens"`
+	CompletionTokens int64  `json:"completionTokens"`
+	Messages         int64  `json:"messages"`
+	UpdatedAt        int64  `json:"updatedAt"`
+}
+
+// UsageBySession 按用量倒序返回各会话的 token 汇总。
+func (s *Store) UsageBySession(ctx context.Context, limit int) ([]SessionUsageRow, error) {
+	query := `SELECT s.id, s.title,
+	                 COALESCE(SUM(m.prompt_tokens), 0), COALESCE(SUM(m.completion_tokens), 0),
+	                 COUNT(m.id), s.updated_at
+	          FROM sessions s LEFT JOIN messages m ON m.session_id = s.id
+	          GROUP BY s.id ORDER BY (COALESCE(SUM(m.prompt_tokens), 0) +
+	                                  COALESCE(SUM(m.completion_tokens), 0)) DESC, s.updated_at DESC`
+	args := make([]any, 0, 1)
+	if limit > 0 {
+		query += ` LIMIT ?`
+		args = append(args, limit)
+	}
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("store: usage by session: %w", err)
+	}
+	defer rows.Close()
+
+	var out []SessionUsageRow
+	for rows.Next() {
+		var row SessionUsageRow
+		if err := rows.Scan(&row.SessionID, &row.Title, &row.PromptTokens, &row.CompletionTokens,
+			&row.Messages, &row.UpdatedAt); err != nil {
+			return nil, fmt.Errorf("store: scan usage row: %w", err)
+		}
+		out = append(out, row)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: iterate usage rows: %w", err)
+	}
+	return out, nil
+}
+
+// DeleteSession 删除会话及其消息。
+func (s *Store) DeleteSession(ctx context.Context, sessionID string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("store: begin delete session: %w", err)
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM messages WHERE session_id = ?`, sessionID); err != nil {
+		return fmt.Errorf("store: delete session messages: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM approvals WHERE session_id = ?`, sessionID); err != nil {
+		return fmt.Errorf("store: delete session approvals: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM session_subagents WHERE session_id = ?`, sessionID); err != nil {
+		return fmt.Errorf("store: delete session subagents: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE id = ?`, sessionID); err != nil {
+		return fmt.Errorf("store: delete session: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("store: commit delete session: %w", err)
+	}
+	return nil
+}
+
+// Query 子代理（SubAgent）的 CRUD。
+
+// SubAgent 按创建时间正序返回全部子代理定义。
+func (s *Store) ListSubAgents(ctx context.Context) ([]SubAgent, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, name, description, provider_id, model_id, instruction, created_at, updated_at
+		 FROM subagents ORDER BY created_at ASC`)
+	if err != nil {
+		return nil, fmt.Errorf("store: list subagents: %w", err)
+	}
+	defer rows.Close()
+
+	var out []SubAgent
+	for rows.Next() {
+		var item SubAgent
+		if err := rows.Scan(&item.ID, &item.Name, &item.Description, &item.ProviderID,
+			&item.ModelID, &item.Instruction, &item.CreatedAt, &item.UpdatedAt); err != nil {
+			return nil, fmt.Errorf("store: scan subagent: %w", err)
+		}
+		out = append(out, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: iterate subagents: %w", err)
+	}
+	return out, nil
+}
+
+// GetSubAgent 读取单个子代理定义。
+func (s *Store) GetSubAgent(ctx context.Context, id string) (SubAgent, error) {
+	var item SubAgent
+	err := s.db.QueryRowContext(ctx,
+		`SELECT id, name, description, provider_id, model_id, instruction, created_at, updated_at
+		 FROM subagents WHERE id = ?`, id).Scan(&item.ID, &item.Name, &item.Description,
+		&item.ProviderID, &item.ModelID, &item.Instruction, &item.CreatedAt, &item.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return SubAgent{}, fmt.Errorf("store: subagent %q: %w", id, ErrNotFound)
+	}
+	if err != nil {
+		return SubAgent{}, fmt.Errorf("store: get subagent: %w", err)
+	}
+	return item, nil
+}
+
+// CreateSubAgent 新增一个子代理定义。
+func (s *Store) CreateSubAgent(ctx context.Context, item SubAgent) (SubAgent, error) {
+	now := time.Now().UnixMilli()
+	item.CreatedAt = now
+	item.UpdatedAt = now
+	if _, err := s.db.ExecContext(ctx,
+		`INSERT INTO subagents (id, name, description, provider_id, model_id, instruction, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		item.ID, item.Name, item.Description, item.ProviderID, item.ModelID, item.Instruction,
+		item.CreatedAt, item.UpdatedAt); err != nil {
+		return SubAgent{}, fmt.Errorf("store: create subagent: %w", err)
+	}
+	return item, nil
+}
+
+// UpdateSubAgent 更新子代理定义。
+func (s *Store) UpdateSubAgent(ctx context.Context, item SubAgent) error {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE subagents SET name = ?, description = ?, provider_id = ?, model_id = ?,
+		                      instruction = ?, updated_at = ?
+		 WHERE id = ?`,
+		item.Name, item.Description, item.ProviderID, item.ModelID, item.Instruction,
+		time.Now().UnixMilli(), item.ID)
+	if err != nil {
+		return fmt.Errorf("store: update subagent: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("store: update subagent: %w", err)
+	}
+	if affected == 0 {
+		return fmt.Errorf("store: subagent %q: %w", item.ID, ErrNotFound)
+	}
+	return nil
+}
+
+// DeleteSubAgent 删除子代理定义，并清理引用它的会话关联。
+func (s *Store) DeleteSubAgent(ctx context.Context, id string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("store: begin delete subagent: %w", err)
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM session_subagents WHERE subagent_id = ?`, id); err != nil {
+		return fmt.Errorf("store: delete subagent links: %w", err)
+	}
+	res, err := tx.ExecContext(ctx, `DELETE FROM subagents WHERE id = ?`, id)
+	if err != nil {
+		return fmt.Errorf("store: delete subagent: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("store: delete subagent: %w", err)
+	}
+	if affected == 0 {
+		return fmt.Errorf("store: subagent %q: %w", id, ErrNotFound)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("store: commit delete subagent: %w", err)
+	}
+	return nil
+}
+
+// ListSessionSubAgents 返回某个会话已启用的子代理 id。
+func (s *Store) ListSessionSubAgents(ctx context.Context, sessionID string) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT subagent_id FROM session_subagents WHERE session_id = ? ORDER BY subagent_id`, sessionID)
+	if err != nil {
+		return nil, fmt.Errorf("store: list session subagents: %w", err)
+	}
+	defer rows.Close()
+
+	var out []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("store: scan session subagent: %w", err)
+		}
+		out = append(out, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: iterate session subagents: %w", err)
+	}
+	return out, nil
+}
+
+// SetSessionSubAgents 整体替换某个会话启用的子代理集合。
+//
+// 走「先清后插」而不是增量比对：界面上就是一组勾选，
+// 整体替换语义最直接，也不会因为漏掉某条删除而留下脏关联。
+func (s *Store) SetSessionSubAgents(ctx context.Context, sessionID string, ids []string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("store: begin set session subagents: %w", err)
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM session_subagents WHERE session_id = ?`, sessionID); err != nil {
+		return fmt.Errorf("store: clear session subagents: %w", err)
+	}
+	for _, id := range ids {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx,
+			`INSERT OR IGNORE INTO session_subagents (session_id, subagent_id) VALUES (?, ?)`,
+			sessionID, id); err != nil {
+			return fmt.Errorf("store: add session subagent: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("store: commit session subagents: %w", err)
+	}
+	return nil
+}
+
+// 全局设置的固定键。只允许这些键，避免把 settings 表当垃圾桶。
+const (
+	SettingDefaultApproval = "default_approval"
+	SettingContextTokens   = "context_tokens"
+	SettingDefaultWorkDir  = "work_dir"
+	// SettingRetryMax 是单次模型请求的最大重试次数，0 表示不重试。
+	SettingRetryMax = "retry_max"
+	// SettingRetryDelayMs 是两次重试之间的等待毫秒数。
+	SettingRetryDelayMs = "retry_delay_ms"
+	// SettingCommandShell 是 bash 工具使用的 shell ID（见 internal/shell）。
+	//
+	// 存稳定 ID 而不是可执行文件路径：白名单在写入时校验，运行时再解析成
+	// 真实路径，换机器或装/卸 shell 后不需要改配置。
+	SettingCommandShell = "command_shell"
+)
+
+// 重试设置的默认值与上限。
+const (
+	// DefaultRetryMax 是默认重试次数：偶发的网络抖动与 5xx 通常两三次内恢复。
+	DefaultRetryMax = 3
+	// MaxRetryMax 是上界：再大就只是让用户白等，而不是提高成功率。
+	MaxRetryMax = 20
+	// DefaultRetryDelayMs 是默认重试间隔（毫秒）。
+	DefaultRetryDelayMs = 1000
+	// MaxRetryDelayMs 是间隔上界（毫秒）：30 秒一次的等待已经很难接受。
+	MaxRetryDelayMs = 30000
+)
+
+// Settings 是界面可编辑的全局偏好。
+type Settings struct {
+	// DefaultApproval 是新建会话时使用的审批档位。
+	DefaultApproval string `json:"defaultApproval"`
+	// ContextTokens 是全局的压缩触发阈值；会话级模型窗口更大时不覆盖它。
+	ContextTokens int `json:"contextTokens"`
+	// WorkDir 是用户指定的工作目录；空值表示跟随启动参数/进程目录。
+	WorkDir string `json:"workDir"`
+	// RetryMax 是单次模型请求的最大重试次数，0 表示失败即报错。
+	RetryMax int `json:"retryMax"`
+	// RetryDelayMs 是两次重试之间的等待毫秒数。
+	RetryDelayMs int `json:"retryDelayMs"`
+	// CommandShell 是 bash 工具使用的 shell ID；空值表示平台默认。
+	CommandShell string `json:"commandShell"`
+}
+
+// LoadSettings 读取全局偏好，缺失的键回退到默认值。
+func (s *Store) LoadSettings(ctx context.Context) (Settings, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT key, value FROM settings`)
+	if err != nil {
+		return Settings{}, fmt.Errorf("store: list settings: %w", err)
+	}
+	defer rows.Close()
+
+	stored := make(map[string]string)
+	for rows.Next() {
+		var key, value string
+		if err := rows.Scan(&key, &value); err != nil {
+			return Settings{}, fmt.Errorf("store: scan setting: %w", err)
+		}
+		stored[key] = value
+	}
+	if err := rows.Err(); err != nil {
+		return Settings{}, fmt.Errorf("store: iterate settings: %w", err)
+	}
+
+	out := Settings{
+		DefaultApproval: config.NormalizeApproval(stored[SettingDefaultApproval]),
+		ContextTokens:   0,
+		WorkDir:         strings.TrimSpace(stored[SettingDefaultWorkDir]),
+		RetryMax:        DefaultRetryMax,
+		RetryDelayMs:    DefaultRetryDelayMs,
+		CommandShell:    strings.TrimSpace(stored[SettingCommandShell]),
+	}
+	// 重试设置缺失（旧库）时保留默认值，而不是回落成 0：
+	// 回落成 0 等于默默关掉重试，用户不会知道自己失去了保护。
+	if raw, ok := stored[SettingRetryMax]; ok {
+		if trimmed := strings.TrimSpace(raw); trimmed != "" {
+			n, err := strconv.Atoi(trimmed)
+			if err != nil {
+				return Settings{}, fmt.Errorf("store: parse %s %q: %w", SettingRetryMax, raw, err)
+			}
+			out.RetryMax = n
+		}
+	}
+	if raw, ok := stored[SettingRetryDelayMs]; ok {
+		if trimmed := strings.TrimSpace(raw); trimmed != "" {
+			n, err := strconv.Atoi(trimmed)
+			if err != nil {
+				return Settings{}, fmt.Errorf("store: parse %s %q: %w", SettingRetryDelayMs, raw, err)
+			}
+			out.RetryDelayMs = n
+		}
+	}
+	if raw, ok := stored[SettingContextTokens]; ok {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed != "" {
+			n, err := strconv.Atoi(trimmed)
+			if err != nil {
+				return Settings{}, fmt.Errorf("store: parse %s %q: %w", SettingContextTokens, raw, err)
+			}
+			out.ContextTokens = n
+		}
+	}
+	return out, nil
+}
+
+// SaveSettings 在单个事务内写入全部可编辑项。
+func (s *Store) SaveSettings(ctx context.Context, in Settings) error {
+	pairs := map[string]string{
+		SettingDefaultApproval: config.NormalizeApproval(in.DefaultApproval),
+		SettingContextTokens:   strconv.Itoa(in.ContextTokens),
+		SettingDefaultWorkDir:  strings.TrimSpace(in.WorkDir),
+		SettingRetryMax:        strconv.Itoa(in.RetryMax),
+		SettingRetryDelayMs:    strconv.Itoa(in.RetryDelayMs),
+		SettingCommandShell:    strings.TrimSpace(in.CommandShell),
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("store: begin save settings: %w", err)
+	}
+	defer tx.Rollback()
+
+	for key, value := range pairs {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO settings (key, value) VALUES (?, ?)
+			 ON CONFLICT(key) DO UPDATE SET value = excluded.value`, key, value); err != nil {
+			return fmt.Errorf("store: save setting %s: %w", key, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("store: commit save settings: %w", err)
+	}
+	return nil
+}
+
+// SetMessageStopped 回填「这条助手消息所属回合被用户停止」的标记。
+//
+// 流式助手消息现在会在流结束时就落库（工具执行、尤其审批挂起期间，
+// 重挂载要靠它重建工具卡片）。那个时点还没人知道用户会不会停止，
+// 因此停止标记只能事后回填；不补这一步，「已停止」回放后就成了「完成」。
+func (s *Store) SetMessageStopped(ctx context.Context, messageID string, stopped bool) error {
+	value := 0
+	if stopped {
+		value = 1
+	}
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE messages SET stopped = ? WHERE id = ?`, value, messageID)
+	if err != nil {
+		return fmt.Errorf("store: set message stopped: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("store: set message stopped: %w", err)
+	}
+	if affected == 0 {
+		return fmt.Errorf("store: message %q: %w", messageID, ErrNotFound)
+	}
+	return nil
+}

@@ -1,0 +1,241 @@
+// Package skills 负责加载 SKILL.md 技能包，并把它们暴露成 read_skill 工具。
+//
+// 技能不是一次性全部塞进指令：那样会让每轮对话都背上全部技能正文。
+// 这里只把「名字 + 一句话描述」放进系统指令，模型判断需要时再调 read_skill
+// 读取完整步骤，等价于按需翻阅手册。
+//
+// 目录约定（本项目自己的目录，不读取 ~/.claude 或 ~/.codex）：
+//   - 全局：<dataDir>/skills/<name>/SKILL.md
+//   - 项目：<workDir>/.lathe/skills/<name>/SKILL.md
+//
+// 同名技能以项目为准：项目规则总是比全局默认更贴近当前代码。
+package skills
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+)
+
+// FileName 是技能入口文件名。
+const FileName = "SKILL.md"
+
+// maxBodyRunes 限制技能正文注入长度，避免单个技能吃掉上下文。
+const maxBodyRunes = 24 * 1024
+
+// Skill 是一个已加载的技能包。
+type Skill struct {
+	// Name 是技能标识，来自 frontmatter 或目录名。
+	Name string
+	// Description 是一句话说明，供模型判断是否需要使用。
+	Description string
+	// Body 是去掉 frontmatter 后的正文。
+	Body string
+	// Path 是 SKILL.md 的绝对路径，用于诊断。
+	Path string
+	// Scope 是 global 或 project。
+	Scope string
+}
+
+// Scope 取值。
+const (
+	ScopeGlobal  = "global"
+	ScopeProject = "project"
+)
+
+// GlobalDir 返回全局技能目录。
+func GlobalDir(dataDir string) string {
+	return filepath.Join(dataDir, "skills")
+}
+
+// ProjectDir 返回某个工作目录下的项目技能目录。
+func ProjectDir(workDir string) string {
+	if strings.TrimSpace(workDir) == "" {
+		return ""
+	}
+	return filepath.Join(workDir, ".lathe", "skills")
+}
+
+// Load 读取全局与项目技能，按名字去重且项目优先。
+//
+// 单个技能解析失败只跳过它自己：坏文件不该让整个技能目录失效。
+// 返回的错误列表供界面提示使用。
+func Load(dataDir, workDir string) ([]Skill, []error) {
+	var (
+		out  []Skill
+		errs []error
+		seen = make(map[string]struct{})
+	)
+
+	// 项目在前：同名时先到者胜出。
+	sources := []struct {
+		dir   string
+		scope string
+	}{
+		{dir: ProjectDir(workDir), scope: ScopeProject},
+		{dir: GlobalDir(dataDir), scope: ScopeGlobal},
+	}
+
+	for _, src := range sources {
+		items, err := loadDir(src.dir, src.scope)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		for _, item := range items {
+			if _, ok := seen[item.Name]; ok {
+				continue
+			}
+			seen[item.Name] = struct{}{}
+			out = append(out, item)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out, errs
+}
+
+// loadDir 读取一个技能目录下的全部技能；目录不存在不算错误。
+func loadDir(dir, scope string) ([]Skill, error) {
+	if dir == "" {
+		return nil, nil
+	}
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("读取技能目录 %s 失败：%w", dir, err)
+	}
+
+	var out []Skill
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		path := filepath.Join(dir, entry.Name(), FileName)
+		skill, err := parseFile(path, entry.Name(), scope)
+		if err != nil {
+			return nil, err
+		}
+		if skill == nil {
+			continue
+		}
+		out = append(out, *skill)
+	}
+	return out, nil
+}
+
+// parseFile 解析一个 SKILL.md；文件不存在返回 nil。
+func parseFile(path, dirName, scope string) (*Skill, error) {
+	raw, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("读取技能 %s 失败：%w", path, err)
+	}
+
+	name, description, body := splitFrontMatter(string(raw))
+	if strings.TrimSpace(name) == "" {
+		name = dirName
+	}
+	if strings.TrimSpace(body) == "" {
+		return nil, nil
+	}
+	if len([]rune(body)) > maxBodyRunes {
+		body = string([]rune(body)[:maxBodyRunes]) + "\n\n[技能内容过长，已截断]"
+	}
+	return &Skill{
+		Name:        strings.TrimSpace(name),
+		Description: strings.TrimSpace(description),
+		Body:        strings.TrimSpace(body),
+		Path:        path,
+		Scope:       scope,
+	}, nil
+}
+
+// splitFrontMatter 拆出 frontmatter 里的 name/description 与正文。
+//
+// 只认最简单的 key: value 形式：技能的 frontmatter 惯例就这么写，
+// 引入完整 YAML 解析器对这两个字段没有必要。
+func splitFrontMatter(raw string) (name, description, body string) {
+	text := strings.TrimPrefix(raw, "\ufeff")
+	lines := strings.Split(text, "\n")
+	if len(lines) == 0 || strings.TrimSpace(lines[0]) != "---" {
+		return "", "", text
+	}
+
+	end := -1
+	for i := 1; i < len(lines); i++ {
+		if strings.TrimSpace(lines[i]) == "---" {
+			end = i
+			break
+		}
+	}
+	if end < 0 {
+		// 没有闭合的 frontmatter：整篇当作正文，不静默丢弃内容。
+		return "", "", text
+	}
+
+	for _, line := range lines[1:end] {
+		key, value, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		switch strings.TrimSpace(strings.ToLower(key)) {
+		case "name":
+			name = unquote(value)
+		case "description":
+			description = unquote(value)
+		}
+	}
+	return name, description, strings.Join(lines[end+1:], "\n")
+}
+
+// unquote 去掉值两端的引号。
+func unquote(raw string) string {
+	value := strings.TrimSpace(raw)
+	if len(value) >= 2 {
+		if (value[0] == '"' && value[len(value)-1] == '"') ||
+			(value[0] == '\'' && value[len(value)-1] == '\'') {
+			return value[1 : len(value)-1]
+		}
+	}
+	return value
+}
+
+// Find 按名字精确查找技能。
+func Find(items []Skill, name string) (Skill, bool) {
+	for _, item := range items {
+		if item.Name == name {
+			return item, true
+		}
+	}
+	return Skill{}, false
+}
+
+// Catalog 生成注入系统指令的技能清单。
+//
+// 只列名字、描述与来源作用域：正文交给 read_skill 按需读取。
+func Catalog(items []Skill) string {
+	if len(items) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("可用技能（需要时调用 read_skill 读取完整步骤）：\n")
+	for _, item := range items {
+		scope := "项目"
+		if item.Scope == ScopeGlobal {
+			scope = "全局"
+		}
+		desc := item.Description
+		if desc == "" {
+			desc = "（无描述）"
+		}
+		fmt.Fprintf(&b, "- %s：%s（%s）\n", item.Name, desc, scope)
+	}
+	return b.String()
+}

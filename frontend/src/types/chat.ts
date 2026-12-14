@@ -1,0 +1,312 @@
+// 工具调用与消息的数据形状：与 internal/events 一一对应。
+//
+// 这里只做类型与纯函数，不依赖 React，方便在组件之间共享。
+
+/** 工具调用状态，与后端 events.ToolStatus* 一致。 */
+export type ToolStatus = 'running' | 'ok' | 'denied' | 'error' | 'interrupted' | 'cancelled'
+
+/** 一次工具调用在界面上的完整状态。 */
+export interface ToolCallView {
+  /**
+   * 模型给出的调用标识，与 toolCalls[].id 同源。
+   *
+   * **卡片配对只认它**：index 是后端分配顺序，重挂载后会从 0 重算，
+   * 拿它去对历史里的调用会把一次调用画成两张卡。
+   * 空串表示后端未提供，此时只能退回 index。
+   */
+  callId: string
+  /** 同一轮内的分配序号，仅用于排序与兜底配对。 */
+  index: number
+  name: string
+  arguments: string
+  content: string
+  status: ToolStatus
+  durationMs: number
+  error: string
+}
+
+/** 消息角色。 */
+export type ChatRole = 'user' | 'assistant' | 'system'
+
+/** 用户对一条回复的评价。 */
+export type MessageFeedback = '' | 'good' | 'bad'
+
+/** 轮次状态：决定消息尾部展示「完成 / 已停止 / 失败」。 */
+export type TurnStatus = 'completed' | 'stopped' | 'error' | 'continued'
+
+/** 一个随消息发送的附件在界面上的形态。 */
+export interface AttachmentView {
+  id: string
+  /** 原始文件名；本地未落库时取草稿里的名字。 */
+  name: string
+  mimeType: string
+  /** 相对数据目录的存储路径；本地未落库时为空串。 */
+  path: string
+  bytes: number
+  /** 已在前端持有的 data URL；为空时按 path 向后端读取。 */
+  dataUrl?: string
+}
+
+/** 待发送的附件草稿：已读成 data URL，尚未落盘。 */
+export interface AttachmentDraft {
+  id: string
+  mimeType: string
+  bytes: number
+  /** FileReader 结果，带 data: 前缀。 */
+  dataUrl: string
+  /** 原始文件名，粘贴的图片可能为空串。 */
+  name: string
+}
+
+/**
+ * 回合被停止时，后端为没拿到结果的 tool_call 补写的占位正文前缀。
+ *
+ * 与 internal/chat 的 interruptedToolMarker 必须完全一致：历史回放时靠它
+ * 区分「真的执行完了」与「被停止」了」，否则界面会把中止的调用画成「完成」。
+ * 后端正文在后面还跟一句给模型的提示，因此这里用前缀匹配而不是全等。
+ */
+export const INTERRUPTED_TOOL_RESULT = '本轮已停止，正在进行中的工具调用被一并终止。'
+
+/**
+ * 用户单独取消一次工具调用时，后端固定回传的文本。
+ *
+ * 与 internal/agent 的 CancelledOutput 必须完全一致：历史回放时靠它把这次调用
+ * 画成「已取消」而不是「完成」——否则重启一次，被取消的工具看上去就执行成功了。
+ */
+export const CANCELLED_TOOL_RESULT = '用户手动取消'
+
+/**
+ * 工具自身失败时，后端回传给模型的固定文本前缀。
+ *
+ * 与 internal/agent 的 ToolFailureMarker 必须完全一致：工具失败不再中断整轮，
+ * 失败文本会作为工具结果落库，历史回放靠这个前缀把该次调用重新画成「失败」
+ * 而不是「完成」（否则重启一次，失败的调用看上去就执行成功了）。
+ */
+export const TOOL_FAILURE_RESULT = '工具执行失败：'
+
+/** 消息在界面上的统一形态。 */
+export interface ChatItem {
+  id: string
+  /** 持久化消息的序号，0 表示尚未落库（流式占位）。 */
+  seq: number
+  role: ChatRole
+  content: string
+  reasoning: string
+  /** 已发生的工具调用，按发生顺序排列。 */
+  tools: ToolCallView[]
+  /** 随这条消息发送的图片附件。 */
+  attachments: AttachmentView[]
+  /** 流式进行中。 */
+  pending: boolean
+  /** 本轮错误文案。 */
+  error: string
+  /** 产生时间（毫秒），0 表示未知。 */
+  createdAt: number
+  /** 该条助手消息的 token 用量，0 表示未回报。 */
+  promptTokens: number
+  completionTokens: number
+  /** 用户评价：good / bad / 空串。 */
+  feedback: MessageFeedback
+  /** 本轮从发出到结束的耗时（毫秒），0 表示未知。 */
+  durationMs: number
+  /** 本轮是被用户主动停止的（与自然完成、出错区分）。 */
+  stopped: boolean
+  /**
+   * 本段后面还有下一轮（被引导打断后继续）。
+   *
+   * 有它时这一条只是「被打断的上一段」，不能标「已停止」也不能标「完成」，
+   * 否则用户看到的就是「先完成了，然后又冒出回复」。
+   */
+  continued: boolean
+}
+
+/** 把工具参数 JSON 压成一行摘要，用于折叠态展示。 */
+export function summarizeToolArguments(raw: string): string {
+  const text = raw.trim()
+  if (!text) return ''
+  try {
+    const parsed = JSON.parse(text) as Record<string, unknown>
+    // 优先展示最能说明影响面的字段。
+    for (const key of ['path', 'command', 'pattern', 'query', 'glob']) {
+      const value = parsed[key]
+      if (typeof value === 'string' && value.trim()) {
+        return `${key}: ${value}`
+      }
+    }
+    const first = Object.entries(parsed)[0]
+    if (first) {
+      const [key, value] = first
+      return `${key}: ${typeof value === 'string' ? value : JSON.stringify(value)}`
+    }
+  } catch {
+    // 参数不是合法 JSON 时退回原文，不做猜测。
+  }
+  return text
+}
+
+/** 把 JSON 参数格式化为可读的多行文本。 */
+export function prettyArguments(raw: string): string {
+  const text = raw.trim()
+  if (!text) return ''
+  try {
+    return JSON.stringify(JSON.parse(text), null, 2)
+  } catch {
+    return text
+  }
+}
+
+/** 工具名到中文动词的映射，未知工具直接显示原名。 */
+const TOOL_LABELS: Record<string, string> = {
+  read: '读取文件',
+  write: '写入文件',
+  edit: '编辑文件',
+  find: '查找文件',
+  grep: '搜索内容',
+  bash: '执行命令',
+  todo_write: '更新待办',
+  read_skill: '读取技能',
+  read_img: '读取图片',
+  read_video: '读取视频',
+  read_audio: '读取音频',
+  run_command_background: '后台执行',
+  check_background_task: '查看后台任务',
+  list_background_tasks: '列出后台任务',
+  stop_background_task: '停止后台任务',
+}
+
+/** 返回工具的中文标签。 */
+export function toolLabel(name: string): string {
+  return TOOL_LABELS[name] ?? name
+}
+
+/** 把毫秒耗时格式化为人类可读文本。 */
+export function formatDuration(ms: number): string {
+  if (ms <= 0) return ''
+  if (ms < 1000) return `${ms}ms`
+  return `${(ms / 1000).toFixed(1)}s`
+}
+
+/** 把时间戳格式化为相对时间，用于会话列表。 */
+export function formatRelativeTime(timestamp: number): string {
+  if (!timestamp) return ''
+  const diff = Date.now() - timestamp
+  if (diff < 60_000) return '刚刚'
+  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)} 分钟前`
+  if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)} 小时前`
+  const days = Math.floor(diff / 86_400_000)
+  if (days === 1) return '昨天'
+  if (days < 30) return `${days} 天前`
+  return new Date(timestamp).toLocaleDateString('zh-CN')
+}
+
+/** 主导航视图：左侧图标轨道上的七个入口。 */
+export type ViewKey =
+  | 'chat'
+  | 'providers'
+  | 'mcp'
+  | 'skills'
+  | 'tasks'
+  | 'usage'
+  | 'settings'
+
+/** 导航项文案。 */
+export const VIEW_LABELS: Record<ViewKey, string> = {
+  chat: '对话',
+  providers: '供应商',
+  mcp: 'MCP（全局）',
+  skills: '技能（全局）',
+  tasks: '任务与审批',
+  usage: '用量',
+  settings: '设置',
+}
+
+/** 待办项在界面上的形态，status 已归一化。 */
+export interface TodoView {
+  id: string
+  content: string
+  activeForm: string
+  status: 'pending' | 'in_progress' | 'completed'
+}
+
+/** 对话面板向框架层回报的实时状态，供右侧上下文面板与底部状态条使用。 */
+export interface ChatContextState {
+  todos: TodoView[]
+  running: boolean
+  /** 会话累计 token，均在未回报时为 0。 */
+  promptTokens: number
+  completionTokens: number
+  /**
+   * 上下文占用水位（最近一次请求的输入 token），压缩后归零。
+   *
+   * 与累计值分开：累计值是历史总和，用它算占比会让压缩看起来没生效。
+   */
+  contextUsed: number
+}
+
+/** 把字节数格式化为便于阅读的形式。 */
+export function formatBytes(bytes: number): string {
+  if (!bytes) return '0 B'
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`
+}
+
+/** 把数字按所在档位换算成 k / M / B，小数值保留一位有效小数。
+ *
+ * 千位以下直接容易读；大于等于 1000 时升档，避免界面上出现 `1378264` 这种长串。
+ * 单位用大写 M/B（与常见用量面板一致），k 保持小写与既有风格一致。
+ */
+function scaleUnit(value: number, units: readonly string[], base: number): string {
+  let scaled = value
+  let step = 0
+  while (scaled >= base && step < units.length - 1) {
+    scaled /= base
+    step += 1
+  }
+  const label = units[step]
+  if (!label) return String(value)
+  // 整数档位不摆出 `.0`：`128k` 比 `128.0k` 干净。
+  const text = scaled >= 100 ? String(Math.round(scaled)) : scaled.toFixed(1).replace(/\.0$/, '')
+  return `${text}${label}`
+}
+
+/** 把 token 数格式化为 k / M / B。 */
+export function formatTokens(value: number): string {
+  if (!Number.isFinite(value) || value <= 0) return '0'
+  return scaleUnit(value, ['', 'k', 'M', 'B'], 1000)
+}
+
+/** 把消息列表按「用户消息」划分成轮次，返回每轮的起始下标。 */
+export function turnStarts(items: ChatItem[]): number[] {
+  const starts: number[] = []
+  items.forEach((item, index) => {
+    if (item.role === 'user') starts.push(index)
+  })
+  return starts
+}
+
+/** 判断一条助手消息所属的轮次序号（从 1 开始）；没有用户消息时返回 0。 */
+export function turnNumberOf(items: ChatItem[], index: number): number {
+  let turn = 0
+  for (let i = 0; i <= index && i < items.length; i += 1) {
+    if (items[i].role === 'user') turn += 1
+  }
+  return turn
+}
+
+/** 一轮的展示状态：出错优先，其次「已转到下一轮」，再次停止，否则视为完成。 */
+export function turnStatus(item: ChatItem): TurnStatus {
+  if (item.error) return 'error'
+  if (item.continued) return 'continued'
+  if (item.stopped) return 'stopped'
+  return 'completed'
+}
+
+/** 轮次状态文案。 */
+export const TURN_STATUS_LABELS: Record<TurnStatus, string> = {
+  completed: '完成',
+  stopped: '已停止',
+  error: '失败',
+  // 被引导/排队接力：这一段已结束，但整段对话还在继续。
+  continued: '已转到下一轮',
+}

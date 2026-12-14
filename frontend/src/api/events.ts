@@ -1,0 +1,226 @@
+// 事件订阅：与 internal/events 的事件名和载荷保持一致。
+
+export const EVENT_DELTA = 'agent:delta'
+export const EVENT_USER = 'agent:user'
+export const EVENT_TOOL = 'agent:tool'
+export const EVENT_DONE = 'agent:done'
+export const EVENT_ERROR = 'agent:error'
+export const EVENT_SUMMARIZE = 'agent:summarize'
+export const EVENT_APPROVAL = 'agent:approval'
+export const EVENT_USAGE = 'agent:usage'
+export const EVENT_TODOS = 'agent:todos'
+export const EVENT_ASK = 'agent:ask'
+export const EVENT_COMPACTING = 'agent:compacting'
+export const EVENT_QUEUED = 'agent:queued'
+/** 一次模型请求失败、即将重试；界面据此展示重试抽屉。 */
+export const EVENT_RETRY = 'agent:retry'
+/** 重试后的请求已成功，界面据此销毁重试抽屉。 */
+export const EVENT_RETRY_OK = 'agent:retry-ok'
+
+export interface DeltaPayload {
+  sessionId: string
+  content: string
+  reasoning?: string
+}
+
+export interface UserPayload {
+  sessionId: string
+  /** 用户消息落库后的真实 id；前端用它替换本地占位 id。 */
+  messageId: string
+  /** 该消息的持久序号，0 表示后端未给出（不应发生）。 */
+  seq: number
+  /**
+   * 前端发送时生成的占位 id，后端原样回传。
+   *
+   * 引导插队会改变落库顺序，因此不能只按到达顺序认领回执；
+   * 空值表示这条消息不是由前端输入框发出的（例如重新生成）。
+   */
+  localId?: string
+}
+
+export interface ToolPayload {
+  sessionId: string
+  /**
+   * 模型给出的工具调用标识，与消息里 toolCalls[].id 同源。
+   *
+   * **配对一律按 callId**：index 只是后端分配顺序，
+   * 面板重挂载后新事件从 0 重新分配，对不上历史里的某次调用。
+   * 空串表示后端未提供（自建调用），只能按 index 兜底展示。
+   */
+  callId?: string
+  /** 本轮内的工具调用分配序号，仅用于排序与兜底。 */
+  index: number
+  toolName: string
+  /** 模型给出的原始 JSON 参数。 */
+  arguments?: string
+  /** 回传给模型的文本结果；running 阶段缺省。 */
+  content?: string
+  /** running | ok | denied | error。 */
+  status: string
+  durationMs?: number
+  error?: string
+}
+
+export interface DonePayload {
+  sessionId: string
+  content: string
+  /** 本轮更新后的会话标题；缺省表示标题未变。 */
+  title?: string
+  /** 最后一条助手消息落库后的真实 id；前端用它把流式占位项对齐。 */
+  messageId?: string
+  /** 同一条消息的持久序号，用于填充分支边界。 */
+  seq?: number
+  /** 本轮是否为用户主动停止：停止是后端事实，跨会话切换后仍然成立。 */
+  stopped?: boolean
+  /**
+   * 本轮结束后队列里还有下一条要执行。
+   *
+   * 引导插队会先停当前回合，被停的回合会发一个 done；
+   * 若不带这个标志，前端会把整段结算掉（标「完成」、停止按钮消失、
+   * streamId 清空），紧接着的 delta 又新建一个气泡——
+   * 看起来就是「先完成了，然后又冒出回复」。
+   */
+  more?: boolean
+  /**
+   * 本轮以报错结束时的错误文本，缺省表示正常完成。
+   *
+   * 与 content 同属一条事件：已生成的内容已先落库。
+   * 不能当成独立的 agent:error 处理——那会再建一个气泡，
+   * 同一轮就变成「一段正文 + 一个错误卡」两张。
+   */
+  error?: string
+}
+
+export interface ErrorPayload {
+  sessionId: string
+  message: string
+}
+
+export interface SummarizePayload {
+  sessionId: string
+  summary: string
+  summarizedUntil: number
+}
+
+export interface ApprovalPayload {
+  sessionId: string
+  requestId: string
+  toolName: string
+  arguments: string
+  policy: string
+}
+
+export interface UsagePayload {
+  sessionId: string
+  promptTokens: number
+  completionTokens: number
+  totalPromptTokens: number
+  totalCompletionTokens: number
+  /** 上下文占用水位（最近一次请求的输入侧 token），压缩后归零。 */
+  contextUsed: number
+}
+
+/** 带选项的提问：用户回答后才继续本轮。 */
+export interface AskPayload {
+  sessionId: string
+  requestId: string
+  question: string
+  /** 空数组表示自由输入。 */
+  options?: string[]
+}
+
+/** 压缩开始（手动或自动）。 */
+export interface CompactingPayload {
+  sessionId: string
+  manual: boolean
+}
+
+/** 消息已进入排队、开始执行或队列变化，等当前回合结束后执行。 */
+export interface QueuedPayload {
+  sessionId: string
+  /** 当前会话排队中的消息总数。 */
+  pending: number
+  /** 为真表示本次变化来自「引导」入队。 */
+  steer: boolean
+  /** 队列快照（按排队顺序）；为空表示队列已清空。 */
+  items?: QueuedItem[]
+}
+
+/** 队列中的一条消息：尚未落库，只能用前端生成的占位 id 识别。 */
+export interface QueuedItem {
+  localId?: string
+  content: string
+  /** 附件元数据；列表快照不带 dataUrl，取详情时才有。 */
+  attachments?: QueuedAttachment[]
+}
+
+/** 一次模型请求失败后的重试通知。
+ *
+ * 描述的是「当前这一轮」正在发生的重试，不是历史累积：
+ * 成功后推 retry-ok，下一次失败属于新的一轮。
+ */
+export interface RetryPayload {
+  sessionId: string
+  /** 第几次重试（从 1 开始）。 */
+  attempt: number
+  /** 本轮允许的最大重试次数。 */
+  maxAttempts: number
+  /** 触发重试的错误原文。 */
+  error: string
+  /** 本次重试前的等待毫秒数。 */
+  delayMs: number
+  /** 事件产生时间（毫秒）。 */
+  at: number
+}
+
+/** 队列消息的附件元数据。
+ *
+ * 列表快照里 DataURL 为空：一张 8MB 图 base64 后近 11MB，
+ * 队列每次变化都推全量会把桥撑爆。编辑时才走 queuedMessageDetail 取完整内容。
+ */
+export interface QueuedAttachment {
+  name?: string
+  mimeType: string
+  bytes?: number
+  dataUrl?: string
+}
+
+/** 一个会话全部挂起中的审批与提问。 */
+export interface InteractionPayload {
+  sessionId: string
+  approvals?: ApprovalPayload[]
+  asks?: AskPayload[]
+}
+
+export interface TodoItem {
+  id: string
+  content: string
+  activeForm: string
+  status: 'pending' | 'in_progress' | 'completed'
+}
+
+export interface TodosPayload {
+  sessionId: string
+  items: TodoItem[]
+}
+
+declare global {
+  interface Window {
+    runtime?: {
+      EventsOn(name: string, callback: (payload: unknown) => void): () => void
+      EventsOff(name: string, ...additionalNames: string[]): void
+    }
+  }
+}
+
+/**
+ * 订阅一个后端事件，返回取消订阅函数。
+ * 在 wails 之外（纯浏览器预览）运行时会退化为空订阅。
+ */
+export function onEvent<T>(name: string, handler: (payload: T) => void): () => void {
+  const runtime = window.runtime
+  if (!runtime) {
+    return () => {}
+  }
+  return runtime.EventsOn(name, (payload) => handler(payload as T))
+}

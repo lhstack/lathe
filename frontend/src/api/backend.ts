@@ -1,0 +1,763 @@
+// 后端绑定：直接调用 Wails 注入的 window.go.main.App，避免依赖代码生成。
+//
+// 字段名与 Go 侧 json tag 一一对应。
+
+import type { ApprovalPayload, AskPayload, QueuedItem } from './events'
+
+export interface ProviderModel {
+  id: string
+  providerId: string
+  name: string
+  label: string
+  contextWindow: number
+  reasoning: string
+  /** 模型输入模态，逗号分隔（text,image,video,audio）；决定注册哪些读取工具。 */
+  capabilities: string
+  createdAt: number
+}
+
+/** 附件元信息，与 internal/store.Attachment 一一对应。 */
+export interface MessageAttachment {
+  id: string
+  /** 用户附上时的原始文件名，仅用于展示与模型识别。 */
+  name: string
+  mimeType: string
+  /** 相对数据目录的存储路径。 */
+  path: string
+  bytes: number
+}
+
+/** 待发送的附件，与 internal/chat.Attachment 一一对应。 */
+export interface AttachmentInput {
+  /** 原始文件名，粘贴的图片可能为空。 */
+  name: string
+  mimeType: string
+  /** 允许带 data URL 前缀；后端会自己去掉。 */
+  base64Data: string
+}
+
+export interface ProviderView {
+  id: string
+  name: string
+  baseURL: string
+  /** 请求协议：openai-chat | anthropic。决定推理参数形状。 */
+  protocol: string
+  hasAPIKey: boolean
+  apiKeyPreview: string
+  models: ProviderModel[] | null
+}
+
+export interface Session {
+  id: string
+  title: string
+  providerId: string
+  modelId: string
+  reasoning: string
+  /** 审批档位：suggest | auto-edit | full-auto。 */
+  approval: string
+  /** 创建时快照的工作目录；会话创建后不可更改。 */
+  workDir: string
+  /** 压缩摘要专用的供应商与模型；两者都为空表示跟随会话当前模型。 */
+  compactionProviderId: string
+  compactionModelId: string
+  /** 上下文占用水位（最近一次请求的输入侧 token），压缩后归零。 */
+  contextUsed: number
+  /** 是否置顶。置顶会话在列表最前，不受更新时间影响。 */
+  pinned: boolean
+  /** 是否归档。归档会话默认收进「已归档」分组。 */
+  archived: boolean
+  createdAt: number
+  updatedAt: number
+}
+
+/** 一次工具审批的审计记录，与 internal/store.ApprovalRecord 一一对应。 */
+export interface ApprovalRecord {
+  id: string
+  sessionId: string
+  requestId: string
+  toolName: string
+  policy: string
+  arguments: string
+  approved: boolean
+  alwaysAllow: boolean
+  reason: string
+  createdAt: number
+}
+
+/** 某个会话的用量汇总，与 internal/store.SessionUsageRow 一一对应。 */
+export interface SessionUsageRow {
+  sessionId: string
+  title: string
+  promptTokens: number
+  completionTokens: number
+  messages: number
+  updatedAt: number
+}
+
+/** 工作区目录条目，与 internal/tools.DirEntry 一一对应。 */
+export interface DirEntry {
+  name: string
+  path: string
+  isDir: boolean
+  size: number
+  modTime: number
+}
+
+/** 一次工作区目录浏览结果。 */
+export interface DirListing {
+  path: string
+  parent: string
+  entries: DirEntry[] | null
+  truncated: boolean
+}
+
+/** 一次工作区文件读取结果。 */
+export interface FileContent {
+  path: string
+  content: string
+  size: number
+  language: string
+  /** 内容总行数，供预览侧渲染行号列。 */
+  totalLines: number
+  binary: boolean
+  truncated: boolean
+}
+
+/** 二进制预览结果，与 internal/tools.BinaryContent 一一对应。 */
+export interface BinaryContent {
+  path: string
+  /** 可直接赋给 img/video/audio 的 src。 */
+  dataUrl: string
+  mimeType: string
+  size: number
+  /** 超过读取上限时只拿到前一部分，媒体通常无法解码，界面必须提示。 */
+  truncated: boolean
+}
+
+export interface SessionUsage {
+  promptTokens: number
+  completionTokens: number
+}
+
+/** 子代理定义，与 internal/store.SubAgent 一一对应。 */
+export interface SubAgentView {
+  id: string
+  name: string
+  description: string
+  providerId: string
+  modelId: string
+  instruction: string
+  createdAt: number
+  updatedAt: number
+}
+
+/** 后台命令任务，与 internal/chat.BackgroundTaskView 一一对应。 */
+export interface BackgroundTaskView {
+  id: string
+  command: string
+  status: string
+  exitCode: number
+  startedAt: number
+  finishedAt: number
+  output: string
+}
+
+/** 全局偏好，与 internal/store.Settings 一一对应。 */
+export interface Settings {
+  defaultApproval: string
+  contextTokens: number
+  workDir: string
+  /** 单次模型请求的最大重试次数，0 表示失败即报错。 */
+  retryMax: number
+  /** 两次重试之间的等待毫秒数。 */
+  retryDelayMs: number
+  /** bash 工具使用的 shell ID；空串表示平台默认。 */
+  commandShell: string
+}
+
+/** shell 目录里的一项，与 internal/shell.Option 一一对应。 */
+export interface ShellOption {
+  id: string
+  label: string
+  dialect: string
+  /** 当前机器上是否真的能解析到它。 */
+  available: boolean
+  /** 是否平台默认项（不是当前选中项）。 */
+  isDefault: boolean
+  /** 不可用时的原因，供界面直接展示。 */
+  detail?: string
+}
+
+/** shell 目录快照，与 internal/shell.Catalog 一一对应。 */
+export interface ShellCatalog {
+  /** 持久化配置的 ID（已按白名单与平台校正）。 */
+  configuredId: string
+  /** 真正会被使用的 shell；机器上一个都没有时缺失。 */
+  effective?: ShellOption
+  /** 配置项不可用、已回落到别的 shell。 */
+  fallback: boolean
+  choices: ShellOption[]
+}
+
+/** 运行期生效状态，与 internal/chat.RuntimeInfo 一一对应。 */
+export interface RuntimeInfo {
+  workDir: string
+  workDirSource: string
+  agentsMDInjected: boolean
+  agentsMDPath: string
+  agentsMDRunes: number
+  contextTokens: number
+}
+
+/** 一条命中关键词的消息，与 internal/store.MessageHit 一一对应。 */
+export interface MessageHit {
+  messageId: string
+  sessionId: string
+  sessionTitle: string
+  role: string
+  snippet: string
+  createdAt: number
+}
+
+/** 待办项，与 internal/events.TodoItem 一一对应。 */
+export interface TodoItemView {
+  id: string
+  content: string
+  activeForm: string
+  status: string
+}
+
+/** 目录选择器里的一个子目录节点。 */
+export interface DirNode {
+  name: string
+  path: string
+}
+
+/** 一次目录导航结果，只有子目录、不含文件。 */
+export interface DirTree {
+  path: string
+  parent: string
+  dirs: DirNode[] | null
+  truncated: boolean
+}
+
+export interface MessageToolCall {  id: string
+  name: string
+  arguments: string
+}
+
+export interface Message {
+  id: string
+  sessionId: string
+  seq: number
+  role: string
+  content: string
+  reasoning: string
+  toolName: string
+  toolCallId: string
+  /** 助手消息发起的工具调用，回放历史时据此重建卡片。 */
+  toolCalls: MessageToolCall[] | null
+  /** 随消息发送的附件（只存元信息，二进制在数据目录里）。 */
+  attachments: MessageAttachment[] | null
+  /** 用户评价：good / bad / 空串（未评价）。 */
+  feedback: string
+  /** 这条助手消息所属的回合是否被用户主动停止；回放时据此恢复「已停止」。 */
+  stopped: boolean
+  promptTokens: number
+  completionTokens: number
+  createdAt: number
+}
+
+/** 一台 MCP 服务器，与 internal/chat.MCPServerView 一一对应。凭据值不回传，只给键名。 */
+export interface MCPServerView {
+  name: string
+  transport: string
+  command: string
+  args: string[] | null
+  url: string
+  /** global | project */
+  scope: string
+  source: string
+  envKeys: string[] | null
+  headerKeys: string[] | null
+}
+
+/** 一台服务器提供的工具，与 internal/chat.MCPToolView 一一对应。 */
+export interface MCPToolView {
+  server: string
+  name: string
+  exposedName: string
+  description: string
+}
+
+/** 某个工作目录下的 MCP 完整状态，与 internal/chat.MCPStatus 一一对应。 */
+export interface MCPStatus {
+  workDir: string
+  servers: MCPServerView[] | null
+  tools: MCPToolView[] | null
+  /** 服务器名 → 启动失败原因。 */
+  failures: Record<string, string> | null
+  configErrors: string[] | null
+}
+
+/** 一个技能包，与 internal/chat.SkillView 一一对应。 */
+export interface SkillView {
+  name: string
+  description: string
+  body: string
+  /** global | project */
+  scope: string
+  path: string
+}
+
+/** 技能目录与清单，与 internal/chat.SkillStatus 一一对应。 */
+export interface SkillStatus {
+  workDir: string
+  globalDir: string
+  projectDir: string
+  skills: SkillView[] | null
+  errors: string[] | null
+}
+
+/** 批量导入里单个技能的结果，与 internal/chat.SkillImportResult 一一对应。 */
+export interface SkillImportResult {
+  name: string
+  source: string
+  /** imported | skipped | failed */
+  status: string
+  reason: string
+}
+
+declare global {
+  interface Window {
+    go?: {
+      main: {
+        App: {
+          // 供应商与模型
+          ListProviders(): Promise<ProviderView[] | null>
+          CreateProvider(
+            name: string,
+            baseURL: string,
+            apiKey: string,
+            modelName: string,
+            protocol: string,
+          ): Promise<ProviderView>
+          UpdateProvider(
+            providerId: string,
+            name: string,
+            baseURL: string,
+            apiKey: string,
+            protocol: string,
+          ): Promise<void>
+          DeleteProvider(providerId: string): Promise<void>
+          ClearProviderKey(providerId: string): Promise<void>
+          TestProvider(providerId: string): Promise<string[] | null>
+          SyncModels(providerId: string, modelNames: string[]): Promise<ProviderModel[] | null>
+          CreateModel(
+            providerId: string,
+            modelName: string,
+            label: string,
+            contextWindow: number,
+            capabilities: string[],
+          ): Promise<ProviderModel>
+          UpdateModel(
+            modelId: string,
+            label: string,
+            contextWindow: number,
+            reasoning: string,
+            capabilities: string[],
+          ): Promise<void>
+          DeleteModel(modelId: string): Promise<void>
+
+          // 会话
+          CreateSession(title: string, workDir: string): Promise<Session>
+          ListSessions(): Promise<Session[] | null>
+          GetSession(sessionId: string): Promise<Session>
+          ListMessages(sessionId: string): Promise<Message[] | null>
+          RenameSession(sessionId: string, title: string): Promise<void>
+          DeleteSession(sessionId: string): Promise<void>
+          SetSessionModel(
+            sessionId: string,
+            providerId: string,
+            modelId: string,
+            reasoning: string,
+          ): Promise<void>
+
+          // 对话
+          SendMessage(
+            sessionId: string,
+            content: string,
+            reasoning: string,
+            files: AttachmentInput[] | null,
+          ): Promise<void>
+          // 会话忙时排队或插队发送；steer 为真时先停掉当前回合。
+          SendQueuedMessage(
+            sessionId: string,
+            content: string,
+            reasoning: string,
+            files: AttachmentInput[] | null,
+            steer: boolean,
+          ): Promise<void>
+          // 带本地占位 id 的发送：排队/插队时用于把回执贴回正确的气泡。
+          SendTrackedMessage(
+            sessionId: string,
+            content: string,
+            reasoning: string,
+            localId: string,
+            files: AttachmentInput[] | null,
+          ): Promise<void>
+          SendTrackedQueuedMessage(
+            sessionId: string,
+            content: string,
+            reasoning: string,
+            localId: string,
+            files: AttachmentInput[] | null,
+            steer: boolean,
+          ): Promise<void>
+          // 会话真实的后台执行与排队状态。
+          SessionRunState(sessionId: string): Promise<{
+            running: boolean
+            pending: number
+            queued?: QueuedItem[]
+          }>
+          // 会话当前挂起中的审批与提问（切换会话后靠它恢复卡片）。
+          PendingInteractions(sessionId: string): Promise<{
+            sessionId: string
+            approvals?: ApprovalPayload[]
+            asks?: AskPayload[]
+          }>
+          // 把队列里的某一条提到队头并打断当前回合（引导）。
+          SteerQueuedMessage(sessionId: string, localId: string): Promise<void>
+          // 把一条尚未开始执行的排队消息撤单。
+          CancelQueuedMessage(sessionId: string, localId: string): Promise<void>
+          // 原地替换一条排队消息的正文与附件（不改排队位置）。
+          EditQueuedMessage(
+            sessionId: string,
+            localId: string,
+            content: string,
+            files: AttachmentInput[] | null,
+          ): Promise<void>
+          // 按需取一条排队消息的完整内容（含附件 data URL）。
+          QueuedMessageDetail(sessionId: string, localId: string): Promise<QueuedItem>
+          StopMessage(sessionId: string): Promise<void>
+          // 单独取消一次正在执行的工具调用，回合本身继续。
+          CancelToolCall(sessionId: string, callId: string): Promise<void>
+          // 从界面退出应用（与托盘「退出」同一条路径）。
+          Quit(): Promise<void>
+          ReasoningLevels(): Promise<string[]>
+          Protocols(): Promise<string[]>
+          ProtocolReasoningLevels(): Promise<Record<string, string[]>>
+          ReasoningLevelsForProtocol(protocol: string): Promise<string[]>
+          ApprovalModes(): Promise<string[]>
+          SetSessionApproval(sessionId: string, approval: string): Promise<void>
+          ResolveApproval(
+            requestId: string,
+            approved: boolean,
+            alwaysAllow: boolean,
+            reason: string,
+          ): Promise<void>
+          SessionUsage(sessionId: string): Promise<SessionUsage>
+          UsageTotals(): Promise<SessionUsage>
+          UsageBySession(limit: number): Promise<SessionUsageRow[] | null>
+          SessionTodos(sessionId: string): Promise<TodoItemView[] | null>
+          WorkDir(): Promise<string>
+          SetSessionPinned(sessionId: string, pinned: boolean): Promise<void>
+          SetSessionArchived(sessionId: string, archived: boolean): Promise<void>
+          ListApprovals(sessionId: string, limit: number): Promise<ApprovalRecord[] | null>
+          BrowseDir(sessionId: string, path: string): Promise<DirListing>
+          ReadWorkspaceFile(sessionId: string, path: string): Promise<FileContent>
+          ReadWorkspaceBinary(sessionId: string, path: string): Promise<BinaryContent>
+          BrowseDirectories(path: string): Promise<DirTree>
+          CreateDirectory(parentPath: string, name: string): Promise<string>
+          PickDirectory(): Promise<string>
+          /** 把附件读成 data URL，用于气泡里的缩略图。 */
+          ReadAttachment(path: string, mimeType: string): Promise<string>
+          /** 附件在磁盘上的绝对路径，供「复制文件路径」与「在系统中打开」使用。 */
+          AttachmentPath(path: string): Promise<string>
+          /** 在系统文件管理器中定位该附件。 */
+          RevealAttachment(path: string): Promise<void>
+
+          // 全局设置与运行期状态
+          GetSettings(): Promise<Settings>
+          SaveSettings(settings: Settings): Promise<void>
+          ShellCatalog(): Promise<ShellCatalog>
+          RuntimeInfo(sessionId: string): Promise<RuntimeInfo>
+
+          // 重新生成与内容检索
+          RegenerateMessage(sessionId: string): Promise<void>
+          SearchMessages(keyword: string, limit: number): Promise<MessageHit[] | null>
+          ExportSessionMarkdown(sessionId: string): Promise<string>
+
+          // 消息评价与分支会话
+          SetMessageFeedback(messageId: string, feedback: string): Promise<void>
+          DeleteMessage(sessionId: string, messageId: string): Promise<void>
+          BranchSession(sessionId: string, untilSeq: number): Promise<Session>
+
+          // 手动压缩历史
+          CompactSession(sessionId: string): Promise<CompactResult>
+          ClearSessionMessages(sessionId: string): Promise<void>
+          SetSessionCompactionModel(
+            sessionId: string,
+            providerId: string,
+            modelId: string,
+          ): Promise<void>
+
+          // 带选项的提问
+          ResolveAsk(requestId: string, answer: string): Promise<void>
+
+          // 子代理
+          ListSubAgents(): Promise<SubAgentView[] | null>
+          SaveSubAgent(item: SubAgentView): Promise<SubAgentView>
+          DeleteSubAgent(id: string): Promise<void>
+          SessionSubAgents(
+            sessionId: string,
+          ): Promise<{ agents: SubAgentView[] | null; enabled: string[] | null }>
+          SetSessionSubAgents(sessionId: string, ids: string[]): Promise<void>
+
+          // 后台命令
+          BackgroundTasks(sessionId: string): Promise<BackgroundTaskView[] | null>
+          StopBackgroundTask(sessionId: string, taskId: string): Promise<void>
+
+          // MCP 与 Skills
+          MCPStatus(workDir: string, retry: boolean): Promise<MCPStatus>
+          SaveMCPServer(
+            workDir: string,
+            scope: string,
+            name: string,
+            transport: string,
+            command: string,
+            args: string[] | null,
+            url: string,
+            env: Record<string, string> | null,
+            headers: Record<string, string> | null,
+          ): Promise<void>
+          DeleteMCPServer(workDir: string, scope: string, name: string): Promise<void>
+          SkillStatus(workDir: string): Promise<SkillStatus>
+          SaveSkill(
+            workDir: string,
+            scope: string,
+            name: string,
+            description: string,
+            body: string,
+          ): Promise<void>
+          DeleteSkill(workDir: string, scope: string, name: string): Promise<void>
+          ImportSkills(
+            workDir: string,
+            scope: string,
+            sourceDir: string,
+          ): Promise<SkillImportResult[] | null>
+          PickSkillSourceDir(): Promise<string>
+        }
+      }
+    }
+  }
+}
+
+/** 一次手动压缩的结果，与 internal/chat.CompactResult 一一对应。 */
+export interface CompactResult {
+  /** 压缩后的摘要边界，此前的消息不再回放原文。 */
+  summarizedUntil: number
+  /** 摘要字符数，供界面提示工作量。 */
+  summaryRunes: number
+}
+
+/** 返回已注入的 Wails 绑定，未注入时抛出明确错误。 */
+function app() {
+  const bound = window.go?.main?.App
+  if (!bound) {
+    throw new Error('后端绑定不可用：请在应用窗口内运行')
+  }
+  return bound
+}
+
+export const backend = {
+  listProviders: async () => (await app().ListProviders()) ?? [],
+  createProvider: (name: string, baseURL: string, apiKey: string, modelName: string, protocol: string) =>
+    app().CreateProvider(name, baseURL, apiKey, modelName, protocol),
+  updateProvider: (providerId: string, name: string, baseURL: string, apiKey: string, protocol: string) =>
+    app().UpdateProvider(providerId, name, baseURL, apiKey, protocol),
+  deleteProvider: (providerId: string) => app().DeleteProvider(providerId),
+  clearProviderKey: (providerId: string) => app().ClearProviderKey(providerId),
+  testProvider: async (providerId: string) => (await app().TestProvider(providerId)) ?? [],
+  syncModels: async (providerId: string, modelNames: string[]) =>
+    (await app().SyncModels(providerId, modelNames)) ?? [],
+  createModel: (
+    providerId: string,
+    modelName: string,
+    label: string,
+    contextWindow: number,
+    capabilities: string[],
+  ) => app().CreateModel(providerId, modelName, label, contextWindow, capabilities),
+  updateModel: (
+    modelId: string,
+    label: string,
+    contextWindow: number,
+    reasoning: string,
+    capabilities: string[],
+  ) => app().UpdateModel(modelId, label, contextWindow, reasoning, capabilities),
+  deleteModel: (modelId: string) => app().DeleteModel(modelId),
+
+  createSession: (title: string, workDir: string) => app().CreateSession(title, workDir),
+  listSessions: async () => (await app().ListSessions()) ?? [],
+  getSession: (sessionId: string) => app().GetSession(sessionId),
+  listMessages: async (sessionId: string) => (await app().ListMessages(sessionId)) ?? [],
+  renameSession: (sessionId: string, title: string) => app().RenameSession(sessionId, title),
+  deleteSession: (sessionId: string) => app().DeleteSession(sessionId),
+  setSessionModel: (sessionId: string, providerId: string, modelId: string, reasoning: string) =>
+    app().SetSessionModel(sessionId, providerId, modelId, reasoning),
+
+  sendMessage: (
+    sessionId: string,
+    content: string,
+    reasoning: string,
+    files: AttachmentInput[] | null,
+  ) => app().SendMessage(sessionId, content, reasoning, files),
+  sendTrackedMessage: (
+    sessionId: string,
+    content: string,
+    reasoning: string,
+    localId: string,
+    files: AttachmentInput[] | null,
+  ) => app().SendTrackedMessage(sessionId, content, reasoning, localId, files),
+  sendTrackedQueuedMessage: (
+    sessionId: string,
+    content: string,
+    reasoning: string,
+    localId: string,
+    files: AttachmentInput[] | null,
+    steer: boolean,
+  ) => app().SendTrackedQueuedMessage(sessionId, content, reasoning, localId, files, steer),
+  sendQueuedMessage: (
+    sessionId: string,
+    content: string,
+    reasoning: string,
+    files: AttachmentInput[] | null,
+    steer: boolean,
+  ) => app().SendQueuedMessage(sessionId, content, reasoning, files, steer),
+  sessionRunState: (sessionId: string) => app().SessionRunState(sessionId),
+  pendingInteractions: async (sessionId: string) => {
+    const value = await app().PendingInteractions(sessionId)
+    return {
+      sessionId: value?.sessionId ?? sessionId,
+      approvals: value?.approvals ?? [],
+      asks: value?.asks ?? [],
+    }
+  },
+  steerQueuedMessage: (sessionId: string, localId: string) =>
+    app().SteerQueuedMessage(sessionId, localId),
+  cancelQueuedMessage: (sessionId: string, localId: string) =>
+    app().CancelQueuedMessage(sessionId, localId),
+  editQueuedMessage: (
+    sessionId: string,
+    localId: string,
+    content: string,
+    files: AttachmentInput[] | null,
+  ) => app().EditQueuedMessage(sessionId, localId, content, files),
+  queuedMessageDetail: (sessionId: string, localId: string) =>
+    app().QueuedMessageDetail(sessionId, localId),
+  stopMessage: (sessionId: string) => app().StopMessage(sessionId),
+  cancelToolCall: (sessionId: string, callId: string) =>
+    app().CancelToolCall(sessionId, callId),
+  quit: () => app().Quit(),
+  regenerateMessage: (sessionId: string) => app().RegenerateMessage(sessionId),
+  searchMessages: async (keyword: string, limit: number) =>
+    (await app().SearchMessages(keyword, limit)) ?? [],
+  exportSessionMarkdown: (sessionId: string) => app().ExportSessionMarkdown(sessionId),
+  reasoningLevels: async () => (await app().ReasoningLevels()) ?? [],
+  protocols: async () => (await app().Protocols()) ?? [],
+  /** 协议 → 可选推理级别。一次拿全，避免按供应商逐个请求。 */
+  protocolReasoningLevels: async () => (await app().ProtocolReasoningLevels()) ?? {},
+  reasoningLevelsForProtocol: async (protocol: string) =>
+    (await app().ReasoningLevelsForProtocol(protocol)) ?? [],
+  approvalModes: async () => (await app().ApprovalModes()) ?? [],
+  setSessionApproval: (sessionId: string, approval: string) =>
+    app().SetSessionApproval(sessionId, approval),
+  resolveApproval: (
+    requestId: string,
+    approved: boolean,
+    alwaysAllow: boolean,
+    reason: string,
+  ) => app().ResolveApproval(requestId, approved, alwaysAllow, reason),
+  sessionUsage: (sessionId: string) => app().SessionUsage(sessionId),
+  usageTotals: () => app().UsageTotals(),
+  usageBySession: async (limit: number) => (await app().UsageBySession(limit)) ?? [],
+  sessionTodos: async (sessionId: string) => (await app().SessionTodos(sessionId)) ?? [],
+  workDir: () => app().WorkDir(),
+
+  setSessionPinned: (sessionId: string, pinned: boolean) =>
+    app().SetSessionPinned(sessionId, pinned),
+  setSessionArchived: (sessionId: string, archived: boolean) =>
+    app().SetSessionArchived(sessionId, archived),
+  listApprovals: async (sessionId: string, limit: number) =>
+    (await app().ListApprovals(sessionId, limit)) ?? [],
+
+  browseDir: (sessionId: string, path: string) => app().BrowseDir(sessionId, path),
+  readWorkspaceFile: (sessionId: string, path: string) =>
+    app().ReadWorkspaceFile(sessionId, path),
+  readWorkspaceBinary: (sessionId: string, path: string) =>
+    app().ReadWorkspaceBinary(sessionId, path),
+  browseDirectories: (path: string) => app().BrowseDirectories(path),
+  createDirectory: (parentPath: string, name: string) =>
+    app().CreateDirectory(parentPath, name),
+  pickDirectory: () => app().PickDirectory(),
+  readAttachment: (path: string, mimeType: string) => app().ReadAttachment(path, mimeType),
+  attachmentPath: (path: string) => app().AttachmentPath(path),
+  revealAttachment: (path: string) => app().RevealAttachment(path),
+
+  getSettings: () => app().GetSettings(),
+  saveSettings: (settings: Settings) => app().SaveSettings(settings),
+  shellCatalog: () => app().ShellCatalog(),
+  runtimeInfo: (sessionId: string) => app().RuntimeInfo(sessionId),
+
+  setMessageFeedback: (messageId: string, feedback: string) =>
+    app().SetMessageFeedback(messageId, feedback),
+  deleteMessage: (sessionId: string, messageId: string) =>
+    app().DeleteMessage(sessionId, messageId),
+  branchSession: (sessionId: string, untilSeq: number) =>
+    app().BranchSession(sessionId, untilSeq),
+  compactSession: (sessionId: string) => app().CompactSession(sessionId),
+  clearSessionMessages: (sessionId: string) => app().ClearSessionMessages(sessionId),
+  setSessionCompactionModel: (sessionId: string, providerId: string, modelId: string) =>
+    app().SetSessionCompactionModel(sessionId, providerId, modelId),
+  resolveAsk: (requestId: string, answer: string) => app().ResolveAsk(requestId, answer),
+
+  listSubAgents: async () => (await app().ListSubAgents()) ?? [],
+  saveSubAgent: (item: SubAgentView) => app().SaveSubAgent(item),
+  deleteSubAgent: (id: string) => app().DeleteSubAgent(id),
+  sessionSubAgents: async (sessionId: string) => {
+    const result = await app().SessionSubAgents(sessionId)
+    return { agents: result.agents ?? [], enabled: result.enabled ?? [] }
+  },
+  setSessionSubAgents: (sessionId: string, ids: string[]) =>
+    app().SetSessionSubAgents(sessionId, ids),
+
+  backgroundTasks: async (sessionId: string) =>
+    (await app().BackgroundTasks(sessionId)) ?? [],
+  stopBackgroundTask: (sessionId: string, taskId: string) =>
+    app().StopBackgroundTask(sessionId, taskId),
+
+  mcpStatus: (workDir: string, retry = false) => app().MCPStatus(workDir, retry),
+  saveMCPServer: (
+    workDir: string,
+    scope: string,
+    name: string,
+    transport: string,
+    command: string,
+    args: string[] | null,
+    url: string,
+    // null 表示保持原值：界面不回传凭据，后端据此保留已存的值。
+    env: Record<string, string> | null,
+    headers: Record<string, string> | null,
+  ) => app().SaveMCPServer(workDir, scope, name, transport, command, args, url, env, headers),
+  deleteMCPServer: (workDir: string, scope: string, name: string) =>
+    app().DeleteMCPServer(workDir, scope, name),
+
+  skillStatus: (workDir: string) => app().SkillStatus(workDir),
+  saveSkill: (workDir: string, scope: string, name: string, description: string, body: string) =>
+    app().SaveSkill(workDir, scope, name, description, body),
+  deleteSkill: (workDir: string, scope: string, name: string) =>
+    app().DeleteSkill(workDir, scope, name),
+  importSkills: async (workDir: string, scope: string, sourceDir: string) =>
+    (await app().ImportSkills(workDir, scope, sourceDir)) ?? [],
+  pickSkillSourceDir: () => app().PickSkillSourceDir(),
+}
