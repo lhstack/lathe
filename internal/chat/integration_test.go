@@ -201,6 +201,43 @@ func TestSendWithMockProviderPersistsToolPairing(t *testing.T) {
 	}
 }
 
+// 离线模型先调用工具再生成回答，恰好需要两次迭代。改设置应作用于已有会话的下一轮。
+func TestMaxIterationsAppliesOnNextTurn(t *testing.T) {
+	ctx := t.Context()
+	_, st, _, modelID := newTestService(t)
+	if err := st.UpdateProvider(ctx, store.Provider{ID: "p1", Name: provider.MockProviderName, BaseURL: config.DefaultBaseURL}); err != nil {
+		t.Fatal(err)
+	}
+	bus := newEventBus()
+	service := NewService(st, bus, &config.Config{DataDir: t.TempDir(), WorkDir: t.TempDir()})
+	session := newSession(t, st, modelID)
+	settings, err := service.Settings(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, limit := range []int{1, 2} {
+		settings.MaxIterations = limit
+		if err := service.SaveSettings(ctx, settings); err != nil {
+			t.Fatal(err)
+		}
+		if err := service.Send(ctx, session.ID, "读取目录", "", nil); err != nil {
+			t.Fatal(err)
+		}
+		waitIdleSession(t, service, session.ID)
+		payload, _ := bus.last(events.NameAgentDone)
+		done, ok := payload.(events.Done)
+		if !ok || done.Stopped {
+			t.Fatalf("limit=%d, done=%+v, events=%v", limit, payload, bus.names())
+		}
+		if limit == 1 && (!strings.Contains(done.Error, "最大迭代次数") || strings.Contains(done.Error, "NodeRunError")) {
+			t.Fatalf("达到上限时应给出中文提示，实际为 %q", done.Error)
+		}
+		if limit == 2 && (done.Error != "" || !strings.Contains(done.Content, mockmodel.New().Answer)) {
+			t.Fatalf("提高上限后应能完成回答，实际为 %+v", done)
+		}
+	}
+}
+
 // TestMockFailureKeepsTurnAlive 端到端验证「工具失败不中断整轮」。
 //
 // mock-failure 首轮发出一个参数写坏的 read（不是合法 JSON）。
@@ -584,10 +621,18 @@ func TestCancelToolKeepsTurnRunning(t *testing.T) {
 		t.Fatal("running 快照没有 callID：界面无法指名取消")
 	}
 
+	approval := bus.waitFor(t, events.NameAgentApproval).(events.Approval)
+	pending := service.PendingInteractions(session.ID)
+	if approval.CallID != started.CallID || len(pending.Approvals) != 1 || pending.Approvals[0].CallID != started.CallID {
+		t.Fatalf("审批事件和重挂载快照应指向 %s，实际为 %+v / %+v", started.CallID, approval, pending)
+	}
 	if err := service.CancelTool(session.ID, started.CallID); err != nil {
 		t.Fatalf("CancelTool: %v", err)
 	}
 	bus.wait(t)
+	if pending := service.PendingInteractions(session.ID); len(pending.Approvals) != 0 {
+		t.Fatalf("取消后仍有挂起的审批: %+v", pending.Approvals)
+	}
 
 	if payload, ok := bus.find(events.NameAgentError); ok {
 		t.Fatalf("agent:error = %+v，单次取消不应结束整轮", payload)

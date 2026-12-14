@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { ClipboardEvent } from 'react'
 import { Input, App as AntApp, Drawer, Segmented, Tooltip } from 'antd'
 import {
@@ -427,7 +427,6 @@ export default function ChatPanel({
       }
     })
 
-    // 工具事件发两次快照（running → 结束），按 index 原地替换。
     const offUser = onEvent<UserPayload>(EVENT_USER, (payload) => {
       if (!isCurrent(payload.sessionId)) return
       // 按后端回传的占位 id 配对：引导插队会改变落库顺序，
@@ -482,46 +481,28 @@ export default function ChatPanel({
         durationMs: payload.durationMs ?? 0,
         error: payload.error ?? '',
       }
-      setItems((prev) => {
-        // 先在全部条目里按 callId 找已有卡片：回合卡在审批时重挂载会话，
-        // 历史回放已经把这张卡片画出来了（占位 running），
-        // 此时必须回到那个气泡上更新，而不是新建一个流式气泡再画一张。
-        // 只找 callId 非空且相等的：空串表示后端未提供，不能互相配对。
-        if (next.callId) {
-          const owner = prev.findIndex((it) =>
-            it.tools.some((tool) => tool.callId === next.callId),
-          )
-          if (owner >= 0) {
-            return prev.map((it, i) =>
-              i === owner
-                ? {
-                    ...it,
-                    tools: it.tools.map((tool) =>
-                      tool.callId === next.callId ? next : tool,
-                    ),
-                  }
-                : it,
-            )
-          }
-        }
-        // 没有可认回的卡片：落进当前流式气泡（必要时新建）。
-        const id = ensureStreamId()
-        return prev.map((it) => {
-          if (it.id !== id) return it
-          // 无 callId 时退回 index 兜底：同一轮内 index 由后端唯一分配。
-          const exists = it.tools.some((tool) =>
-            next.callId ? tool.callId === next.callId : tool.index === next.index,
-          )
+      if (next.callId && (next.status === 'cancelled' || next.status === 'interrupted')) {
+        // 只撤掉这个调用挂起的交互，保留并行工具的审批和提问。
+        setApprovals((prev) => prev.filter((item) => item.callId !== next.callId))
+        setAsks((prev) => prev.filter((item) => item.callId !== next.callId))
+      }
+      // 工具可能先于正文到达。先建好气泡，再排入卡片更新，避免在 setItems 中嵌套更新。
+      const id = next.status === 'running' ? ensureStreamId() : streamIdRef.current
+      const matches = (tool: ToolCallView) =>
+        next.callId ? tool.callId === next.callId : tool.index === next.index
+      setItems((prev) =>
+        prev.map((it, index) => {
+          // callId 只在本轮内配对，不能覆盖历史中复用了相同标识的工具。
+          // 整轮停止时流式 id 已清空，仍要接住尾部气泡上正在运行的工具结局。
+          if (id ? it.id !== id : index !== prev.length - 1) return it
+          const exists = it.tools.some(matches)
+          if (!id && !it.tools.some((tool) => matches(tool) && tool.status === 'running')) return it
           const tools = exists
-            ? it.tools.map((tool) =>
-                (next.callId ? tool.callId === next.callId : tool.index === next.index)
-                  ? next
-                  : tool,
-              )
+            ? it.tools.map((tool) => (matches(tool) ? next : tool))
             : [...it.tools, next]
           return { ...it, tools }
-        })
-      })
+        }),
+      )
     })
 
     const offDone = onEvent<DonePayload>(EVENT_DONE, (payload) => {
@@ -735,15 +716,11 @@ export default function ChatPanel({
     }
   }, [sessionId, onFinished, resetTypewriter, startTypewriter, flushTypewriter, loadHistory])
 
-  // 只有用户停在底部时才自动跟随，否则保持阅读位置。
-  useEffect(() => {
-    if (!pinned) return
+  // 流式输出在浏览器测量底部标记前完成跟随，避免大段新内容把跟随状态关掉。
+  useLayoutEffect(() => {
     const node = threadRef.current
-    if (node) {
-      // 直接改容器滚动位置：scrollIntoView 会连带滚动文档层，造成整页位移。
-      node.scrollTop = node.scrollHeight
-    }
-  }, [items, running, pinned])
+    if (node && pinned) node.scrollTop = node.scrollHeight
+  }, [items, running, pinned, tab, loading])
 
   useEffect(() => {
     return () => {
@@ -751,25 +728,19 @@ export default function ChatPanel({
     }
   }, [resetTypewriter])
 
-  /** 判断当前是否已滚到底部附近。
-   *
-   * 三个条件同时成立才算「在底部」：
-   *  1. 剩余可滚距离小于阈值；
-   *  2. 内容真的溢出（`scrollHeight` 明显大于 `clientHeight`）——
-   *     内容不足一屏时本来就在底部，不该显示「回到底部」；
-   *  3. 滚动条真的存在（`offsetWidth - clientWidth` 大于 0），
-   *     否则在未溢出/滚动条被隐藏时剩余距离恒为 0 但仍会反复抖。
-   * 只靠第 1 条时，图片后置加载把 `scrollHeight` 改小会瞬间满足条件，
-   * 把用户从阅读位置强行拽回底部。
-   */
-  const handleScroll = useCallback(() => {
-    const node = threadRef.current
-    if (!node) return
-    const distance = node.scrollHeight - node.scrollTop - node.clientHeight
-    const overflowing = node.scrollHeight - node.clientHeight > 24
-    const hasScrollbar = node.offsetWidth - node.clientWidth > 0
-    setPinned(distance < 60 || (!overflowing && !hasScrollbar))
-  }, [])
+  // 折叠工具列表时 scrollTop 可能一直是 0，浏览器不会触发 scroll。
+  // 直接观察消息末尾，滚动、内容伸缩和窗口缩放都沿用 60px 的跟随范围。
+  useEffect(() => {
+    const root = threadRef.current
+    const bottom = bottomRef.current
+    if (!root || !bottom) return
+    const observer = new IntersectionObserver(
+      ([entry]) => setPinned(entry.isIntersecting),
+      { root, rootMargin: '0px 0px 60px 0px' },
+    )
+    observer.observe(bottom)
+    return () => observer.disconnect()
+  }, [tab])
 
   const scrollToBottom = useCallback(() => {
     setPinned(true)
@@ -1308,7 +1279,6 @@ export default function ChatPanel({
         const target = node?.querySelector<HTMLElement>(`[data-index="${index}"]`)
         if (!node || !target) return
         node.scrollTop = target.offsetTop - node.offsetTop - 12
-        setPinned(false)
       }, 0)
     },
     [turns],
@@ -1338,7 +1308,6 @@ export default function ChatPanel({
         const el = node.querySelector<HTMLElement>(`[data-index="${index}"]`)
         if (el) {
           node.scrollTop = el.offsetTop - node.offsetTop - 12
-          setPinned(false)
           return
         }
         // 找不到锚点时至少滚到底部（最新进度所在处）。
@@ -1434,7 +1403,7 @@ export default function ChatPanel({
       ) : (
         <>
           {/* 消息流 */}
-          <div className="thread" ref={threadRef} onScroll={handleScroll}>
+          <div className="thread" ref={threadRef}>
             {loading ? (
               <div style={{ textAlign: 'center', marginTop: 60, color: 'var(--text-muted)' }}>
                 正在加载…
@@ -1479,7 +1448,7 @@ export default function ChatPanel({
                 <span>正在生成…</span>
               </div>
             ) : null}
-            <div ref={bottomRef} style={{ height: 1 }} />
+            <div ref={bottomRef} style={{ flex: '0 0 1px' }} />
           </div>
 
           {!pinned ? (

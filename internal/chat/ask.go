@@ -11,6 +11,7 @@ import (
 	"lathe/internal/agent"
 	"lathe/internal/events"
 
+	"github.com/cloudwego/eino/compose"
 	"github.com/google/uuid"
 )
 
@@ -23,6 +24,7 @@ const maxAskOptions = 6
 // askRequest 是一次挂起中的提问，裁决后释放。
 type askRequest struct {
 	sessionID string
+	callID    string
 	question  string
 	options   []string
 	reply     chan string
@@ -71,12 +73,14 @@ func (a *asker) forgetSession(sessionID string) {
 
 // ask 发起一次提问并阻塞等待回答。
 func (a *asker) ask(ctx context.Context, sessionID, question string, options []string) (string, error) {
+	callID := compose.GetToolCallID(ctx)
 	requestID := "ask-" + uuid.NewString()
 	reply := make(chan string, 1)
 	a.mu.Lock()
 	a.nextSeq++
 	a.pending[requestID] = &askRequest{
 		sessionID: sessionID,
+		callID:    callID,
 		question:  question,
 		options:   options,
 		reply:     reply,
@@ -93,6 +97,7 @@ func (a *asker) ask(ctx context.Context, sessionID, question string, options []s
 	a.emitter.Emit(events.NameAgentAsk, events.Ask{
 		SessionID: sessionID,
 		RequestID: requestID,
+		CallID:    callID,
 		Question:  question,
 		Options:   options,
 	})
@@ -129,6 +134,7 @@ func (a *asker) list(sessionID string) []events.Ask {
 		entries = append(entries, entry{seq: pending.seq, request: events.Ask{
 			SessionID: sessionID,
 			RequestID: id,
+			CallID:    pending.callID,
 			Question:  pending.question,
 			Options:   pending.options,
 		}})

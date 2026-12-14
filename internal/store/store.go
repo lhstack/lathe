@@ -1720,6 +1720,8 @@ const (
 	SettingRetryMax = "retry_max"
 	// SettingRetryDelayMs 是两次重试之间的等待毫秒数。
 	SettingRetryDelayMs = "retry_delay_ms"
+	// SettingMaxIterations 是单轮模型调用次数上限。
+	SettingMaxIterations = "max_iterations"
 	// SettingCommandShell 是 bash 工具使用的 shell ID（见 internal/shell）。
 	//
 	// 存稳定 ID 而不是可执行文件路径：白名单在写入时校验，运行时再解析成
@@ -1747,6 +1749,8 @@ type Settings struct {
 	ContextTokens int `json:"contextTokens"`
 	// WorkDir 是用户指定的工作目录；空值表示跟随启动参数/进程目录。
 	WorkDir string `json:"workDir"`
+	// MaxIterations 限制一轮内的模型生成次数，包含最终回答。
+	MaxIterations int `json:"maxIterations"`
 	// RetryMax 是单次模型请求的最大重试次数，0 表示失败即报错。
 	RetryMax int `json:"retryMax"`
 	// RetryDelayMs 是两次重试之间的等待毫秒数。
@@ -1779,9 +1783,17 @@ func (s *Store) LoadSettings(ctx context.Context) (Settings, error) {
 		DefaultApproval: config.NormalizeApproval(stored[SettingDefaultApproval]),
 		ContextTokens:   0,
 		WorkDir:         strings.TrimSpace(stored[SettingDefaultWorkDir]),
+		MaxIterations:   config.DefaultMaxIterations,
 		RetryMax:        DefaultRetryMax,
 		RetryDelayMs:    DefaultRetryDelayMs,
 		CommandShell:    strings.TrimSpace(stored[SettingCommandShell]),
+	}
+	if raw := strings.TrimSpace(stored[SettingMaxIterations]); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 || n > config.MaxIterationsLimit {
+			return Settings{}, fmt.Errorf("store: invalid %s %q", SettingMaxIterations, raw)
+		}
+		out.MaxIterations = n
 	}
 	// 重试设置缺失（旧库）时保留默认值，而不是回落成 0：
 	// 回落成 0 等于默默关掉重试，用户不会知道自己失去了保护。
@@ -1816,12 +1828,21 @@ func (s *Store) LoadSettings(ctx context.Context) (Settings, error) {
 	return out, nil
 }
 
+// normalizeMaxIterations 兼容旧调用方省略新字段的情况。正式入口 chat.SaveSettings 会严格校验。
+func normalizeMaxIterations(value int) int {
+	if value <= 0 {
+		return config.DefaultMaxIterations
+	}
+	return value
+}
+
 // SaveSettings 在单个事务内写入全部可编辑项。
 func (s *Store) SaveSettings(ctx context.Context, in Settings) error {
 	pairs := map[string]string{
 		SettingDefaultApproval: config.NormalizeApproval(in.DefaultApproval),
 		SettingContextTokens:   strconv.Itoa(in.ContextTokens),
 		SettingDefaultWorkDir:  strings.TrimSpace(in.WorkDir),
+		SettingMaxIterations:   strconv.Itoa(normalizeMaxIterations(in.MaxIterations)),
 		SettingRetryMax:        strconv.Itoa(in.RetryMax),
 		SettingRetryDelayMs:    strconv.Itoa(in.RetryDelayMs),
 		SettingCommandShell:    strings.TrimSpace(in.CommandShell),

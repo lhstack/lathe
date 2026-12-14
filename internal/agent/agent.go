@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/cloudwego/eino/adk"
@@ -162,11 +161,12 @@ func (c *ToolCancels) Register(callID string, cancel context.CancelFunc) func() 
 // Cancel 取消一次正在执行的工具调用，返回是否命中。
 func (c *ToolCancels) Cancel(callID string) bool {
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	cancel, ok := c.entries[callID]
-	c.mu.Unlock()
 	if !ok {
 		return false
 	}
+	// 与注销互斥，保证命中时取消信号先于结果结算。这里只发信号，不等工具退出。
 	cancel()
 	return true
 }
@@ -412,104 +412,69 @@ func (i *invokableTool) InvokableRun(parentCtx context.Context, argumentsInJSON 
 		Name:      i.tool.Name,
 		Arguments: argumentsInJSON,
 	}
-	if i.onStart != nil {
-		i.onStart(parentCtx, event)
-	}
+	// 必须先登记再发 running。收尾时先注销，确保此后取消不会再命中。
+	ctx, cancel := context.WithCancelCause(parentCtx)
+	defer cancel(nil)
 	start := time.Now()
+	out, err := i.invoke(ctx, cancel, &event)
 
-	ctx, cancelled, unregister := i.cancellable(parentCtx, event.CallID)
-	defer unregister()
-
-	// end 统一结算耗时并上报结果，保证无论哪条分支退出都会配对。
-	//
-	// failed 与 err 是两件事：failed 表示「这一次调用失败了」，err 非空时
-	// 界面画成失败卡片；而回合是否继续由返回值决定，两者不再绑定。
-	end := func(denied, wasCancelled, wasStopped, failed bool, output string, err error) {
-		if i.onEnd == nil {
-			return
-		}
-		event.Failed = failed
-		event.Denied = denied
-		event.Cancelled = wasCancelled
-		event.Stopped = wasStopped
-		event.Output = output
+	// 等待后台任务等工具在收到 Done 后仍可能返回快照和 nil。
+	// 注销后统一检查取消原因，覆盖普通结果，也不向模型暴露 context 错误。
+	switch {
+	case context.Cause(ctx) == errToolCancelled:
+		event.Cancelled = true
+		event.Denied, event.Err = false, nil
+		out, err = CancelledOutput, nil
+	case parentCtx.Err() != nil:
+		event.Stopped = true
+		event.Denied, event.Err = false, parentCtx.Err()
+		out, err = "", parentCtx.Err()
+	case err != nil:
+		// 审批机制故障需要上抛，工具自身的错误则只写入事件并回传文本。
 		event.Err = err
-		event.Duration = time.Since(start)
+	}
+	event.Failed = event.Err != nil && !event.Stopped
+	event.Output = out
+	event.Duration = time.Since(start)
+	if i.onEnd != nil {
 		i.onEnd(parentCtx, event)
 	}
+	return out, err
+}
 
-	denied, rejection, err := i.authorize(ctx, argumentsInJSON)
+// errToolCancelled 只用于标识界面发起的单次取消，不直接传给模型。
+var errToolCancelled = errors.New("agent: tool call cancelled by user")
+
+// invoke 在同一个可取消区间内执行审批与工具，返回前注销调用。
+func (i *invokableTool) invoke(ctx context.Context, cancel context.CancelCauseFunc, event *ToolCallEvent) (string, error) {
+	if i.cancels != nil && event.CallID != "" {
+		unregister := i.cancels.Register(event.CallID, func() { cancel(errToolCancelled) })
+		defer unregister()
+	}
+	if i.onStart != nil {
+		i.onStart(ctx, *event)
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	denied, rejection, err := i.authorize(ctx, event.Arguments)
 	if err != nil {
-		if cancelled() {
-			// 审批挂起期间被单次取消：和「工具执行中被取消」是同一件事。
-			end(false, true, false, false, CancelledOutput, nil)
-			return CancelledOutput, nil
-		}
-		if parentCtx.Err() != nil {
-			// 整轮被停止：不是失败，也不能回取消文案。
-			end(false, false, true, false, "", parentCtx.Err())
-			return "", parentCtx.Err()
-		}
-		// 审批机制自身出错（登记表缺失、回调故障）：模型无从纠正，只能中断。
-		end(false, false, false, true, "", err)
+		return "", err
+	}
+	if err := ctx.Err(); err != nil {
 		return "", err
 	}
 	if denied {
-		// 拒绝作为工具结果回传给模型，让它自行调整策略，而不是中断整轮对话。
-		end(true, false, false, false, rejection, nil)
+		event.Denied = true
 		return rejection, nil
 	}
-
-	out, err := i.tool.Run(ctx, argumentsInJSON)
+	out, err := i.tool.Run(ctx, event.Arguments)
 	if err != nil {
-		if cancelled() {
-			// 取消不是工具失败：回固定文案让模型知道是用户动手了，不必重试。
-			// 固定文案而不是把底层 context 错误透给模型：后者会让模型以为
-			// 自己的参数写错了，反复换写法重试同一个调用。
-			end(false, true, false, false, CancelledOutput, nil)
-			return CancelledOutput, nil
-		}
-		if parentCtx.Err() != nil {
-			// 整轮被停止：把错误原样传出，让上层按「已中止」收尾并补写工具结果。
-			// 这里不能回固定文案：那会把「整轮停了」写成「用户取消了这一次」，
-			// 而且会作为一条正常结果落库，让原本该显示「已中断」的卡片变成「完成」。
-			end(false, false, true, false, "", err)
-			return "", err
-		}
-		// 工具自身的失败绝大多数是模型能自己纠正的（参数 JSON 写坏、路径越界、
-		// 文件不存在）。作为工具结果回传让它重试，代价只是多一轮模型调用；
-		// 若在这里上抛 error，eino 的 ToolsNode 会让整轮报废——
-		// 用户看到的就是「一个参数写错，整段回答消失」。
-		failure := toolFailureOutput(i.tool.Name, err)
-		end(false, false, false, true, failure, err)
-		return failure, nil
+		// 让模型看到工具失败原因并自行调整，避免 ToolsNode 中断整轮。
+		event.Err = err
+		return toolFailureOutput(i.tool.Name, err), nil
 	}
-	end(false, false, false, false, out, nil)
 	return out, nil
-}
-
-// cancellable 给一次调用建可取消 context 并登记到本轮登记表。
-//
-// 返回的 cancelled 只报告「是否由界面取消」，与父上下文的取消分开：
-// 整轮停止要去落库「已中断」，单次取消要回固定文案，两者语义不同。
-func (i *invokableTool) cancellable(
-	parent context.Context, callID string,
-) (context.Context, func() bool, func()) {
-	if i.cancels == nil || callID == "" {
-		// 没有登记表或拿不到 callID：退化成只能整轮停止，不做假装可取消。
-		return parent, func() bool { return false }, func() {}
-	}
-	var flag atomic.Bool
-	ctx, cancel := context.WithCancel(parent)
-	unregister := i.cancels.Register(callID, func() {
-		flag.Store(true)
-		cancel()
-	})
-	return ctx, flag.Load, func() {
-		// 注销必须早于 cancel：否则界面上的取消按钮会命中已经收尾的调用。
-		unregister()
-		cancel()
-	}
 }
 
 // authorize 在工具执行前按策略请求人工确认。

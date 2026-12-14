@@ -37,6 +37,7 @@ const EMPTY_SETTINGS: SettingsType = {
   defaultApproval: 'suggest',
   contextTokens: 0,
   workDir: '',
+  maxIterations: 100,
   retryMax: 3,
   retryDelayMs: 1000,
   commandShell: '',
@@ -244,6 +245,33 @@ export default function SettingsPage({ onChanged }: Props) {
                 保存
               </Button>
             </Space>
+          </section>
+
+          <section className="settings-card">
+            <div className="settings-card-head">最大迭代次数</div>
+            <div className="settings-card-desc">
+              每轮最多调用模型多少次，包含最终回答。一次生成可并行调用多个工具。主会话和子代理分别计数，从下一轮生效。
+            </div>
+            <Space>
+              <InputNumber
+                aria-label="最大迭代次数"
+                min={1}
+                max={1000}
+                precision={0}
+                style={{ width: 160 }}
+                value={settings.maxIterations}
+                addonAfter="次"
+                onChange={(value) =>
+                  setSettings((prev) => ({ ...prev, maxIterations: value ?? EMPTY_SETTINGS.maxIterations }))
+                }
+              />
+              <Button type="primary" loading={saving} onClick={() => void save(settings)}>
+                保存
+              </Button>
+            </Space>
+            <div className="settings-hint">
+              可设 1–1000 次，默认 {EMPTY_SETTINGS.maxIterations} 次。调高上限可能增加耗时和费用。
+            </div>
           </section>
 
           <section className="settings-card">

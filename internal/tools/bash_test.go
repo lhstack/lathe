@@ -2,6 +2,7 @@ package tools
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -158,6 +159,45 @@ func TestBashCancelReturnsContextError(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "context canceled") {
 		t.Fatalf("err = %v, want context canceled", err)
+	}
+}
+
+// 等命令自己写出标记再取消，确保覆盖已启动的进程和输出管道。
+func TestBashCancelWhileRunning(t *testing.T) {
+	dir := t.TempDir()
+	tool := findTool(t, dir, "bash")
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	command := `{"command":"echo ready > ready; sleep 30"}`
+	if runtime.GOOS == "windows" {
+		command = `{"command":"Set-Content ready running; Start-Sleep -Seconds 30"}`
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := tool.run(ctx, command)
+		done <- err
+	}()
+	deadline := time.After(10 * time.Second)
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "ready")); err == nil {
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("命令在取消前退出: %v", err)
+		case <-deadline:
+			t.Fatal("命令没有写出启动标记")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("取消后返回 %v，期望 context.Canceled", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("取消后仍在等待命令退出")
 	}
 }
 

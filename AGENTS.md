@@ -696,7 +696,8 @@ MIME 白名单也只在 `attachments.extensionOf` 里定义；前端 `lib/images
     并**作为正常结果落库**，模型据此继续；快照 `cancelled`。
   - 整轮停止：`Stopped=true`，**必须返回 error** 让上层按中断收尾，不能回固定文案——
     回了就会被当成正常结果落库，卡片从「已中断」变成「完成」。快照 `interrupted`。
-  判定顺序在 `invokableTool.InvokableRun`：先 `cancelled()`（子 ctx 由界面取消）再 `parentCtx.Err()`。
+  在推送 `running` 前登记取消函数，结束时先注销，再按 `context.Cause(ctx)` 与 `parentCtx.Err()` 判定结局，
+  即使工具返回 nil 错误也要检查。审批和提问的事件与挂起快照带 `callId`，取消后只移除对应的交互卡片。
 - **工具实现不得自己把取消/超时吐成正常文本**：`bash`（原 `run_command`）曾把子进程被杀的 exit error
   写成 `[命令失败：exit status 1]` 并返回 nil error，用户点取消看到的就是「命令失败」。
   工具只负责把 context 错误原样上抛，三种语义（取消 / 停止 / 超时）的文案由 `internal/agent` 与
@@ -854,9 +855,11 @@ MIME 白名单也只在 `attachments.extensionOf` 里定义；前端 `lib/images
 
 ## 全局设置（settings 表）约定
 
-- `settings` 是固定键的键值表，**只允许**这六个键，不当垃圾桶：
-  `default_approval` / `context_tokens` / `work_dir` / `retry_max` / `retry_delay_ms` / `command_shell`。
+- `settings` 是固定键的键值表，包含 `default_approval` / `context_tokens` / `work_dir` /
+  `max_iterations` / `retry_max` / `retry_delay_ms` / `command_shell`。
   新增偏好必须同时改 `internal/store` 的键常量与 `store.Settings` 结构体。
+- `max_iterations` 控制单轮模型生成次数（1–1000，缺失时用 `config.DefaultMaxIterations`，默认 100）。
+  主会话和本轮启动的子代理使用同一设置，各自计数。最终回答占一次，同一批并行工具共用一次生成。
 - `command_shell` 存 shell 的**稳定 ID**（不是可执行文件路径），白名单在 `chat.Service.SaveSettings`
   用 `shell.KnownID` 校验：允许任意字符串等于允许拼错后静默回落。
   新增 shell 必须同时改 `internal/shell` 的白名单与前端设置页下拉，否则用户选不到或存不进去。

@@ -313,6 +313,79 @@ func TestCancelToolStopsThatRunWithFixedOutput(t *testing.T) {
 	}
 }
 
+// running 一发出就可以取消，不能再弹审批或执行有副作用的工具。
+func TestCancelToolAtStartSkipsApprovalAndExecution(t *testing.T) {
+	cancels := NewToolCancels()
+	recorder := &toolEventRecorder{}
+	under := newToolWithCancels(t, "bash", PolicyExec, func(context.Context, ApprovalRequest) (Decision, error) {
+		t.Error("取消后不应再请求审批")
+		return Decision{Approved: true}, nil
+	}, cancels, recorder, func(context.Context, string) (string, error) {
+		t.Error("取消后不应再执行工具")
+		return "完成", nil
+	})
+	under.onStart = func(_ context.Context, call ToolCallEvent) {
+		if !cancels.Cancel(call.CallID) {
+			t.Error("running 事件到达时无法取消")
+		}
+	}
+	node, err := compose.NewToolNode(t.Context(), &compose.ToolsNodeConfig{Tools: []tool.BaseTool{under}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := node.Invoke(t.Context(), schema.AssistantMessage("", []schema.ToolCall{
+		{ID: "call_start", Type: "function", Function: schema.FunctionCall{Name: "bash", Arguments: `{}`}},
+	}))
+	if err != nil || len(out) != 1 || out[0].Content != CancelledOutput {
+		t.Fatalf("out = %+v, err = %v, want cancelled", out, err)
+	}
+	if len(recorder.ends) != 1 || !recorder.ends[0].Cancelled {
+		t.Fatalf("结束事件 = %+v", recorder.ends)
+	}
+}
+
+// 等待后台任务的工具可能在 ctx.Done() 后仍返回快照和 nil，取消必须优先。
+func TestCancelToolOverridesSnapshotAndLeavesSiblingRunning(t *testing.T) {
+	cancels := NewToolCancels()
+	recorder := &toolEventRecorder{}
+	under := newToolWithCancels(t, "check_background_task", PolicyRead, nil, cancels, recorder,
+		func(ctx context.Context, _ string) (string, error) {
+			if compose.GetToolCallID(ctx) == "first" {
+				if !cancels.Cancel("first") || ctx.Err() == nil {
+					t.Error("运行中的调用没有收到取消信号")
+				}
+				return "还在运行", nil
+			}
+			return "正常结果", ctx.Err()
+		})
+	under.onEnd = func(ctx context.Context, call ToolCallEvent) {
+		if cancels.Cancel(call.CallID) {
+			t.Errorf("结束事件到达时仍能取消 %s", call.CallID)
+		}
+		recorder.onEnd(ctx, call)
+	}
+	node, err := compose.NewToolNode(t.Context(), &compose.ToolsNodeConfig{Tools: []tool.BaseTool{under}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fn := schema.FunctionCall{Name: "check_background_task", Arguments: `{}`}
+	out, err := node.Invoke(t.Context(), schema.AssistantMessage("", []schema.ToolCall{
+		{ID: "first", Type: "function", Function: fn},
+		{ID: "second", Type: "function", Function: fn},
+	}))
+	if err != nil || len(out) != 2 || out[0].Content != CancelledOutput || out[1].Content != "正常结果" {
+		t.Fatalf("out = %+v, err = %v", out, err)
+	}
+	if len(recorder.ends) != 2 {
+		t.Fatalf("结束事件 = %+v", recorder.ends)
+	}
+	for _, end := range recorder.ends {
+		if end.Cancelled != (end.CallID == "first") || end.Stopped || end.Failed || end.Err != nil {
+			t.Errorf("取消状态不正确: %+v", end)
+		}
+	}
+}
+
 // TestCancelAfterFinishReportsMiss 验证注销语义：
 // 工具结束后必须从登记表里消失，否则界面上的取消按钮会命中一次已收尾的调用。
 func TestCancelAfterFinishReportsMiss(t *testing.T) {

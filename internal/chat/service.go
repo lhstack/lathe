@@ -789,6 +789,9 @@ func (s *Service) SaveSettings(ctx context.Context, in store.Settings) error {
 		}
 		in.WorkDir = abs
 	}
+	if in.MaxIterations < 1 || in.MaxIterations > config.MaxIterationsLimit {
+		return fmt.Errorf("最大迭代次数必须在 1 到 %d 之间", config.MaxIterationsLimit)
+	}
 	if in.RetryMax < 0 || in.RetryMax > store.MaxRetryMax {
 		return fmt.Errorf("重试次数必须在 0 到 %d 之间，当前 %d", store.MaxRetryMax, in.RetryMax)
 	}
@@ -1656,6 +1659,9 @@ func errorText(err error) string {
 	if err == nil {
 		return ""
 	}
+	if errors.Is(err, adk.ErrExceedMaxIterations) {
+		return "本轮已达到最大迭代次数。可发送「继续」接着处理，或在「设置」中调高「最大迭代次数」。"
+	}
 	return err.Error()
 }
 
@@ -2264,7 +2270,7 @@ func (s *Service) buildAgent(ctx context.Context, session store.Session, reasoni
 
 	// 问答选项与子代理：都是让模型能主动向「外部」请求信息或扩展算力。
 	agentTools = append(agentTools, askTool(s.asker, session.ID))
-	agentTools = append(agentTools, s.subAgentTools(ctx, session, workDir)...)
+	agentTools = append(agentTools, s.subAgentTools(ctx, session, workDir, settings.MaxIterations)...)
 
 	// 媒体工具只根据模型声明的能力注册：不支持的模态连工具名都不会出现。
 	//
@@ -2281,6 +2287,7 @@ func (s *Service) buildAgent(ctx context.Context, session store.Session, reasoni
 		Model:          chatModel,
 		SummaryModel:   chatModel,
 		Instruction:    instruction,
+		MaxIterations:  settings.MaxIterations,
 		ContextTokens:  contextTokens,
 		TranscriptPath: s.transcriptPath(session.ID),
 		Tools:          agentTools,

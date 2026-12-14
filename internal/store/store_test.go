@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"lathe/internal/config"
 )
 
 // newTestStore 在临时目录创建独立数据库。
@@ -609,7 +611,11 @@ func TestSettingsRoundTrip(t *testing.T) {
 		t.Fatalf("empty settings = %+v, want zero context/workdir", empty)
 	}
 
-	want := Settings{DefaultApproval: "auto-edit", ContextTokens: 120000, WorkDir: "D:\\work"}
+	if empty.MaxIterations != config.DefaultMaxIterations {
+		t.Fatalf("default max iterations = %d, want %d", empty.MaxIterations, config.DefaultMaxIterations)
+	}
+
+	want := Settings{DefaultApproval: "auto-edit", ContextTokens: 120000, WorkDir: "D:\\work", MaxIterations: 250}
 	if err := st.SaveSettings(ctx, want); err != nil {
 		t.Fatalf("save settings: %v", err)
 	}
@@ -632,6 +638,27 @@ func TestSettingsRoundTrip(t *testing.T) {
 	}
 	if got.ContextTokens != 64000 {
 		t.Fatalf("context tokens = %d, want 64000", got.ContextTokens)
+	}
+}
+
+func TestMaxIterationsMissingAndInvalid(t *testing.T) {
+	st := newTestStore(t)
+	ctx := t.Context()
+	// 模拟升级前已有设置，但缺少 max_iterations 的数据库。
+	if _, err := st.db.ExecContext(ctx, `INSERT INTO settings (key, value) VALUES (?, ?)`, SettingRetryMax, "5"); err != nil {
+		t.Fatal(err)
+	}
+	settings, err := st.LoadSettings(ctx)
+	if err != nil || settings.MaxIterations != config.DefaultMaxIterations || settings.RetryMax != 5 {
+		t.Fatalf("旧库设置 = %+v, err=%v", settings, err)
+	}
+	for _, value := range []string{"bad", "1.5", "0", "1001"} {
+		if _, err := st.db.ExecContext(ctx, `INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)`, SettingMaxIterations, value); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.LoadSettings(ctx); err == nil {
+			t.Fatalf("无效迭代次数 %q 被接受", value)
+		}
 	}
 }
 

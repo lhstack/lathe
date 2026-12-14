@@ -13,6 +13,7 @@ import (
 	"lathe/internal/events"
 	"lathe/internal/store"
 
+	"github.com/cloudwego/eino/compose"
 	"github.com/google/uuid"
 )
 
@@ -38,6 +39,7 @@ type approvalRequester struct {
 // pendingApproval 是一次挂起请求的上下文，裁决后用于写审计记录。
 type pendingApproval struct {
 	sessionID string
+	callID    string
 	toolName  string
 	policy    string
 	arguments string
@@ -69,6 +71,7 @@ func (r *approvalRequester) pendingApprovals(sessionID string) []events.Approval
 		out = append(out, events.Approval{
 			SessionID: sessionID,
 			RequestID: id,
+			CallID:    entry.callID,
 			ToolName:  entry.toolName,
 			Arguments: entry.arguments,
 			Policy:    entry.policy,
@@ -146,10 +149,12 @@ func (r *approvalRequester) request(
 		r.mu.Unlock()
 		return agent.Decision{Approved: true}, nil
 	}
+	callID := compose.GetToolCallID(ctx)
 	requestID := "approval-" + uuid.NewString()
 	reply := make(chan agent.Decision, 1)
 	r.pending[requestID] = &pendingApproval{
 		sessionID: sessionID,
+		callID:    callID,
 		toolName:  req.ToolName,
 		policy:    req.Policy,
 		arguments: req.Arguments,
@@ -166,6 +171,7 @@ func (r *approvalRequester) request(
 	r.emitter.Emit(events.NameAgentApproval, events.Approval{
 		SessionID: sessionID,
 		RequestID: requestID,
+		CallID:    callID,
 		ToolName:  req.ToolName,
 		Arguments: req.Arguments,
 		Policy:    req.Policy,

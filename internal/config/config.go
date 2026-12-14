@@ -13,9 +13,12 @@ import (
 
 // Defaults 定义新建模型时的默认参数。
 const (
-	DefaultBaseURL       = "https://api.openai.com/v1"
-	DefaultModelName     = "gpt-4o-mini"
-	DefaultMaxIterations = 40
+	DefaultBaseURL   = "https://api.openai.com/v1"
+	DefaultModelName = "gpt-4o-mini"
+	// DefaultMaxIterations 是单轮模型调用次数上限。工具密集型任务默认需要更大的预算。
+	DefaultMaxIterations = 100
+	// MaxIterationsLimit 限制自动循环的最大开销。
+	MaxIterationsLimit   = 1000
 	DefaultContextTokens = 64000
 	DefaultModelLabel    = "GPT-4o mini"
 )

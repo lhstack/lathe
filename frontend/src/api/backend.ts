@@ -167,6 +167,8 @@ export interface Settings {
   defaultApproval: string
   contextTokens: number
   workDir: string
+  /** 每轮允许的模型生成次数，包含最终回答。 */
+  maxIterations: number
   /** 单次模型请求的最大重试次数，0 表示失败即报错。 */
   retryMax: number
   /** 两次重试之间的等待毫秒数。 */

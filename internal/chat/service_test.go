@@ -73,6 +73,29 @@ func newSession(t *testing.T, st *store.Store, modelID string) store.Session {
 	return session
 }
 
+func TestSaveSettingsMaxIterationsRange(t *testing.T) {
+	service, _, _, _ := newTestService(t)
+	ctx := t.Context()
+	settings, err := service.Settings(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings.MaxIterations = config.MaxIterationsLimit
+	if err := service.SaveSettings(ctx, settings); err != nil {
+		t.Fatal(err)
+	}
+	for _, invalid := range []int{-1, 0, config.MaxIterationsLimit + 1} {
+		settings.MaxIterations = invalid
+		if err := service.SaveSettings(ctx, settings); err == nil || !strings.Contains(err.Error(), "最大迭代次数") {
+			t.Errorf("MaxIterations=%d, err=%v", invalid, err)
+		}
+	}
+	got, err := service.Settings(ctx)
+	if err != nil || got.MaxIterations != config.MaxIterationsLimit {
+		t.Fatalf("无效值不应覆盖原设置，得到 %+v, err=%v", got, err)
+	}
+}
+
 func TestSendRejectsEmptyContent(t *testing.T) {
 	ctx := context.Background()
 	service, st, _, modelID := newTestService(t)

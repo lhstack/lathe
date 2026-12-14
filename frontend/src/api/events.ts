@@ -104,6 +104,7 @@ export interface SummarizePayload {
 
 export interface ApprovalPayload {
   sessionId: string
+  callId?: string
   requestId: string
   toolName: string
   arguments: string
@@ -123,6 +124,7 @@ export interface UsagePayload {
 /** 带选项的提问：用户回答后才继续本轮。 */
 export interface AskPayload {
   sessionId: string
+  callId?: string
   requestId: string
   question: string
   /** 空数组表示自由输入。 */

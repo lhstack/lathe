@@ -29,7 +29,7 @@ const (
 //     不让模型看到根本没启用的定义，避免它去调用一个用户明确没开的代理；
 //   - run_subagent 支持前台与后台两种模式，后台模式立即返回任务 id，
 //     与 run_command_background 的语义一致：不阻塞主会话。
-func (s *Service) subAgentTools(ctx context.Context, session store.Session, workDir string) []agent.Tool {
+func (s *Service) subAgentTools(ctx context.Context, session store.Session, workDir string, maxIterations int) []agent.Tool {
 	defs, err := s.enabledSubAgents(ctx, session.ID)
 	if err != nil {
 		// 列表读不出来不能静默当成「没有子代理」：那样模型会以为用户没配，
@@ -90,7 +90,7 @@ func (s *Service) subAgentTools(ctx context.Context, session store.Session, work
 				}
 
 				run := func(runnerCtx context.Context) (string, error) {
-					return s.runSubAgent(runnerCtx, def, workDir, prompt)
+					return s.runSubAgent(runnerCtx, def, workDir, prompt, maxIterations)
 				}
 				task := s.subagents.Start(runCtx, def.Name, prompt, run)
 				if in.Background {
@@ -215,7 +215,7 @@ func findSubAgent(defs []store.SubAgent, name string) (store.SubAgent, bool) {
 //
 // 工具集只给只读内置工具：子代理拿不到审批通道，给它写类工具只会
 // 让它在没有人工确认的情况下改工作区。需要改文件时应当回到主会话。
-func (s *Service) runSubAgent(ctx context.Context, def store.SubAgent, workDir, prompt string) (string, error) {
+func (s *Service) runSubAgent(ctx context.Context, def store.SubAgent, workDir, prompt string, maxIterations int) (string, error) {
 	if strings.TrimSpace(def.ProviderID) == "" || strings.TrimSpace(def.ModelID) == "" {
 		return "", fmt.Errorf("子代理%s还没有配置供应商与模型", quoteValue(def.Name))
 	}
@@ -234,9 +234,10 @@ func (s *Service) runSubAgent(ctx context.Context, def store.SubAgent, workDir, 
 	}
 
 	a, err := agent.Build(ctx, agent.Options{
-		Model:       chatModel,
-		Instruction: instruction,
-		Tools:       readOnlyTools(workDir),
+		Model:         chatModel,
+		Instruction:   instruction,
+		MaxIterations: maxIterations,
+		Tools:         readOnlyTools(workDir),
 	})
 	if err != nil {
 		return "", err

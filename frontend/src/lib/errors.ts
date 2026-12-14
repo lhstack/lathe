@@ -7,6 +7,10 @@
 /** 后端错误里可以本地化的技术措辞 → 面向用户的说明。 */
 const PATTERNS: Array<{ match: RegExp; text: string }> = [
   {
+    match: /exceeds max iterations/i,
+    text: '本轮已达到最大迭代次数。可发送「继续」接着处理，或在「设置」中调高「最大迭代次数」。',
+  },
+  {
     // 写库时目标消息不存在：多为消息已被重新生成、删除或分支截断。
     match: /record not found|message .+ not found/i,
     text: '这条消息已经不在了，可能刚被重新生成或删除，刷新一下看看',

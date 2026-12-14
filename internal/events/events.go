@@ -248,6 +248,8 @@ type RetryOK struct {
 // Ask 是一次带选项的提问请求。
 type Ask struct {
 	SessionID string `json:"sessionId"`
+	// CallID 用于单独取消工具时移除对应的提问。
+	CallID string `json:"callId,omitempty"`
 	// RequestID 用于回传用户的选择，不允许前端自行生成。
 	RequestID string   `json:"requestId"`
 	Question  string   `json:"question"`
@@ -257,6 +259,8 @@ type Ask struct {
 // Approval 请求用户裁决一次工具调用。
 type Approval struct {
 	SessionID string `json:"sessionId"`
+	// CallID 用于单独取消工具时移除对应的审批。
+	CallID string `json:"callId,omitempty"`
 	// RequestID 用于把裁决回传给后端，不允许前端自行生成。
 	RequestID string `json:"requestId"`
 	ToolName  string `json:"toolName"`
