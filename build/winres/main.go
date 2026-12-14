@@ -38,6 +38,21 @@ var (
 	iconInk    = color.NRGBA{R: 0xe6, G: 0xea, B: 0xf2, A: 0xff}
 )
 
+// appVersion 是写进 exe 资源段的版本号（FileVersion 与 ProductVersion 同值）。
+//
+// 必须与仓库版本标签（v0.0.1）、frontend/package.json 的 version 一致：
+// 两处飘开后，右键属性里看到的版本与发布标签会各说各话。
+var appVersion = [4]uint16{0, 0, 1, 0}
+
+// appVersionString 是 appVersion 的字符串形式，由它派生而不是另写一份字面量。
+//
+// VERSIONINFO 有两个面：固定区的 [4]uint16 数值，和字符串表里的 "FileVersion" /
+// "ProductVersion" 键。资源管理器「文件版本」「产品版本」两栏读的是字符串键——
+// 只赋固定区字段会让产品版本栏留空，只有文件版本能显示。
+func appVersionString() string {
+	return fmt.Sprintf("%d.%d.%d.%d", appVersion[0], appVersion[1], appVersion[2], appVersion[3])
+}
+
 const (
 	// size 是输出图标的边长；ico 的各个尺寸都从这张图缩出来。
 	size = 256
@@ -262,10 +277,12 @@ func writeResourceObject(path string, icon *winres.Icon) error {
 		return fmt.Errorf("set icon: %w", err)
 	}
 
-	vi := version.Info{
-		FileVersion:    [4]uint16{0, 1, 0, 0},
-		ProductVersion: [4]uint16{0, 1, 0, 0},
-	}
+	// SetFileVersion / SetProductVersion 同时写固定区与字符串键，两者必须成对，
+	// 否则资源管理器只看得见文件版本、产品版本栏空白。
+	vi := version.Info{}
+	vi.SetFileVersion(appVersionString())
+	vi.SetProductVersion(appVersionString())
+
 	// Set 返回 error，但这些键都是常量，失败只可能是库自身缺陷，直接上报。
 	if err := vi.Set(version.LangNeutral, version.ProductName, "Lathe"); err != nil {
 		return err
