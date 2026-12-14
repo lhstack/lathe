@@ -500,8 +500,11 @@ type SessionSubAgentView struct {
 // 直接用 process.Task 会把 internal/process 的类型泄露给前端，
 // 因此在这里显式声明一份独立契约。
 type BackgroundTaskView struct {
-	ID         string `json:"id"`
-	Command    string `json:"command"`
+	ID      string `json:"id"`
+	Command string `json:"command"`
+	// ShellID 是实际执行这条命令的 shell。同一目录里设置改过之后，
+	// 新旧任务的方言可能不同，界面需要据此解释行为差异。
+	ShellID    string `json:"shellId"`
 	Status     string `json:"status"`
 	ExitCode   int    `json:"exitCode"`
 	StartedAt  int64  `json:"startedAt"`
@@ -521,6 +524,7 @@ func (s *Service) BackgroundTasks(ctx context.Context, sessionID string) ([]Back
 		out = append(out, BackgroundTaskView{
 			ID:         task.ID,
 			Command:    task.Command,
+			ShellID:    task.ShellID,
 			Status:     task.Status,
 			ExitCode:   task.ExitCode,
 			StartedAt:  task.StartedAt,
@@ -2395,9 +2399,12 @@ func (s *Service) buildAgent(ctx context.Context, session store.Session, reasoni
 		// 坏配置文件只影响它自己，但不能默默咽下。
 		s.emitError(session.ID, configErr)
 	}
+	// shell 只读一次并同时传给前台与后台：两处各读一次会在
+	// 「读完之后设置被改」的窗口里拿到不同的值，而模型只看见一份描述。
+	shellID := s.commandShell(ctx)
 	agentTools := tools.Builtin(tools.BuiltinOptions{
 		WorkDir:        workDir,
-		ShellID:        s.commandShell(ctx),
+		ShellID:        shellID,
 		Todos:          s.todoListFor(session.ID),
 		OnTodosChanged: func(items []tools.TodoItem) { s.emitTodos(session.ID, items) },
 	})
@@ -2419,12 +2426,12 @@ func (s *Service) buildAgent(ctx context.Context, session store.Session, reasoni
 	// 它们改的是用户环境里的配置，因此全部按 PolicyWrite 走审批。
 	agentTools = append(agentTools, s.managementTools(ctx, session.ID)...)
 
-	// 后台命令：与 run_command 共用审批档位，但不阻塞本轮对话。
-	agentTools = append(agentTools, tools.BackgroundTools(workDir, s.processManagerFor(workDir))...)
+	// 后台命令：与 bash 共用审批档位与同一个 shell，但不阻塞本轮对话。
+	agentTools = append(agentTools, tools.BackgroundTools(workDir, shellID, s.processManagerFor(workDir))...)
 
 	// 问答选项与子代理：都是让模型能主动向「外部」请求信息或扩展算力。
 	agentTools = append(agentTools, askTool(s.asker, session.ID))
-	agentTools = append(agentTools, s.subAgentTools(ctx, session, workDir, settings.MaxIterations)...)
+	agentTools = append(agentTools, s.subAgentTools(ctx, session, workDir, shellID, settings.MaxIterations)...)
 
 	// 媒体工具只根据模型声明的能力注册：不支持的模态连工具名都不会出现。
 	//

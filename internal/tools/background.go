@@ -9,6 +9,7 @@ import (
 
 	"lathe/internal/agent"
 	"lathe/internal/process"
+	"lathe/internal/shell"
 )
 
 // 单个后台任务一次回读的输出上限，避免长跑命令把上下文灌满。
@@ -16,10 +17,13 @@ const maxBackgroundOutputRunes = 16 * 1024
 
 // BackgroundTools 构造后台命令相关的工具。
 //
-// 与 run_command 的区别：run_command 会一直等到命令结束，构建或开发服务器
+// 与 bash 的区别：bash 会一直等到命令结束，构建或开发服务器
 // 这类长跑命令会把整轮对话卡死。这里启动后立即返回任务 id，
 // 由模型按需回读输出，也可以随时停止。
-func BackgroundTools(workDir string, manager *process.Manager) []agent.Tool {
+//
+// shellID 与 bash 工具共用同一个配置：后台与前台必须是同一个方言，
+// 否则模型得为同一条命令准备两套写法，而它只能看见其中一套。
+func BackgroundTools(workDir, shellID string, manager *process.Manager) []agent.Tool {
 	if manager == nil {
 		return nil
 	}
@@ -27,9 +31,10 @@ func BackgroundTools(workDir string, manager *process.Manager) []agent.Tool {
 	return []agent.Tool{
 		{
 			Name: "run_command_background",
-			Description: "在后台启动一条系统 shell 命令并立即返回任务 id，不阻塞本轮对话。" +
-				"适合构建、测试、开发服务器等长跑命令；短命令请用 run_command。" +
-				"启动后用 check_background_task 回读输出，用 stop_background_task 终止。",
+			Description: "在后台启动一条 shell 命令并立即返回任务 id，不阻塞本轮对话。" +
+				"适合构建、测试、开发服务器等长跑命令；短命令用 bash，拿不准时也优先 bash。" +
+				"启动后用 check_background_task 回读输出，用 stop_background_task 终止。" +
+				shell.Describe(shellID),
 			Policy: agent.PolicyExec,
 			Params: mustSchema(`{
 				"type": "object",
@@ -45,7 +50,7 @@ func BackgroundTools(workDir string, manager *process.Manager) []agent.Tool {
 				if err := decodeArgs(arguments, &in); err != nil {
 					return "", err
 				}
-				task, err := manager.Start(ctx, workDir, in.Command)
+				task, err := manager.Start(ctx, workDir, shellID, in.Command)
 				if err != nil {
 					return "", err
 				}

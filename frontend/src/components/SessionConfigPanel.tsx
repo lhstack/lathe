@@ -27,6 +27,7 @@ import {
   type SubAgentView,
 } from '../api/backend'
 import { formatDuration } from '../types/chat'
+import { shellLabel } from './labels'
 
 const { Text } = Typography
 
@@ -282,6 +283,9 @@ export default function SessionConfigPanel({ session, providers, onChanged }: Pr
                   {task.finishedAt && task.startedAt
                     ? ` · ${formatDuration(task.finishedAt - task.startedAt)}`
                     : ''}
+                  {/* 方言随设置变：同一条命令在改设置前后执行者不同，
+                      不标出来就无法解释「昨天能跑今天不行」。 */}
+                  {task.shellId ? ` · ${shellLabel(task.shellId)}` : ''}
                   {task.status === 'running' ? (
                     <Button
                       size="small"

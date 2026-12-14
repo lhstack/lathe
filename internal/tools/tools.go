@@ -789,7 +789,8 @@ func bashTool(w *workspace, defaultTimeout time.Duration, shellID string) agent.
 		Description: "在系统 shell 中执行命令并返回合并后的输出。命令以当前用户身份运行，" +
 			"初始工作目录为工作区根目录；与其它文件工具不同，命令里可以 cd 到工作区之外的目录，" +
 			"需要访问工作区外的文件时用它。只读命令（如 ls、git status、go test）优先。" +
-			"长跑命令（构建、开发服务器）请用 run_command_background，不要占着这一轮。",
+			"长跑命令（构建、开发服务器）请用 run_command_background，不要占着这一轮。" +
+			shell.Describe(shellID),
 		Policy: agent.PolicyExec,
 		Params: mustSchema(`{
 			"type": "object",

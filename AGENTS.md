@@ -46,7 +46,8 @@ Agent 内核使用 `cloudwego/eino` 的 ADK 部分，供应商实现来自 `clou
 │   ├── mockmodel/              离线内置模型，用于无凭据端到端自测
 │   ├── agent/                  Agent 实例装配：ChatModelAgent + 中间件 + 工具 + 审批
 │   ├── tools/                  内置工具 read/write/edit/find/grep/bash + 待办，以及只读工作区浏览与预览
-│   ├── shell/                  可选命令 shell 目录：稳定 ID、平台默认、路径解析与各方言调用参数
+│   ├── shell/                  可选命令 shell 目录：稳定 ID、平台默认、路径解析、各方言调用参数与工具描述（describe.go）
+│   ├── process/                后台命令管理：与前台共用同一个 shell、进程树登记与树杀
 │   ├── winproc/                子进程隐藏窗口与整树终止（Windows Job Object / Unix 进程组）
 │   ├── attachments/            多模态附件落盘与回读：只存元信息进库，二进制落数据目录
 │   ├── media/                  按模型能力动态注册 read_img/read_video/read_audio + 本轮上下文注入中间件
@@ -537,6 +538,41 @@ profile 或 PID 定向清理进程，**不得批量 `Stop-Process msedge`**。
   才返回——被留下的孙进程仍持着管道，输出读取会卡到它们自己退出（表现为「点了停止也不动」）。
   正确做法是手动 `Start` + goroutine `Wait` + `select` 监听 `cmdCtx.Done()`。
 - 所有子进程启动点都必须调 `internal/winproc.Hide(cmd)`，**新增启动点必须一并加**。
+
+#### 描述必须点名方言（模型是唯一的读者）
+
+模型看不到设置页，只能从工具描述推断该写哪种语法。描述里没有 shell 名，它就在
+PowerShell 里写 `ls -la`、在 cmd 里写 `$(...)`：两边都跑不起来，而报错文本看起来像
+「命令自己写错了」，于是它反复换写法而不是换方言。
+
+- `bash` 与 `run_command_background` 的描述都必须追加 `shell.Describe(shellID)`，
+  它输出「命令由 X 执行。语法是 …：用 …，不要写 …」。新增任何执行命令的工具**必须一并加**。
+- 描述必须写**生效的**那一个而不是配置值：配置的 shell 不可用时目录会回落，
+  描述里写配置值就是新一处骗人的地方。回落同样要在描述里说出来。
+- 两处描述的「命令由 … 执行。」必须逐字一致（`TestBackgroundToolDescriptionNamesShell` 守）：
+  不一致就说明其中一处没拿到配置值。
+- `shellID` 在 `buildAgent` 里只读一次，前台与后台共用同一个值：
+  各读一次会在「读完之后设置被改」的窗口里拿到不同的值，而模型只看见一份描述。
+  子代理（`readOnlyTools` / `runSubAgent`）也必须一路传下去。
+
+#### 后台任务与前台共用一套 shell
+
+`process.Manager.Start(ctx, workDir, shellID, command)` 走 `shell.ResolveEffective` +
+`shell.BuildInvocation`，与 `bash` 完全一致。**不得再硬编码 `powershell` / `sh`**：
+早前那样写的后果是同一个机器的同一批命令，前台一个方言、后台另一个方言，
+而设置页还写着「这里的改动不影响后台任务」。
+
+- `process.Task` 必须带 `ShellID`：设置改过之后，同一目录里新旧任务的方言可能不同，
+  没有这个字段就无法解释「同样一条命令，昨天能跑今天不行」。
+  前端契约同名（`BackgroundTaskView.shellId` → `components/labels.ts` 的 `SHELL_LABELS`）。
+- **后台任务同样必须登记进程树**（`SetProcessGroup` + `AttachTree`），`Stop` / `StopAll`
+  必须树杀而不是只 `cancel()`：`npm run dev` / `go test` 派生的子孙会留下来占着端口，
+  下一次在同一个目录启动就莫名其妙失败。`TestBackgroundTaskStopKillsTree` 守这一点。
+- `cmd.Wait` 返回后必须 `tree.Kill()` + `tree.Close()`：句柄背后是内核对象，挂着不放会泄漏。
+- 拿不到作业句柄**不是启动失败**（命令已在跑，停在启动前反而让用户无从回收），
+  但要记进 `treeError`，并在 `Stop` 时显式报错「可能留下子进程」，不静默成功。
+- shell 选择已不再由平台决定，`internal/process` 里的 `isWindows()` 与 `platform_*.go`
+  已随之删除；不要再为命令执行加平台分支。
 
 ## 多模态约定（元数据 + 动态工具 + 中间件注入）
 
@@ -1158,7 +1194,7 @@ MIME 白名单也只在 `attachments.extensionOf` 里定义；前端 `lib/images
 
 - 宿主是无控制台 GUI 程序后，启动 `powershell` 这类控制台程序会被系统新建黑窗口，
   每次工具调用闪一下。所有子进程启动点都必须调 `internal/winproc.Hide(cmd)`：
-  目前是 `tools.shellCommand`、`process.Manager.Start`、`mcps.Registry.connect`，**新增启动点必须一并加**。
+  目前是 `tools.runShell`、`process.Manager.Start`、`mcps.Registry.connect`，**新增启动点必须一并加**。
 - 用 `CREATE_NO_WINDOW` + `HideWindow` 而不是 `DETACHED_PROCESS`：前者保留不可见控制台，stdout 管道照常工作。
 
 图标与资源段（`.syso`）

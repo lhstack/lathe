@@ -313,9 +313,10 @@ export default function SettingsPage({ onChanged }: Props) {
           <section className="settings-card">
             <div className="settings-card-head">命令 shell</div>
             <div className="settings-card-desc">
-              <code>bash</code> 工具用哪个 shell 执行命令。不可用的项会置灰并写明原因；
+              <code>bash</code> 与后台命令（<code>run_command_background</code>）用哪个 shell 执行。
+              不可用的项会置灰并写明原因；
               选中的 shell 装不上时自动回落到第一个可用项，并在下方提示。
-              这里的改动不影响后台任务与正在进行的轮次。
+              这里改的是此后开始的命令，已在运行的不受影响。
             </div>
             <Space wrap>
               <Select

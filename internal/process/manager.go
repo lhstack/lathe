@@ -21,6 +21,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"lathe/internal/shell"
 	"lathe/internal/winproc"
 )
 
@@ -42,9 +43,14 @@ const (
 
 // Task 是一个后台运行的任务快照。
 type Task struct {
-	ID         string `json:"id"`
-	Command    string `json:"command"`
-	WorkDir    string `json:"workDir"`
+	ID      string `json:"id"`
+	Command string `json:"command"`
+	WorkDir string `json:"workDir"`
+	// ShellID 是这条命令实际由哪个 shell 执行（稳定 ID，见 internal/shell）。
+	//
+	// 必须随快照带出去：同一个工作目录里，设置改过之后新旧任务的方言可能不同，
+	// 没有这个字段就无法解释「同样一条命令，昨天能跑今天不行」。
+	ShellID    string `json:"shellId"`
 	Status     string `json:"status"`
 	ExitCode   int    `json:"exitCode"`
 	StartedAt  int64  `json:"startedAt"`
@@ -58,6 +64,7 @@ type task struct {
 	id      string
 	command string
 	workDir string
+	shellID string
 	status  string
 	code    int
 	start   time.Time
@@ -65,6 +72,9 @@ type task struct {
 	output  []byte
 	done    chan struct{}
 	cancel  context.CancelFunc
+	// tree 是整棵进程树的终止句柄；它的生命周期不晚于 cmd.Wait 返回。
+	tree      *winproc.Tree
+	treeError error
 }
 
 // snapshot 返回任务的可序列化快照。
@@ -75,6 +85,7 @@ func (t *task) snapshot() Task {
 		ID:       t.id,
 		Command:  t.command,
 		WorkDir:  t.workDir,
+		ShellID:  t.shellID,
 		Status:   t.status,
 		ExitCode: t.code,
 		Output:   string(t.output),
@@ -112,28 +123,37 @@ func NewManager() *Manager {
 
 // Start 启动一条后台命令并立即返回任务快照。
 //
-// shell 与 tools.shellCommand 保持一致：Windows 走 powershell，其余走 sh。
-func (m *Manager) Start(ctx context.Context, workDir, command string) (Task, error) {
+// 使用的 shell 与 bash 工具一致：走 shell.ResolveEffective + shell.BuildInvocation，
+// 取用户在设置里选中的那个。早前这里硬编码 powershell / sh，于是设置页写着
+// 「不影响后台任务」，模型也需要猜两套语法——同一个机器的同一批命令
+// 在前台和后台竟然是两种方言。
+func (m *Manager) Start(ctx context.Context, workDir, shellID, command string) (Task, error) {
 	command = strings.TrimSpace(command)
 	if command == "" {
 		return Task{}, errors.New("process: command is required")
 	}
 
+	program, option, err := shell.ResolveEffective(shellID)
+	if err != nil {
+		return Task{}, err
+	}
+	invocation, err := shell.BuildInvocation(program.Program, option.ID, command)
+	if err != nil {
+		return Task{}, err
+	}
+
 	// 后台任务不跟随单轮取消：用户停止某轮对话不应连带杀掉整条构建。
 	runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 
-	var cmd *exec.Cmd
-	if isWindows() {
-		cmd = exec.CommandContext(runCtx, "powershell", "-NoProfile", "-NonInteractive", "-Command", command)
-	} else {
-		cmd = exec.CommandContext(runCtx, "sh", "-c", command)
-	}
-	// 与 tools.shellCommand 一致：宿主是无控制台的 GUI 程序，
+	cmd := exec.CommandContext(runCtx, invocation.Program, invocation.Args...)
+	// 与 tools.runShell 一致：宿主是无控制台的 GUI 程序，
 	// 子进程必须显式禁掉控制台窗口，否则后台任务会弹出黑框。
 	winproc.Hide(cmd)
 	if workDir != "" {
 		cmd.Dir = workDir
 	}
+	// 必须在 Start 之前设好进程组（Unix）：启动后再设会漏掉已派生的孙进程。
+	winproc.SetProcessGroup(cmd)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		cancel()
@@ -144,15 +164,22 @@ func (m *Manager) Start(ctx context.Context, workDir, command string) (Task, err
 		cancel()
 		return Task{}, fmt.Errorf("process: start command: %w", err)
 	}
+	// 启动后立刻纳入进程树管理，理由同上。
+	// 拿不到作业句柄不是启动失败：命令已在跑，停在启动前反而让用户无从回收。
+	// 但必须记下来，否则超时只会杀掉直接子进程，留下占着端口的子孙。
+	tree, treeErr := winproc.AttachTree(cmd)
 
 	t := &task{
-		id:      uuid.NewString(),
-		command: command,
-		workDir: workDir,
-		status:  StatusRunning,
-		start:   time.Now(),
-		done:    make(chan struct{}),
-		cancel:  cancel,
+		id:        uuid.NewString(),
+		command:   command,
+		workDir:   workDir,
+		shellID:   option.ID,
+		status:    StatusRunning,
+		start:     time.Now(),
+		done:      make(chan struct{}),
+		cancel:    cancel,
+		tree:      tree,
+		treeError: treeErr,
 	}
 
 	m.mu.Lock()
@@ -175,6 +202,13 @@ func (m *Manager) Start(ctx context.Context, workDir, command string) (Task, err
 			}
 		}
 		err := cmd.Wait()
+		// 进程已经退出：树句柄只用来收尾，必须释放，
+		// 它背后是内核对象（Windows 的 Job 句柄），挂着不放会慢慢泄漏。
+		// 释放前先 kill 一次：只杀直接子进程时，它派生的子孙还可能活着。
+		if t.treeError == nil && t.tree != nil {
+			_ = t.tree.Kill()
+			t.tree.Close()
+		}
 		t.mu.Lock()
 		t.end = time.Now()
 		t.status = StatusOK
@@ -279,17 +313,31 @@ func (m *Manager) List() []Task {
 	return out
 }
 
-// Stop 终止一条后台命令。
+// Stop 终止一条后台命令（包括它派生的整棵进程树）。
+//
+// 必须同时 kill 进程树而不是只 cancel context：
+// 后台命令往往是 npm run dev / go test 这类会自己再派生一堆子孙的程序，
+// 只取消直接子进程会留下它们继续占着端口，下一次执行就莫名其妙失败。
 func (m *Manager) Stop(id string) error {
 	item, err := m.get(id)
 	if err != nil {
 		return err
 	}
 	item.cancel()
+	item.mu.Lock()
+	tree := item.tree
+	treeErr := item.treeError
+	item.mu.Unlock()
+	if treeErr != nil {
+		return fmt.Errorf("process: 终止命令时拿不到进程树句柄，可能留下子进程：%w", treeErr)
+	}
+	if tree != nil {
+		return tree.Kill()
+	}
 	return nil
 }
 
-// StopAll 终止全部后台命令，供应用退出时清理。
+// StopAll 终止全部后台命令（同样树杀），供应用退出时清理。
 func (m *Manager) StopAll() {
 	m.mu.Lock()
 	items := make([]*task, 0, len(m.tasks))
@@ -299,10 +347,12 @@ func (m *Manager) StopAll() {
 	m.mu.Unlock()
 	for _, item := range items {
 		item.cancel()
+		item.mu.Lock()
+		tree := item.tree
+		item.mu.Unlock()
+		if tree != nil {
+			// 退出阶段不报错：拿不到句柄的已在 Stop 里告知过。
+			_ = tree.Kill()
+		}
 	}
-}
-
-// isWindows 判断宿主平台。
-func isWindows() bool {
-	return isWindowsHost
 }

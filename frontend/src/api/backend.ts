@@ -155,6 +155,13 @@ export interface SubAgentView {
 export interface BackgroundTaskView {
   id: string
   command: string
+  /**
+   * 这条命令实际由哪个 shell 执行（稳定 ID，见 internal/shell）。
+   *
+   * 设置改过之后，同一个工作目录里新旧任务的方言可能不同；
+   * 没有这个字段就无法解释「同一条命令，昨天能跑今天不行」。
+   */
+  shellId: string
   status: string
   exitCode: number
   startedAt: number

@@ -100,6 +100,15 @@ export function parseCapabilities(raw: string): string[] {
     .filter(Boolean)
 }
 
+/** 命令 shell 的稳定 ID 到显示名：取值与后端 internal/shell 常量一致。 */
+export const SHELL_LABELS: Record<string, string> = {
+  'windows-powershell': 'PowerShell 5.1',
+  'windows-pwsh': 'PowerShell 7',
+  cmd: 'cmd',
+  'git-bash': 'Git Bash',
+  bash: 'bash',
+}
+
 /** 返回审批模式标签，未知值原样展示。 */
 export function approvalLabel(mode: string): string {
   return APPROVAL_LABELS[mode] ?? mode
@@ -108,6 +117,11 @@ export function approvalLabel(mode: string): string {
 /** 返回推理级别标签，未知值原样展示。 */
 export function reasoningLabel(level: string): string {
   return REASONING_LABELS[level] ?? level
+}
+
+/** 返回命令 shell 标签，未知值原样展示。 */
+export function shellLabel(id: string): string {
+  return SHELL_LABELS[id] ?? id
 }
 
 /** 返回协议标签，未知值原样展示。 */
