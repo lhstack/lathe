@@ -31,6 +31,14 @@ type Options struct {
 	MaxIterations int
 	// ContextTokens 是触发历史压缩的 token 阈值。
 	ContextTokens int
+	// ContextBaseTokens 是上一次请求供应商回报的真实输入 token，用作估算基准。
+	//
+	// 不传（或传 0）时估算退化为「全量字符估算」，中文场景会低估约 4 倍、
+	// 导致压缩永不触发；能拿到真实水位时必须传。
+	ContextBaseTokens int
+	// OnEstimate 在每次请求前拿到估算值时被调用，供宿主记录排查日志。
+	// 未设置时不记录，不影响压缩判断。
+	OnEstimate func(event EstimateEvent)
 	// TranscriptPath 是完整历史落盘文件路径，会写进摘要文本供模型回读。
 	TranscriptPath string
 	// OnSummarized 在历史压缩完成后被调用，用于先落库再让摘要生效。
@@ -53,6 +61,24 @@ type Options struct {
 	// 用它挂「本轮上下文维系」类中间件（如多模态注入），
 	// 而不是把具体业务写进本包：agent 只负责装配，不理解模态。
 	Middlewares []adk.ChatModelAgentMiddleware
+}
+
+// EstimateEvent 描述一次压缩估算的结果。
+//
+// 它只用于排查与日志：压缩是否执行由中间件按同一组值自己决定。
+type EstimateEvent struct {
+	// Estimated 是本次估算出的上下文 token。
+	Estimated int
+	// Threshold 是生效的压缩阈值。
+	Threshold int
+	// BaseTokens 是估算起点：0 表示没拿到真实水位、退化为全量估算。
+	BaseTokens int
+	// Estimator 是估算口径说明。
+	Estimator string
+	// Messages 是参与估算的消息条数。
+	Messages int
+	// Triggered 表示这次估算超过了阈值（即将压缩）。
+	Triggered bool
 }
 
 // ToolCallEvent 描述一次工具调用的开始或结束。
@@ -253,13 +279,17 @@ func Build(ctx context.Context, opts Options) (adk.Agent, error) {
 // 打开它会让每次 /compact 都报
 // "must be called within a ChatModelAgent Run() or Resume() execution context"。
 func newSummarizeHandler(ctx context.Context, opts Options, emitInternalEvents bool) (adk.ChatModelAgentMiddleware, error) {
+	threshold := contextTokenTrigger(opts.ContextTokens)
 	cfg := &summarization.Config{
 		Model:   opts.SummaryModel,
-		Trigger: &summarization.TriggerCondition{ContextTokens: contextTokenTrigger(opts.ContextTokens)},
+		Trigger: &summarization.TriggerCondition{ContextTokens: threshold},
 		// 框架只会把该路径写进摘要文本，transcript 由宿主负责落盘。
 		TranscriptFilePath: opts.TranscriptPath,
 		EmitInternalEvents: emitInternalEvents,
 	}
+	// 自建估算器：框架默认的 chars/4 对中文低估约 4 倍，
+	// 会让真实已到窗口边缘的会话永远触发不了压缩。详见 tokens.go。
+	cfg.TokenCounter = newCountingFunc(opts)
 	if opts.OnSummarized != nil {
 		cfg.Callback = summaryCallback(opts.OnSummarized)
 	}
@@ -269,6 +299,44 @@ func newSummarizeHandler(ctx context.Context, opts Options, emitInternalEvents b
 		return nil, fmt.Errorf("agent: build summarization handler: %w", err)
 	}
 	return handler, nil
+}
+
+// newCountingFunc 构造压缩中间件用的 token 计数函数。
+//
+// 把「估算 + 回调」抽在一处：测试与生产走同一份逻辑，
+// 也不会因为以后新增入口而漏掉日志上报。
+func newCountingFunc(opts Options) summarization.TokenCounterFunc {
+	threshold := contextTokenTrigger(opts.ContextTokens)
+	base := trimEstimatorBase(opts.ContextBaseTokens)
+	estimator := tokenEstimator{base: base}
+
+	return func(ctx context.Context, input *summarization.TokenCounterInput) (int, error) {
+		estimated, err := estimator.count(ctx, input)
+		if err != nil {
+			return 0, err
+		}
+		// 日志在这里记：这是每次模型请求前唯一的估算点，
+		// 记下值才能事后回答「为什么没压缩」。
+		if opts.OnEstimate != nil {
+			opts.OnEstimate(EstimateEvent{
+				Estimated:  estimated,
+				Threshold:  threshold,
+				BaseTokens: base,
+				Estimator:  estimatorHint(base),
+				Messages:   messageCount(input),
+				Triggered:  estimated > threshold,
+			})
+		}
+		return estimated, nil
+	}
+}
+
+// messageCount 返回输入里的消息条数，供日志记录。
+func messageCount(input *summarization.TokenCounterInput) int {
+	if input == nil {
+		return 0
+	}
+	return len(input.Messages)
 }
 
 // contextTokenTrigger 把未设置或非法的阈值收敛成默认值。

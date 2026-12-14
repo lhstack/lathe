@@ -106,6 +106,10 @@ CREATE TABLE IF NOT EXISTS messages (
 	-- 它是数据库事实而不是界面状态：切会话后回合登记已消失，
 	-- 只靠 done 事件回传的 Stopped 无法跨挂载存活。
 	stopped           INTEGER NOT NULL DEFAULT 0,
+	-- error 存这一轮失败的文案（空串表示没失败）。
+	-- 与 stopped 同理：失败是数据库事实，不能只活在前端内存气泡里，
+	-- 否则切会话再回来，失败的回合会被当成「完成」。
+	error             TEXT NOT NULL DEFAULT '',
 	prompt_tokens     INTEGER NOT NULL DEFAULT 0,
 	completion_tokens INTEGER NOT NULL DEFAULT 0,
 	created_at        INTEGER NOT NULL,
@@ -180,6 +184,8 @@ var columnAdditions = []columnAddition{
 	{table: "sessions", column: "context_used", def: "INTEGER NOT NULL DEFAULT 0"},
 	// 旧库的历史消息无法回溯「当时是否被停止」，统一按未停止处理。
 	{table: "messages", column: "stopped", def: "INTEGER NOT NULL DEFAULT 0"},
+	// 同理，旧库无法回溯「当时为什么失败」，统一按无错误处理。
+	{table: "messages", column: "error", def: "TEXT NOT NULL DEFAULT ''"},
 }
 
 // ensureColumns 把尚未存在的列补上。
@@ -403,8 +409,13 @@ type Message struct {
 	//
 	// 它随消息落库，回放时用户能看到「已停止」而不是「完成」；
 	// 只靠内存里的运行登记或 done 事件都无法跨挂载/跨重启存活。
-	Stopped   bool  `json:"stopped"`
-	CreatedAt int64 `json:"createdAt"`
+	Stopped bool `json:"stopped"`
+	// Error 是这一轮失败的文案，空串表示没失败。
+	//
+	// 必须落库：失败只活在内存气泡里的话，用户切走再回来（或重启）
+	// 看到的会是「完成」，而实际那一轮什么都没产出。
+	Error     string `json:"error"`
+	CreatedAt int64  `json:"createdAt"`
 }
 
 // Attachment 是一条附件的元信息。
@@ -955,11 +966,11 @@ func (s *Store) appendMessageTx(ctx context.Context, tx *sql.Tx, msg Message) (M
 	}
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO messages (id, session_id, seq, role, content, reasoning, tool_name, tool_call_id,
-		                       tool_calls, attachments, feedback, stopped, prompt_tokens, completion_tokens, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		                       tool_calls, attachments, feedback, stopped, error, prompt_tokens, completion_tokens, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		msg.ID, msg.SessionID, msg.Seq, msg.Role, msg.Content, msg.Reasoning,
 		msg.ToolName, msg.ToolCallID, encodedToolCalls, encodedAttachments, msg.Feedback, msg.Stopped,
-		msg.PromptTokens, msg.CompletionTokens, msg.CreatedAt); err != nil {
+		msg.Error, msg.PromptTokens, msg.CompletionTokens, msg.CreatedAt); err != nil {
 		return Message{}, fmt.Errorf("store: append message: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx,
@@ -1021,7 +1032,7 @@ func decodeAttachments(raw string) ([]Attachment, error) {
 func (s *Store) ListMessages(ctx context.Context, sessionID string) ([]Message, error) {
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT id, session_id, seq, role, content, reasoning, tool_name, tool_call_id, tool_calls,
-		        attachments, feedback, stopped, prompt_tokens, completion_tokens, created_at
+		        attachments, feedback, stopped, error, prompt_tokens, completion_tokens, created_at
 		 FROM messages WHERE session_id = ? ORDER BY seq ASC`, sessionID)
 	if err != nil {
 		return nil, fmt.Errorf("store: list messages: %w", err)
@@ -1037,7 +1048,7 @@ func (s *Store) ListMessages(ctx context.Context, sessionID string) ([]Message, 
 		)
 		if err := rows.Scan(&msg.ID, &msg.SessionID, &msg.Seq, &msg.Role, &msg.Content,
 			&msg.Reasoning, &msg.ToolName, &msg.ToolCallID, &toolCall, &attachments, &msg.Feedback,
-			&msg.Stopped, &msg.PromptTokens, &msg.CompletionTokens, &msg.CreatedAt); err != nil {
+			&msg.Stopped, &msg.Error, &msg.PromptTokens, &msg.CompletionTokens, &msg.CreatedAt); err != nil {
 			return nil, fmt.Errorf("store: scan message: %w", err)
 		}
 		calls, err := decodeToolCalls(toolCall)
@@ -1253,7 +1264,7 @@ func (s *Store) BranchSession(ctx context.Context, sourceID, newID, title string
 
 	rows, err := tx.QueryContext(ctx,
 		`SELECT id, seq, role, content, reasoning, tool_name, tool_call_id, tool_calls, feedback,
-		        stopped, prompt_tokens, completion_tokens, created_at
+		        stopped, error, prompt_tokens, completion_tokens, created_at
 		 FROM messages WHERE session_id = ? AND seq <= ? ORDER BY seq ASC`, sourceID, untilSeq)
 	if err != nil {
 		return Session{}, fmt.Errorf("store: list branch source messages: %w", err)
@@ -1267,7 +1278,7 @@ func (s *Store) BranchSession(ctx context.Context, sourceID, newID, title string
 			toolCall string
 		)
 		if err := rows.Scan(&msg.ID, &msg.Seq, &msg.Role, &msg.Content, &msg.Reasoning,
-			&msg.ToolName, &msg.ToolCallID, &toolCall, &msg.Feedback, &msg.Stopped,
+			&msg.ToolName, &msg.ToolCallID, &toolCall, &msg.Feedback, &msg.Stopped, &msg.Error,
 			&msg.PromptTokens, &msg.CompletionTokens, &msg.CreatedAt); err != nil {
 			return Session{}, fmt.Errorf("store: scan branch message: %w", err)
 		}
@@ -1885,6 +1896,27 @@ func (s *Store) SetMessageStopped(ctx context.Context, messageID string, stopped
 	affected, err := res.RowsAffected()
 	if err != nil {
 		return fmt.Errorf("store: set message stopped: %w", err)
+	}
+	if affected == 0 {
+		return fmt.Errorf("store: message %q: %w", messageID, ErrNotFound)
+	}
+	return nil
+}
+
+// SetMessageError 回填「这一轮失败」的文案。
+//
+// 与 SetMessageStopped 同理：失败与已生成内容属于同一条事件，
+// 但助手消息在流结束时就已经落库了，那时还无人知道后续会否报错。
+// 不回填的话，切会话回放时失败的回合会被画成「完成」。
+func (s *Store) SetMessageError(ctx context.Context, messageID, message string) error {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE messages SET error = ? WHERE id = ?`, message, messageID)
+	if err != nil {
+		return fmt.Errorf("store: set message error: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("store: set message error: %w", err)
 	}
 	if affected == 0 {
 		return fmt.Errorf("store: message %q: %w", messageID, ErrNotFound)

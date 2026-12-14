@@ -1800,6 +1800,10 @@ function groupHistory(history: Message[], inFlight = false): ChatItem[] {
         promptTokens: prev.promptTokens + msg.promptTokens,
         completionTokens: prev.completionTokens + msg.completionTokens,
         feedback: normalizeFeedback(msg.feedback) || prev.feedback,
+        // 失败文案落在该轮最后一条助手行上；前面的段落没有值，
+        // 因此不能拿空串把它覆盖成「没失败」。
+        error: msg.error || prev.error,
+        stopped: msg.stopped || prev.stopped,
       }
       continue
     }
@@ -1814,7 +1818,6 @@ function groupHistory(history: Message[], inFlight = false): ChatItem[] {
       tools,
       attachments: [],
       pending: false,
-      error: '',
       createdAt: msg.createdAt,
       promptTokens: msg.promptTokens,
       completionTokens: msg.completionTokens,
@@ -1824,6 +1827,9 @@ function groupHistory(history: Message[], inFlight = false): ChatItem[] {
       // 停止是数据库事实：由后端随消息写入，回放时直接读回，
       // 不能靠 done 事件或本地变量——两者都活不过面板重挂载。
       stopped: msg.stopped || false,
+      // 失败同理：只靠 done 事件的 payload.error 会丢在重挂载里，
+      // 切回会话后那一轮会被画成「完成」（用户实际报障）。
+      error: msg.error || '',
       continued: false,
     })
   }

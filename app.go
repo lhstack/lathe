@@ -67,8 +67,12 @@ func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx
 }
 
-// shutdown 关闭数据库。
+// shutdown 关闭数据库与日志。
 func (a *App) shutdown(_ context.Context) {
+	// 日志先关：它只影响排查，不能因为它的错误影响数据库收尾。
+	if a.service != nil {
+		a.service.Close()
+	}
 	if err := a.store.Close(); err != nil {
 		runtime.LogErrorf(a.ctx, "close store: %v", err)
 	}

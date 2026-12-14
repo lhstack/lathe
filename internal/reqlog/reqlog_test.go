@@ -1,0 +1,112 @@
+package reqlog
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// TestLoggerWritesJSONL 守住日志真的能落盘且格式可解析。
+//
+// 这是排查链路的根基：日志写不出来，「为什么没压缩」就永远只能靠反推。
+func TestLoggerWritesJSONL(t *testing.T) {
+	dir := t.TempDir()
+	logger := New(filepath.Join(dir, "logs"))
+
+	triggered := true
+	logger.Write(Entry{
+		Kind:       KindEstimate,
+		SessionID:  "session-1",
+		Estimated:  251000,
+		Threshold:  252000,
+		BaseTokens: 250000,
+		Estimator:  "real-base+cjk",
+		Messages:   12,
+		Triggered:  &triggered,
+	})
+
+	files, err := filepath.Glob(filepath.Join(dir, "logs", "requests-*.log"))
+	if err != nil {
+		t.Fatalf("glob: %v", err)
+	}
+	if len(files) != 1 {
+		t.Fatalf("应产出 1 个日志文件，got=%d", len(files))
+	}
+
+	raw, err := os.ReadFile(files[0])
+	if err != nil {
+		t.Fatalf("read log: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != 1 {
+		t.Fatalf("应写入 1 行，got=%d", len(lines))
+	}
+
+	var entry Entry
+	if err := json.Unmarshal([]byte(lines[0]), &entry); err != nil {
+		t.Fatalf("日志行不是合法 JSON: %v", err)
+	}
+	if entry.Kind != KindEstimate {
+		t.Fatalf("Kind 应为 %s，got=%s", KindEstimate, entry.Kind)
+	}
+	if entry.Estimated != 251000 || entry.Threshold != 252000 {
+		t.Fatalf("估算值/阈值未正确落盘: %+v", entry)
+	}
+	if entry.BaseTokens != 250000 {
+		t.Fatalf("BaseTokens 是排查关键字段，应为 250000，got=%d", entry.BaseTokens)
+	}
+	if entry.Time == "" {
+		t.Fatal("Time 不应为空")
+	}
+}
+
+// TestLoggerDisabledWritesNothing 守住「未配置目录时不产生任何文件」。
+func TestLoggerDisabledWritesNothing(t *testing.T) {
+	logger := New("")
+	if logger.Enabled() {
+		t.Fatal("空目录不应启用日志")
+	}
+	// 空操作不应 panic。
+	logger.Write(Entry{Kind: KindRun})
+	if err := logger.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+}
+
+// TestLoggerReleasesHandle 守住「写完就释放句柄」。
+//
+// Windows 上常开句柄会锁住文件，令数据目录（或测试临时目录）无法删除：
+// 排查用旁路绝不能有这种副作用。
+func TestLoggerReleasesHandle(t *testing.T) {
+	dir := t.TempDir()
+	logger := New(filepath.Join(dir, "logs"))
+	logger.Write(Entry{Kind: KindRun, Phase: "start"})
+
+	// 句柄若仍被持有，RemoveAll 会失败。
+	if err := os.RemoveAll(filepath.Join(dir, "logs")); err != nil {
+		t.Fatalf("日志文件句柄未释放，无法删除目录: %v", err)
+	}
+}
+
+// TestLoggerAppendsAcrossWrites 守住「多次写入追加而不是覆盖」。
+func TestLoggerAppendsAcrossWrites(t *testing.T) {
+	dir := t.TempDir()
+	logger := New(dir)
+	logger.Write(Entry{Kind: KindRun, Phase: "start"})
+	logger.Write(Entry{Kind: KindRun, Phase: "finish"})
+
+	files, _ := filepath.Glob(filepath.Join(dir, "requests-*.log"))
+	if len(files) != 1 {
+		t.Fatalf("应只有 1 个文件，got=%d", len(files))
+	}
+	raw, err := os.ReadFile(files[0])
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("两次写入应得到 2 行，got=%d", len(lines))
+	}
+}

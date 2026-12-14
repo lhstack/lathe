@@ -27,6 +27,7 @@ import (
 	"lathe/internal/media"
 	"lathe/internal/process"
 	"lathe/internal/provider"
+	"lathe/internal/reqlog"
 	"lathe/internal/shell"
 	"lathe/internal/skills"
 	"lathe/internal/store"
@@ -86,6 +87,9 @@ type Service struct {
 	todos map[string]*tools.TodoList
 	// procs 按工作目录管理后台命令，与 run_command 的同步执行互不影响。
 	procs map[string]*process.Manager
+	// recorder 记录每次模型请求的估算与真实用量，用于排查压缩为何未触发。
+	// 数据目录不可写时它自身会吞掉错误，不影响对话。
+	recorder *reqlog.Logger
 }
 
 // runningSession 保存单个会话正在执行中的取消函数。
@@ -116,7 +120,19 @@ func NewService(st *store.Store, emitter Emitter, cfg *config.Config) *Service {
 		queue:     make(map[string][]QueuedMessage),
 		todos:     make(map[string]*tools.TodoList),
 		procs:     make(map[string]*process.Manager),
+		recorder:  reqlog.New(filepath.Join(cfg.DataDir, "logs")),
 	}
+}
+
+// Close 释放服务持有的资源（当前只有排查日志的文件句柄）。
+//
+// 日志失败不影响对话，同样不能在退出阶段报错：
+// 它只是排查旁路，报错只会让退出流程多一条噪音。
+func (s *Service) Close() {
+	if s == nil || s.recorder == nil {
+		return
+	}
+	_ = s.recorder.Close()
 }
 
 // CreateSession 新建会话，并继承默认供应商与模型。
@@ -1562,6 +1578,14 @@ func (s *Service) run(
 		return
 	}
 
+	// 回合级日志：把本轮内所有 estimate / usage 条目归到一起。
+	s.recorder.Write(reqlog.Entry{
+		Kind:      reqlog.KindRun,
+		SessionID: sessionID,
+		Phase:     "start",
+		Detail:    fmt.Sprintf("history=%d summarizedUntil=%d", len(history), before.SummarizedUntil),
+	})
+	startedAt := time.Now()
 	// transcript 先落盘：摘要文本会引用该路径供模型回读原始历史。
 	if err := s.WriteTranscript(ctx, sessionID); err != nil {
 		s.emitError(sessionID, err)
@@ -1631,6 +1655,12 @@ func (s *Service) run(
 	if last.ID == "" && stopped {
 		last = s.markLastAssistantStopped(finalizeCtx, sessionID)
 	}
+	// 失败文案同样必须落库：它只在内存气泡里的话，
+	// 用户切走再回来（或重启）看到的会是「完成」，而实际那一轮什么都没产出。
+	// 与 stopped 一样属于事后回填：助手消息在流结束时就已经写入库里了。
+	if text := errorText(runErr); text != "" {
+		last = s.markLastAssistantFailed(finalizeCtx, sessionID, last, text)
+	}
 	// 回合提前结束（停止 / 报错）时，所有已声明但没拿到结果的工具调用必须补一条结果，
 	// 否则：1) 界面会把它们永久显示成「运行中」；2) 下一轮历史发给模型会被直接拒掉。
 	s.repairDanglingToolCalls(finalizeCtx, sessionID)
@@ -1650,6 +1680,16 @@ func (s *Service) run(
 		// 失败与已生成内容同一条事件：内容已先落库，
 		// 拆成两个事件会让前端画两个气泡（一段正文 + 一个错误卡）。
 		Error: errorText(runErr),
+	})
+	// 回合结束：带上耗时与结局，便于对照 estimate/usage 条目判断哪一轮异常。
+	s.recorder.Write(reqlog.Entry{
+		Kind:      reqlog.KindRun,
+		SessionID: sessionID,
+		Phase:     "finish",
+		Seq:       last.Seq,
+		Detail: fmt.Sprintf("stopped=%t promptTokens=%d completionTokens=%d contextUsed=%d durationMs=%d",
+			stopped, usage.prompt, usage.completion, usage.context, time.Since(startedAt).Milliseconds()),
+		Err: errorText(runErr),
 	})
 	s.emitSummaryIfChanged(finalizeCtx, sessionID, before)
 }
@@ -1671,21 +1711,68 @@ func errorText(err error) string {
 // 找不到助手消息不报错：空回合（一发就停）本来就没有助手行，
 // 这时 done 不带 id，前端也不会去建一条假消息。
 func (s *Service) markLastAssistantStopped(ctx context.Context, sessionID string) store.Message {
-	msgs, err := s.store.ListMessages(ctx, sessionID)
-	if err != nil {
+	target, err := s.lastTurnAssistant(ctx, sessionID)
+	if err != nil || target.ID == "" {
 		return store.Message{}
 	}
-	for index := len(msgs) - 1; index >= 0; index-- {
-		if msgs[index].Role != "assistant" {
-			continue
-		}
-		if err := s.store.SetMessageStopped(ctx, msgs[index].ID, true); err != nil {
-			return store.Message{}
-		}
-		msgs[index].Stopped = true
-		return msgs[index]
+	if err := s.store.SetMessageStopped(ctx, target.ID, true); err != nil {
+		return store.Message{}
 	}
-	return store.Message{}
+	target.Stopped = true
+	return target
+}
+
+// markLastAssistantFailed 把「这一轮失败」的文案回填到该轮最后一条助手消息。
+//
+// last 是本轮已落库的最后一条助手消息（可能为空）；为空时回到库里找。
+// 找不到任何助手消息也不报错：空回合（一发就失败）本来就没有助手行，
+// 也没有哪个气泡需要标「失败」。
+func (s *Service) markLastAssistantFailed(
+	ctx context.Context,
+	sessionID string,
+	last store.Message,
+	failureText string,
+) store.Message {
+	// 已拿到本轮的落库行时直接用它，省一次全表扫描。
+	if last.ID != "" {
+		if err := s.store.SetMessageError(ctx, last.ID, failureText); err != nil {
+			return last
+		}
+		last.Error = failureText
+		return last
+	}
+
+	target, err := s.lastTurnAssistant(ctx, sessionID)
+	if err != nil || target.ID == "" {
+		return store.Message{}
+	}
+	if err := s.store.SetMessageError(ctx, target.ID, failureText); err != nil {
+		return store.Message{}
+	}
+	target.Error = failureText
+	return target
+}
+
+// lastTurnAssistant 返回「最后一轮」里最后一条助手消息，没有则返回零值。
+//
+// 一轮以最后一条用户消息为界：空回合（模型一个字都没吐就失败/被停）
+// 这一轮根本没有助手行，此时必须什么都不返回。
+// 早前从末尾往前找第一条助手消息，会把上一轮已完成的回答标成「失败」——
+// 用户看到的是「刚发的一句话失败了，上一条回答也跟着变红」。
+func (s *Service) lastTurnAssistant(ctx context.Context, sessionID string) (store.Message, error) {
+	msgs, err := s.store.ListMessages(ctx, sessionID)
+	if err != nil {
+		return store.Message{}, err
+	}
+	for index := len(msgs) - 1; index >= 0; index-- {
+		switch msgs[index].Role {
+		case "user":
+			return store.Message{}, nil
+		case "assistant":
+			return msgs[index], nil
+		}
+	}
+	return store.Message{}, nil
 }
 
 // takeStopped 读出并清掉「本轮被用户停止」的标记。
@@ -1713,7 +1800,32 @@ func (s *Service) watchSummarizeAction(sessionID string, event *adk.AgentEvent) 
 	}
 	switch action.Type {
 	case summarization.ActionTypeBeforeSummarize:
+		// 自动压缩在这里才真正开始：日志记下前后条数，
+		// 时间耗时长时与 estimate 条目对照即可看出哪一轮被压缩。
+		beforeCount := 0
+		if action.Before != nil {
+			beforeCount = len(action.Before.Messages)
+		}
+		s.recorder.Write(reqlog.Entry{
+			Kind:      reqlog.KindSummarize,
+			SessionID: sessionID,
+			Phase:     "before",
+			Messages:  beforeCount,
+			Detail:    "auto",
+		})
 		s.emitter.Emit(events.NameAgentCompacting, events.Compacting{SessionID: sessionID, Manual: false})
+	case summarization.ActionTypeAfterSummarize:
+		afterCount := 0
+		if action.After != nil {
+			afterCount = len(action.After.Messages)
+		}
+		s.recorder.Write(reqlog.Entry{
+			Kind:      reqlog.KindSummarize,
+			SessionID: sessionID,
+			Phase:     "after",
+			Messages:  afterCount,
+			Detail:    "auto",
+		})
 	}
 }
 
@@ -1921,6 +2033,9 @@ func (s *Service) flushAssistant(
 		return store.Message{}, nil
 	}
 
+	// 写「自上次落库以来的增量」而不是当时的总和：
+	// 同一回合的多次模型调用各落一行，写总和会让同一批 token 被重复计入。
+	promptTokens, completionTokens := usage.takePending()
 	stored, err := s.store.AppendMessage(ctx, store.Message{
 		ID:               uuid.NewString(),
 		SessionID:        sessionID,
@@ -1928,8 +2043,8 @@ func (s *Service) flushAssistant(
 		Content:          merged.Content,
 		Reasoning:        merged.ReasoningContent,
 		ToolCalls:        toStoreToolCalls(merged.ToolCalls),
-		PromptTokens:     usage.prompt,
-		CompletionTokens: usage.completion,
+		PromptTokens:     promptTokens,
+		CompletionTokens: completionTokens,
 		Stopped:          stopped,
 	})
 	if err != nil {
@@ -1947,6 +2062,14 @@ type turnUsage struct {
 	completion int64
 	// context 是最近一次请求的输入侧 token，用于算上下文占用水位。
 	context int64
+	// flushedPrompt / flushedCompletion 记录已经写进消息行的部分。
+	//
+	// 一个回合要走多次模型（ReAct 循环），每次都会落一条助手消息。
+	// 落库时写的是「自上次落库以来的增量」而不是当时的总和：
+	// 写总和会让每行都包含前面已经写过的量，SUM() 再把这些中间态加一遍，
+	// 实测把 1980 万夸成 3.3 亿（16.7 倍），「累计 token」失去意义。
+	flushedPrompt     int64
+	flushedCompletion int64
 }
 
 // collect 累加一条回复的用量；未回报时不做任何改动。
@@ -1960,6 +2083,24 @@ func (u *turnUsage) collect(meta *schema.ResponseMeta) {
 	if int64(meta.Usage.PromptTokens) > u.context {
 		u.context = int64(meta.Usage.PromptTokens)
 	}
+}
+
+// takePending 取出尚未落库的那部分用量，并推进已落库游标。
+//
+// 每次落一条助手消息调一次：它保证各行的 token 互不重叠，
+// 于是 SUM(prompt_tokens) 等于真实的累计请求量。
+func (u *turnUsage) takePending() (int64, int64) {
+	prompt := u.prompt - u.flushedPrompt
+	completion := u.completion - u.flushedCompletion
+	if prompt < 0 {
+		prompt = 0
+	}
+	if completion < 0 {
+		completion = 0
+	}
+	u.flushedPrompt = u.prompt
+	u.flushedCompletion = u.completion
+	return prompt, completion
 }
 
 // empty 判断本轮是否没有用量信息。
@@ -1989,6 +2130,16 @@ func (s *Service) emitUsage(ctx context.Context, sessionID string, usage turnUsa
 		s.emitError(sessionID, err)
 		return
 	}
+	// 记录本次请求的真实用量：与估算值对照才能看出估算偏差，
+	// 也才能回答「压缩为什么没触发」。
+	// total 为本轮增量之和，网关未回报 total_tokens 时它仍是可用的估值。
+	s.recorder.Write(reqlog.Entry{
+		Kind:             reqlog.KindUsage,
+		SessionID:        sessionID,
+		PromptTokens:     usage.prompt,
+		CompletionTokens: usage.completion,
+		TotalTokens:      usage.prompt + usage.completion,
+	})
 	s.emitter.Emit(events.NameAgentUsage, events.Usage{
 		SessionID:             sessionID,
 		PromptTokens:          usage.prompt,
@@ -2228,6 +2379,9 @@ func (s *Service) buildAgent(ctx context.Context, session store.Session, reasoni
 	if err != nil {
 		return nil, err
 	}
+	// 压缩估算的基准取上一次请求的真实输入 token：
+	// 它是会话当前的上下文水位，比「全部字符 / 4」准确得多（中文尤其）。
+	contextBase := session.ContextUsed
 	instruction, err := s.instruction(ctx, session.ID)
 	if err != nil {
 		return nil, err
@@ -2284,15 +2438,29 @@ func (s *Service) buildAgent(ctx context.Context, session store.Session, reasoni
 	})...)
 
 	return agent.Build(ctx, agent.Options{
-		Model:          chatModel,
-		SummaryModel:   chatModel,
-		Instruction:    instruction,
-		MaxIterations:  settings.MaxIterations,
-		ContextTokens:  contextTokens,
-		TranscriptPath: s.transcriptPath(session.ID),
-		Tools:          agentTools,
-		Approver:       s.approverFor(session),
-		Cancels:        s.cancelsFor(session.ID),
+		Model:         chatModel,
+		SummaryModel:  chatModel,
+		Instruction:   instruction,
+		MaxIterations: settings.MaxIterations,
+		ContextTokens: contextTokens,
+		// 用真实水位做估算基准，而不是从 0 开始算全量字符。
+		ContextBaseTokens: contextBase,
+		TranscriptPath:    s.transcriptPath(session.ID),
+		OnEstimate: func(event agent.EstimateEvent) {
+			s.recorder.Write(reqlog.Entry{
+				Kind:       reqlog.KindEstimate,
+				SessionID:  session.ID,
+				Estimated:  event.Estimated,
+				Threshold:  event.Threshold,
+				BaseTokens: event.BaseTokens,
+				Estimator:  event.Estimator,
+				Messages:   event.Messages,
+				Triggered:  &event.Triggered,
+			})
+		},
+		Tools:    agentTools,
+		Approver: s.approverFor(session),
+		Cancels:  s.cancelsFor(session.ID),
 		// 模态内容只在本轮请求前注入，不落库、不回放。
 		Middlewares: []adk.ChatModelAgentMiddleware{media.NewInjectionHandler(loader)},
 		// 摘要必须先落库，随后才允许中间件用它替换内存历史。

@@ -265,6 +265,13 @@ export interface Message {
   feedback: string
   /** 这条助手消息所属的回合是否被用户主动停止；回放时据此恢复「已停止」。 */
   stopped: boolean
+  /**
+   * 这一轮失败的文案，空串表示没失败。
+   *
+   * 必须从库里读回：只靠内存气泡的话，切走再回来
+   * 失败的回合会显示成「完成」。
+   */
+  error?: string
   promptTokens: number
   completionTokens: number
   createdAt: number
