@@ -769,6 +769,10 @@ func (s *Service) compactOptions(ctx context.Context, session store.Session) (ag
 	if err != nil {
 		return agent.Options{}, err
 	}
+	// 摘要走的是非流式 Generate：Anthropic 对非流式请求的 max_tokens 有硬上限，
+	// 超过就直接要求改用流式、请求发不出去。这里把预算夹回保守值，
+	// 摘要本身也不需要大输出预算。
+	creds.NonStreaming = true
 	chatModel, err := provider.NewChatModel(ctx, creds)
 	if err != nil {
 		return agent.Options{}, err
@@ -2357,6 +2361,15 @@ func (s *Service) buildAgent(ctx context.Context, session store.Session, reasoni
 	if err != nil {
 		return nil, err
 	}
+	// 摘要模型单独构造：summarization 走的是非流式 Generate，而 Anthropic 对
+	// 非流式请求的 max_tokens 有硬上限（超了 SDK 直接拒绝发送）。把同一份
+	// 大预算的实例拿去写摘要，会让新一轮的第一次自动压缩直接失败。
+	summarizeCreds := creds
+	summarizeCreds.NonStreaming = true
+	summaryModel, err := provider.NewChatModel(ctx, summarizeCreds)
+	if err != nil {
+		return nil, err
+	}
 	// 重试包在模型外层：它只负责「一次请求失败后再试」，
 	// Agent 与工具链对此无感知。设置读不出来时不重试（按静态失败处理），
 	// 而不是默默用一套默认值掩盖读库错误。
@@ -2446,7 +2459,7 @@ func (s *Service) buildAgent(ctx context.Context, session store.Session, reasoni
 
 	return agent.Build(ctx, agent.Options{
 		Model:         chatModel,
-		SummaryModel:  chatModel,
+		SummaryModel:  summaryModel,
 		Instruction:   instruction,
 		MaxIterations: settings.MaxIterations,
 		ContextTokens: contextTokens,

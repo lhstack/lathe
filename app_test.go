@@ -155,11 +155,11 @@ func TestAnthropicRejectsMinimalReasoning(t *testing.T) {
 	}
 	model := view.Models[0]
 
-	if err := app.UpdateModel(model.ID, "", 0, config.ReasoningMinimal, []string{"text"}); err == nil {
+	if err := app.UpdateModel(model.ID, "", 0, 0, config.ReasoningMinimal, []string{"text"}); err == nil {
 		t.Fatal("minimal should be rejected for anthropic")
 	}
 	// xhigh 是 Anthropic 独有档位，必须能落库。
-	if err := app.UpdateModel(model.ID, "", 0, config.ReasoningXHigh, []string{"text"}); err != nil {
+	if err := app.UpdateModel(model.ID, "", 0, 0, config.ReasoningXHigh, []string{"text"}); err != nil {
 		t.Fatalf("update model with xhigh: %v", err)
 	}
 }

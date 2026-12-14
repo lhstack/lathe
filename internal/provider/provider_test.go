@@ -62,21 +62,37 @@ func TestAnthropicThinkingConfigAdaptive(t *testing.T) {
 	}
 }
 
-// TestAnthropicMaxTokensClampsToContextWindow 验证 max_tokens 取 min(context_window, 8192)。
+// TestAnthropicMaxTokensClampsToContextWindow 验证 max_tokens 的取值顺序：
+// 模型登记的预算优先，未登记时回落保守默认值，两者都要用窗口封顶。
 func TestAnthropicMaxTokensClampsToContextWindow(t *testing.T) {
 	cases := []struct {
 		window int
-		want   int
+		maxOut int
+		// nonStream 模拟压缩摘要那条非流式路径。
+		nonStream bool
+		want      int
 	}{
-		{0, anthropicMaxOutputTokens},
-		{-1, anthropicMaxOutputTokens},
-		{2000, 2000},
-		{anthropicMaxOutputTokens, anthropicMaxOutputTokens},
-		{200000, anthropicMaxOutputTokens},
+		{window: 0, want: anthropicMaxOutputTokens},
+		{window: -1, want: anthropicMaxOutputTokens},
+		{window: 2000, want: 2000},
+		{window: anthropicMaxOutputTokens, want: anthropicMaxOutputTokens},
+		{window: 200000, want: anthropicMaxOutputTokens},
+		// 登记了更大的预算就真的用上去：长思考的模型需要它。
+		{window: 200000, maxOut: 32000, want: 32000},
+		{window: 200000, maxOut: 65536, want: 65536},
+		// 预算超过窗口时用窗口封顶，否则服务端 400。
+		{window: 4000, maxOut: 32000, want: 4000},
+		// 预算为 0 与负数同义：不指定。
+		{window: 200000, maxOut: -5, want: anthropicMaxOutputTokens},
+		// 非流式（压缩摘要）必须夹回保守上限：Anthropic SDK 会对非流式请求
+		// 按 max_tokens 估算耗时，超了直接拒绝发送。
+		{window: 200000, maxOut: 65536, nonStream: true, want: anthropicMaxOutputTokens},
+		{window: 200000, maxOut: 2000, nonStream: true, want: 2000},
 	}
 	for _, item := range cases {
-		if got := anthropicMaxTokensFor(item.window); got != item.want {
-			t.Fatalf("anthropicMaxTokensFor(%d) = %d, want %d", item.window, got, item.want)
+		if got := anthropicMaxTokensFor(item.window, item.maxOut, item.nonStream); got != item.want {
+			t.Fatalf("anthropicMaxTokensFor(%d, %d, %t) = %d, want %d",
+				item.window, item.maxOut, item.nonStream, got, item.want)
 		}
 	}
 }

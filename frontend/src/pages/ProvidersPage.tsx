@@ -64,6 +64,12 @@ function capabilityTitle(raw: string): string {
     .join('\n')
 }
 
+/** 模型列表里的输出预算单元格：0 表示不指定，悬停解释这份预算覆盖什么。 */
+function outputBudgetTitle(maxOutputTokens: number): string {
+  if (maxOutputTokens <= 0) return '不指定输出预算，跟随供应商默认值'
+  return `${maxOutputTokens.toLocaleString()} tokens，覆盖思考、正文与工具参数`
+}
+
 /** 时间戳按本地时区展示，用于详情弹窗。 */
 function formatTime(seconds: number): string {
   if (!seconds) return '—'
@@ -462,6 +468,8 @@ export default function ProvidersPage({ onChanged }: Props) {
     let raw = ''
     let label = ''
     let contextWindow = 64000
+    // 输出预算默认 0（不指定），与后端「0 = 跟随供应商语义」一致。
+    let maxOutputTokens = 0
     // 只支持文本：新建模型默认不声明图片能力，避免把图发给不支持的端点。
     let capabilities: string[] = ['text']
     modal.confirm({
@@ -492,6 +500,20 @@ export default function ProvidersPage({ onChanged }: Props) {
               contextWindow = value ?? 64000
             }}
           />
+          <InputNumber
+            style={{ width: '100%' }}
+            defaultValue={0}
+            min={0}
+            addonBefore="最大输出 tokens"
+            placeholder="0 表示跟随供应商默认"
+            onChange={(value) => {
+              maxOutputTokens = value ?? 0
+            }}
+          />
+          <Text style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+            输出预算是思考、正文与工具参数共享的总额。思考重的模型请给大一些，
+            否则思考会先把预算用完，表现为「回复是空的，却显示完成」。
+          </Text>
           <CapabilityField
             initialValue={capabilities}
             onChange={(next) => {
@@ -514,7 +536,7 @@ export default function ProvidersPage({ onChanged }: Props) {
         setBusy(true)
         try {
           for (const name of names) {
-            await backend.createModel(provider.id, name, label.trim(), contextWindow, capabilities)
+            await backend.createModel(provider.id, name, label.trim(), contextWindow, maxOutputTokens, capabilities)
           }
           await refresh()
           setExpanded((prev) => (prev.includes(provider.id) ? prev : [...prev, provider.id]))
@@ -533,6 +555,7 @@ export default function ProvidersPage({ onChanged }: Props) {
   const handleEditModel = (model: ProviderModel, provider: ProviderView) => {
     let label = model.label
     let contextWindow = model.contextWindow
+    let maxOutputTokens = model.maxOutputTokens
     let reasoning = model.reasoning
     let capabilities = parseCapabilities(model.capabilities)
     // 档位跟供应商协议走：Anthropic 没有 minimal，多了 xhigh/max。
@@ -556,6 +579,16 @@ export default function ProvidersPage({ onChanged }: Props) {
             addonBefore="上下文 tokens"
             onChange={(value) => {
               contextWindow = value ?? 64000
+            }}
+          />
+          <InputNumber
+            style={{ width: '100%' }}
+            defaultValue={model.maxOutputTokens}
+            min={0}
+            addonBefore="最大输出 tokens"
+            placeholder="0 表示跟随供应商默认"
+            onChange={(value) => {
+              maxOutputTokens = value ?? 0
             }}
           />
           <Select
@@ -584,7 +617,7 @@ export default function ProvidersPage({ onChanged }: Props) {
       cancelText: '取消',
       onOk: async () => {
         try {
-          await backend.updateModel(model.id, label.trim(), contextWindow, reasoning, capabilities)
+          await backend.updateModel(model.id, label.trim(), contextWindow, maxOutputTokens, reasoning, capabilities)
           await refresh()
           onChanged()
           message.success('已保存')
@@ -917,6 +950,7 @@ export default function ProvidersPage({ onChanged }: Props) {
                             <span>名称</span>
                             <span>显示名</span>
                             <span>上下文</span>
+                            <span>输出</span>
                             <span>推理</span>
                             <span>模态</span>
                             <span className="model-actions-head">操作</span>
@@ -933,6 +967,13 @@ export default function ProvidersPage({ onChanged }: Props) {
                                 {model.contextWindow > 0
                                   ? `${model.contextWindow.toLocaleString()}`
                                   : '—'}
+                              </span>
+                              {/* 输出预算必须能在列表里看到：它是「回复为空却显示完成」的直接成因，
+                                  只藏在编辑弹窗里的话用户无从判断自己是不是撞了上限。 */}
+                              <span className="model-out" title={outputBudgetTitle(model.maxOutputTokens)}>
+                                {model.maxOutputTokens > 0
+                                  ? `${model.maxOutputTokens.toLocaleString()}`
+                                  : '默认'}
                               </span>
                               <span className="model-reasoning">
                                 {model.reasoning ? (

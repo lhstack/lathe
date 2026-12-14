@@ -10,6 +10,8 @@ export interface ProviderModel {
   name: string
   label: string
   contextWindow: number
+  /** 单次回复的输出预算（思考 + 正文 + 工具参数共享），0 表示不指定。 */
+  maxOutputTokens: number
   reasoning: string
   /** 模型输入模态，逗号分隔（text,image,video,audio）；决定注册哪些读取工具。 */
   capabilities: string
@@ -374,12 +376,14 @@ declare global {
             modelName: string,
             label: string,
             contextWindow: number,
+            maxOutputTokens: number,
             capabilities: string[],
           ): Promise<ProviderModel>
           UpdateModel(
             modelId: string,
             label: string,
             contextWindow: number,
+            maxOutputTokens: number,
             reasoning: string,
             capabilities: string[],
           ): Promise<void>
@@ -602,15 +606,17 @@ export const backend = {
     modelName: string,
     label: string,
     contextWindow: number,
+    maxOutputTokens: number,
     capabilities: string[],
-  ) => app().CreateModel(providerId, modelName, label, contextWindow, capabilities),
+  ) => app().CreateModel(providerId, modelName, label, contextWindow, maxOutputTokens, capabilities),
   updateModel: (
     modelId: string,
     label: string,
     contextWindow: number,
+    maxOutputTokens: number,
     reasoning: string,
     capabilities: string[],
-  ) => app().UpdateModel(modelId, label, contextWindow, reasoning, capabilities),
+  ) => app().UpdateModel(modelId, label, contextWindow, maxOutputTokens, reasoning, capabilities),
   deleteModel: (modelId: string) => app().DeleteModel(modelId),
 
   createSession: (title: string, workDir: string) => app().CreateSession(title, workDir),

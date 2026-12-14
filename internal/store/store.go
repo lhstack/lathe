@@ -24,7 +24,7 @@ import (
 // 结构演进只做「加列 / 加表」这类向后兼容的增量变更，
 // 由 ensureColumns 与 schema 里的 CREATE TABLE IF NOT EXISTS 共同保证旧库可用；
 // 需要破坏性重建时才升级版本号并在迁移里显式处理。
-const schemaVersion = 12
+const schemaVersion = 13
 
 // schema 是数据库表结构。
 //
@@ -32,6 +32,8 @@ const schemaVersion = 12
 //   - providers 保存供应商的连接信息与凭据，protocol 记录请求协议
 //     （openai-chat / anthropic）；旧库的空串表示 OpenAI chat completions；
 //   - models 属于某个 provider，同一 provider 内 model_name 唯一；
+//     models.max_output_tokens 是该模型单次回复的输出预算，0 表示跟随供应商语义
+//     （Anthropic 走服务端/窗口兜底，OpenAI 分支不下发该参数）。
 //   - sessions 记住供应商、模型、推理级别、审批模式与工作目录，切换后下一轮生效；
 //   - sessions.work_dir 是创建时快照的工作目录，为空时回落全局默认值；
 //   - sessions.summary 保存最近一次 LLM 摘要，摘要边界用 summarized_until 记录；
@@ -63,6 +65,10 @@ CREATE TABLE IF NOT EXISTS models (
 	model_name     TEXT NOT NULL,
 	label          TEXT NOT NULL DEFAULT '',
 	context_window INTEGER NOT NULL DEFAULT 0,
+	-- max_output_tokens 是该模型单次回复的输出预算，0 表示不指定、跟随供应商语义。
+	-- 输出预算是「思考 + 正文 + 工具参数」共享的一份，写死一个偏小的值会让长思考
+	-- 在正文开始前就把预算吃光，表现为「这一轮什么都没有，却显示完成」。
+	max_output_tokens INTEGER NOT NULL DEFAULT 0,
 	reasoning      TEXT NOT NULL DEFAULT '',
 	capabilities   TEXT NOT NULL DEFAULT '',
 	created_at     INTEGER NOT NULL,
@@ -186,6 +192,8 @@ var columnAdditions = []columnAddition{
 	{table: "messages", column: "stopped", def: "INTEGER NOT NULL DEFAULT 0"},
 	// 同理，旧库无法回溯「当时为什么失败」，统一按无错误处理。
 	{table: "messages", column: "error", def: "TEXT NOT NULL DEFAULT ''"},
+	// 旧库的模型没有记录输出预算，0 表示不指定（给供应商默认值）。
+	{table: "models", column: "max_output_tokens", def: "INTEGER NOT NULL DEFAULT 0"},
 }
 
 // ensureColumns 把尚未存在的列补上。
@@ -309,7 +317,12 @@ type Model struct {
 	Name          string `json:"name"`
 	Label         string `json:"label"`
 	ContextWindow int    `json:"contextWindow"`
-	Reasoning     string `json:"reasoning"`
+	// MaxOutputTokens 是该模型单次回复的输出预算，0 表示不指定。
+	//
+	// 输出预算覆盖思考、正文与工具参数三者之和，因此思考重的模型给得太小会
+	// 在正文开始前耗尽预算，客户端只看到一条几乎为空的回复。
+	MaxOutputTokens int    `json:"maxOutputTokens"`
+	Reasoning       string `json:"reasoning"`
 	// Capabilities 记录该模型支持的输入模态，逗号分隔（text,image,audio）。
 	//
 	// 它直接决定请求怎么组装：勾了 image 才会把附件编成 base64 的
@@ -568,9 +581,9 @@ func (s *Store) CountProviders(ctx context.Context) (int, error) {
 func (s *Store) CreateModel(ctx context.Context, m Model) (Model, error) {
 	m.CreatedAt = time.Now().UnixMilli()
 	if _, err := s.db.ExecContext(ctx,
-		`INSERT INTO models (id, provider_id, model_name, label, context_window, reasoning, capabilities, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		m.ID, m.ProviderID, m.Name, m.Label, m.ContextWindow, m.Reasoning, m.Capabilities, m.CreatedAt); err != nil {
+		`INSERT INTO models (id, provider_id, model_name, label, context_window, max_output_tokens, reasoning, capabilities, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		m.ID, m.ProviderID, m.Name, m.Label, m.ContextWindow, m.MaxOutputTokens, m.Reasoning, m.Capabilities, m.CreatedAt); err != nil {
 		return Model{}, fmt.Errorf("store: create model: %w", err)
 	}
 	return m, nil
@@ -579,8 +592,8 @@ func (s *Store) CreateModel(ctx context.Context, m Model) (Model, error) {
 // UpdateModel 更新模型参数。
 func (s *Store) UpdateModel(ctx context.Context, m Model) error {
 	if _, err := s.db.ExecContext(ctx,
-		`UPDATE models SET label = ?, context_window = ?, reasoning = ?, capabilities = ? WHERE id = ?`,
-		m.Label, m.ContextWindow, m.Reasoning, m.Capabilities, m.ID); err != nil {
+		`UPDATE models SET label = ?, context_window = ?, max_output_tokens = ?, reasoning = ?, capabilities = ? WHERE id = ?`,
+		m.Label, m.ContextWindow, m.MaxOutputTokens, m.Reasoning, m.Capabilities, m.ID); err != nil {
 		return fmt.Errorf("store: update model: %w", err)
 	}
 	return nil
@@ -611,9 +624,9 @@ func (s *Store) DeleteModel(ctx context.Context, modelID string) error {
 func (s *Store) GetModel(ctx context.Context, modelID string) (Model, error) {
 	var m Model
 	err := s.db.QueryRowContext(ctx,
-		`SELECT id, provider_id, model_name, label, context_window, reasoning, capabilities, created_at
+		`SELECT id, provider_id, model_name, label, context_window, max_output_tokens, reasoning, capabilities, created_at
 		 FROM models WHERE id = ?`, modelID).Scan(
-		&m.ID, &m.ProviderID, &m.Name, &m.Label, &m.ContextWindow, &m.Reasoning, &m.Capabilities, &m.CreatedAt)
+		&m.ID, &m.ProviderID, &m.Name, &m.Label, &m.ContextWindow, &m.MaxOutputTokens, &m.Reasoning, &m.Capabilities, &m.CreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Model{}, fmt.Errorf("store: model %q: %w", modelID, ErrNotFound)
 	}
@@ -626,7 +639,7 @@ func (s *Store) GetModel(ctx context.Context, modelID string) (Model, error) {
 // ListModels 返回某个供应商下的模型。
 func (s *Store) ListModels(ctx context.Context, providerID string) ([]Model, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, provider_id, model_name, label, context_window, reasoning, capabilities, created_at
+		`SELECT id, provider_id, model_name, label, context_window, max_output_tokens, reasoning, capabilities, created_at
 		 FROM models WHERE provider_id = ? ORDER BY created_at ASC`, providerID)
 	if err != nil {
 		return nil, fmt.Errorf("store: list models: %w", err)
@@ -638,7 +651,7 @@ func (s *Store) ListModels(ctx context.Context, providerID string) ([]Model, err
 // ListAllModels 返回全部模型，按供应商聚合使用。
 func (s *Store) ListAllModels(ctx context.Context) ([]Model, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, provider_id, model_name, label, context_window, reasoning, capabilities, created_at
+		`SELECT id, provider_id, model_name, label, context_window, max_output_tokens, reasoning, capabilities, created_at
 		 FROM models ORDER BY created_at ASC`)
 	if err != nil {
 		return nil, fmt.Errorf("store: list all models: %w", err)
@@ -653,7 +666,7 @@ func scanModels(rows *sql.Rows) ([]Model, error) {
 	for rows.Next() {
 		var m Model
 		if err := rows.Scan(&m.ID, &m.ProviderID, &m.Name, &m.Label,
-			&m.ContextWindow, &m.Reasoning, &m.Capabilities, &m.CreatedAt); err != nil {
+			&m.ContextWindow, &m.MaxOutputTokens, &m.Reasoning, &m.Capabilities, &m.CreatedAt); err != nil {
 			return nil, fmt.Errorf("store: scan model: %w", err)
 		}
 		out = append(out, m)

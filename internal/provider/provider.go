@@ -25,21 +25,37 @@ import (
 // requestTimeout 是模型探测请求的超时时间。
 const requestTimeout = 20 * time.Second
 
-// anthropicMaxOutputTokens 是 Anthropic 请求 max_tokens 的上限。
+// anthropicMaxOutputTokens 是 Anthropic 请求 max_tokens 的保守兜底上限。
 //
-// Anthropic 要求 max_tokens 必填；8192 是当前 Claude 全系都支持的输出上限。
-// 实际下发取 min(模型的 context_window, 8192)：context_window 小于 8192 的自定义
-// 模型不能照搬 8192，否则 max_tokens 超过上下文会被直接 400。
+// Anthropic 要求 max_tokens 必填；模型没登记输出预算时用它作为默认值。
+// 8192 是仍被当前 Claude 全系接受的保守值，但它只是**默认**而不是硬上限：
+// 长思考（xhigh）会把这份共享预算在正文开始前吃光，所以模型可以显式登记更大的值。
 const anthropicMaxOutputTokens = 8192
 
 // anthropicMaxTokensFor 算出 Anthropic 请求应下发的 max_tokens。
 //
-// contextWindow 是模型登记的输入容量；为 0 或异常值时回落到上限。
-func anthropicMaxTokensFor(contextWindow int) int {
-	if contextWindow <= 0 || contextWindow > anthropicMaxOutputTokens {
-		return anthropicMaxOutputTokens
+// 优先用模型登记的 maxOutputTokens（用户给每个模型单独设的预算）；未登记时才回落到
+// 保守默认值。两种情况都要用 contextWindow 兜底：max_tokens 超过上下文会被直接 400。
+//
+// nonStreaming 为真时必须再夹回保守上限：Anthropic SDK 会对非流式请求按
+// max_tokens 估算耗时，超了直接报 "streaming is required for operations that may
+// take longer than 10 minutes"，请求根本发不出去。压缩摘要恰好走非流式（Generate），
+// 而摘要本身不需要大输出预算。
+func anthropicMaxTokensFor(contextWindow, maxOutputTokens int, nonStreaming bool) int {
+	limit := maxOutputTokens
+	if limit <= 0 {
+		limit = anthropicMaxOutputTokens
 	}
-	return contextWindow
+	if nonStreaming && limit > anthropicMaxOutputTokens {
+		limit = anthropicMaxOutputTokens
+	}
+	if contextWindow <= 0 {
+		return limit
+	}
+	if limit > contextWindow {
+		return contextWindow
+	}
+	return limit
 }
 
 // anthropicAPIVersion 是探测模型清单时必须声明的 API 版本。
@@ -55,6 +71,15 @@ type Credentials struct {
 	Reasoning    string
 	// ContextWindow 是模型登记的输入容量，Anthropic 用它给 max_tokens 封顶。
 	ContextWindow int
+	// MaxOutputTokens 是模型登记的单次回复输出预算，0 表示不指定。
+	//
+	// 它覆盖思考、正文与工具参数之和：长思考的模型给得太小会只产出思考。
+	MaxOutputTokens int
+	// NonStreaming 表示这个模型实例只用于非流式调用（压缩摘要）。
+	//
+	// Anthropic 对非流式请求的 max_tokens 有硬上限，超了 SDK 直接拒绝发送；
+	// 而摘要输出不需要大预算，所以这条路上把预算夹回保守值。
+	NonStreaming bool
 	// Protocol 是请求协议（config.ProtocolOpenAIChat / config.ProtocolAnthropic）。
 	Protocol string
 }
@@ -65,13 +90,14 @@ func FromStore(p store.Provider, m store.Model, reasoning string) Credentials {
 		reasoning = m.Reasoning
 	}
 	return Credentials{
-		ProviderName:  p.Name,
-		BaseURL:       p.BaseURL,
-		APIKey:        p.APIKey,
-		ModelName:     m.Name,
-		Reasoning:     reasoning,
-		ContextWindow: m.ContextWindow,
-		Protocol:      config.Protocol(p.Protocol),
+		ProviderName:    p.Name,
+		BaseURL:         p.BaseURL,
+		APIKey:          p.APIKey,
+		ModelName:       m.Name,
+		Reasoning:       reasoning,
+		ContextWindow:   m.ContextWindow,
+		MaxOutputTokens: m.MaxOutputTokens,
+		Protocol:        config.Protocol(p.Protocol),
 	}
 }
 
@@ -111,17 +137,26 @@ func NewChatModel(ctx context.Context, creds Credentials) (model.ToolCallingChat
 }
 
 // newOpenAIChatModel 构造 chat completions 模型。
+//
+// maxOutputTokens 为 0 时不下发：不同网关对 max_tokens / max_completion_tokens
+// 的支持不一致，不指定就是跟随服务端默认。非 0 时走 max_completion_tokens，
+// 它是新命名且能涵盖推理 token；老模型只认 max_tokens，因此两者不同时下发。
 func newOpenAIChatModel(ctx context.Context, creds Credentials) (model.ToolCallingChatModel, error) {
 	effort, err := toReasoningEffort(creds.Reasoning)
 	if err != nil {
 		return nil, err
 	}
-	cm, err := openai.NewChatModel(ctx, &openai.ChatModelConfig{
+	cfg := &openai.ChatModelConfig{
 		APIKey:          creds.APIKey,
 		BaseURL:         creds.BaseURL,
 		Model:           creds.ModelName,
 		ReasoningEffort: effort,
-	})
+	}
+	if creds.MaxOutputTokens > 0 {
+		limit := creds.MaxOutputTokens
+		cfg.MaxCompletionTokens = &limit
+	}
+	cm, err := openai.NewChatModel(ctx, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("provider: create chat model for %s: %w", creds.ProviderName, err)
 	}
@@ -147,7 +182,7 @@ func newAnthropicModel(ctx context.Context, creds Credentials) (model.ToolCallin
 	cfg := &claudemodel.Config{
 		APIKey:         creds.APIKey,
 		Model:          creds.ModelName,
-		MaxTokens:      anthropicMaxTokensFor(creds.ContextWindow),
+		MaxTokens:      anthropicMaxTokensFor(creds.ContextWindow, creds.MaxOutputTokens, creds.NonStreaming),
 		ThinkingConfig: anthropicThinkingConfig(level),
 	}
 	if baseURL := strings.TrimSpace(creds.BaseURL); baseURL != "" {

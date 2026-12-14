@@ -307,9 +307,10 @@ func (a *App) SyncModels(providerID string, modelNames []string) ([]store.Model,
 // CreateModel 手动新增一个模型。
 //
 // capabilities 决定请求怎么组装：声明了 image 的模型才会收到 base64 图片部分。
+// maxOutputTokens 是该模型的单次回复输出预算，0 表示不指定、跟随供应商语义。
 func (a *App) CreateModel(
 	providerID, modelName, label string,
-	contextWindow int,
+	contextWindow, maxOutputTokens int,
 	capabilities []string,
 ) (store.Model, error) {
 	modelName = strings.TrimSpace(modelName)
@@ -318,6 +319,9 @@ func (a *App) CreateModel(
 	}
 	if contextWindow <= 0 {
 		contextWindow = config.DefaultContextTokens
+	}
+	if err := validateMaxOutputTokens(maxOutputTokens); err != nil {
+		return store.Model{}, err
 	}
 	label = strings.TrimSpace(label)
 	if label == "" {
@@ -328,21 +332,22 @@ func (a *App) CreateModel(
 		return store.Model{}, err
 	}
 	return a.store.CreateModel(a.ctx, store.Model{
-		ID:            uuid.NewString(),
-		ProviderID:    providerID,
-		Name:          modelName,
-		Label:         label,
-		ContextWindow: contextWindow,
-		Capabilities:  normalized,
+		ID:              uuid.NewString(),
+		ProviderID:      providerID,
+		Name:            modelName,
+		Label:           label,
+		ContextWindow:   contextWindow,
+		MaxOutputTokens: maxOutputTokens,
+		Capabilities:    normalized,
 	})
 }
 
-// UpdateModel 调整模型的显示名、上下文窗口、默认推理级别与输入能力。
+// UpdateModel 调整模型的显示名、上下文窗口、输出预算、默认推理级别与输入能力。
 //
 // 推理级别按模型所属供应商的协议校验：Anthropic 没有 minimal，却有 xhigh/max。
 func (a *App) UpdateModel(
 	modelID, label string,
-	contextWindow int,
+	contextWindow, maxOutputTokens int,
 	reasoning string,
 	capabilities []string,
 ) error {
@@ -357,17 +362,31 @@ func (a *App) UpdateModel(
 	if contextWindow <= 0 {
 		contextWindow = config.DefaultContextTokens
 	}
+	if err := validateMaxOutputTokens(maxOutputTokens); err != nil {
+		return err
+	}
 	normalized, err := config.NormalizeCapabilities(capabilities)
 	if err != nil {
 		return err
 	}
 	return a.store.UpdateModel(a.ctx, store.Model{
-		ID:            modelID,
-		Label:         strings.TrimSpace(label),
-		ContextWindow: contextWindow,
-		Reasoning:     strings.TrimSpace(reasoning),
-		Capabilities:  normalized,
+		ID:              modelID,
+		Label:           strings.TrimSpace(label),
+		ContextWindow:   contextWindow,
+		MaxOutputTokens: maxOutputTokens,
+		Reasoning:       strings.TrimSpace(reasoning),
+		Capabilities:    normalized,
 	})
+}
+
+// validateMaxOutputTokens 校验模型的输出预算。
+//
+// 0 是合法值，含义是「不指定」；负数无意义，必须显式拒绝而不是静默当成 0。
+func validateMaxOutputTokens(value int) error {
+	if value < 0 || value > config.MaxOutputTokensLimit {
+		return fmt.Errorf("最大输出 tokens 必须在 0 到 %d 之间，0 表示不指定", config.MaxOutputTokensLimit)
+	}
+	return nil
 }
 
 // protocolOfModel 查出模型所属供应商的协议。

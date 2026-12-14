@@ -21,6 +21,11 @@ const (
 	MaxIterationsLimit   = 1000
 	DefaultContextTokens = 64000
 	DefaultModelLabel    = "GPT-4o mini"
+	// MaxOutputTokensLimit 是模型单次回复输出预算的上界。
+	//
+	// 它只防止把不合理的值落库（如 1e9），不表示供应商真的支持这么大：
+	// 实际下发值仍会被模型的 context_window 封顶。
+	MaxOutputTokensLimit = 2_000_000
 )
 
 // 供应商协议取值。

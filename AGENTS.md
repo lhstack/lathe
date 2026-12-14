@@ -10,7 +10,7 @@ Agent 内核使用 `cloudwego/eino` 的 ADK 部分，供应商实现来自 `clou
 右栏只在这七个视图中的对话下出现。供应商与模型、MCP 服务器、技能包均在界面内管理，
 每个会话独立记录自己使用的供应商、模型与推理级别。
 
-**不提供数据库迁移**：旧库只做增量补列，不重建（`schemaVersion` 仅作记录，当前为 `12`）。
+**不提供数据库迁移**：旧库只做增量补列，不重建（`schemaVersion` 仅作记录，当前为 `13`）。
 表结构：`providers`、`models`、`sessions`（含 `pinned` / `archived` / `approval` / `work_dir` / 压缩字段）、
 `messages`、`approvals`。
 
@@ -382,6 +382,11 @@ profile 或 PID 定向清理进程，**不得批量 `Stop-Process msedge`**。
   向前端只暴露 `hasAPIKey` 与 `apiKeyPreview`（形如 `sk-1••••7890`），**绝不回传明文**。
 - `models`：属于某个 provider，`(provider_id, model_name)` 唯一；
   `context_window` 决定压缩阈值，`reasoning` 是该模型的默认推理级别。
+  `max_output_tokens` 是该模型单次回复的**输出预算**（思考 + 正文 + 工具参数共享），
+  **0 表示不指定**、跟随供应商语义：Anthropic 回落到 `anthropicMaxOutputTokens`（8192），
+  OpenAI 分支则不下发 `max_completion_tokens`。
+  写死一个偏小的值会让长思考（`xhigh`）在正文开始前把预算吃光，
+  表现为「回复是空的、却显示完成」；这正是引入该列的原因。
 - `UpdateProvider` 的 `apiKey` 为空表示保留原值，避免改名时误清密钥。
 - 删除 provider 会级联删除其 models，并把引用它的会话的 `provider_id`/`model_id` 置空；
   但**不删除会话本身与消息历史**。
@@ -396,10 +401,13 @@ profile 或 PID 定向清理进程，**不得批量 `Stop-Process msedge`**。
   - 展开区 `.provider-row-body`：左侧 2px 色条 + 缩进表达从属关系，顶部一行是
     更换/清除密钥 + `获取远端模型` + `手动添加`（**紧跟标题左对齐**，不要 right-space-between，
     否则会与下方表格的「操作」列形成第二条右边界）。
-  - 模型表格 `.model-row` 是 5 列网格（名称 / 显示名 / 上下文 / 推理 / 操作），
-    前两列按比例吸收余量、后三列定宽。**不要插一个 `1fr` 的「空档列」充位**：
+  - 模型表格 `.model-row` 是 7 列网格（名称 / 显示名 / 上下文 / 输出 / 推理 / 模态 / 操作），
+    前两列按比例吸收余量、后五列定宽。**不要插一个 `1fr` 的「空档列」充位**：
     总宽大于内容时它会在表中间留下一条大空白，看起来像列错位。
     行的 `padding` 必须为 0（左右都不留），否则操作列右边界与供应商行动作对不上。
+    「输出」列（`.model-out`）显示 `max_output_tokens`，0 渲染成「默认」，
+    悬停说明「覆盖思考、正文与工具参数」：它是「空回复却显示完成」的直接成因，
+    只藏在编辑弹窗里的话用户无从判断自己是不是撞了上限。
     模型行三个动作：详情 / 编辑 / 删除。
   - `.providers-body` **不得设 `max-width`**（曾写 980px 且左对齐）：本页是管理页，
     列表应当与页头同宽铺满主区。实测 1220px 主区下右侧空 260px，看上去像少了一块面板。
@@ -408,7 +416,9 @@ profile 或 PID 定向清理进程，**不得批量 `Stop-Process msedge`**。
     已在本地的不重复导入（置灰 + 「已在本地」标签），只 `SyncModels` 勾选项——
     不直接全量同步，否则几十个无用的模型会把模型选择器变成垃圾场；
   - 「手动添加」用多行输入框一次建多个模型（按行拆分、丢弃空行），显示名称前缀可选，
-    上下文 tokens 默认 64000。
+    上下文 tokens 默认 64000，最大输出 tokens 默认 0（不指定）。
+    新建与编辑弹窗都要有「最大输出 tokens」输入，并在下面写清「输出预算是思考、正文与
+    工具参数共享的总额」——一句话说清为什么调大它。
   - 新建/编辑/添加模型/删除均用弹窗（`modal.confirm`），详情用 `modal.info` 只读展示。
     新建成功后自动展开该行，以便用户看到自动落下的默认模型。
 - **新建供应商必然带一个模型**：`App.CreateProvider` 在拿到空 `modelName` 时仍会落
@@ -417,6 +427,20 @@ profile 或 PID 定向清理进程，**不得批量 `Stop-Process msedge`**。
 - 模型来源不做数据库字段：远端探测结果与本地模型按 `name` 比对，界面用「已在本地」标签表达，
   不新增 `source` 列。
 - 供应商与模型全部在固定的供应商页管理，会话级只能切供应商 + 模型 + 推理级别 + 审批模式。
+
+### Anthropic 输出预算与非流式上限
+
+- `anthropicMaxTokensFor(contextWindow, maxOutputTokens, nonStreaming)` 是 `max_tokens`
+  的唯一计算入口，取值顺序：模型登记的预算 → 未登记回落 8192 → 一律用 `context_window` 封顶。
+- **非流式路径必须夹回 8192**（`nonStreaming=true`）：Anthropic SDK 会按 `max_tokens`
+  估算耗时，超过约 10 分钟的量就直接报
+  `streaming is required for operations that may take longer than 10 minutes`，
+  请求根本发不出去。压缩摘要恰好走非流式（`summarization` 调 `Generate` 而不是 `Stream`）。
+- 因此 `buildAgent` 里 **`SummaryModel` 必须单独构造一个 `NonStreaming: true` 的实例**，
+  不能复用会话模型的 `chatModel`；`compactOptions`（手动压缩）同理设 `creds.NonStreaming = true`。
+  复用会让「把输出预算调大」顺带把自动压缩弄坏，而报错与输出预算毫无字面关联。
+- OpenAI 分支不为 0 时才下发 `max_completion_tokens`（新命名、涵盖推理 token），
+  不同时下发 `max_tokens`；0 表示跟随服务端默认，不猜各网关的支持差异。
 
 ## 离线 Mock 供应商约定
 
