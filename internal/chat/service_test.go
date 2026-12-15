@@ -193,7 +193,8 @@ func TestLoadHistorySkipsSummarizedMessages(t *testing.T) {
 	service, st, _, modelID := newTestService(t)
 	newSession(t, st, modelID)
 
-	for i, role := range []string{"user", "assistant", "user"} {
+	// 先凑一整轮（提问 + 最终回答），压缩才会把边界推到它末尾。
+	for i, role := range []string{"user", "assistant"} {
 		if _, err := st.AppendMessage(ctx, store.Message{
 			ID:        "m" + string(rune('0'+i)),
 			SessionID: "s1",
@@ -207,27 +208,76 @@ func TestLoadHistorySkipsSummarizedMessages(t *testing.T) {
 	if _, err := st.MarkSummarized(ctx, "s1", "此前摘要"); err != nil {
 		t.Fatalf("mark summarized: %v", err)
 	}
-	if _, err := st.AppendMessage(ctx, store.Message{
-		ID:        "m3",
-		SessionID: "s1",
-		Role:      "assistant",
-		Content:   "新回复",
-	}); err != nil {
-		t.Fatalf("append message: %v", err)
+	for i, msg := range []store.Message{
+		{ID: "m2", Role: "user", Content: "新提问"},
+		{ID: "m3", Role: "assistant", Content: "新回复"},
+	} {
+		msg.SessionID = "s1"
+		if _, err := st.AppendMessage(ctx, msg); err != nil {
+			t.Fatalf("append message %d: %v", i, err)
+		}
 	}
 
 	history, err := service.loadHistory(ctx, "s1")
 	if err != nil {
 		t.Fatalf("load history: %v", err)
 	}
-	if len(history) != 2 {
-		t.Fatalf("history len = %d, want 2 (摘要 + 未被覆盖的消息)", len(history))
+	if len(history) != 3 {
+		t.Fatalf("history len = %d, want 3 (摘要 + 压缩后的一整轮)", len(history))
 	}
 	if history[0].Content != "此前摘要" {
 		t.Fatalf("history[0] = %q, want 此前摘要", history[0].Content)
 	}
-	if history[1].Content != "新回复" {
-		t.Fatalf("history[1] = %q, want 新回复", history[1].Content)
+	if history[1].Role != schema.User || history[1].Content != "新提问" {
+		t.Fatalf("history[1] = %v %q, want 新提问", history[1].Role, history[1].Content)
+	}
+	if history[2].Content != "新回复" {
+		t.Fatalf("history[2] = %q, want 新回复", history[2].Content)
+	}
+}
+
+// TestLoadHistoryStartsWithUserAfterMidTurnCompaction 守住压缩边界不得停在轮次中间。
+//
+// 压缩发生在模型连续调工具的途中时，库里最后一条常是 tool 行。
+// 边界若直接取 MAX(seq)，回放就会以 assistant / tool 开头，
+// Anthropic 适配器会以 first non-system message should be user message 拒绝整个请求。
+func TestLoadHistoryStartsWithUserAfterMidTurnCompaction(t *testing.T) {
+	ctx := context.Background()
+	service, st, _, modelID := newTestService(t)
+	newSession(t, st, modelID)
+
+	appendMessage(t, st, "s1", "u1", "user", "第一轮提问")
+	appendMessage(t, st, "s1", "a1", "assistant", "第一轮回答")
+	appendMessage(t, st, "s1", "u2", "user", "第二轮提问")
+	if _, err := st.AppendMessage(ctx, store.Message{
+		ID: "a2", SessionID: "s1", Role: "assistant", Content: "",
+		ToolCalls: []store.ToolCall{{ID: "call_1", Name: "read", Arguments: "{}"}},
+	}); err != nil {
+		t.Fatalf("append assistant with tool call: %v", err)
+	}
+	if _, err := st.AppendMessage(ctx, store.Message{
+		ID: "r1", SessionID: "s1", Role: "tool", Content: "文件内容", ToolCallID: "call_1",
+	}); err != nil {
+		t.Fatalf("append tool result: %v", err)
+	}
+
+	until, err := st.MarkSummarized(ctx, "s1", "此前摘要")
+	if err != nil {
+		t.Fatalf("mark summarized: %v", err)
+	}
+	if until != 2 {
+		t.Fatalf("boundary = %d, want 2（退到未收尾轮次的提问之前）", until)
+	}
+
+	history, err := service.loadHistory(ctx, "s1")
+	if err != nil {
+		t.Fatalf("load history: %v", err)
+	}
+	if len(history) < 2 || history[1].Role != schema.User {
+		t.Fatalf("history[1] = %v, want user", history[1].Role)
+	}
+	if history[1].Content != "第二轮提问" {
+		t.Fatalf("history[1] = %q, want 第二轮提问（不得把上一轮重新拉回回放）", history[1].Content)
 	}
 }
 
@@ -246,7 +296,11 @@ func TestEmitSummaryIfChangedOnlyOnAdvance(t *testing.T) {
 	service, st, emitter, modelID := newTestService(t)
 	newSession(t, st, modelID)
 
+	// 压缩边界只在轮次末尾推进，因此需要一整轮（提问 + 最终回答）。
 	if _, err := st.AppendMessage(ctx, store.Message{ID: "m1", SessionID: "s1", Role: "user", Content: "hi"}); err != nil {
+		t.Fatalf("append message: %v", err)
+	}
+	if _, err := st.AppendMessage(ctx, store.Message{ID: "m2", SessionID: "s1", Role: "assistant", Content: "回答"}); err != nil {
 		t.Fatalf("append message: %v", err)
 	}
 	before, err := st.LoadSummary(ctx, "s1")

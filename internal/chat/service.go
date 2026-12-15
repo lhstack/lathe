@@ -725,6 +725,11 @@ func (s *Service) Compact(ctx context.Context, sessionID string) (CompactResult,
 	if err != nil {
 		return CompactResult{}, fmt.Errorf("压缩摘要写库失败，历史未变动：%w", err)
 	}
+	// 边界为 0 表示没有完整轮次可供覆盖（整段历史就是一条还没答完的轮次），
+	// 此时摘要没有落库，不能报“压缩成功”让用户以为原文已经被丢弃。
+	if until == 0 {
+		return CompactResult{}, errors.New("还没有完整的一轮对话可以压缩，等这一轮回答完再试")
+	}
 
 	// 回读真实落库结果再推事件，不用局部变量推测。
 	// emitSummaryIfChanged 已包含占用水位归零，这里不重复调用。

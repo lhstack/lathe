@@ -128,6 +128,236 @@ func TestMarkSummarizedOnEmptySession(t *testing.T) {
 	}
 }
 
+// TestMarkSummarizedStopsBeforeUnfinishedTurn 守住「边界不得停在轮次中间」。
+//
+// 回放只取 seq > boundary，因此边界落在 tool 行上会让后续历史以 tool
+// 或 assistant 开头，上游协议会直接拒绝整个请求（Anthropic 报
+// first non-system message should be user message）。未收尾的轮次必须整轮留在回放里。
+func TestMarkSummarizedStopsBeforeUnfinishedTurn(t *testing.T) {
+	ctx := context.Background()
+	st := newTestStore(t)
+	providerID, modelID := seedProvider(t, st)
+	if _, err := st.CreateSession(ctx, Session{ID: "s1", Title: "测试", ProviderID: providerID, ModelID: modelID}); err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+
+	appendRole := func(id, role, content string) {
+		if _, err := st.AppendMessage(ctx, Message{ID: id, SessionID: "s1", Role: role, Content: content}); err != nil {
+			t.Fatalf("append %s: %v", id, err)
+		}
+	}
+	appendRole("u1", "user", "第一轮提问")
+	appendRole("a1", "assistant", "第一轮回答")
+	appendRole("u2", "user", "第二轮提问")
+	if _, err := st.AppendMessage(ctx, Message{
+		ID: "a2", SessionID: "s1", Role: "assistant", Content: "",
+		ToolCalls: []ToolCall{{ID: "call_1", Name: "read", Arguments: "{}"}},
+	}); err != nil {
+		t.Fatalf("append assistant with tool call: %v", err)
+	}
+	if _, err := st.AppendMessage(ctx, Message{
+		ID: "t1", SessionID: "s1", Role: "tool", Content: "文件内容", ToolCallID: "call_1",
+	}); err != nil {
+		t.Fatalf("append tool result: %v", err)
+	}
+
+	boundary, err := st.MarkSummarized(ctx, "s1", "摘要")
+	if err != nil {
+		t.Fatalf("mark summarized: %v", err)
+	}
+	if boundary != 2 {
+		t.Fatalf("boundary = %d, want 2（退到第二轮提问之前）", boundary)
+	}
+
+	// 边界之后的第一条消息必须是用户提问，否则回放会被上游拒绝。
+	messages, err := st.ListMessages(ctx, "s1")
+	if err != nil {
+		t.Fatalf("list messages: %v", err)
+	}
+	var firstAfter string
+	for _, msg := range messages {
+		if msg.Seq > boundary {
+			firstAfter = msg.Role
+			break
+		}
+	}
+	if firstAfter != "user" {
+		t.Fatalf("first message after boundary = %q, want user", firstAfter)
+	}
+}
+
+// TestOpenRepairsStaleSummaryBoundary 守住旧库里已写坏的边界会被修正。
+//
+// 旧版本直接取 MAX(seq) 当边界，压缩恰好落在模型连调工具的途中时会停在 tool 行，
+// 回放就从 assistant / tool 开始，上游以 first non-system message should be user 拒绝。
+// 写入侧修了还不够：已入库的边界不会自愈，那条会话连一条新消息都发不出去。
+func TestOpenRepairsStaleSummaryBoundary(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := Open(dir)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	providerID, modelID := seedProvider(t, st)
+	if _, err := st.CreateSession(ctx, Session{ID: "s1", Title: "测试", ProviderID: providerID, ModelID: modelID}); err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	appendRole := func(id, role, content string) {
+		if _, err := st.AppendMessage(ctx, Message{ID: id, SessionID: "s1", Role: role, Content: content}); err != nil {
+			t.Fatalf("append %s: %v", id, err)
+		}
+	}
+	appendRole("u1", "user", "第一轮提问")
+	appendRole("a1", "assistant", "第一轮回答")
+	appendRole("u2", "user", "第二轮提问")
+	if _, err := st.AppendMessage(ctx, Message{
+		ID: "a2", SessionID: "s1", Role: "assistant", Content: "",
+		ToolCalls: []ToolCall{{ID: "call_1", Name: "read", Arguments: "{}"}},
+	}); err != nil {
+		t.Fatalf("append assistant with tool call: %v", err)
+	}
+	if _, err := st.AppendMessage(ctx, Message{
+		ID: "t1", SessionID: "s1", Role: "tool", Content: "文件内容", ToolCallID: "call_1",
+	}); err != nil {
+		t.Fatalf("append tool result: %v", err)
+	}
+
+	// 模拟旧版本写下的错误边界：停在带 tool_calls 的 assistant 行上，
+	// 回放因此从 tool 结果开始（seq 5）——这正是上游拒绕的形状。
+	if _, err := st.db.ExecContext(ctx,
+		`UPDATE sessions SET summary = ?, summarized_until = 4 WHERE id = ?`, "旧摘要", "s1"); err != nil {
+		t.Fatalf("seed stale boundary: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("close store: %v", err)
+	}
+
+	reopened, err := Open(dir)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	t.Cleanup(func() { reopened.Close() })
+
+	summary, err := reopened.LoadSummary(ctx, "s1")
+	if err != nil {
+		t.Fatalf("load summary: %v", err)
+	}
+	if summary.SummarizedUntil != 2 {
+		t.Fatalf("boundary = %d, want 2（修正到未收尾轮次之前）", summary.SummarizedUntil)
+	}
+	if summary.Summary != "旧摘要" {
+		t.Fatalf("summary = %q, want 旧摘要保持不变", summary.Summary)
+	}
+}
+
+// TestOpenLeavesValidSummaryBoundary 验证合法边界（含已盖到末尾）不被校正改动。
+//
+// 盖到末尾时边界之后没有任何消息，回放只有摘要；下一条消息必然是用户提问，
+// 因此既不会撞协议校验也不会丢原文——未收尾的最后一轮不需要因此被“救”回来。
+func TestOpenLeavesValidSummaryBoundary(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := Open(dir)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	providerID, modelID := seedProvider(t, st)
+	if _, err := st.CreateSession(ctx, Session{ID: "s1", Title: "测试", ProviderID: providerID, ModelID: modelID}); err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	for i, role := range []string{"user", "assistant"} {
+		if _, err := st.AppendMessage(ctx, Message{
+			ID: fmt.Sprintf("m%d", i), SessionID: "s1", Role: role, Content: "内容",
+		}); err != nil {
+			t.Fatalf("append message: %v", err)
+		}
+	}
+	boundary, err := st.MarkSummarized(ctx, "s1", "摘要")
+	if err != nil {
+		t.Fatalf("mark summarized: %v", err)
+	}
+	if boundary != 2 {
+		t.Fatalf("boundary = %d, want 2", boundary)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("close store: %v", err)
+	}
+
+	reopened, err := Open(dir)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	t.Cleanup(func() { reopened.Close() })
+
+	summary, err := reopened.LoadSummary(ctx, "s1")
+	if err != nil {
+		t.Fatalf("load summary: %v", err)
+	}
+	if summary.SummarizedUntil != 2 || summary.Summary != "摘要" {
+		t.Fatalf("summary = %+v, want unchanged (2, 摘要)", summary)
+	}
+}
+
+// TestMarkSummarizedWithoutCompleteTurnWritesNothing 守住“无可覆盖轮次时不写库”。
+//
+// 整个会话只有一条刚发出的提问时，安全边界只能是 0。写一个 0 边界等于
+// “摘要生效但一条原文也没盖住”，回放会同时带着摘要与原文，而内存历史里只有摘要。
+// 不写就是真实状态；手动压缩据返回的 0 报“还没有完整的一轮”，不谎报成功。
+func TestMarkSummarizedWithoutCompleteTurnWritesNothing(t *testing.T) {
+	ctx := context.Background()
+	st := newTestStore(t)
+	providerID, modelID := seedProvider(t, st)
+	if _, err := st.CreateSession(ctx, Session{ID: "s1", Title: "测试", ProviderID: providerID, ModelID: modelID}); err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	if _, err := st.AppendMessage(ctx, Message{ID: "u1", SessionID: "s1", Role: "user", Content: "刚发出的提问"}); err != nil {
+		t.Fatalf("append message: %v", err)
+	}
+
+	boundary, err := st.MarkSummarized(ctx, "s1", "不该落库的摘要")
+	if err != nil {
+		t.Fatalf("mark summarized: %v", err)
+	}
+	if boundary != 0 {
+		t.Fatalf("boundary = %d, want 0", boundary)
+	}
+
+	summary, err := st.LoadSummary(ctx, "s1")
+	if err != nil {
+		t.Fatalf("load summary: %v", err)
+	}
+	if summary.Summary != "" || summary.SummarizedUntil != 0 {
+		t.Fatalf("summary = %+v, want 未写入", summary)
+	}
+}
+
+// TestMarkSummarizedKeepsCompletedTurn 验证最后一条是最终回答时边界就落在它上面。
+//
+// 这里不能用「最后一个 user 之前」：那一轮已经完整落库，退回去会让它被重复回放。
+func TestMarkSummarizedKeepsCompletedTurn(t *testing.T) {
+	ctx := context.Background()
+	st := newTestStore(t)
+	providerID, modelID := seedProvider(t, st)
+	if _, err := st.CreateSession(ctx, Session{ID: "s1", Title: "测试", ProviderID: providerID, ModelID: modelID}); err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	for i, role := range []string{"user", "assistant", "user", "assistant"} {
+		if _, err := st.AppendMessage(ctx, Message{
+			ID: fmt.Sprintf("m%d", i), SessionID: "s1", Role: role, Content: "内容",
+		}); err != nil {
+			t.Fatalf("append message: %v", err)
+		}
+	}
+
+	boundary, err := st.MarkSummarized(ctx, "s1", "摘要")
+	if err != nil {
+		t.Fatalf("mark summarized: %v", err)
+	}
+	if boundary != 4 {
+		t.Fatalf("boundary = %d, want 4（整段历史都完整）", boundary)
+	}
+}
+
 func TestUpdateProviderKeepsKeyWhenEmpty(t *testing.T) {
 	ctx := context.Background()
 	st := newTestStore(t)

@@ -196,6 +196,106 @@ var columnAdditions = []columnAddition{
 	{table: "models", column: "max_output_tokens", def: "INTEGER NOT NULL DEFAULT 0"},
 }
 
+// repairSummarizedBoundaries 修正旧库里落在轮次中间的摘要边界。
+//
+// 旧版本的 MarkSummarized 直接取 MAX(seq) 当边界，压缩恰好发生在模型连续调工具的
+// 途中时就会停在 tool 行上。回放只取 seq > boundary 的消息，于是历史以 assistant /
+// tool 开头，上游（尤其是 Anthropic）会以 first non-system message should be user
+// message 拒绝整条请求。
+//
+// 不能只在写入侧修：已经写坏的边界不会自愈，那条会话连一条新消息都发不出去。
+// 这里只修「回放第一条不是 user」的边界，合法的边界（包括已经盖到末尾、回放为空）
+// 一律不动；修正规则与 MarkSummarized 共用同一份 summaryBoundaryTx，因此幂等。
+func repairSummarizedBoundaries(ctx context.Context, db *sql.DB) error {
+	rows, err := db.QueryContext(ctx,
+		`SELECT id, summarized_until FROM sessions WHERE summary <> '' AND summarized_until > 0`)
+	if err != nil {
+		return fmt.Errorf("store: list summarized sessions: %w", err)
+	}
+
+	type staleBoundary struct {
+		sessionID string
+		until     int64
+	}
+	var stale []staleBoundary
+	for rows.Next() {
+		var item staleBoundary
+		if err := rows.Scan(&item.sessionID, &item.until); err != nil {
+			rows.Close()
+			return fmt.Errorf("store: scan summarized session: %w", err)
+		}
+		stale = append(stale, item)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return fmt.Errorf("store: iterate summarized sessions: %w", err)
+	}
+	rows.Close()
+
+	for _, item := range stale {
+		if err := repairSummarizedBoundary(ctx, db, item.sessionID, item.until); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// repairSummarizedBoundary 修正一个会话的摘要边界，已经是合法的就原样保留。
+func repairSummarizedBoundary(ctx context.Context, db *sql.DB, sessionID string, until int64) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("store: begin repair summary boundary: %w", err)
+	}
+	defer tx.Rollback()
+
+	valid, err := replayStartsAtUserTx(ctx, tx, sessionID, until)
+	if err != nil {
+		return err
+	}
+	if valid {
+		return nil
+	}
+
+	// 按旧边界所在的 prefix 求修正值，不能用整个会话的最大 seq：
+	// 旧摘要并没有覆盖边界之后的任何内容，把它往前推等于凭空声称覆盖了那些消息，
+	// 下一轮回放会直接丢掉它们。
+	fixed, err := summaryBoundaryTx(ctx, tx, sessionID, until)
+	if err != nil {
+		return err
+	}
+	if fixed <= 0 || fixed >= until {
+		// fixed >= until 说明连 prefix 内也找不到更早的轮次边界（整段只剩这一轮），
+		// 这种情况下没有可回退的位置，宁可不动。
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE sessions SET summarized_until = ? WHERE id = ?`, fixed, sessionID); err != nil {
+		return fmt.Errorf("store: repair summary boundary: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("store: commit repair summary boundary: %w", err)
+	}
+	return nil
+}
+
+// replayStartsAtUserTx 报告「边界之后的第一条回放消息是用户提问」是否成立。
+//
+// 边界之后没有消息也算成立：此时回放只有摘要，既不会撞上协议校验，
+// 也没有任何一手轮次能被破坏。
+func replayStartsAtUserTx(ctx context.Context, tx *sql.Tx, sessionID string, until int64) (bool, error) {
+	var role string
+	err := tx.QueryRowContext(ctx,
+		`SELECT role FROM messages WHERE session_id = ? AND seq > ? ORDER BY seq ASC LIMIT 1`,
+		sessionID, until).Scan(&role)
+	if errors.Is(err, sql.ErrNoRows) {
+		return true, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("store: read first replayed message: %w", err)
+	}
+	return role == "user", nil
+}
+
 // ensureColumns 把尚未存在的列补上。
 //
 // SQLite 没有 ADD COLUMN IF NOT EXISTS，所以先读 PRAGMA table_info 再决定。
@@ -281,6 +381,11 @@ func Open(dataDir string) (*Store, error) {
 	}
 	// 旧库的 CREATE TABLE IF NOT EXISTS 不会补列，需要逐列对齐一次。
 	if err := ensureColumns(context.Background(), db, columnAdditions); err != nil {
+		db.Close()
+		return nil, err
+	}
+	// 旧版本的压缩边界可能停在轮次中间，回放会被上游以协议错误拒绝。
+	if err := repairSummarizedBoundaries(context.Background(), db); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -1434,10 +1539,15 @@ func (s *Store) LoadSummary(ctx context.Context, sessionID string) (SessionSumma
 	return out, nil
 }
 
-// MarkSummarized 把当前已落库的全部消息标记为被摘要覆盖，并保存摘要文本。
+// MarkSummarized 把已落库的消息标记为被摘要覆盖，并保存摘要文本。
 //
-// 边界与摘要在同一事务内写入：摘要生效时，边界必然对应一个真实存在的消息序号。
-// 返回本次覆盖到的最大消息序号；会话没有消息时返回 0。
+// 边界与摘要在同一事务内写入；边界的具体取值见 summaryBoundaryTx。
+// 返回本次覆盖到的最大消息序号。
+//
+// 找不到安全边界（只有 0）时**不写库**并返回 0，而不是报错也不要写 0：
+// 回调返回错误会让整个回合失败（eino 把 Callback 的错误当成 Summarize 失败），
+// 而边界 0 等于「摘要生效但一条原文也没盖住」。不写就是真实状态。
+// 可达场景只有一个：整段历史就是一条还没答完的提问。
 func (s *Store) MarkSummarized(ctx context.Context, sessionID, summary string) (int64, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -1445,11 +1555,20 @@ func (s *Store) MarkSummarized(ctx context.Context, sessionID, summary string) (
 	}
 	defer tx.Rollback()
 
-	var boundary int64
-	if err := tx.QueryRowContext(ctx,
-		`SELECT COALESCE(MAX(seq), 0) FROM messages WHERE session_id = ?`,
-		sessionID).Scan(&boundary); err != nil {
-		return 0, fmt.Errorf("store: read summary boundary: %w", err)
+	lastSeq, err := maxSeqTx(ctx, tx, sessionID, 0)
+	if err != nil {
+		return 0, err
+	}
+	if lastSeq == 0 {
+		return 0, nil
+	}
+
+	boundary, err := summaryBoundaryTx(ctx, tx, sessionID, lastSeq)
+	if err != nil {
+		return 0, err
+	}
+	if boundary == 0 {
+		return 0, nil
 	}
 	if _, err := tx.ExecContext(ctx,
 		`UPDATE sessions SET summary = ?, summarized_until = ?, updated_at = ? WHERE id = ?`,
@@ -1460,6 +1579,99 @@ func (s *Store) MarkSummarized(ctx context.Context, sessionID, summary string) (
 		return 0, fmt.Errorf("store: commit mark summarized: %w", err)
 	}
 	return boundary, nil
+}
+
+// summaryBoundaryTx 求出摘要边界的最大合法取值。
+//
+// 回放只取 seq > boundary 的消息，因此边界必须落在轮次边界上，
+// 让边界之后的第一个消息是用户的提问。停在 tool 或 assistant 行上会让
+// 回放以 assistant / tool 开头：上游协议要求第一条非 system 消息是 user
+// （Anthropic 适配器直接拒绝整条请求，OpenAI 侧则是一个找不到上下文的孤立回答）。
+// 压缩发生在一条轮次的中途（模型正在连续调工具）时，最后一条落库消息
+// 往往正是 tool 行，所以这里不能简单取 MAX(seq)。
+//
+// 两条合法位置：
+//   - 最后一条消息就是某轮的最终回答（assistant 且没有待执行的工具调用），
+//     整段历史都完整，边界取它；此后新增的内容必然从用户提问开始，边界一直合法；
+//   - 否则当前轮还没收尾（最后一条是提问、带工具调用的 assistant 或 tool），
+//     边界退到这一轮提问之前，整轮留在回放里——正在进行的轮次本来也不该被摘要吃掉。
+//
+// lastSeq 是本次计算的范围上限（含）：校验旧库边界时传旧边界本身，
+// 这样只能向回退、不会把旧摘要未覆盖的消息也声称盖住。
+func summaryBoundaryTx(ctx context.Context, tx *sql.Tx, sessionID string, lastSeq int64) (int64, error) {
+	final, err := isTurnFinalTx(ctx, tx, sessionID, lastSeq)
+	if err != nil {
+		return 0, err
+	}
+	if final {
+		return lastSeq, nil
+	}
+
+	lastUser := lastUserSeqTx(ctx, tx, sessionID, lastSeq)
+	if lastUser == 0 {
+		// 范围里一条用户消息都没有（理论上不该出现）：没有安全边界可用，宁可不盖。
+		return 0, nil
+	}
+	return maxSeqTx(ctx, tx, sessionID, lastUser)
+}
+
+// maxSeqTx 返回 sessionID 在 limit 之前（不含 limit 本身，limit 为 0 表示不限）的最大序号。
+//
+// 不能用 seq-1 之类相邻值代替：seq 由 MAX(seq)+1 生成，删过消息后必然出现空洞。
+func maxSeqTx(ctx context.Context, tx *sql.Tx, sessionID string, limit int64) (int64, error) {
+	var seq int64
+	if limit > 0 {
+		if err := tx.QueryRowContext(ctx,
+			`SELECT COALESCE(MAX(seq), 0) FROM messages WHERE session_id = ? AND seq < ?`,
+			sessionID, limit).Scan(&seq); err != nil {
+			return 0, fmt.Errorf("store: read summary boundary: %w", err)
+		}
+		return seq, nil
+	}
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COALESCE(MAX(seq), 0) FROM messages WHERE session_id = ?`,
+		sessionID).Scan(&seq); err != nil {
+		return 0, fmt.Errorf("store: read summary boundary: %w", err)
+	}
+	return seq, nil
+}
+
+// lastUserSeqTx 返回会话在 limit 以内（含 limit）的最后一条用户消息序号，没有时返回 0。
+//
+// 必须带上 limit：求的始终是“某个 prefix 内”的最后一个提问，
+// 用全表的最后一条会把边界推到范围之外。
+func lastUserSeqTx(ctx context.Context, tx *sql.Tx, sessionID string, limit int64) int64 {
+	var seq int64
+	// 求边界是压缩路径上的旁支，读不到就当作没有用户消息（后退到 0，
+	// 即整段回放），不把这一轮压缩整体弄失败。
+	_ = tx.QueryRowContext(ctx,
+		`SELECT COALESCE(MAX(seq), 0) FROM messages WHERE session_id = ? AND role = 'user' AND seq <= ?`,
+		sessionID, limit).Scan(&seq)
+	return seq
+}
+
+// isTurnFinalTx 报告 seq 对应的消息是否是一条等待收尾的轮次终点。
+//
+// 只有「assistant 且没有未执行的工具调用」才算最终回答：
+// 带 tool_calls 的 assistant 后面必然跟着 tool 行，停在它上面同样会让回放丢掉工具结果。
+func isTurnFinalTx(ctx context.Context, tx *sql.Tx, sessionID string, seq int64) (bool, error) {
+	var (
+		role      string
+		toolCalls string
+	)
+	if err := tx.QueryRowContext(ctx,
+		`SELECT role, tool_calls FROM messages WHERE session_id = ? AND seq = ?`,
+		sessionID, seq).Scan(&role, &toolCalls); err != nil {
+		return false, fmt.Errorf("store: read summary boundary message: %w", err)
+	}
+	if role != "assistant" {
+		return false, nil
+	}
+	calls, err := decodeToolCalls(toolCalls)
+	if err != nil {
+		return false, err
+	}
+	return len(calls) == 0, nil
 }
 
 // UpdateTitle 更新会话标题。

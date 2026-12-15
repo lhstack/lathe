@@ -864,7 +864,22 @@ MIME 白名单也只在 `attachments.extensionOf` 里定义；前端 `lib/images
 - `internal/agent.Options.OnSummarized` 是宿主钩子，由 `summarization.Config.Callback` 调用；
 - `chat.Service` 在该钩子里调 `store.MarkSummarized`，**先落库再让摘要生效**，
   回调返回错误会中断压缩，避免「摘要生效但未持久化」；
-- 摘要边界取已落库消息的最大 `seq`，与摘要文本在同一事务内写入；
+- **摘要边界只能落在轮次末尾，绝不停在 tool / assistant 行上**（`store.summaryBoundaryTx`）：
+  回放只取 `seq > summarized_until`，停在 tool 行会让历史以 assistant / tool 开头，
+  上游协议要求第一条非 system 消息是 user，Anthropic 适配器会直接拒绕整条请求
+  （`first non-system message should be user message`），且这类拒绝与压缩本身毫无字面关联。
+  压缩触发时模型往往正在连续调工具，库里最后一条正好是 tool 行，所以**不能取 `MAX(seq)`**。
+  两条合法位置：最后一条是「assistant 且无待执行 `tool_calls`」时取它；
+  否则退到当前轮提问之前，整轮留在回放里（正在进行的轮次本来也不该被摘要吃掉）。
+  另有 `store.Open` 里的 `repairSummarizedBoundaries` 修正旧库已写坏的边界：
+  只修「回放第一条不是 user」的那些，且**只按旧边界所在 prefix 向后回退**——
+  向前推等于凭空声称盖住了旧摘要未覆盖的消息，下一轮会直接丢掉它们。
+  守护：`TestMarkSummarizedStopsBeforeUnfinishedTurn`、`TestMarkSummarizedKeepsCompletedTurn`、
+  `TestOpenRepairsStaleSummaryBoundary`、`TestLoadHistoryStartsWithUserAfterMidTurnCompaction`。
+- 没有完整轮次可覆盖（整段历史就是一条还没答完的提问）时**边界为 0 且不写库**：
+  写 0 等于「摘要生效、却一条原文也没盖住」，回放会同时带着摘要与全部原文。
+  不在回调里报错——那会让整个回合失败；手动压缩据返回的 0 报「还没有完整的一轮对话可以压缩」。
+- 边界与摘要文本在同一事务内写入；
 - `transcript` 由宿主在每轮开始前用 `chat.Service.WriteTranscript` 落盘，
   框架只把它写进摘要文本。
 
@@ -881,8 +896,9 @@ MIME 白名单也只在 `attachments.extensionOf` 里定义；前端 `lib/images
   同理 `chat.Service.effectiveContextTokens` 负责把「设置未填 + 模型窗口为 0」收敛成默认阈值，
   不允许把 0 传给中间件，也不用 0 表示「不压缩」。
 - `chat.Service.Compact` 先 `MarkSummarized` 落库、再推 `agent:summarize`，返回
-  `CompactResult{SummarizedUntil, SummaryRunes}`；三条拒绝必须有明确中文文案：
-  运行中（复用「上一轮还没结束」）、空会话（「还没有可压缩的历史消息」）、无模型无法摘要。
+  `CompactResult{SummarizedUntil, SummaryRunes}`；四条拒绝必须有明确中文文案：
+  运行中（复用「上一轮还没结束」）、空会话（「还没有可压缩的历史消息」）、无模型无法摘要、
+  没有完整轮次可覆盖（`MarkSummarized` 返回 0 →「还没有完整的一轮对话可以压缩」）。
 - 压缩边界只推到「已产生消息的边界」，因此被压缩的轮次**之后不能再「重新生成」**（原文已不在历史里）。
   这是既有行为，不是缺陷；前端不得为此加兼容分支或自己改历史，刷新消息列表才是真实状态。
 
