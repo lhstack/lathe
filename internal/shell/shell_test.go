@@ -37,6 +37,28 @@ func TestCatalogUsesPlatformDefault(t *testing.T) {
 	}
 }
 
+func TestDarwinShellPriority(t *testing.T) {
+	for _, tc := range []struct {
+		name, configured, want string
+		available              map[string]bool
+		fallback               bool
+	}{
+		{name: "default zsh", available: map[string]bool{IDZsh: true, IDBash: true, IDSh: true}, want: IDZsh},
+		{name: "fallback to bash", available: map[string]bool{IDBash: true, IDSh: true}, want: IDBash, fallback: true},
+		{name: "fallback to sh", available: map[string]bool{IDSh: true}, want: IDSh, fallback: true},
+		{name: "explicit bash", configured: IDBash, available: map[string]bool{IDZsh: true, IDBash: true}, want: IDBash},
+		{name: "explicit sh", configured: IDSh, available: map[string]bool{IDZsh: true, IDSh: true}, want: IDSh},
+		{name: "configured sh missing", configured: IDSh, available: map[string]bool{IDZsh: true}, want: IDZsh, fallback: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			catalog := buildCatalog(PlatformDarwin, tc.configured, fakeProbe(tc.available))
+			if catalog.Effective == nil || catalog.Effective.ID != tc.want || catalog.Fallback != tc.fallback {
+				t.Fatalf("catalog = %+v, want effective %q and fallback %v", catalog, tc.want, tc.fallback)
+			}
+		})
+	}
+}
+
 // TestCatalogFallsBackWhenConfiguredMissing 验证「配置了但没装」的回落。
 //
 // 回落必须可见（Fallback=true）：否则用户以为自己在用 pwsh，
@@ -107,7 +129,7 @@ func TestPowerShellScriptCarriesEncodingAndExitCode(t *testing.T) {
 	}
 }
 
-// TestBuildInvocationUsesEachDialectContract 验证四方言的参数形态。
+// TestBuildInvocationUsesEachDialectContract 验证各 shell 的调用参数。
 func TestBuildInvocationUsesEachDialectContract(t *testing.T) {
 	pwsh, err := BuildInvocation("powershell.exe", IDWindowsPowerShell, "echo hi")
 	if err != nil {
@@ -145,6 +167,12 @@ func TestBuildInvocationUsesEachDialectContract(t *testing.T) {
 	}
 	if got := strings.Join(bash.Args, " "); got != "-lc echo hi" {
 		t.Fatalf("bash 参数 = %q", got)
+	}
+	for id, want := range map[string]string{IDZsh: "-lc echo hi", IDSh: "-c echo hi"} {
+		inv, err := BuildInvocation("/bin/"+id, id, "echo hi")
+		if err != nil || strings.Join(inv.Args, " ") != want {
+			t.Fatalf("%s: args = %v, err = %v; want %q", id, inv.Args, err, want)
+		}
 	}
 }
 
@@ -190,7 +218,7 @@ func TestValidateTimeoutRange(t *testing.T) {
 
 // TestKnownIDWhitelist 验证 settings 写入用的白名单。
 func TestKnownIDWhitelist(t *testing.T) {
-	for _, id := range []string{IDWindowsPowerShell, IDPowerShell7, IDCmd, IDGitBash, IDBash} {
+	for _, id := range []string{IDWindowsPowerShell, IDPowerShell7, IDCmd, IDGitBash, IDBash, IDZsh, IDSh} {
 		if !KnownID(id) {
 			t.Fatalf("%q 应当在白名单里", id)
 		}
@@ -250,6 +278,11 @@ func TestResolveForRejectsForeignPlatform(t *testing.T) {
 		t.Fatalf("err = %v，应说明只能在 Windows 上使用", err)
 	}
 
+	for _, id := range []string{IDZsh, IDSh} {
+		if _, err := resolveFor(PlatformUnix, id); err == nil || !strings.Contains(err.Error(), "macOS") {
+			t.Fatalf("Unix 上不应解析 macOS 专用候选 %q: %v", id, err)
+		}
+	}
 	if _, err := resolveFor(PlatformWindows, IDBash); err == nil {
 		t.Fatal("Windows 上不应解析 bash")
 	} else if !strings.Contains(err.Error(), "Git Bash") {

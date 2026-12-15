@@ -35,7 +35,7 @@ type Invocation struct {
 //   - PowerShell 需要一个包装脚本（编码 + exit code + 错误流），
 //     否则中文输出乱码、命令失败也会被当成成功；
 //   - cmd 需要 chcp 65001 才能留下 UTF-8 输出；
-//   - bash 用 -c（交互式 profile 会污染输出且拖慢启动）。
+//   - Bash 与 Zsh 用 -lc 加载登录配置，不启动交互模式；通用 sh 用 -c。
 func BuildInvocation(program, id, script string) (Invocation, error) {
 	dialect := DialectOf(id)
 	if dialect == "" {
@@ -74,12 +74,16 @@ func argsFor(id, dialect, script string) ([]string, error) {
 		// /D 关自动运行、/Q 关回显、/V:OFF 关延迟展开、/S 保留引号语义。
 		return []string{"/D", "/Q", "/V:OFF", "/S", "/C", "chcp 65001>nul && " + script}, nil
 	case DialectPosix:
-		if id == IDGitBash {
+		switch id {
+		case IDGitBash:
 			return []string{"--noprofile", "--norc", "-c", script}, nil
+		case IDSh:
+			return []string{"-c", script}, nil
+		default:
+			// -l 让登录 profile 生效（nvm/conda 等工具链依赖它），
+			// 但不加 -i：交互模式会打印提示符、等待输入。
+			return []string{"-lc", script}, nil
 		}
-		// -l 让登录 profile 生效（nvm/conda 等工具链依赖它），
-		// 但不加 -i：交互模式会打印提示符、等待输入。
-		return []string{"-lc", script}, nil
 	default:
 		return nil, &invocationError{kind: "unknown", msg: "未支持的 shell 方言 " + dialect}
 	}

@@ -32,7 +32,7 @@ func describeCatalog(catalog Catalog) string {
 		// 又在 5.1 上失败，而界面上找不到任何线索。
 		b.WriteString("用户在设置里选的那个 shell 当前不可用，已回落到它。")
 	}
-	b.WriteString(syntaxHint(option.Dialect))
+	b.WriteString(syntaxHint(*option))
 	return b.String()
 }
 
@@ -40,8 +40,8 @@ func describeCatalog(catalog Catalog) string {
 //
 // 只写「最容易踩错的那几条」：负向提醒（别写什么）比正面罗列语法更省 token，
 // 也更不容易被忽略——模型写坏命令往往就是套用了别的 shell 的习惯。
-func syntaxHint(dialect string) string {
-	switch dialect {
+func syntaxHint(option Option) string {
+	switch option.Dialect {
 	case DialectPowerShell:
 		return "语法是 PowerShell：用 cmdlet（Get-ChildItem、Remove-Item、Select-String、Test-Path），" +
 			"变量写 $name，串联用 ; 或 if (…)，不要写 bash 的 ls / rm / grep / && 与 $(…)。"
@@ -49,7 +49,14 @@ func syntaxHint(dialect string) string {
 		return "语法是 cmd：用 dir、del、type、findstr，路径分隔符用反斜杠，" +
 			"串联用 && 或 &，不要写 PowerShell 的 cmdlet 或 bash 的 $(…)。"
 	case DialectPosix:
-		return "语法是 bash：用 ls、rm、grep，管道与 && 可用，路径分隔符用 /。"
+		switch option.ID {
+		case IDZsh:
+			return "语法是 zsh：用 ls、rm、grep，管道与 && 可用；不要依赖 Bash 专用语法。"
+		case IDSh:
+			return "语法是 POSIX sh：用 ls、rm、grep、[ … ]，管道与 && 可用；不要使用 Bash/Zsh 的数组或 [[ … ]]。"
+		default:
+			return "语法是 bash：用 ls、rm、grep，管道与 && 可用，路径分隔符用 /。"
+		}
 	default:
 		return ""
 	}

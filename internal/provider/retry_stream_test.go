@@ -1,0 +1,257 @@
+package provider
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/cloudwego/eino/components/model"
+	"github.com/cloudwego/eino/schema"
+
+	"lathe/internal/config"
+)
+
+func TestStreamRetriesHTTPFailures(t *testing.T) {
+	for _, protocol := range []string{config.ProtocolOpenAIChat, config.ProtocolAnthropic} {
+		for _, status := range []int{400, 401, 403, 404, 408, 409, 418, 422, 429, 500, 502, 503, 504, 524, 529} {
+			t.Run(fmt.Sprintf("%s/%d", protocol, status), func(t *testing.T) {
+				var requests atomic.Int32
+				cm := newRetryStreamModel(t, protocol, func(w http.ResponseWriter) {
+					if requests.Add(1) <= 2 {
+						w.Header().Set("X-Should-Retry", "true")
+						w.Header().Set("Content-Type", "application/json")
+						w.WriteHeader(status)
+						fmt.Fprintf(w, `{"type":"error","error":{"type":"test_error","message":"HTTP %d"}}`, status)
+						return
+					}
+					writeRetryTestReply(w, protocol)
+				})
+				attempts, recovered := 0, 0
+				wrapped := WithRetry(cm, RetryPolicy{
+					Max: 2, Delay: time.Millisecond,
+					OnRetry: func(attempt, max int, err error, delay time.Duration) {
+						attempts++
+						if attempt != attempts || max != 2 || delay != time.Millisecond || !strings.Contains(err.Error(), strconv.Itoa(status)) {
+							t.Errorf("unexpected retry: attempt=%d max=%d delay=%s err=%v", attempt, max, delay, err)
+						}
+					},
+					OnRecovered: func() { recovered++ },
+				})
+				assertRetryTestReply(t, wrapped)
+				if requests.Load() != 3 || attempts != 2 || recovered != 1 {
+					t.Fatalf("requests=%d attempts=%d recovered=%d, want 3, 2, 1", requests.Load(), attempts, recovered)
+				}
+			})
+		}
+	}
+}
+
+func TestStreamDoesNotRetryHTTPWhenDisabled(t *testing.T) {
+	var requests atomic.Int32
+	cm := newRetryStreamModel(t, config.ProtocolAnthropic, func(w http.ResponseWriter) {
+		if requests.Add(1) > 1 {
+			writeRetryTestReply(w, config.ProtocolAnthropic)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(524)
+		_, _ = io.WriteString(w, `{"type":"error","error":{"type":"test_error","message":"HTTP 524"}}`)
+	})
+	reader, err := WithRetry(cm, RetryPolicy{}).Stream(t.Context(), retryStreamInput())
+	if reader != nil {
+		reader.Close()
+	}
+	if err == nil || !strings.Contains(err.Error(), "524") || requests.Load() != 1 {
+		t.Fatalf("err=%v requests=%d, want 524 returned after one request", err, requests.Load())
+	}
+}
+
+func TestStreamRetriesBeforeOutput(t *testing.T) {
+	for _, first := range []struct {
+		name     string
+		protocol string
+		sse      string
+		want     string
+	}{
+		{name: "Anthropic SSE error", protocol: config.ProtocolAnthropic, sse: anthropicPrelude + anthropicStreamError, want: "HTTP 524"},
+		{name: "OpenAI SSE error", protocol: config.ProtocolOpenAIChat, sse: `data: {"error":{"message":"HTTP 524"}}` + "\n\n", want: "HTTP 524"},
+		{name: "metadata without output", protocol: config.ProtocolAnthropic, sse: anthropicPrelude, want: errEmptyModelStream.Error()},
+	} {
+		t.Run(first.name, func(t *testing.T) {
+			var requests atomic.Int32
+			cm := newRetryStreamModel(t, first.protocol, func(w http.ResponseWriter) {
+				if requests.Add(1) == 1 {
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = io.WriteString(w, first.sse)
+					return
+				}
+				writeRetryTestReply(w, first.protocol)
+			})
+			var retryErr error
+			wrapped := WithRetry(cm, RetryPolicy{
+				Max: 1, OnRetry: func(_, _ int, err error, _ time.Duration) { retryErr = err },
+			})
+			assertRetryTestReply(t, wrapped)
+			if requests.Load() != 2 || retryErr == nil || !strings.Contains(retryErr.Error(), first.want) {
+				t.Fatalf("requests=%d retryErr=%v, want 2 and %s", requests.Load(), retryErr, first.want)
+			}
+		})
+	}
+}
+
+func TestStreamCancellationBeforeOutputDoesNotRetry(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	var requests atomic.Int32
+	opened := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.(http.Flusher).Flush()
+		if requests.Add(1) == 1 {
+			close(opened)
+		}
+		<-r.Context().Done()
+	}))
+	t.Cleanup(server.Close)
+	cm, err := NewChatModel(ctx, Credentials{
+		ProviderName: "test", BaseURL: server.URL + "/v1", APIKey: "test-key", ModelName: config.DefaultModelName,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		select {
+		case <-opened:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	reader, err := WithRetry(cm, RetryPolicy{Max: 2}).Stream(ctx, retryStreamInput())
+	if reader != nil {
+		reader.Close()
+	}
+	if !errors.Is(err, context.Canceled) || requests.Load() != 1 {
+		t.Fatalf("err=%v requests=%d, want cancellation after one request", err, requests.Load())
+	}
+}
+
+func TestStreamDoesNotReplayAfterOutput(t *testing.T) {
+	for _, delta := range []string{
+		`{"role":"assistant","content":"part"}`,
+		`{"role":"assistant","reasoning_content":"part"}`,
+		`{"role":"assistant","tool_calls":[{"index":0,"id":"call_test","type":"function","function":{"name":"read","arguments":"{}"}}]}`,
+	} {
+		t.Run(delta, func(t *testing.T) {
+			var requests atomic.Int32
+			cm := newRetryStreamModel(t, config.ProtocolOpenAIChat, func(w http.ResponseWriter) {
+				requests.Add(1)
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, openAIStreamDelta(delta)+"data: invalid-json\n\n")
+			})
+			wrapped := WithRetry(cm, RetryPolicy{Max: 2})
+			reader, err := wrapped.Stream(t.Context(), retryStreamInput())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reader.Close()
+			chunk, err := reader.Recv()
+			if err != nil || !hasModelStreamOutput(chunk) {
+				t.Fatalf("first chunk=%+v err=%v, want original output", chunk, err)
+			}
+			if _, err := reader.Recv(); err == nil || errors.Is(err, io.EOF) {
+				t.Fatalf("want stream error after output, got %v", err)
+			}
+			if requests.Load() != 1 {
+				t.Fatalf("requests=%d, want no replay", requests.Load())
+			}
+		})
+	}
+}
+
+func newRetryStreamModel(t *testing.T, protocol string, respond func(http.ResponseWriter)) model.ToolCallingChatModel {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { respond(w) }))
+	t.Cleanup(server.Close)
+	creds := Credentials{ProviderName: "test", BaseURL: server.URL, APIKey: "test-key", ModelName: "claude-sonnet-4-5", Protocol: protocol}
+	if protocol == config.ProtocolOpenAIChat {
+		creds.BaseURL += "/v1"
+	}
+	cm, err := NewChatModel(t.Context(), creds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cm
+}
+
+func retryStreamInput() []*schema.Message { return []*schema.Message{schema.UserMessage("test")} }
+
+func assertRetryTestReply(t *testing.T, cm model.ToolCallingChatModel) {
+	t.Helper()
+	reader, err := cm.Stream(t.Context(), retryStreamInput())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	var reply strings.Builder
+	for {
+		chunk, err := reader.Recv()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		reply.WriteString(chunk.Content)
+	}
+	if reply.String() != "ok" {
+		t.Fatalf("reply = %q, want ok exactly once", reply.String())
+	}
+}
+
+func writeRetryTestReply(w http.ResponseWriter, protocol string) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	if protocol == config.ProtocolAnthropic {
+		_, _ = io.WriteString(w, anthropicPrelude+anthropicReply)
+		return
+	}
+	_, _ = io.WriteString(w, openAIStreamDelta(`{"role":"assistant","content":"ok"}`)+"data: [DONE]\n\n")
+}
+
+func openAIStreamDelta(delta string) string {
+	return `data: {"id":"reply","object":"chat.completion.chunk","model":"test","choices":[{"index":0,"delta":` + delta + `}]}` + "\n\n"
+}
+
+const anthropicPrelude = `event: message_start
+data: {"type":"message_start","message":{"id":"reply","type":"message","role":"assistant","model":"claude-sonnet-4-5","content":[],"stop_reason":null,"usage":{"input_tokens":1,"output_tokens":0}}}
+
+`
+
+const anthropicStreamError = `event: error
+data: {"type":"error","error":{"type":"api_error","message":"HTTP 524"}}
+
+`
+
+const anthropicReply = `event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+`

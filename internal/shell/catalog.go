@@ -30,6 +30,10 @@ const (
 	IDGitBash = "git-bash"
 	// IDBash 是 Unix 上的 bash。
 	IDBash = "bash"
+	// IDZsh 是 macOS 的默认候选。
+	IDZsh = "zsh"
+	// IDSh 是 macOS 上提供 POSIX shell 语法的 sh。
+	IDSh = "sh"
 )
 
 // 方言（dialect）决定调用参数与路径格式，与具体可执行文件无关。
@@ -70,7 +74,7 @@ type Catalog struct {
 // 因为它同时是 settings 的写入校验入口。
 func KnownID(id string) bool {
 	switch strings.TrimSpace(id) {
-	case IDWindowsPowerShell, IDPowerShell7, IDCmd, IDGitBash, IDBash:
+	case IDWindowsPowerShell, IDPowerShell7, IDCmd, IDGitBash, IDBash, IDZsh, IDSh:
 		return true
 	default:
 		return false
@@ -85,7 +89,7 @@ func DialectOf(id string) string {
 		return DialectPowerShell
 	case IDCmd:
 		return DialectCmd
-	case IDGitBash, IDBash:
+	case IDGitBash, IDBash, IDZsh, IDSh:
 		return DialectPosix
 	default:
 		return ""
@@ -122,26 +126,38 @@ func isWindowsID(id string) bool {
 // platformDefaultID 返回平台默认 shell。
 //
 // Windows 默认 PowerShell 5.1（系统自带、无需额外安装）；
-// Unix 默认 bash。
+// macOS 优先 zsh，其他 Unix 默认 bash。
 func platformDefaultID(platform Platform) string {
-	if platform == PlatformWindows {
+	switch platform {
+	case PlatformWindows:
 		return IDWindowsPowerShell
+	case PlatformDarwin:
+		return IDZsh
+	default:
+		return IDBash
 	}
-	return IDBash
 }
 
 // choicesFor 返回某平台的候选列表（固定顺序，供目录稳定渲染）。
 func choicesFor(platform Platform) []Option {
-	if platform == PlatformWindows {
+	switch platform {
+	case PlatformWindows:
 		return []Option{
 			{ID: IDWindowsPowerShell, Label: "Windows PowerShell 5.1", Dialect: DialectPowerShell, IsDefault: true},
 			{ID: IDPowerShell7, Label: "PowerShell 7 (pwsh)", Dialect: DialectPowerShell},
 			{ID: IDCmd, Label: "命令提示符 (cmd)", Dialect: DialectCmd},
 			{ID: IDGitBash, Label: "Git Bash", Dialect: DialectPosix},
 		}
-	}
-	return []Option{
-		{ID: IDBash, Label: "bash", Dialect: DialectPosix, IsDefault: true},
+	case PlatformDarwin:
+		return []Option{
+			{ID: IDZsh, Label: "zsh", Dialect: DialectPosix, IsDefault: true},
+			{ID: IDBash, Label: "bash", Dialect: DialectPosix},
+			{ID: IDSh, Label: "sh (POSIX)", Dialect: DialectPosix},
+		}
+	default:
+		return []Option{
+			{ID: IDBash, Label: "bash", Dialect: DialectPosix, IsDefault: true},
+		}
 	}
 }
 
@@ -194,10 +210,14 @@ func buildCatalog(
 
 // belongsToPlatform 判断 ID 是否属于目标平台。
 func belongsToPlatform(id string, platform Platform) bool {
-	if platform == PlatformWindows {
+	switch platform {
+	case PlatformWindows:
 		return isWindowsID(id)
+	case PlatformDarwin:
+		return id == IDZsh || id == IDBash || id == IDSh
+	default:
+		return id == IDBash
 	}
-	return id == IDBash
 }
 
 // missingDetail 给出某个 shell 缺失时的排查提示。
@@ -213,6 +233,10 @@ func missingDetail(id string) string {
 		return "未找到 Git Bash（请安装 Git for Windows，或把 bin 目录加入 PATH）"
 	case IDBash:
 		return "未找到 bash（请确认 /bin/bash 存在）"
+	case IDZsh:
+		return "未找到 zsh（请检查 /bin/zsh 或 PATH）"
+	case IDSh:
+		return "未找到 sh（请检查 /bin/sh 或 PATH）"
 	default:
 		return fmt.Sprintf("未知 shell %q", id)
 	}

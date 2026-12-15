@@ -277,15 +277,15 @@ export default function SettingsPage({ onChanged }: Props) {
           <section className="settings-card">
             <div className="settings-card-head">请求重试</div>
             <div className="settings-card-desc">
-              模型请求失败后自动重试。重试次数为 0 表示不重试，首次失败即报错；
+              对话和历史压缩的模型请求失败后，都会按这里的设置重试。重试次数为 0 表示不重试，首次失败即报错；
               重试间隔是两次请求之间的等待时间。重试过程会在对话区展开一个抽屉，
               逐条记录本轮每次失败的原始错误。
             </div>
             <Space>
               <InputNumber
                 min={0}
-                max={20}
                 step={1}
+                precision={0}
                 style={{ width: 140 }}
                 value={settings.retryMax}
                 addonAfter="次"

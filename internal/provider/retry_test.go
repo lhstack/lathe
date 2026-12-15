@@ -104,13 +104,10 @@ func TestWithRetryExhaustsAndReturnsLastError(t *testing.T) {
 	}
 }
 
-// TestWithRetryDisabledReturnsInner 验证 Max<=0 时不装饰、不重试。
-func TestWithRetryDisabledReturnsInner(t *testing.T) {
+// TestWithRetryDisabledMakesOneRequest 验证 Max=0 不重试。
+func TestWithRetryDisabledMakesOneRequest(t *testing.T) {
 	inner := newFlaky(1)
 	wrapped := WithRetry(inner, RetryPolicy{Max: 0, Delay: time.Millisecond})
-	if _, ok := wrapped.(*retryableModel); ok {
-		t.Fatal("Max=0 不应包装重试")
-	}
 	if _, err := wrapped.Generate(context.Background(), nil); err == nil {
 		t.Fatal("generate should fail")
 	}
@@ -131,6 +128,23 @@ func TestWithRetrySkipsCanceled(t *testing.T) {
 	}
 	if inner.calls != 1 {
 		t.Fatalf("calls = %d, want 1: 取消后不得重试", inner.calls)
+	}
+}
+
+func TestWithRetryStopsDuringWait(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	inner := newFlaky(1)
+	wrapped := WithRetry(inner, RetryPolicy{
+		Max:     21,
+		Delay:   time.Second,
+		OnRetry: func(int, int, error, time.Duration) { cancel() },
+	})
+	if _, err := wrapped.Generate(ctx, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if inner.calls != 1 {
+		t.Fatalf("calls = %d, want 1: 等待时取消不得发起下一次请求", inner.calls)
 	}
 }
 

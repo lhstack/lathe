@@ -4,6 +4,7 @@ package provider
 import (
 	"context"
 	"errors"
+	"io"
 	"time"
 
 	"github.com/cloudwego/eino/components/model"
@@ -24,11 +25,6 @@ type RetryPolicy struct {
 	OnRecovered func()
 }
 
-// enabled 判断是否需要重试。
-func (p RetryPolicy) enabled() bool {
-	return p.Max > 0
-}
-
 // retryableModel 给任意 ToolCallingChatModel 加上请求级重试。
 //
 // 重试放在模型外层而不是 provider 内部：需要重试的单位是「一次模型请求」，
@@ -43,11 +39,10 @@ type retryableModel struct {
 	policy RetryPolicy
 }
 
-// WithRetry 包装一个模型，使其在请求失败时按 policy 重试。
-//
-// policy 未启用（Max<=0）时原样返回，不引入任何额外开销。
+// WithRetry 包装一个模型，使其按 policy 重试，并将无输出的流视为失败。
+// Max 为 0 时仍检查流是否有输出，但只发起一次请求。
 func WithRetry(inner model.ToolCallingChatModel, policy RetryPolicy) model.ToolCallingChatModel {
-	if inner == nil || !policy.enabled() {
+	if inner == nil {
 		return inner
 	}
 	return &retryableModel{inner: inner, policy: policy}
@@ -59,54 +54,82 @@ func (m *retryableModel) Generate(
 	input []*schema.Message,
 	opts ...model.Option,
 ) (*schema.Message, error) {
-	var last error
-	for attempt := 0; attempt <= m.policy.Max; attempt++ {
-		if attempt > 0 {
-			if err := m.wait(ctx, attempt, last); err != nil {
-				return nil, err
-			}
-		}
+	for attempt := 0; ; attempt++ {
 		out, err := m.inner.Generate(ctx, input, opts...)
 		if err == nil {
 			m.recovered(attempt)
 			return out, nil
 		}
-		// 用户停止不重试：这是唯一不该被重试掩盖的错误。
-		if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		if attempt >= m.policy.Max || errors.Is(err, context.Canceled) {
 			return nil, err
 		}
-		last = err
+		if waitErr := m.wait(ctx, attempt+1, err); waitErr != nil {
+			return nil, waitErr
+		}
 	}
-	return nil, last
 }
 
-// Stream 实现 model.BaseModel，失败按策略重试。
-//
-// 只有「建立流」失败才重试：一旦 reader 已返回，中途的读取错误不在这里处理，
-// 否则会把已经吐给界面的半截内容重来一遍。
+// Stream 重试建立流及首段有效输出之前的错误；流交给上游后不再重放。
 func (m *retryableModel) Stream(
 	ctx context.Context,
 	input []*schema.Message,
 	opts ...model.Option,
 ) (*schema.StreamReader[*schema.Message], error) {
-	var last error
-	for attempt := 0; attempt <= m.policy.Max; attempt++ {
-		if attempt > 0 {
-			if err := m.wait(ctx, attempt, last); err != nil {
-				return nil, err
-			}
-		}
-		reader, err := m.inner.Stream(ctx, input, opts...)
+	for attempt := 0; ; attempt++ {
+		reader, err := m.openStream(ctx, input, opts...)
 		if err == nil {
 			m.recovered(attempt)
 			return reader, nil
 		}
-		if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		if attempt >= m.policy.Max || errors.Is(err, context.Canceled) {
 			return nil, err
 		}
-		last = err
+		if waitErr := m.wait(ctx, attempt+1, err); waitErr != nil {
+			return nil, waitErr
+		}
 	}
-	return nil, last
+}
+
+var errEmptyModelStream = errors.New("provider: 模型返回的流没有正文、思考或工具调用")
+
+func (m *retryableModel) openStream(ctx context.Context, input []*schema.Message, opts ...model.Option) (*schema.StreamReader[*schema.Message], error) {
+	reader, err := m.inner.Stream(ctx, input, opts...)
+	if err != nil {
+		return nil, err
+	}
+	if reader == nil {
+		return nil, errEmptyModelStream
+	}
+
+	// 探读用一个副本。成功后交付另一个副本，保留首段和前置元数据的原始顺序，
+	// 不额外起转发协程，也不改变上游的流关闭契约。
+	readers := reader.Copy(2)
+	probe, output := readers[0], readers[1]
+	defer probe.Close()
+	for {
+		chunk, err := probe.Recv()
+		if err != nil {
+			output.Close()
+			if errors.Is(err, io.EOF) {
+				return nil, errEmptyModelStream
+			}
+			return nil, err
+		}
+		if hasModelStreamOutput(chunk) {
+			return output, nil
+		}
+	}
+}
+
+func hasModelStreamOutput(chunk *schema.Message) bool {
+	return chunk != nil && (chunk.Content != "" || chunk.ReasoningContent != "" ||
+		len(chunk.ToolCalls) > 0 || len(chunk.AssistantGenMultiContent) > 0 || len(chunk.MultiContent) > 0)
 }
 
 // WithTools 绑定工具后仍然保持重试能力。
@@ -149,6 +172,6 @@ func (m *retryableModel) wait(ctx context.Context, attempt int, cause error) err
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-timer.C:
-		return nil
+		return ctx.Err()
 	}
 }

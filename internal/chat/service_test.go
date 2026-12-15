@@ -96,6 +96,23 @@ func TestSaveSettingsMaxIterationsRange(t *testing.T) {
 	}
 }
 
+func TestSaveSettingsRejectsNegativeRetryMax(t *testing.T) {
+	service, _, _, _ := newTestService(t)
+	ctx := t.Context()
+	settings, err := service.Settings(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings.RetryMax = -1
+	if err := service.SaveSettings(ctx, settings); err == nil || !strings.Contains(err.Error(), "重试次数不能小于 0") {
+		t.Fatalf("RetryMax=-1, err=%v", err)
+	}
+	got, err := service.Settings(ctx)
+	if err != nil || got.RetryMax != store.DefaultRetryMax {
+		t.Fatalf("无效值不应覆盖默认重试次数，得到 %+v, err=%v", got, err)
+	}
+}
+
 func TestSendRejectsEmptyContent(t *testing.T) {
 	ctx := context.Background()
 	service, st, _, modelID := newTestService(t)

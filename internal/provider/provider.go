@@ -188,6 +188,7 @@ func newAnthropicModel(ctx context.Context, creds Credentials) (model.ToolCallin
 	if baseURL := strings.TrimSpace(creds.BaseURL); baseURL != "" {
 		cfg.BaseURL = &baseURL
 	}
+	cfg.HTTPClient = &http.Client{Transport: anthropicModelTransport{}}
 	if level != "" && level != config.ReasoningNone {
 		cfg.AdditionalRequestFields = map[string]any{
 			"output_config": map[string]any{"effort": level},
@@ -199,6 +200,23 @@ func newAnthropicModel(ctx context.Context, creds Credentials) (model.ToolCallin
 		return nil, fmt.Errorf("provider: create claude model for %s: %w", creds.ProviderName, err)
 	}
 	return cm, nil
+}
+
+// anthropicModelTransport 把对话与摘要的 HTTP 错误直接交给宿主的重试策略。
+// Claude 适配器不暴露 SDK 的 WithMaxRetries；SDK 会优先按响应的
+// X-Should-Retry 决定是否重试，有 HTTP 响应时不让它再消耗额外的次数。
+// 没有 HTTP 响应的传输错误不在此边界内，原样交回 SDK。
+type anthropicModelTransport struct{}
+
+func (anthropicModelTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := http.DefaultTransport.RoundTrip(req)
+	if err != nil {
+		return resp, err
+	}
+	if resp.StatusCode >= http.StatusBadRequest {
+		resp.Header.Set("X-Should-Retry", "false")
+	}
+	return resp, nil
 }
 
 // anthropicThinkingConfig 把推理档位转成 Anthropic 的 thinking 开关。

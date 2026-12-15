@@ -107,6 +107,8 @@ export const SHELL_LABELS: Record<string, string> = {
   cmd: 'cmd',
   'git-bash': 'Git Bash',
   bash: 'bash',
+  zsh: 'zsh',
+  sh: 'sh (POSIX)',
 }
 
 /** 返回审批模式标签，未知值原样展示。 */

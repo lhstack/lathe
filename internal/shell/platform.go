@@ -3,25 +3,27 @@ package shell
 import "runtime"
 
 // Platform 是 shell 目录所面向的操作系统族。
-//
-// 单独定义而不直接用 runtime.GOOS：目录/解析/调用三条逻辑都要按
-// 「Windows 还是 Unix」分叉，而 GOOS 有十几个取值，直接比较字符串
-// 会让调用点散落同一段判断。
 type Platform int
 
 const (
 	// PlatformWindows 是 Windows。
 	PlatformWindows Platform = iota
-	// PlatformUnix 涵盖 macOS 与 Linux：两者的 shell 处理完全一致。
+	// PlatformUnix 是 macOS 之外的 Unix 平台。
 	PlatformUnix
+	// PlatformDarwin 是有独立默认 shell 的 macOS。
+	PlatformDarwin
 )
 
 // CurrentPlatform 返回当前运行平台的族。
 func CurrentPlatform() Platform {
-	if runtime.GOOS == "windows" {
+	switch currentGOOS() {
+	case "windows":
 		return PlatformWindows
+	case "darwin":
+		return PlatformDarwin
+	default:
+		return PlatformUnix
 	}
-	return PlatformUnix
 }
 
 // 这些变量保留成 var 而不是直接调 runtime：

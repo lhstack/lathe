@@ -689,6 +689,7 @@ body {
   font-size: 12.5px;
   line-height: 1.65;
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 /* ---------- 消息附件 ---------- */
@@ -4807,7 +4808,7 @@ code.detail-value {
   font-size: 10.5px;
   line-height: 1.45;
   white-space: pre-wrap;
-  word-break: break-word;
+  overflow-wrap: anywhere;
 }
 
 

@@ -1965,12 +1965,10 @@ const (
 	SettingCommandShell = "command_shell"
 )
 
-// 重试设置的默认值与上限。
+// 重试设置的默认值与间隔上限。
 const (
 	// DefaultRetryMax 是默认重试次数：偶发的网络抖动与 5xx 通常两三次内恢复。
 	DefaultRetryMax = 3
-	// MaxRetryMax 是上界：再大就只是让用户白等，而不是提高成功率。
-	MaxRetryMax = 20
 	// DefaultRetryDelayMs 是默认重试间隔（毫秒）。
 	DefaultRetryDelayMs = 1000
 	// MaxRetryDelayMs 是间隔上界（毫秒）：30 秒一次的等待已经很难接受。

@@ -2,6 +2,7 @@ package tools
 
 import (
 	"errors"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -64,6 +65,42 @@ func TestBackgroundToolDescriptionNamesShell(t *testing.T) {
 	if shellSentence(bashDesc) != shellSentence(backgroundDesc) {
 		t.Fatalf("前台与后台的 shell 说明不一致：\n bash: %q\n后台: %q",
 			shellSentence(bashDesc), shellSentence(backgroundDesc))
+	}
+}
+
+func TestDarwinForegroundAndBackgroundShells(t *testing.T) {
+	if !shell.IsDarwin() {
+		t.Skip("requires macOS system shells")
+	}
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	t.Setenv("ZDOTDIR", dir)
+	catalog := shell.CatalogQuery("")
+	if catalog.Effective == nil || catalog.Effective.ID != shell.IDZsh || catalog.Fallback {
+		t.Fatalf("精简 PATH 下应优先找到系统 zsh，得到 %+v", catalog)
+	}
+
+	for _, tc := range []struct{ configured, id, command, want string }{
+		{"", shell.IDZsh, `print -r -- "${ZSH_VERSION:+zsh-ok}"`, "zsh-ok"},
+		{shell.IDSh, shell.IDSh, `printf 'shell:%s' "$0"`, "shell:/bin/sh"},
+	} {
+		t.Run(tc.id, func(t *testing.T) {
+			fore := bashTool(&workspace{root: dir}, 5*time.Second, tc.configured)
+			output, err := fore.Run(t.Context(), `{"command":`+strconv.Quote(tc.command)+`}`)
+			if err != nil || strings.TrimSpace(output) != tc.want {
+				t.Fatalf("foreground = %q, err = %v; want %q", output, err, tc.want)
+			}
+			manager := process.NewManager()
+			t.Cleanup(manager.StopAll)
+			started, err := manager.Start(t.Context(), dir, tc.configured, tc.command)
+			if err != nil {
+				t.Fatal(err)
+			}
+			done, err := manager.Wait(t.Context(), started.ID, 5*time.Second)
+			if err != nil || done.ShellID != tc.id || done.Status != process.StatusOK || strings.TrimSpace(done.Output) != tc.want {
+				t.Fatalf("background = %+v, err = %v; want %q from %s", done, err, tc.want, tc.id)
+			}
+		})
 	}
 }
 

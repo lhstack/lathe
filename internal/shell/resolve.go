@@ -14,11 +14,8 @@ func resolveFor(platform Platform, id string) (string, error) {
 	if DialectOf(id) == "" {
 		return "", &invocationError{kind: "unknown", msg: "未知的 shell 标识 " + id}
 	}
-	if platform == PlatformUnix && isWindowsID(id) {
-		return "", &invocationError{kind: "platform", msg: id + " 只能在 Windows 上使用"}
-	}
-	if platform == PlatformWindows && id == IDBash {
-		return "", &invocationError{kind: "platform", msg: "bash 只能在 Unix 上使用；Windows 请选择 Git Bash"}
+	if !belongsToPlatform(id, platform) {
+		return "", &invocationError{kind: "platform", msg: unsupportedShellOnPlatform(id)}
 	}
 
 	switch id {
@@ -30,8 +27,21 @@ func resolveFor(platform Platform, id string) (string, error) {
 		return findCmd()
 	case IDGitBash:
 		return findGitBash()
+	case IDBash, IDZsh, IDSh:
+		return findUnixShell(id)
 	default:
-		return findBash()
+		return "", &invocationError{kind: "unknown", msg: "未知的 shell 标识 " + id}
+	}
+}
+
+func unsupportedShellOnPlatform(id string) string {
+	switch id {
+	case IDBash:
+		return "bash 只能在 Unix 上使用；Windows 请选择 Git Bash"
+	case IDZsh, IDSh:
+		return id + " 目前只支持在 macOS 上使用"
+	default:
+		return id + " 只能在 Windows 上使用"
 	}
 }
 
@@ -127,20 +137,18 @@ func firstExecutable(candidates ...string) (string, bool) {
 	return "", false
 }
 
-// findBash 在 Unix 上定位 bash。
-//
-// 固定位置优先：图形界面程序启动时 PATH 往往很短，
-// 只靠 LookPath 会在「从 Finder/Dock 启动」的场景下误报缺失。
-func findBash() (string, error) {
-	for _, candidate := range []string{"/bin/bash", "/usr/bin/bash", "/usr/local/bin/bash", "/opt/homebrew/bin/bash"} {
-		if isExecutable(candidate) {
-			return candidate, nil
+// findUnixShell 优先检查系统与包管理器的固定路径，再使用 PATH。
+// Finder/Dock 启动的进程 PATH 往往很短，不能只查裸命令名。
+func findUnixShell(id string) (string, error) {
+	for _, dir := range []string{"/bin", "/usr/bin", "/usr/local/bin", "/opt/homebrew/bin"} {
+		if path, err := exec.LookPath(filepath.Join(dir, id)); err == nil {
+			return path, nil
 		}
 	}
-	if path, err := exec.LookPath("bash"); err == nil {
+	if path, err := exec.LookPath(id); err == nil {
 		return path, nil
 	}
-	return "", &invocationError{kind: "missing", msg: missingDetail(IDBash)}
+	return "", &invocationError{kind: "missing", msg: missingDetail(id)}
 }
 
 // isExecutable 判断路径是否是一个可执行文件。

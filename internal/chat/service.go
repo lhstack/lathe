@@ -791,6 +791,11 @@ func (s *Service) compactOptions(ctx context.Context, session store.Session) (ag
 	if err != nil {
 		return agent.Options{}, err
 	}
+	settings, err := s.store.LoadSettings(ctx)
+	if err != nil {
+		return agent.Options{}, err
+	}
+	chatModel = provider.WithRetry(chatModel, s.modelRetryPolicy(session.ID, settings))
 	return agent.Options{
 		Model:          chatModel,
 		SummaryModel:   chatModel,
@@ -830,8 +835,8 @@ func (s *Service) SaveSettings(ctx context.Context, in store.Settings) error {
 	if in.MaxIterations < 1 || in.MaxIterations > config.MaxIterationsLimit {
 		return fmt.Errorf("最大迭代次数必须在 1 到 %d 之间", config.MaxIterationsLimit)
 	}
-	if in.RetryMax < 0 || in.RetryMax > store.MaxRetryMax {
-		return fmt.Errorf("重试次数必须在 0 到 %d 之间，当前 %d", store.MaxRetryMax, in.RetryMax)
+	if in.RetryMax < 0 {
+		return fmt.Errorf("重试次数不能小于 0，当前 %d", in.RetryMax)
 	}
 	if in.RetryDelayMs < 0 || in.RetryDelayMs > store.MaxRetryDelayMs {
 		return fmt.Errorf("重试间隔必须在 0 到 %d 毫秒之间，当前 %d", store.MaxRetryDelayMs, in.RetryDelayMs)
@@ -2384,23 +2389,14 @@ func (s *Service) buildAgent(ctx context.Context, session store.Session, reasoni
 	if err != nil {
 		return nil, err
 	}
-	// 重试包在模型外层：它只负责「一次请求失败后再试」，
-	// Agent 与工具链对此无感知。设置读不出来时不重试（按静态失败处理），
-	// 而不是默默用一套默认值掩盖读库错误。
+	// 对话与摘要都只重试失败的模型请求，不重跑整个回合或压缩流程。
 	settings, err := s.store.LoadSettings(ctx)
 	if err != nil {
 		return nil, err
 	}
-	chatModel = provider.WithRetry(chatModel, provider.RetryPolicy{
-		Max:   settings.RetryMax,
-		Delay: time.Duration(settings.RetryDelayMs) * time.Millisecond,
-		OnRetry: func(attempt, max int, err error, wait time.Duration) {
-			s.emitRetry(session.ID, attempt, max, err, wait)
-		},
-		OnRecovered: func() {
-			s.emitter.Emit(events.NameAgentRetryOK, events.RetryOK{SessionID: session.ID})
-		},
-	})
+	retryPolicy := s.modelRetryPolicy(session.ID, settings)
+	chatModel = provider.WithRetry(chatModel, retryPolicy)
+	summaryModel = provider.WithRetry(summaryModel, retryPolicy)
 
 	workDir, err := s.effectiveWorkDir(ctx, session.ID)
 	if err != nil {
@@ -2460,7 +2456,7 @@ func (s *Service) buildAgent(ctx context.Context, session store.Session, reasoni
 
 	// 问答选项与子代理：都是让模型能主动向「外部」请求信息或扩展算力。
 	agentTools = append(agentTools, askTool(s.asker, session.ID))
-	agentTools = append(agentTools, s.subAgentTools(ctx, session, workDir, shellID, settings.MaxIterations)...)
+	agentTools = append(agentTools, s.subAgentTools(ctx, session, workDir, shellID, settings)...)
 
 	// 媒体工具只根据模型声明的能力注册：不支持的模态连工具名都不会出现。
 	//
@@ -3177,10 +3173,25 @@ func (s *Service) emitError(sessionID string, err error) {
 	})
 }
 
+func (s *Service) modelRetryPolicy(sessionID string, settings store.Settings) provider.RetryPolicy {
+	policy := requestRetryPolicy(settings)
+	policy.OnRetry = func(attempt, max int, err error, wait time.Duration) {
+		s.emitRetry(sessionID, attempt, max, err, wait)
+	}
+	policy.OnRecovered = func() {
+		s.emitter.Emit(events.NameAgentRetryOK, events.RetryOK{SessionID: sessionID})
+	}
+	return policy
+}
+
+func requestRetryPolicy(settings store.Settings) provider.RetryPolicy {
+	return provider.RetryPolicy{
+		Max:   settings.RetryMax,
+		Delay: time.Duration(settings.RetryDelayMs) * time.Millisecond,
+	}
+}
+
 // emitRetry 推送一次「请求失败、即将重试」。
-//
-// 重试成功后由 retryTracker 推 retry-ok 销毁抽屉；
-// 这里只描述「当前这一轮」的第几次重试。
 func (s *Service) emitRetry(sessionID string, attempt, max int, cause error, wait time.Duration) {
 	reason := "请求失败"
 	if cause != nil {

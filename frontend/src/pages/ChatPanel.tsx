@@ -648,8 +648,8 @@ export default function ChatPanel({
     // 没有这条订阅用户只能看到界面停在「正在生成」然后突然报错。
     const offRetry = onEvent<RetryPayload>(EVENT_RETRY, (payload) => {
       if (!isCurrent(payload.sessionId)) return
-      // 累加而不是替换：抽屉要能看到本轮每一次失败。
-      setRetries((prev) => [...prev, payload])
+      // 第一次重试开启一组新记录，不与上一次失败的请求混在一起。
+      setRetries((prev) => (payload.attempt === 1 ? [payload] : [...prev, payload]))
     })
 
     // 重试成功：本轮重试结束，抽屉必须销毁。
@@ -1492,7 +1492,7 @@ export default function ChatPanel({
           消息很长时那个位置在视野外，用户就看不到「正在重试」，
           只能感觉界面卡住然后突然报错。
           只在「本轮正在重试」时出现，成功后销毁。 */}
-      <RetryDrawer items={retries} active={running} />
+      <RetryDrawer items={retries} active={running || Boolean(compacting)} />
 
       {/* 输入区不再被审批卡替换：审批可能多个并存，放在抽屉里
           既不遮挡上下文，也不会让用户以为必须先裁决才能输入。 */}

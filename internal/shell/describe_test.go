@@ -36,6 +36,16 @@ func TestDescribeNamesEffectiveShell(t *testing.T) {
 	}
 }
 
+func TestDescribeDarwinShellSyntax(t *testing.T) {
+	available := fakeProbe(map[string]bool{IDZsh: true, IDBash: true, IDSh: true})
+	for id, want := range map[string]string{IDZsh: "语法是 zsh", IDSh: "语法是 POSIX sh"} {
+		text := describeCatalog(buildCatalog(PlatformDarwin, id, available))
+		if !strings.Contains(text, want) {
+			t.Fatalf("%s: 描述 = %q, want %q", id, text, want)
+		}
+	}
+}
+
 // TestDescribeReportsFallback 验证回落必须写进描述。
 //
 // 用户选了 pwsh 但只装了 5.1 时，目录会回落到 5.1。
