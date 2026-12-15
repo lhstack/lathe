@@ -2,6 +2,8 @@ package process
 
 import (
 	"context"
+	"fmt"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -119,5 +121,87 @@ func TestBackgroundTaskStopKillsTree(t *testing.T) {
 	done := waitTask(t, manager, task.ID)
 	if done.Status == StatusRunning {
 		t.Fatal("停止后任务仍在运行")
+	}
+	if requested, err := manager.RequestStop(task.ID); err != nil || requested {
+		t.Fatalf("重复停止：requested=%v err=%v", requested, err)
+	}
+}
+
+// TestBackgroundChild 由测试 shell 派生。子进程持有输出管道，若只停 shell，
+// 管道不会及时关闭，Manager.Wait 在下面的测试中会超时。
+func TestBackgroundChild(t *testing.T) {
+	if os.Getenv("LATHE_TEST_CHILD_EXE") == "" {
+		return
+	}
+	fmt.Println("child-ready")
+	time.Sleep(30 * time.Second)
+}
+
+func TestBackgroundConcurrentStopAndCleanup(t *testing.T) {
+	choice := shell.CatalogQuery("").Effective
+	if choice == nil {
+		t.Skip("没有可用的 shell")
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LATHE_TEST_CHILD_EXE", exe)
+	command := `"$LATHE_TEST_CHILD_EXE" -test.run=^TestBackgroundChild$; echo done`
+	switch choice.Dialect {
+	case shell.DialectPowerShell:
+		command = `& $env:LATHE_TEST_CHILD_EXE '-test.run=^TestBackgroundChild$'; Write-Output done`
+	case shell.DialectCmd:
+		command = `"%LATHE_TEST_CHILD_EXE%" "-test.run=^TestBackgroundChild$" & echo done`
+	}
+	manager := NewManager()
+	ctx := t.Context()
+	workDir := t.TempDir()
+	t.Cleanup(manager.StopAll)
+	child, err := manager.Start(ctx, workDir, choice.ID, command)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for !strings.Contains(child.Output, "child-ready") {
+		if child.Status != StatusRunning || time.Now().After(deadline) {
+			t.Fatalf("子进程未就绪：%+v", child)
+		}
+		child, err = manager.Wait(ctx, child.ID, 25*time.Millisecond)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	start := make(chan struct{})
+	results := make(chan error, 16)
+	for i := range cap(results) {
+		go func() {
+			<-start
+			if i%2 == 0 {
+				manager.StopAll()
+				results <- nil
+				return
+			}
+			results <- manager.Stop(child.ID)
+		}()
+	}
+	close(start)
+	for range cap(results) {
+		if err := <-results; err != nil {
+			t.Errorf("并发停止失败：%v", err)
+		}
+	}
+	finished, err := manager.Wait(ctx, child.ID, 5*time.Second)
+	if err != nil || finished.Status == StatusRunning || ctx.Err() != nil {
+		t.Fatalf("任务未退出或影响了父上下文：%+v err=%v ctx=%v", finished, err, ctx.Err())
+	}
+	item, err := manager.get(child.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	item.mu.Lock()
+	defer item.mu.Unlock()
+	if item.tree != nil {
+		t.Fatal("已退出的任务仍持有进程树句柄")
 	}
 }

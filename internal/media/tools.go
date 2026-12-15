@@ -248,6 +248,15 @@ func readMedia(
 			source.label, float64(len(data))/(1<<20), maxBytes>>20), nil
 	}
 
+	if kind == KindImage {
+		if err := validateImage(data, source.mimeType); err != nil {
+			return fmt.Sprintf("读取图片失败：%s，%v。图片未加入上下文，请重新生成或换用有效图片。", source.label, err), nil
+		}
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+	}
+
 	encoded := base64.StdEncoding.EncodeToString(data)
 	part, err := inputPart(kind, source.mimeType, encoded)
 	if err != nil {

@@ -10,11 +10,24 @@ import {
 import {
   formatDuration,
   prettyArguments,
+  prettyToolContent,
+  summarizeEditOps,
   summarizeToolArguments,
   toolLabel,
   type ToolCallView,
   type ToolStatus,
 } from '../types/chat'
+
+/** 从 edit 参数里取出 ops 摘要；参数损坏时返回空串（细则交给展开区）。 */
+function opsSummaryOf(raw: string): string {
+  if (!raw) return ''
+  try {
+    const parsed = JSON.parse(raw) as { ops?: unknown }
+    return typeof parsed.ops === 'string' ? summarizeEditOps(parsed.ops) : ''
+  } catch {
+    return ''
+  }
+}
 import DiffBlock, { looksLikeDiff } from './DiffBlock'
 
 /** 状态对应的徽标文案。 */
@@ -69,6 +82,8 @@ export default function ToolCard({ tool, onCancel }: Props) {
   )
 
   const summary = summarizeToolArguments(tool.arguments)
+  // edit 的核心信息是「改了哪几行」而非路径：ops 表头比 path 更能说明影响面。
+  const editOps = tool.name === 'edit' ? opsSummaryOf(tool.arguments) : ''
   const duration = formatDuration(tool.durationMs)
   const hasDetail =
     Boolean(tool.arguments || tool.content || tool.error) || tool.status === 'interrupted'
@@ -87,7 +102,7 @@ export default function ToolCard({ tool, onCancel }: Props) {
           {open ? <CaretDownOutlined style={{ fontSize: 10 }} /> : <CaretRightOutlined style={{ fontSize: 10 }} />}
           <span className="tool-name">{tool.name}</span>
           <span className="tool-arg">
-            {summary ? `· ${summary}` : toolLabel(tool.name)}
+            {editOps ? `· ${editOps}` : summary ? `· ${summary}` : toolLabel(tool.name)}
           </span>
           {duration ? <span className="tool-arg" style={{ flex: 'none' }}>{duration}</span> : null}
           <span className={`tool-badge ${tool.status}`}>
@@ -126,7 +141,7 @@ export default function ToolCard({ tool, onCancel }: Props) {
               {looksLikeDiff(tool.content) ? (
                 <DiffBlock text={tool.content} />
               ) : (
-                <pre className="tool-output">{tool.content}</pre>
+                <pre className="tool-output">{prettyToolContent(tool.content)}</pre>
               )}
             </div>
           ) : null}

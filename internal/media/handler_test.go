@@ -36,9 +36,9 @@ func newFakeAttachments() *fakeAttachments {
 			Name:     "shot.png",
 			MimeType: "image/png",
 			Path:     "attachments/a1.png",
-			Bytes:    4,
+			Bytes:    int64(len(pngBytes)),
 		},
-		data: []byte{0x89, 0x50, 0x4e, 0x47},
+		data: pngBytes,
 	}
 }
 

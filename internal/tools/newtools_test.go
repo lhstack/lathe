@@ -2,18 +2,33 @@ package tools
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
 	"lathe/internal/agent"
+	"lathe/internal/tools/hashline"
 )
 
+// testSnapshots 是测试共用的快照存储：它按 sessionID 隔离，
+// 因此每个用例用自己的 t.Name() 作用域就不会串扰。
+var testSnapshots = hashline.NewStore()
+
 // runTool 取出工具并执行，返回结果。
+//
+// 必须带上 Snapshot/SessionID：tag 与出处校验都靠会话级快照，
+// 不传的话 read 不会登记已见行，edit 永远查不到 tag。
 func runTool(t *testing.T, workDir, name, args string) (string, error) {
 	t.Helper()
-	for _, tl := range Builtin(BuiltinOptions{WorkDir: workDir}) {
+	for _, tl := range Builtin(BuiltinOptions{
+		WorkDir:   workDir,
+		Snapshots: testSnapshots,
+		SessionID: t.Name(),
+	}) {
 		if tl.Name == name {
 			return tl.Run(context.Background(), args)
 		}
@@ -93,7 +108,12 @@ func TestReadFileSupportsLineRange(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read: %v", err)
 	}
-	if out != "2→line2\n3→line3" {
+	// 输出是 `[path#TAG]` 头 + 绝对行号：行号不能随 offset 重新编号，
+	// 否则 edit 的定位符会指到别的地方。
+	if !strings.HasPrefix(out, "[f.txt#") {
+		t.Fatalf("out = %q, want [path#TAG] header", out)
+	}
+	if !strings.Contains(out, "2:line2\n3:line3") {
 		t.Fatalf("out = %q, want 带绝对行号的 line2/line3", out)
 	}
 }
@@ -113,6 +133,151 @@ func TestApplyPatchRequiresUniqueMatch(t *testing.T) {
 	if !strings.Contains(err.Error(), "出现了 2 次") {
 		t.Fatalf("err = %v, want 出现了 2 次", err)
 	}
+}
+
+// TestEditByTagAndLineOps 是行锚定契约的主路径：只给位置与新内容。
+func TestEditByTagAndLineOps(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "f.txt")
+	if err := os.WriteFile(path, []byte("one\ntwo\nthree\n"), 0o644); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	tag := readTagOf(t, dir, "f.txt")
+
+	out, err := runTool(t, dir, "edit", editArgs("f.txt", tag, "PUT 2.=2:\n+TWO\nPUT >$:\n+four\n"))
+	if err != nil {
+		t.Fatalf("edit: %v", err)
+	}
+	if !strings.Contains(out, "[f.txt#") {
+		t.Fatalf("out = %q, want 新 tag 回传", out)
+	}
+	raw, readErr := os.ReadFile(path)
+	if readErr != nil {
+		t.Fatalf("read back: %v", readErr)
+	}
+	if string(raw) != "one\nTWO\nthree\nfour\n" {
+		t.Fatalf("content = %q", string(raw))
+	}
+}
+
+// TestEditRejectsStaleTag 守「tag 证明改的是刚看过的那一版」。
+func TestEditRejectsStaleTag(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "f.txt")
+	if err := os.WriteFile(path, []byte("a\nb\n"), 0o644); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	tag := readTagOf(t, dir, "f.txt")
+	// 外部改动让 tag 失效：版本对不上就不能写。
+	if err := os.WriteFile(path, []byte("a\nb\nc\n"), 0o644); err != nil {
+		t.Fatalf("rewrite: %v", err)
+	}
+
+	_, err := runTool(t, dir, "edit", editArgs("f.txt", tag, "PUT 1.=1:\n+A\n"))
+	if err == nil || !strings.Contains(err.Error(), "EDIT_TAG_MISMATCH") {
+		t.Fatalf("err = %v, want EDIT_TAG_MISMATCH", err)
+	}
+}
+
+// TestEditAllowsStaleTagAtFileTail 守 position-stable 分支：
+// 追加到末尾不会被内容漂移挪走位置，旧 tag 不应致命。
+func TestEditAllowsStaleTagAtFileTail(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "f.txt")
+	if err := os.WriteFile(path, []byte("a\nb\n"), 0o644); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	tag := readTagOf(t, dir, "f.txt")
+	if err := os.WriteFile(path, []byte("a\nb\nc\n"), 0o644); err != nil {
+		t.Fatalf("rewrite: %v", err)
+	}
+
+	out, err := runTool(t, dir, "edit", editArgs("f.txt", tag, "PUT >$:\n+tail\n"))
+	if err != nil {
+		t.Fatalf("edit at tail: %v", err)
+	}
+	if !strings.Contains(out, "警告") {
+		t.Fatalf("out = %q, want stale tag warning", out)
+	}
+	raw, _ := os.ReadFile(path)
+	if string(raw) != "a\nb\nc\ntail\n" {
+		t.Fatalf("content = %q", string(raw))
+	}
+}
+
+// TestEditRejectsUnseenAnchor 守出处校验：没读过那几行就不能改。
+func TestEditRejectsUnseenAnchor(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "f.txt")
+	if err := os.WriteFile(path, []byte("a\nb\nc\nd\n"), 0o644); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	// 只读前两行，第 3 行从未展示过。
+	tag := readTagOfRange(t, dir, "f.txt", 1, 2)
+
+	_, err := runTool(t, dir, "edit", editArgs("f.txt", tag, "PUT 3.=3:\n+C\n"))
+	if err == nil || !strings.Contains(err.Error(), "EDIT_LINES_UNSEEN") {
+		t.Fatalf("err = %v, want EDIT_LINES_UNSEEN", err)
+	}
+}
+
+// TestEditAcceptsLegacyOldString 守旧字段降级：历史会话与旧习惯仍能改文件。
+func TestEditAcceptsLegacyOldString(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "f.txt")
+	if err := os.WriteFile(path, []byte("keep\ntarget\nkeep\n"), 0o644); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	if _, err := runTool(t, dir, "edit",
+		`{"path":"f.txt","old_string":"target","new_string":"done"}`); err != nil {
+		t.Fatalf("legacy edit: %v", err)
+	}
+	raw, _ := os.ReadFile(path)
+	if string(raw) != "keep\ndone\nkeep\n" {
+		t.Fatalf("content = %q", string(raw))
+	}
+}
+
+// readTagOf 读文件并取出返回的 tag。
+func readTagOf(t *testing.T, dir, name string) string {
+	t.Helper()
+	out, err := runTool(t, dir, "read", `{"path":"`+name+`"}`)
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	return tagFromRead(t, out)
+}
+
+// readTagOfRange 只读指定行区间，使其余行不出现在 seen_lines 里。
+func readTagOfRange(t *testing.T, dir, name string, offset, limit int) string {
+	t.Helper()
+	out, err := runTool(t, dir, "read",
+		fmt.Sprintf(`{"path":%q,"offset":%d,"limit":%d}`, name, offset, limit))
+	if err != nil {
+		t.Fatalf("read range: %v", err)
+	}
+	return tagFromRead(t, out)
+}
+
+// tagFromRead 从 `[path#TAG]` 头里取 tag。
+func tagFromRead(t *testing.T, out string) string {
+	t.Helper()
+	line, _, _ := strings.Cut(out, "\n")
+	_, tag, ok := hashline.ParseSectionHeader(line)
+	if !ok {
+		t.Fatalf("out = %q, want [path#TAG] header", out)
+	}
+	return tag
+}
+
+// editArgs 构造新契约的参数 JSON。
+func editArgs(path, tag, ops string) string {
+	payload, err := json.Marshal(map[string]string{"path": path, "tag": tag, "ops": ops})
+	if err != nil {
+		panic(err)
+	}
+	return string(payload)
 }
 
 func TestApplyPatchReplaceAll(t *testing.T) {
@@ -155,6 +320,7 @@ func TestApplyPatchRejectsEmptyOldString(t *testing.T) {
 		t.Fatalf("seed: %v", err)
 	}
 
+	// 既没 old_string 也没 tag/ops：必须拒绝，不能用空替换装作成功。
 	_, err := runTool(t, dir, "edit", `{"path":"f.txt","old_string":"","new_string":"x"}`)
 	if err == nil {
 		t.Fatal("empty old_string should fail")
@@ -228,6 +394,10 @@ func TestGlobSkipsHeavyDirs(t *testing.T) {
 	}
 }
 
+// TestGrepReturnsFileLineContent 验证 content 模式给出 文件/行号/内容。
+//
+// 输出现在是结构化 JSON（对齐 PI 的 Grep），旧写法里的文本行不再出现；
+// 这里断言的是同一份信息在 JSON 里的形状，并顺带覆盖 `glob` 旧参数名。
 func TestGrepReturnsFileLineContent(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(dir, "sub"), 0o755); err != nil {
@@ -240,30 +410,28 @@ func TestGrepReturnsFileLineContent(t *testing.T) {
 		t.Fatalf("seed: %v", err)
 	}
 
-	out, err := runTool(t, dir, "grep", `{"pattern":"Target","glob":"**/*.go"}`)
-	if err != nil {
-		t.Fatalf("grep: %v", err)
+	payload := runGrep(t, dir, map[string]any{"pattern": "Target", "glob": "**/*.go"})
+	got := grepMatchPaths(payload)
+	if !reflect.DeepEqual(got, []string{"a.go:2", "sub/b.go:1"}) {
+		t.Fatalf("matches = %v, want a.go:2 与 sub/b.go:1", got)
 	}
-	if !strings.Contains(out, "a.go:2:") {
-		t.Errorf("out missing a.go:2:\n%s", out)
-	}
-	if !strings.Contains(out, "sub/b.go:1:") {
-		t.Errorf("out missing sub/b.go:1:\n%s", out)
+	rows, _ := payload["matches"].([]any)
+	row, _ := rows[0].(map[string]any)
+	if text, _ := row["text"].(string); !strings.Contains(text, "Target") {
+		t.Fatalf("text = %q, want 命中行正文", text)
 	}
 }
 
+// TestGrepIgnoreCase 验证 `ignore_case` 旧名仍然生效（历史回放）。
 func TestGrepIgnoreCase(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("HELLO\nworld\n"), 0o644); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
 
-	out, err := runTool(t, dir, "grep", `{"pattern":"hello","ignore_case":true}`)
-	if err != nil {
-		t.Fatalf("grep: %v", err)
-	}
-	if !strings.Contains(out, "a.txt:1:HELLO") {
-		t.Fatalf("out = %q, want case-insensitive match", out)
+	payload := runGrep(t, dir, map[string]any{"pattern": "hello", "ignore_case": true})
+	if got := grepMatchPaths(payload); !reflect.DeepEqual(got, []string{"a.txt:1"}) {
+		t.Fatalf("matches = %v, want 忽略大小写命中", got)
 	}
 }
 
@@ -274,17 +442,18 @@ func TestGrepRejectsInvalidRegex(t *testing.T) {
 	}
 }
 
+// TestGrepReportsNoMatch 验证无命中时给出空结果而不是错误。
 func TestGrepReportsNoMatch(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("abc\n"), 0o644); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
-	out, err := runTool(t, dir, "grep", `{"pattern":"zzz"}`)
-	if err != nil {
-		t.Fatalf("grep: %v", err)
+	payload := runGrep(t, dir, map[string]any{"pattern": "zzz"})
+	if payload["count"] != float64(0) {
+		t.Fatalf("count = %v, want 0", payload["count"])
 	}
-	if !strings.Contains(out, "没有匹配") {
-		t.Fatalf("out = %q, want no-match message", out)
+	if payload["truncated"] != false {
+		t.Fatalf("truncated = %v, want false", payload["truncated"])
 	}
 }
 

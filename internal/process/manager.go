@@ -72,7 +72,7 @@ type task struct {
 	output  []byte
 	done    chan struct{}
 	cancel  context.CancelFunc
-	// tree 是整棵进程树的终止句柄；它的生命周期不晚于 cmd.Wait 返回。
+	// 任务发布后，tree 的使用、关闭和置空都必须持有 mu。
 	tree      *winproc.Tree
 	treeError error
 }
@@ -202,14 +202,14 @@ func (m *Manager) Start(ctx context.Context, workDir, shellID, command string) (
 			}
 		}
 		err := cmd.Wait()
-		// 进程已经退出：树句柄只用来收尾，必须释放，
-		// 它背后是内核对象（Windows 的 Job 句柄），挂着不放会慢慢泄漏。
-		// 释放前先 kill 一次：只杀直接子进程时，它派生的子孙还可能活着。
-		if t.treeError == nil && t.tree != nil {
+		cancel()
+		// 与 stop 互斥：关闭句柄和发布终态必须是同一个临界区。
+		t.mu.Lock()
+		if t.tree != nil {
 			_ = t.tree.Kill()
 			t.tree.Close()
+			t.tree = nil
 		}
-		t.mu.Lock()
 		t.end = time.Now()
 		t.status = StatusOK
 		if err != nil {
@@ -319,22 +319,35 @@ func (m *Manager) List() []Task {
 // 后台命令往往是 npm run dev / go test 这类会自己再派生一堆子孙的程序，
 // 只取消直接子进程会留下它们继续占着端口，下一次执行就莫名其妙失败。
 func (m *Manager) Stop(id string) error {
+	_, err := m.RequestStop(id)
+	return err
+}
+
+// RequestStop 在同一次加锁中判断任务是否已结束并发出停止请求。
+// 返回 false, nil 表示任务已经结束，不需要停止。
+func (m *Manager) RequestStop(id string) (bool, error) {
 	item, err := m.get(id)
 	if err != nil {
-		return err
+		return false, err
 	}
-	item.cancel()
-	item.mu.Lock()
-	tree := item.tree
-	treeErr := item.treeError
-	item.mu.Unlock()
-	if treeErr != nil {
-		return fmt.Errorf("process: 终止命令时拿不到进程树句柄，可能留下子进程：%w", treeErr)
+	return item.stop()
+}
+
+// stop 持锁到 Kill 返回，不能把句柄带出锁再用：Wait 收尾可能已经关闭它。
+func (t *task) stop() (bool, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.status != StatusRunning {
+		return false, nil
 	}
-	if tree != nil {
-		return tree.Kill()
+	t.cancel()
+	if t.treeError != nil {
+		return false, fmt.Errorf("process: 终止命令时拿不到进程树句柄，可能留下子进程：%w", t.treeError)
 	}
-	return nil
+	if err := t.tree.Kill(); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // StopAll 终止全部后台命令（同样树杀），供应用退出时清理。
@@ -346,13 +359,7 @@ func (m *Manager) StopAll() {
 	}
 	m.mu.Unlock()
 	for _, item := range items {
-		item.cancel()
-		item.mu.Lock()
-		tree := item.tree
-		item.mu.Unlock()
-		if tree != nil {
-			// 退出阶段不报错：拿不到句柄的已在 Stop 里告知过。
-			_ = tree.Kill()
-		}
+		// 退出时尽力清理所有运行中的任务，已完成的任务不会再碰句柄。
+		_, _ = item.stop()
 	}
 }

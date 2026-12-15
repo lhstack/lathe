@@ -121,8 +121,8 @@ $env:CGO_ENABLED='0'; go build -tags production -trimpath -ldflags "-w -s" -o la
 「Wails applications will not build without the correct build tags」错误框，
 窗口标题是 `Error`，进程不退。这不是应用代码的 bug。
 
-后端测试（已在 `internal/store`、`internal/chat`、`internal/tools`、`internal/shell`、
-`internal/media` 与根包 `app_test.go` 落地）：
+后端测试（已在 `internal/store`、`internal/chat`、`internal/tools`、`internal/tools/hashline`、
+`internal/shell`、`internal/media` 与根包 `app_test.go` 落地）：
 
 ```powershell
 $env:CGO_ENABLED='0'; go test ./internal/...
@@ -420,10 +420,17 @@ profile 或 PID 定向清理进程，**不得批量 `Stop-Process msedge`**。
     新建与编辑弹窗都要有「最大输出 tokens」输入，并在下面写清「输出预算是思考、正文与
     工具参数共享的总额」——一句话说清为什么调大它。
   - 新建/编辑/添加模型/删除均用弹窗（`modal.confirm`），详情用 `modal.info` 只读展示。
-    新建成功后自动展开该行，以便用户看到自动落下的默认模型。
-- **新建供应商必然带一个模型**：`App.CreateProvider` 在拿到空 `modelName` 时仍会落
-  `config.DefaultModelName`（`mock` 落全部内置名），前端表单必须如实写明这一点，
-  不得让用户以为「只建了供应商」。要改成「零模型供应商」需改 `app.go` + 测试 + 本节。
+    新建成功后自动展开该行，以便用户直接看到空模型列表与添加入口。
+- **新建供应商不自动落默认模型**：`App.CreateProvider` 只在**显式传入** `modelName` 时
+  登记那一个；空串就是零模型供应商，由用户自行「获取远端模型」或「手动添加」。
+  早前会自动落 `config.DefaultModelName`（gpt-4o-mini）/ `claude-sonnet-4-5`，
+  用户看不到也不一定用得上，落到库里还要手动删，已废弃。
+  唯一例外是 `mock`：仍一次登记全部内置模型，因为它存在的意义就是一次到位做端到端自测。
+  前端表单文案与 toast 必须如实写明「创建后是一个空供应商」（`ProvidersPage.handleCreateProvider`），
+  不得让用户建完不知道该添模型。守护：`TestCreateProviderWithoutModelLeavesEmpty`、
+  `TestCreateAnthropicProviderUsesAnthropicDefaults`。
+  零模型供应商是合法状态：`chat.defaultSelection` 会跳过它，全部供应商都无模型时报
+  「供应商下还没有可用模型，请在「供应商」页里展开它…」。
 - 模型来源不做数据库字段：远端探测结果与本地模型按 `name` 比对，界面用「已在本地」标签表达，
   不新增 `source` 列。
 - 供应商与模型全部在固定的供应商页管理，会话级只能切供应商 + 模型 + 推理级别 + 审批模式。
@@ -509,28 +516,136 @@ profile 或 PID 定向清理进程，**不得批量 `Stop-Process msedge`**。
   前端中文名映射在 `types/chat.ts` 的 `TOOL_LABELS`（未知工具直接显示原名，不会崩）；
   **新增工具必须同时补 `TOOL_LABELS`**，否则卡片会露出裸英文名。
 - `read` 同时承担「读文件」与「列目录」：路径是目录时列出条目（目录名以 `/` 结尾），
-  不再是独立工具。输出**带行号**（`N→内容`），`offset` 从 1 开始。
-  不给行号的话模型引用行号只能自己数，而 `edit` 需要可信的行号来源。
-- `edit` 与 Claude Code 的 Edit 语义一致：`old_string` 必须在文件中唯一匹配，
-  否则直接报错；`replace_all` 为真时才允许多处替换。可选的 `tag` 是**乐观锁**：
-  提供时会先确认文件里仍包含该文本，用来挡住「基于陈旧上下文改文件」。
-- `find`（原 `glob`）按模式查找路径、结果按修改时间倒序；`grep` 优先走系统 `rg --json`，
-  没装 `rg` 时用纯 Go 兜底，**两条路径结果集必须一致**（`TestFallbackMatchesRipgrep` 守这一点）。
-- **`find` 与 `grep` 都必须尊重 `.gitignore`**（`internal/tools/ignore.go`）：
-  - 纯 Go 兜底路径自己读 `.gitignore`（含子目录，基准目录是它自己）与 `.git/info/exclude`，
-    `!` 反选交给 `github.com/sabhiram/go-gitignore`；
-  - `rg` 路径必须加 `--no-require-git`：`rg` 默认只在 git 仓库内应用 `.gitignore`，
-    而工具契约不应取决于目录碰巧是不是仓库；
-  - 两条路径的顺序不同（rg 并行扫描），比较集合时必须先归一化（Windows 上 `\` 要先转 `/`
-    再去 `./` 前缀，顺序反了会留下一个 `./` 在行首）。
-  - `.gitignore` 缓存只活在一次工具调用内：改完下一次调用立即生效，不存在「改了不生效」的陈旧状态。
-  - 依赖目录（`.git`/`node_modules`/`dist`/`build`/`vendor` 等）即便没写进 `.gitignore` 也要跳。
+  不再是独立工具。文件输出是 **`[path#TAG]` 头 + `N:内容` 行**（行号从 1 开始、是文件里的
+  绝对行号，`offset` 不会让行号重新编号）。那个 `TAG` 是 `edit` 的入口。
+  仅供预览的路径不走它（见 `internal/tools/preview.go`）。
+- `edit` 按**行锚定契约**工作（移植自 PI-Desktop 的 ADR 0087，实现在 `internal/tools/hashline`）：
+  参数是 `path` + `tag` + `ops`，**只需命名位置与新内容，绝不复述原文**。
+  旧契约里 `old_string` 必须逐字重现已有字节，而模型流式输出大段原文时 JSON 本身也更容易损坏
+  （实测过 `key must be a string at line 1 column 1737`，整次调用直接报废）。
+  现在由宿主证明正确的两件事：`tag` 证明改的是刚看过的那一版，`seen_lines` 证明锚定的行确实展示过。
+- **`old_string` / `new_string` 已从 schema 里删除，但运行时仍接受并降级成一条行锚定 op**
+  （`resolveEditArguments` → `hashline.LegacyReplaceOps`）。这不是「两套契约并存」：
+  两种调用形态共用同一套 `ApplyEdit`、同一套校验与错误码，只是入口多了一个适配器。
+  保留它的唯一理由是**历史回放**——旧会话落库的 `tool_calls` 里存的是旧参数，不能失真。
+  本项目 `edit` 是唯一写路径，所以必须自己留这一层适配；PI 能直接换代是因为它有可重构的双写工具。
+- `ops` 语法（`internal/tools/hashline/parse.go`）：`PUT N.=M:` 替换第 N–M 行（必须跟 `+内容` 行）、
+  `PUT <N:` 插到第 N 行前、`PUT >N:` 插到第 N 行后、`PUT >$:` 追加到末尾、`CUT N.=M` 删除、
+  `REM` 删整个文件、`MV 目标` 在其它操作后重命名。body 行是一个 `+` 加该行最终内容，单独 `+` 是空行；
+  **没有 `-旧内容` 行、没有上下文行**。带 body 的 PUT 必须带行尾冒号。
+- **全部行号都指向 tag 那一版快照**，一次调用里所有操作的位置一次性算定，
+  不存在「后一个 op 看见前一个 op 的效果」。多行替换在内部分解成逐条 `insert` + 逐行 `delete`。
+- **三个校验按顺序执行，任一不过就不写盘**：
+  1. 版本：`tag` 必须哈希当前盘上的文件；
+  2. 出处：锚定的每一行都必须曾经**完整展示**给这个会话；
+  3. 确定性：一次 op 必须解析到唯一跨度，歧义一律拒绝，绝不「择优」。
+- 过期 `tag` 有两个放行/拒绝分支，不得合并：
+  - **位置稳定**（所有 op 只落在 `<$`/`<1`/`>$`）→ 直接应用并回一条警告：这两处不会被内容漂移挪走；
+  - 其余情况一律 `EDIT_TAG_MISMATCH`（本会话从没记录过这个 tag 时报 `EDIT_TAG_UNKNOWN`）。
+    两个码都附上当前 tag，模型按提示重新 read 即可。
+- **出处校验只看 `seen_lines`**：`read` 只登记它**完整**返回的行，被裁到 `hashline.MaxLineChars`
+  的行不算（它的尾巴正是盲目修改会伤到的地方）。`nil` 表示「无出处记录」→ 跳过校验；
+  空集合表示「一行都没看过」→ 拒绝所有锚点。这两种语义刻意分开，不得合并。
+  未见行被**完整**回显（≤40 行、每行 ≤512 字符）时，那些行会并入 `seen_lines`，
+  因此**原样重试同一个 tag 就会成功**；回显被任一上限截断则一行都不并入（否则盲改可以拆成多次小回显绕过读取）。
+- **`write` 返回落盘内容的 `tag`**（回读之后算，不是按「打算写的内容」算）：格式化器或写穿透
+  在保存时改过内容的话，拿意图算 tag 会发布一个根本不存在的版本。
+  它还会剥掉粘贴进来的 `[path#TAG]` 头与 `N:` 行号（`hashline.StripWriteMarkup`）——
+  `read` 输出带行号之后，这不再是顺手帮忙而是必需品。
+- `write` 与成功 `edit` 都把结果记成「全部行已见」（会话自己写下去的内容），
+  所以紧接着的一次 `edit` 不需要先 `read`。
+- **`grep` 也给命中文件铸造 tag**（`hashline.RecordGrepFile` + `attachTags`，对齐 PI 的
+  `record_grep_file` / `attach_tags`），输出里的 `tags` 是 `{展示路径: tag}`：模型可以拿着
+  grep 给的 tag 直接改，不必先 read 一遍。三条约束：
+  1. **先真实读一遍盘上的文件再算 tag**，不用「结果里的行」拼内容——拼出来的是你以为的版本，
+     不是盘上的版本；
+  2. **出处语义分模式**：`content` 把完整展示过的命中行计入 `seen_lines`（被裁短的行不算，
+     它的尾巴正是盲目修改会伤到的地方），所以那些行可以直接锚定；
+     `filesWithMatches` / `count` 一行都没展示过，`seen_lines` 写 **空集而不是 nil**——
+     tag 能用于版本校验，但**任何锚点都会被拒**，模型必须真去 `read` 一次；
+     `nil` 与空集不得合并（前者跳过出处校验，后者拒绝所有锚点）。
+     守护：`TestGrepMintsTagsForContentHits`、`TestGrepContentTagRejectsUnseenAnchor`、
+     `TestGrepFilesWithMatchesTagRejectsAnchors`。
+  3. **二进制文件不铸造 tag**（`RecordGrepFile` 内部用 `LooksBinary` 跳）：拿二进制算出的 tag
+     对不上任何一次 `read`，只会把模型引到一个不可能编辑的文件上。
+- **快照存储 `internal/tools/hashline.Store` 只活在内存**，按 `sessionID` 隔离
+  （`chat.Service.snapshots`）。上限：单会话 64 个路径 / 单路径 4 个版本 / 总量 8 MiB，
+  单文件超 2 MiB 只算 tag 不存正文。上限淘汰是安全的：丢快照只会退化成拒绝或警告，绝不会变成错误写入。
+  删除会话时必须 `DropSession`（`DeleteSession` 里已调），否则会话 ID 被复用时旧 tag 会神奇地对上。
+- **`tag` 是索引，不是身份**：只有 65536 个取值，碰撞是常态。任何可能写坏文件的判断
+  （出处校验、漂移恢复、路径恢复）都必须再比对全文或周边上下文，**光凭 tag 相等从不授权写盘**。
+  快照去重同样要求**全文相等**，只比 tag 会把两份不同文本合成一份。
+- **不生成「漂移恢复」与「tree-sitter 块解析」**：PI 的 spec §10 与 `N*` 块定位符只存在于文档，
+  其 `apply.rs` 实际实现里 `N*` 直接返回 `EDIT_BLOCK_UNRESOLVED`（点明改用具体区间）、
+  匿名寄存器粘贴也是空实现。本项目同样显式拒绝而不近似猜测——猜测通常对，正是这份契约要消灭的失效模式。
+- 工具结果里的错误码（`EDIT_TAG_MISMATCH` / `EDIT_LINES_UNSEEN` / `EDIT_PARSE_FAILED` / `EDIT_NO_CHANGE` …）
+  **必须保留在回给模型的文本里**：它是模型学到固定修法的唯一锚点，也让「该重新 read」与「该改语法」可区分。
+- `find` 与 `grep` 的契约对齐 PI-Desktop 的 `Glob` / `Grep`（实现在
+  `internal/tools/find.go`、`grep.go`、`search.go`、`grep_rg.go`），两者输出都是**结构化 JSON**：
+  「一共几条、有没有截断、为什么截断、每个文件的 tag」在同一份契约里，模型不用从文本尾巴里猜。
+  旧的中文文本行输出（`a.go:2:内容`、`…（已达 N 条上限）`）已作废。
+- `find` 参数：`pattern`（**可省略**，省略等价于 `**/*`）、`path`（目录，默认工作区根）、
+  `limit`（默认 `globDefaultLimit=400`，硬上限 `globMaxLimit=1000`，越界夹取而非报错）。
+  候选上限 `globMaxCandidates = globMaxLimit*8`，字节预算 `maxSearchBytes`=128 KiB。
+  输出 `{matches, count, truncated, notice?}`，`truncated` 时 notice 点名
+  「提高 limit（最大 1000）或缩小 pattern / path；结果按修改时间倒序，最新在前」。
+- `grep` 参数：`pattern`（必填）、`path`（**文件或目录**，`SearchPathKind::FileOrDirectory` 等价物）、
+  `include`（glob 过滤，支持 `*.{ts,tsx}` 大括号展开）、`outputMode`（`content` / `filesWithMatches` / `count`，
+  同时接受 `files_with_matches` / `files-with-matches` 两种别名）、`headLimit`（默认
+  `grepDefaultHeadLimit=200`，上限 `maxSearchLines=4000`）、`caseInsensitive`。
+  候选文件上限 `grepMaxCandidateFiles=20000`；单行展示上限 `hashline.MaxLineChars`=16384 字符，
+  超出**裁短并计数**（notice 报「N 行命中超过 16384 字符被裁短」），不是跳过整行。
+  `path` / `include` 之外**不要**用 bash 里的 find/grep/rg 再过滤一遍。
+- `outputMode` 的输出形状：`content` → `{matches:[{path,line,text}], count=返回行数, files, truncated}`；
+  `filesWithMatches` → `{files, count=文件数, truncated}`；`count` → `{counts:[{path,count}], count=命中行总数, truncated}`。
+- **`truncated` 只在真的丢了东西时为真**：结果数恰好等于 `headLimit` / `limit` **不算截断**。
+  写成「收满即截断」会让模型看到假信号去无意义地提高上限。
+  实现手段是每文件/每批多采一条（`--max-count headLimit+1`），多的那条与多出的文件才是证据。
+  `TestGrepResultAtLimitIsNotTruncated` 与 `TestFindOrdersByModificationTimeAndLimit` 守这一点。
+- **排序一律按文件 mtime 倒序**（同刻按绝对路径升序稳定）：刚被编辑过的文件远比字母序靠前的
+  更可能是问题所在，于是被上限截断时留下的正好是有用的那一半。rg 并行扫描的顺序**不可用**，
+  必须重排（`orderRipgrepHits` / `sortCandidates`）。
+- **glob 用 `github.com/bmatcuk/doublestar/v4`，不用 `filepath.Match`**：后者不支持 `{a,b}` 大括号展开、
+  也不真懂 `**`（只按单段 `*` 处理）。模式**同时匹配相对路径与裸文件名**，因此 `src/**/*.ts` 与
+  `*.ts` 都能用——只认前者会让写 `*.ts` 的模型拿零结果然后退回 shell 的 find。
+  相关用例：`TestIncludeSupportsBraceExpansion`、`TestFindMatchesBareFileName`、`TestFindPatternOptional`。
+- **两条搜索路径（系统 `rg` 与进程内搜索）结果必须一致**：
+  - 它们**不是各写一遍「差不多」的循环**：各自只负责产出「按 mtime 排好序的逐文件命中」，
+    上限、字节预算、`truncated` 判定与输出形状全部由同一个 `collectGrepScan` 完成；
+  - 守护：`TestGrepFallbackMatchesRipgrep`（集合一致）与 `TestGrepBothPathsAgreeOnModes`（三种模式逐字段一致）。
+    新增/修改任何搜索行为都必须同时过这两条，`go test` 在**隐藏 rg** 的 PATH 下也要跑一遍。
+  - rg 参数固定：`--json --no-config --hidden --no-require-git --no-ignore-global --no-messages`，
+    外加 `--glob '!.git'`；**没有** `-u/--unrestricted`。
+    `--hidden` 是必须的：进程内路径（`WalkDir`）不做隐藏过滤，不加会让 `.env.example`、
+    `.github/**` 这类文件只在一台机器上搜得到。`--no-ignore-global` 同理（进程内不读 `~/.config/git/ignore`）。
+  - **`path` 是单个文件时不走 rg**：rg 对命令行上显式给出的文件会**绕过自己的二进制检测**
+    （实测 `rg needle bin.dat` 照常输出带 `\0` 的命中行），而进程内路径一律跳过二进制文件。
+    工具契约不能取决于装了哪个二进制，所以这一档固定用进程内搜索（`TestGrepSingleBinaryFileIsSkipped`）。
+  - Windows 上 rg 输出 `\` 与 `.\` 前缀，必须先 `\`→`/` 再剥 `./`：顺序反了会留下行首的 `./`。
+- **`path` 显式指定 = 显式请求，会改变忽略策略（这是有意的约定变更，不是照抄副产品）**：
+  - 未指定 `path`：读 `.gitignore`（含子目录与 `.git/info/exclude`）、跳过依赖与构建目录
+    （`searchSkipDirs`：`node_modules`/`dist`/`build`/`vendor`/`__pycache__`/`.venv`/`target`）；
+  - 显式给 `path`：只用该目录以下的忽略规则（rg 加 `--no-ignore-parent`），**不再跳那些目录**。
+    否则「搜一下 node_modules 里那个包」「看一眼 dist 里打出来的 bundle」会被自己的 `.gitignore`
+    过滤成零结果，正是把模型推回 shell 的原因（与 PI 的 `scoped` 语义一致）。
+  - `.git` 两种模式都恒跳过（里面只有对象库与钩子）。
+  - 注意 `path: "."` 也算显式：它等于「我就是要按当前目录原样搜」。
+  - 守护：`TestGrepScopedPathBypassesIgnore`、`TestFindScopedPathBypassesHeavyDirSkip`；
+    未指定 path 时的老约定仍由 `TestGrepRespectsGitignore` / `TestFindRespectsGitignore` 守着。
+- **二进制文件跳过而不是有损解码**（`searchFileReader` + `hashline.LooksBinary`）：正则匹配到
+  一堆乱码命中的结果，模型没法据此做任何事。**UTF-16 必须先整体解码再判二进制**
+  （`decodeUTF16SearchFile`，上限 `maxDecodedSearchFile`=32 MiB）：PowerShell 日志里的零字节是
+  正常编码产物，先判二进制会把它误杀。
+- **超长行用自写 `lineScanner` 而不是 `bufio.Scanner`**：后者遇到超长行直接报错并停止，
+  于是「压缩过的 bundle 里有命中」会表现为整个文件被静默跳过；这里只保留行首
+  `hashline.MaxLineChars` 个字符、其余读掉丢弃，并把它记为 `clipped`。
+- `.gitignore` 缓存只活在一次工具调用内：改完下一次调用就生效，不存在「改了不生效」的陈旧状态。
 - `todo_write` 只在装配时传入 `BuiltinOptions.Todos` 才注册；清单按会话隔离、只存内存、不落库，
   校验规则：`id`/`content` 必填、`id` 唯一、至多一项 `in_progress`。
 - **所有路径类工具统一走 `workspace.resolve`**：相对路径基于 `WorkDir` 解析，
   越界（含符号链接指向外部）直接报错，不做静默回退。
 - 工具以宿主用户权限执行，因此必须显式校验输入，并对输出做上限截断
-  （读文件 `maxReadBytes` 60 KiB，命令输出 60 KiB，grep 40 KiB）。
+  （读文件 `maxReadBytes` 60 KiB，命令输出 60 KiB，`find`/`grep` 合计 `maxSearchBytes` 128 KiB）。
 - 命令执行失败属于模型需要知道的信息，返回文本而非宿主错误；
   但参数非法、路径越界、路径不存在这类调用方错误必须返回 error。
 - `tools.BrowseDirectories` / `tools.CreateDirectory` **不是给模型用的工具**：它们是目录选择器的后端支持，
@@ -1060,6 +1175,14 @@ MIME 白名单也只在 `attachments.extensionOf` 里定义；前端 `lib/images
 
 ### 消息区布局约束
 
+- **工具输出里的 JSON 必须重新缩进后展示**（`types/chat.ts` 的 `prettyToolContent` →
+  `ToolCard` 的 `<pre className="tool-output">`）：`find` / `grep` 的输出是单行结构化 JSON，
+  不缩进就折成一屏乱麻，看不出哪些字段是命中行。`prettyToolContent` 只做缩进：
+  以 `{` / `[` 开头且能 `JSON.parse` 才重排，其余（纯文本、diff、报错文案）一律原样返回——
+  解析失败不得丢内容，也不得把非 JSON 强行包一层。
+  折叠行的参数摘要（`summarizeToolArguments`）把 `pattern` 提到 `path` 之前：
+  find/grep 的核心信息是「搜什么」，只显示 path 会看起来像在搜整个目录。
+
 - **Markdown 里的图片必须回读成 data URL**（`components/MarkdownImage.tsx` → `readWorkspaceBinary`）。
   模型写的 `![x](preview.png)` 是工作区相对路径，交给浏览器会拿 WebView 的 base URL 去解析，
   必然 404。这正是「图片显示不出来」的根因，不要改回直接 `<img src={src}>`。
@@ -1308,6 +1431,10 @@ MIME 白名单也只在 `attachments.extensionOf` 里定义；前端 `lib/images
   未实机运行（包括树杀、shell 选择、托盘、桌面宿主）。
 - 真实多模态请求尚未跑通（无 API Key）：中间件注入与 `read_img` 目前只有单测覆盖。
   工作区读取（`WorkspaceReader`）也只有 fake 实现覆盖，未在真实会话里实机调用过。
+- 行锚定契约（`internal/tools/hashline`）的**单测与跨包集成测试全绿**，也在临时脚本里
+  手工验过「read 拿 tag → edit 按 `PUT N.=M:` 改 → 文件内容与回传 tag 都正确」，
+  但**尚未在真实 WebView2 窗口里用离线 Mock 跑一轮完整的 read→edit 对话**，
+  也未在真实供应商下跑过（无 API Key）。工具卡的 `edit` ops 摘要在真实界面上的观感同样未核。
 - 命令树杀只在 **Windows** 上实测过（`TestBashKillsProcessTreeOnTimeout` 的 Job Object 路径）；
   Unix 的 `Setpgid` + `Kill(-pgid)` 无运行证据。
 - git-bash 与 cmd 两种方言只验证了 `BuildInvocation` 的参数形状，未实机执行过命令。

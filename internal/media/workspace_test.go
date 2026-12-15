@@ -20,9 +20,6 @@ func (f *fakeWorkspace) ReadRaw(path string) (RawFile, error) {
 	return RawFile{}, errors.New("no such file")
 }
 
-// pngBytes 是一个最小可辨认的 PNG 头。
-var pngBytes = []byte{0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a}
-
 // TestReadImageReadsWorkspaceFile 验证 read_img 能读工作区里的图片。
 //
 // 这是「相对路径识别不了」的根因测试：工具原先只查本轮附件，
@@ -58,7 +55,7 @@ func TestReadImageReadsWorkspaceFile(t *testing.T) {
 func TestReadImagePrefersAttachmentOverWorkspace(t *testing.T) {
 	loader := NewLoader()
 	workspace := &fakeWorkspace{files: map[string]RawFile{
-		// 同名但内容不同：若工具拿错，状态里的体积会不一样。
+		// 工作区的同名文件不是有效图片，只有附件能成功读取。
 		"shot.png": {Path: "shot.png", MimeType: "image/png", Data: make([]byte, 999), Size: 999},
 	}}
 	tool := imageTool(Options{Loader: loader, Attachments: newFakeAttachments(), Workspace: workspace})
@@ -70,11 +67,6 @@ func TestReadImagePrefersAttachmentOverWorkspace(t *testing.T) {
 	if !strings.Contains(out, "已读取") {
 		t.Fatalf("out = %q, want 已读取状态", out)
 	}
-	// 附件是 4 字节；若读成工作区文件会显示接近 1KB。
-	if strings.Contains(out, "0.0 KB") {
-		return
-	}
-	t.Fatalf("out = %q, 应当读的是 4 字节的附件而不是工作区同名文件", out)
 }
 
 // TestReadImageReportsMissingPathWithBothHints 验证找不到路径时的提示。

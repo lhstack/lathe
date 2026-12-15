@@ -16,8 +16,8 @@ func newWorkDir(t *testing.T) string {
 	return dir
 }
 
-// findTool 按名字取出内置工具。
-func findTool(t *testing.T, workDir, name string) agentTool {
+// lookupTool 按名字取出内置工具。
+func lookupTool(t *testing.T, workDir, name string) agentTool {
 	t.Helper()
 	for _, tl := range Builtin(BuiltinOptions{WorkDir: workDir}) {
 		if tl.Name == name {
@@ -35,7 +35,7 @@ type agentTool struct {
 
 func TestReadListsDirectoryInsteadOfFailing(t *testing.T) {
 	dir := newWorkDir(t)
-	tool := findTool(t, dir, "read")
+	tool := lookupTool(t, dir, "read")
 
 	// 路径是目录时不再报错，而是列目录：模型看到 path 就想读，
 	// 让它先猜「这是文件还是目录」只会多一轮往返。
@@ -51,18 +51,20 @@ func TestReadListsDirectoryInsteadOfFailing(t *testing.T) {
 func TestReadFileTruncatesLargeContent(t *testing.T) {
 	dir := newWorkDir(t)
 	path := filepath.Join(dir, "big.txt")
-	content := strings.Repeat("a", maxReadBytes+1024)
+	// 造 2000 行、每行 100 字节：总量远超 read 的字节预算，
+	// 但单行都不超长，因此只会触发预算截断。
+	content := strings.Repeat(strings.Repeat("a", 99)+"\n", 2000)
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 		t.Fatalf("write file: %v", err)
 	}
 
-	tool := findTool(t, dir, "read")
+	tool := lookupTool(t, dir, "read")
 	out, err := tool.run(context.Background(), `{"path":"big.txt"}`)
 	if err != nil {
 		t.Fatalf("read file: %v", err)
 	}
-	if !strings.Contains(out, "已截断") {
-		t.Fatalf("output should be marked truncated")
+	if !strings.Contains(out, "字节上限") {
+		t.Fatalf("output should be marked truncated:\n%s", out)
 	}
 	if len(out) >= len(content) {
 		t.Fatalf("output len = %d, want less than %d", len(out), len(content))
@@ -71,7 +73,7 @@ func TestReadFileTruncatesLargeContent(t *testing.T) {
 
 func TestWriteFileCreatesParentDirs(t *testing.T) {
 	dir := newWorkDir(t)
-	tool := findTool(t, dir, "write")
+	tool := lookupTool(t, dir, "write")
 
 	if _, err := tool.run(context.Background(), `{"path":"a/b/c.txt","content":"hello"}`); err != nil {
 		t.Fatalf("write file: %v", err)
@@ -93,7 +95,7 @@ func TestWriteFileOverwritesExisting(t *testing.T) {
 		t.Fatalf("seed file: %v", err)
 	}
 
-	tool := findTool(t, dir, "write")
+	tool := lookupTool(t, dir, "write")
 	if _, err := tool.run(context.Background(), `{"path":"f.txt","content":"new"}`); err != nil {
 		t.Fatalf("write file: %v", err)
 	}
@@ -109,7 +111,7 @@ func TestWriteFileOverwritesExisting(t *testing.T) {
 
 func TestReadDirectoryReportsEmptyAndEntries(t *testing.T) {
 	dir := newWorkDir(t)
-	tool := findTool(t, dir, "read")
+	tool := lookupTool(t, dir, "read")
 
 	out, err := tool.run(context.Background(), ``)
 	if err != nil {
@@ -203,7 +205,7 @@ func TestTruncateKeepsShortString(t *testing.T) {
 
 func TestRunCommandReturnsOutputOnSuccess(t *testing.T) {
 	dir := newWorkDir(t)
-	tool := findTool(t, dir, "bash")
+	tool := lookupTool(t, dir, "bash")
 
 	out, err := tool.run(context.Background(), `{"command":"echo hello"}`)
 	if err != nil {
@@ -216,7 +218,7 @@ func TestRunCommandReturnsOutputOnSuccess(t *testing.T) {
 
 func TestRunCommandReportsFailureAsText(t *testing.T) {
 	dir := newWorkDir(t)
-	tool := findTool(t, dir, "bash")
+	tool := lookupTool(t, dir, "bash")
 
 	// 命令失败属于模型需要知道的信息，不应返回宿主错误。
 	out, err := tool.run(context.Background(), `{"command":"exit 3"}`)
@@ -230,7 +232,7 @@ func TestRunCommandReportsFailureAsText(t *testing.T) {
 
 func TestRunCommandRequiresCommand(t *testing.T) {
 	dir := newWorkDir(t)
-	tool := findTool(t, dir, "bash")
+	tool := lookupTool(t, dir, "bash")
 
 	if _, err := tool.run(context.Background(), `{"command":"  "}`); err == nil {
 		t.Fatal("empty command should fail")
@@ -239,7 +241,7 @@ func TestRunCommandRequiresCommand(t *testing.T) {
 
 func TestRunCommandRespectsCanceledContext(t *testing.T) {
 	dir := newWorkDir(t)
-	tool := findTool(t, dir, "bash")
+	tool := lookupTool(t, dir, "bash")
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()

@@ -141,8 +141,9 @@ export default function ProvidersPage({ onChanged }: Props) {
   /**
    * 新建供应商。
    *
-   * 后端必然为新建的供应商落一个模型（真实的落 gpt-4o-mini，mock 落全部内置名），
-   * 表单里如实写明，避免用户以为「只建了供应商」而在模型列表里看到意外条目。
+   * 只建供应商本身，**不自动落模型**：模型由用户在展开区里
+   * 「获取远端模型」或「手动添加」。表单文案如实写明，
+   * 避免用户建完发现模型列表是空的而不知道下一步。
    */
   const handleCreateProvider = () => {
     let name = ''
@@ -193,8 +194,7 @@ export default function ProvidersPage({ onChanged }: Props) {
             }}
           />
           <Text style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-            创建时会自动登记一个默认模型（OpenAI 兼容落 gpt-4o-mini，
-            Anthropic 落 claude-sonnet-4-5），之后可以在模型列表里改名、删除或继续添加。
+            创建后先是一个空供应商：在展开区用「获取远端模型」拉取可用模型，或「手动添加」手写模型 ID。
           </Text>
         </Space>
       ),
@@ -219,10 +219,10 @@ export default function ProvidersPage({ onChanged }: Props) {
             protocol,
           )
           await refresh()
-          // 新建后直接展开，用户马上能看到自动落下的默认模型。
+          // 新建后直接展开，用户马上能看到空模型列表与「获取远端模型」入口。
           setExpanded((prev) => (prev.includes(created.id) ? prev : [...prev, created.id]))
           onChanged()
-          message.success('供应商已创建')
+          message.success('供应商已创建，接下来为它添加模型')
         } catch (err) {
           message.error(actionError('创建供应商失败', err))
           throw err

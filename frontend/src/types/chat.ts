@@ -127,7 +127,10 @@ export function summarizeToolArguments(raw: string): string {
   try {
     const parsed = JSON.parse(text) as Record<string, unknown>
     // 优先展示最能说明影响面的字段。
-    for (const key of ['path', 'command', 'pattern', 'query', 'glob']) {
+    //
+    // pattern 排在 path 前面：find / grep 的核心信息是「搜什么」，
+    // 只显示 path 会看起来像在搜整个目录。其余工具没有 pattern，不受影响。
+    for (const key of ['pattern', 'command', 'path', 'include', 'query', 'glob']) {
       const value = parsed[key]
       if (typeof value === 'string' && value.trim()) {
         return `${key}: ${value}`
@@ -144,6 +147,24 @@ export function summarizeToolArguments(raw: string): string {
   return text
 }
 
+/**
+ * 把 edit 的 ops 压成一行摘要。
+ *
+ * ops 是多行补丁语言（`PUT 2.=2:` + `+内容`），原样塞进折叠行会把整张
+ * 工具卡撑成十几行。这里只取操作表头，让人一眼看到「改了哪几行」。
+ */
+export function summarizeEditOps(raw: string): string {
+  const text = raw.trim()
+  if (!text) return ''
+  const headers = text
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line && !line.startsWith('+') && !line.startsWith('['))
+  if (headers.length === 0) return ''
+  const head = headers.slice(0, 3).join(' · ')
+  return headers.length > 3 ? `${head} …（共 ${headers.length} 条）` : head
+}
+
 /** 把 JSON 参数格式化为可读的多行文本。 */
 export function prettyArguments(raw: string): string {
   const text = raw.trim()
@@ -152,6 +173,23 @@ export function prettyArguments(raw: string): string {
     return JSON.stringify(JSON.parse(text), null, 2)
   } catch {
     return text
+  }
+}
+
+/**
+ * 把工具输出里的 JSON 重新缩进，非 JSON 文本原样返回。
+ *
+ * find / grep 的输出是单行 JSON：直接塞进 `<pre>` 会折成一屏乱麻，
+ * 看不出哪些字段是命中行。这里只做缩进，不改内容也不做语义解释——
+ * 解析失败（纯文本、diff、报错文案）一律走原样分支。
+ */
+export function prettyToolContent(raw: string): string {
+  const text = raw.trim()
+  if (!text || (text[0] !== '{' && text[0] !== '[')) return raw
+  try {
+    return JSON.stringify(JSON.parse(text), null, 2)
+  } catch {
+    return raw
   }
 }
 

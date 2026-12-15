@@ -127,10 +127,16 @@ func (a *App) ListProviders() ([]ProviderView, error) {
 	return views, nil
 }
 
-// CreateProvider 新建供应商，可同时登记首个模型。
+// CreateProvider 新建供应商，模型的登记交给调用方另行添加。
 //
 // protocol 决定请求形状与推理参数，必须是 config.Protocols() 里的取值。
 // 内置离线供应商 mock 不需要真实凭据，apiKey 允许为空。
+//
+// **不再为用户自动落一个默认模型**：默认名（gpt-4o-mini / claude-sonnet-4-5）
+// 只是当年的约定，用户看不到也不一定用得上，落到库里后还得手动删。
+// 因此只有显式传入 modelName 时才登记那一个；空串就是零模型供应商，
+// 由用户在供应商页自行「获取远端模型」或「手动添加」。
+// mock 仍一次登记全部内置模型，因为它存在的意义就是一次到位地做端到端自测。
 func (a *App) CreateProvider(name, baseURL, apiKey, modelName, protocol string) (ProviderView, error) {
 	name = strings.TrimSpace(name)
 	baseURL = strings.TrimSpace(baseURL)
@@ -166,20 +172,13 @@ func (a *App) CreateProvider(name, baseURL, apiKey, modelName, protocol string) 
 	}
 
 	modelName = strings.TrimSpace(modelName)
-	if modelName == "" {
-		switch {
-		case isMock:
-			modelName = provider.MockModelName
-		case protocol == config.ProtocolAnthropic:
-			modelName = config.DefaultAnthropicModelName
-		default:
-			modelName = config.DefaultModelName
-		}
-	}
-	// 离线供应商一次登记全部内置模型，便于在同一会话里切换演示与审批两条路径。
-	modelNames := []string{modelName}
-	if isMock {
-		modelNames = append(mockmodel.Names(), modelName)
+	var modelNames []string
+	switch {
+	case isMock:
+		// 离线供应商一次登记全部内置模型，便于在同一会话里切换演示与审批两条路径。
+		modelNames = mockmodel.Names()
+	case modelName != "":
+		modelNames = []string{modelName}
 	}
 	created := make([]store.Model, 0, len(modelNames))
 	seen := make(map[string]struct{}, len(modelNames))

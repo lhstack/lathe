@@ -33,6 +33,7 @@ import (
 	"lathe/internal/store"
 	"lathe/internal/subagent"
 	"lathe/internal/tools"
+	"lathe/internal/tools/hashline"
 )
 
 // Instruction 是默认系统提示词。
@@ -85,6 +86,10 @@ type Service struct {
 	queue map[string][]QueuedMessage
 	// todos 按会话保存待办清单，只在内存中，不落库。
 	todos map[string]*tools.TodoList
+	// snapshots 保存每个会话「哪些行的哪一版被看见过」，是 edit 的 tag
+	// 与出处校验的唯一来源。只在内存中，不落库：重启后旧 tag 不被识别，
+	// 这正好逼着模型重新 read 一次。
+	snapshots *hashline.Store
 	// procs 按工作目录管理后台命令，与 run_command 的同步执行互不影响。
 	procs map[string]*process.Manager
 	// recorder 记录每次模型请求的估算与真实用量，用于排查压缩为何未触发。
@@ -119,6 +124,7 @@ func NewService(st *store.Store, emitter Emitter, cfg *config.Config) *Service {
 		sessions:  make(map[string]*runningSession),
 		queue:     make(map[string][]QueuedMessage),
 		todos:     make(map[string]*tools.TodoList),
+		snapshots: hashline.NewStore(),
 		procs:     make(map[string]*process.Manager),
 		recorder:  reqlog.New(filepath.Join(cfg.DataDir, "logs")),
 	}
@@ -232,6 +238,9 @@ func (s *Service) DeleteSession(ctx context.Context, sessionID string) error {
 	s.approver.forgetSession(sessionID)
 	s.asker.forgetSession(sessionID)
 	s.clearTodos(sessionID)
+	// 快照跟着会话走：删了会话就该忘了它看过哪些文件，
+	// 否则会话 ID 被复用时旧 tag 会神奇地对上。
+	s.snapshots.DropSession(sessionID)
 	return s.store.DeleteSession(ctx, sessionID)
 }
 
@@ -2424,6 +2433,8 @@ func (s *Service) buildAgent(ctx context.Context, session store.Session, reasoni
 		WorkDir:        workDir,
 		ShellID:        shellID,
 		Todos:          s.todoListFor(session.ID),
+		Snapshots:      s.snapshots,
+		SessionID:      session.ID,
 		OnTodosChanged: func(items []tools.TodoItem) { s.emitTodos(session.ID, items) },
 	})
 	agentTools = append(agentTools, registry.AgentTools(ctx)...)
@@ -2850,7 +2861,7 @@ func (s *Service) defaultSelection(ctx context.Context) (store.Session, error) {
 		}
 		return store.Session{ProviderID: p.ID, ModelID: models[0].ID}, nil
 	}
-	return store.Session{}, errors.New("供应商下还没有可用模型，请先在「设置 → 供应商」里拉取或手动添加模型")
+	return store.Session{}, errors.New("供应商下还没有可用模型，请在「供应商」页里展开它，用「获取远端模型」或「手动添加」加一个")
 }
 
 // transcriptPath 返回会话的完整历史落盘路径。

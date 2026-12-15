@@ -100,7 +100,7 @@ func TestCreateProviderRejectsUnknownProtocol(t *testing.T) {
 }
 
 // TestCreateAnthropicProviderUsesAnthropicDefaults 验证 Anthropic 供应商落到 Anthropic 默认值，
-// 而不是沿用 OpenAI 的端点与模型名（两者都不可用）。
+// 而不是沿用 OpenAI 的端点（那个端点对 Anthropic 协议不可用）。
 func TestCreateAnthropicProviderUsesAnthropicDefaults(t *testing.T) {
 	app, _ := newTestApp(t)
 
@@ -114,8 +114,34 @@ func TestCreateAnthropicProviderUsesAnthropicDefaults(t *testing.T) {
 	if view.BaseURL != config.DefaultAnthropicBaseURL {
 		t.Fatalf("base url = %q, want %q", view.BaseURL, config.DefaultAnthropicBaseURL)
 	}
-	if len(view.Models) != 1 || view.Models[0].Name != config.DefaultAnthropicModelName {
-		t.Fatalf("models = %+v, want %q", view.Models, config.DefaultAnthropicModelName)
+	// 不再自动落默认模型：建完就是一个空供应商，模型由用户显式添加。
+	if len(view.Models) != 0 {
+		t.Fatalf("models = %+v, want 空（不自动添加默认模型）", view.Models)
+	}
+}
+
+// TestCreateProviderWithoutModelLeavesEmpty 验证新建供应商不会自动落 gpt-4o-mini。
+//
+// 默认名只是当年的约定，用户既看不到也不一定用得上，落到库里还得手动删。
+// 零模型供应商是合法状态：新建会话时会提示去添加模型，而不是拿到一个意外条目。
+func TestCreateProviderWithoutModelLeavesEmpty(t *testing.T) {
+	app, _ := newTestApp(t)
+
+	view, err := app.CreateProvider("openai", "", "sk-test", "", config.ProtocolOpenAIChat)
+	if err != nil {
+		t.Fatalf("create provider: %v", err)
+	}
+	if len(view.Models) != 0 {
+		t.Fatalf("models = %+v, want 空", view.Models)
+	}
+
+	// 显式传入的模型名仍然要登记，保留“建供应商同时建首个模型”的能力。
+	explicit, err := app.CreateProvider("openai-2", "", "sk-test", "gpt-4.1", config.ProtocolOpenAIChat)
+	if err != nil {
+		t.Fatalf("create provider with explicit model: %v", err)
+	}
+	if len(explicit.Models) != 1 || explicit.Models[0].Name != "gpt-4.1" {
+		t.Fatalf("models = %+v, want [gpt-4.1]", explicit.Models)
 	}
 }
 
@@ -149,7 +175,8 @@ func TestLegacyProviderTreatedAsOpenAI(t *testing.T) {
 func TestAnthropicRejectsMinimalReasoning(t *testing.T) {
 	app, _ := newTestApp(t)
 
-	view, err := app.CreateProvider("anthropic", "", "sk-ant-test", "", config.ProtocolAnthropic)
+	// 供应商建完是空模型列表，模型靠显式添加；这里只关心协议对推理档位的校验。
+	view, err := app.CreateProvider("anthropic", "", "sk-ant-test", config.DefaultAnthropicModelName, config.ProtocolAnthropic)
 	if err != nil {
 		t.Fatalf("create anthropic provider: %v", err)
 	}
@@ -168,7 +195,7 @@ func TestAnthropicRejectsMinimalReasoning(t *testing.T) {
 func TestAnthropicRejectsMinimalSessionReasoning(t *testing.T) {
 	app, _ := newTestApp(t)
 
-	view, err := app.CreateProvider("anthropic", "", "sk-ant-test", "", config.ProtocolAnthropic)
+	view, err := app.CreateProvider("anthropic", "", "sk-ant-test", config.DefaultAnthropicModelName, config.ProtocolAnthropic)
 	if err != nil {
 		t.Fatalf("create anthropic provider: %v", err)
 	}

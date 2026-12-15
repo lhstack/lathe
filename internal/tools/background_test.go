@@ -1,10 +1,13 @@
 package tools
 
 import (
+	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"lathe/internal/process"
+	"lathe/internal/shell"
 )
 
 // toolDescription 按名字取出工具的完整描述。
@@ -76,6 +79,54 @@ func shellSentence(description string) string {
 		return description[start:]
 	}
 	return description[start : start+end+len("。")]
+}
+
+func TestStopBackgroundTaskKeepsSessionAlive(t *testing.T) {
+	choice := shell.CatalogQuery("").Effective
+	if choice == nil {
+		t.Skip("没有可用的 shell")
+	}
+	ctx := t.Context()
+	manager := process.NewManager()
+	dir := t.TempDir()
+	t.Cleanup(manager.StopAll)
+	task, err := manager.Start(ctx, dir, choice.ID, "echo completed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := manager.Wait(ctx, task.ID, 10*time.Second)
+	if err != nil || before.Status != process.StatusOK {
+		t.Fatalf("wait: %+v err=%v", before, err)
+	}
+	tools := BackgroundTools(dir, choice.ID, manager)
+	run := func(name, args string) (string, error) {
+		t.Helper()
+		for _, item := range tools {
+			if item.Name == name {
+				return item.Run(ctx, args)
+			}
+		}
+		t.Fatalf("missing tool %s", name)
+		return "", nil
+	}
+	args := `{"id":"` + task.ID + `"}`
+	for range 2 {
+		out, err := run("stop_background_task", args)
+		if err != nil || out != "任务已结束，无需停止" {
+			t.Fatalf("stop: %q err=%v", out, err)
+		}
+	}
+	if _, err := run("stop_background_task", `{"id":"missing"}`); !errors.Is(err, process.ErrNotFound) {
+		t.Fatalf("无效 ID 应当报错，实际 %v", err)
+	}
+	manager.StopAll()
+	out, err := run("check_background_task", args)
+	if ctx.Err() != nil || err != nil || !strings.Contains(out, "completed") {
+		t.Fatalf("后续工具调用失败: %q err=%v ctx=%v", out, err, ctx.Err())
+	}
+	if after, err := manager.Snapshot(task.ID); err != nil || after != before {
+		t.Fatalf("已结束的任务不应被改变: %+v err=%v", after, err)
+	}
 }
 
 // TestBackgroundToolsWithoutManagerIsEmpty 验证没管理器时不注册工具。

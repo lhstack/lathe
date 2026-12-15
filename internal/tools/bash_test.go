@@ -143,7 +143,7 @@ func verifyTreeKilledOnWindows(t *testing.T) {
 // 回文本会被当成正常结果落库，用户点取消后看到的就是「完成」的卡片。
 func TestBashCancelReturnsContextError(t *testing.T) {
 	dir := t.TempDir()
-	tool := findTool(t, dir, "bash")
+	tool := lookupTool(t, dir, "bash")
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
@@ -165,7 +165,7 @@ func TestBashCancelReturnsContextError(t *testing.T) {
 // 等命令自己写出标记再取消，确保覆盖已启动的进程和输出管道。
 func TestBashCancelWhileRunning(t *testing.T) {
 	dir := t.TempDir()
-	tool := findTool(t, dir, "bash")
+	tool := lookupTool(t, dir, "bash")
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	command := `{"command":"echo ready > ready; sleep 30"}`

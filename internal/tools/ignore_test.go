@@ -88,23 +88,25 @@ func TestGitignoreNegationStillMatches(t *testing.T) {
 
 // TestGitignoreInSubdirectoryIsRelative 验证子目录 .gitignore 的基准目录。
 //
-// 子目录规则相对它自己解析：`build/` 写在 sub/.gitignore 里
-// 只应影响 sub/build，不应把根部的同名目录一起藏掉。
+// 子目录规则相对它自己解析：`gen/` 写在 sub/.gitignore 里
+// 只应影响 sub/gen，不应把根部的同名目录一起藏掉。
+// 这里刻意不用 build/：它属于「未指定 path 时恒跳过的构建目录」，
+// 用它当例子会让这条规则与默认目录跳过混为一谈。
 func TestGitignoreInSubdirectoryIsRelative(t *testing.T) {
 	dir := t.TempDir()
-	seedFile(t, dir, "sub/.gitignore", "build/\n")
-	seedFile(t, dir, "build/root.txt", "needle root\n")
-	seedFile(t, dir, "sub/build/inner.txt", "needle inner\n")
+	seedFile(t, dir, "sub/.gitignore", "gen/\n")
+	seedFile(t, dir, "gen/root.txt", "needle root\n")
+	seedFile(t, dir, "sub/gen/inner.txt", "needle inner\n")
 
 	out, err := runTool(t, dir, "grep", `{"pattern":"needle"}`)
 	if err != nil {
 		t.Fatalf("grep: %v", err)
 	}
-	if !strings.Contains(out, "build/root.txt") {
-		t.Fatalf("根部 build/ 不应被子目录规则影响：\n%s", out)
+	if !strings.Contains(out, "gen/root.txt") {
+		t.Fatalf("根部 gen/ 不应被子目录规则影响：\n%s", out)
 	}
-	if strings.Contains(out, "sub/build") {
-		t.Fatalf("sub/build 应被子目录规则忽略：\n%s", out)
+	if strings.Contains(out, "sub/gen") {
+		t.Fatalf("sub/gen 应被子目录规则忽略：\n%s", out)
 	}
 }
 
@@ -113,12 +115,9 @@ func TestGrepWithoutGitignoreIsUnaffected(t *testing.T) {
 	dir := t.TempDir()
 	seedFile(t, dir, "a.txt", "needle\n")
 
-	out, err := runTool(t, dir, "grep", `{"pattern":"needle"}`)
-	if err != nil {
-		t.Fatalf("grep: %v", err)
-	}
-	if !strings.Contains(out, "a.txt:1:needle") {
-		t.Fatalf("out = %q, want a.txt:1:needle", out)
+	payload := runGrep(t, dir, map[string]any{"pattern": "needle"})
+	if got := grepMatchPaths(payload); len(got) != 1 || got[0] != "a.txt:1" {
+		t.Fatalf("matches = %v, want a.txt:1", got)
 	}
 }
 

@@ -109,7 +109,7 @@ func BackgroundTools(workDir, shellID string, manager *process.Manager) []agent.
 		},
 		{
 			Name:        "stop_background_task",
-			Description: "终止一条后台任务。任务已结束或不存在时直接报错，不做静默成功。",
+			Description: "终止指定的后台任务，不停止会话。任务已结束时正常返回，任务 ID 不存在时报错。",
 			Policy:      agent.PolicyWrite,
 			Params: mustSchema(`{
 				"type": "object",
@@ -125,8 +125,12 @@ func BackgroundTools(workDir, shellID string, manager *process.Manager) []agent.
 				if err := decodeArgs(arguments, &in); err != nil {
 					return "", err
 				}
-				if err := manager.Stop(in.ID); err != nil {
+				requested, err := manager.RequestStop(in.ID)
+				if err != nil {
 					return "", err
+				}
+				if !requested {
+					return "任务已结束，无需停止", nil
 				}
 				return fmt.Sprintf("已请求终止任务 %s", in.ID), nil
 			},

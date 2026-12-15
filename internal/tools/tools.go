@@ -9,18 +9,14 @@
 package tools
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
-	"sort"
 	"strings"
 	"time"
 
@@ -28,23 +24,18 @@ import (
 
 	"lathe/internal/agent"
 	"lathe/internal/shell"
+	"lathe/internal/tools/hashline"
 	"lathe/internal/winproc"
 )
 
 // 输出上限，防止单次工具结果压垮上下文。
 const (
-	maxReadBytes    = 60 * 1024
-	maxCommandRunes = 60 * 1024
-	maxGrepRunes    = 40 * 1024
-	maxGlobResults  = 400
-	maxGrepMatches  = 200
-	// maxGrepMatchesPerFile 是单个文件内最多收集的匹配数。
-	// rg 与纯 Go 兜底都用同一个值，避免两条路径结果条数不一致。
-	maxGrepMatchesPerFile = 200
-	maxListEntries        = 500
-	defaultCmdTime        = 30 * time.Second
-	maxCmdTime            = 5 * time.Minute
-	maxPatchFileSize      = 4 * 1024 * 1024
+	maxReadBytes     = 60 * 1024
+	maxCommandRunes  = 60 * 1024
+	maxListEntries   = 500
+	defaultCmdTime   = 30 * time.Second
+	maxCmdTime       = 5 * time.Minute
+	maxPatchFileSize = 4 * 1024 * 1024
 )
 
 // BuiltinOptions 控制内置工具的装配。
@@ -58,6 +49,13 @@ type BuiltinOptions struct {
 	Todos *TodoList
 	// ShellID 是用户选择的命令 shell（见 internal/shell）；空表示平台默认。
 	ShellID string
+	// Snapshots 是会话级文件快照存储，read/write/edit 靠它发 tag 并校出处。
+	//
+	// nil 时只做版本校验、跳过出处校验（没有会话上下文就无法回答
+	// 「这行展示给谁看过」）；会话语境下必须传真实实例。
+	Snapshots *hashline.Store
+	// SessionID 是快照的作用域键：tag 与已见行按会话隔离。
+	SessionID string
 	// OnTodosChanged 在待办清单变化后被调用，用于把最新状态推给前端。
 	OnTodosChanged func(items []TodoItem)
 }
@@ -77,11 +75,11 @@ func Builtin(opts BuiltinOptions) []agent.Tool {
 	root := &workspace{root: workDir}
 
 	builtin := []agent.Tool{
-		readTool(root),
-		writeTool(root),
-		editTool(root),
-		findFilesTool(root),
-		grepTool(root),
+		readTool(root, opts.Snapshots, opts.SessionID),
+		writeTool(root, opts.Snapshots, opts.SessionID),
+		editTool(root, opts.Snapshots, opts.SessionID),
+		findTool(root),
+		grepTool(root, opts.Snapshots, opts.SessionID),
 		bashTool(root, timeout, opts.ShellID),
 	}
 	if opts.Todos != nil {
@@ -193,11 +191,16 @@ func withinScope(root, target string) bool {
 //
 // 目录与文件共用一个工具：模型看到 path 就想读，再让它选 read 还是 list
 // 只会在「这个路径到底是文件还是目录」上多一轮往返。
-func readTool(w *workspace) agent.Tool {
+//
+// 输出是 `[path#TAG]` 头 + `N:内容` 行，tag 是整文件指纹。
+// 没有它，edit 就只能让模型复述原文（old_string），而一次缩进偏差
+// 就会让整次调用报废。
+func readTool(w *workspace, snapshots *hashline.Store, sessionID string) agent.Tool {
 	return agent.Tool{
 		Name: "read",
 		Description: "读取文件内容；路径是目录时改为列出该目录的条目（目录名以 / 结尾）。" +
-			"文件可用 offset/limit 按行读取（行号从 1 开始，输出带行号）；" +
+			"文件输出是 `[path#TAG]` 头加逐行 `N:内容`，TAG 是整文件指纹，改文件时必须用它。" +
+			"可用 offset/limit 按行读取（行号从 1 开始，是文件里的绝对行号，offset 不会让行号重新编号）；" +
 			"超过上限会截断并在末尾标注。相对路径基于工作目录；" +
 			"只能读工作区内的路径，越界（含指向工作区外的符号链接）会被直接拒绝，" +
 			"需要读工作区外的内容请用 bash。",
@@ -207,7 +210,7 @@ func readTool(w *workspace) agent.Tool {
 			"properties": {
 				"path": {"type": "string", "description": "文件或目录路径，相对路径基于工作目录"},
 				"offset": {"type": "integer", "description": "起始行号，从 1 开始；省略表示从头读"},
-				"limit": {"type": "integer", "description": "最多读取的行数；省略表示读到末尾"}
+				"limit": {"type": "integer", "description": "最多读取的行数；省略表示读到上限"}
 			},
 			"required": ["path"]
 		}`),
@@ -245,51 +248,106 @@ func readTool(w *workspace) agent.Tool {
 			if err != nil {
 				return "", err
 			}
-			return readLines(string(raw), in.Offset, in.Limit), nil
+			// 二进制内容不给正文：把一段乱码塞进上下文只会浪费 token，
+			// 而模型会把它当作真实内容去引用。
+			if hashline.LooksBinary(raw) {
+				return "", fmt.Errorf("%s看起来是二进制内容，没有可读的文本", quotePath(in.Path))
+			}
+			file := hashline.NormalizeFile(raw)
+			return readWindow(in.Path, path, file, in.Offset, in.Limit, snapshots, sessionID), nil
 		},
 	}
 }
 
-// readLines 按行范围截取内容，并保证输出不超过上限。
+// readWindow 按行范围渲染读取窗口，并把「完整展示过的行」登记到快照。
 //
-// 输出带行号（`1→内容`），否则模型引用行号只能自己数，
-// 而 edit 需要精确定位时必须有个可信的行号来源。
-func readLines(content string, offset, limit int) string {
-	lines := strings.Split(content, "\n")
-	// 末行是空串时不占行号（文件以 \n 结尾时 Split 会多出一项）。
-	if len(lines) > 1 && lines[len(lines)-1] == "" {
-		lines = lines[:len(lines)-1]
-	}
+// 被裁到 MaxLineChars 上限的行不算展示过：它的尾巴正是盲目修改会
+// 伤到的地方。这也是 seen_lines 存在的意义——出处校验靠它兜住
+// 「模型在没看全的行上动手」。
+func readWindow(
+	displayPath, resolvedPath string,
+	file hashline.NormalizedFile,
+	offset, limit int,
+	snapshots *hashline.Store,
+	sessionID string,
+) string {
+	lines := hashline.SplitLines(file.Text)
 	total := len(lines)
+	tag := hashline.TagOfText(file.Text)
+	header := hashline.SectionHeader(displayPath, tag)
 
+	start := 0
 	if offset > 0 {
 		if offset > total {
-			return fmt.Sprintf("（文件只有 %d 行，起始行 %d 超出范围）", total, offset)
+			// 越界也要登记快照：模型虽然没看到内容，但 tag 仍需要用 token，
+			// 否则它会落在「有 tag 才能改」与「越界读不给 tag」的死结里。
+			snapshots.Record(sessionID, hashline.CanonicalKey(resolvedPath), file, tag, map[int]bool{})
+			return fmt.Sprintf("%s\n\n[文件只有 %d 行，起始行 %d 超出范围]", header, total, offset)
 		}
-		lines = lines[offset-1:]
-		if limit <= 0 {
-			limit = total - offset + 1
-		}
+		start = offset - 1
 	}
-	start := 1
-	if offset > 0 {
-		start = offset
-	}
-	if limit > 0 && limit < len(lines) {
-		lines = lines[:limit]
+	if limit <= 0 {
+		limit = total - start
 	}
 
-	var out strings.Builder
-	for index, line := range lines {
-		fmt.Fprintf(&out, "%d→%s\n", start+index, line)
+	var (
+		builder  strings.Builder
+		seen     = make(map[int]bool, limit)
+		clipped  int
+		usedBody int
+		stopped  bool
+	)
+	builder.WriteString(header)
+	builder.WriteByte('\n')
+
+	count := 0
+	for index := start; index < total && count < limit; index++ {
+		lineNo := index + 1
+		text := clipLine(lines[index])
+		if text != lines[index] {
+			clipped++
+		} else {
+			seen[lineNo] = true
+		}
+		rendered := fmt.Sprintf("%d:%s", lineNo, text)
+		if usedBody+len(rendered)+1 > maxReadBytes {
+			stopped = true
+			break
+		}
+		usedBody += len(rendered) + 1
+		builder.WriteString(rendered)
+		builder.WriteByte('\n')
+		count++
 	}
-	body := out.String()
-	if len(body) <= maxReadBytes {
-		return strings.TrimSuffix(body, "\n")
+
+	// 快照的键必须是解析后的绝对路径：read 用相对路径、edit 用解析结果，
+	// 两边键不一致就查不到同一份快照，tag 会变成永远对不上。
+	snapshots.Record(sessionID, hashline.CanonicalKey(resolvedPath), file, tag, seen)
+
+	read := start + count
+	notes := make([]string, 0, 3)
+	if stopped {
+		notes = append(notes, fmt.Sprintf("已按 %d 字节上限停止", maxReadBytes))
 	}
-	return body[:maxReadBytes] +
-		fmt.Sprintf("\n\n[已截断：共 %d 行 / %d 字节，仅返回前 %d 字节。可用 offset 与 limit 继续读]",
-			total, len(body), maxReadBytes)
+	if read < total {
+		notes = append(notes, fmt.Sprintf("共 %d 行，下一个 offset 是 %d", total, read+1))
+	} else {
+		notes = append(notes, fmt.Sprintf("已到文件末尾（共 %d 行）", total))
+	}
+	if clipped > 0 {
+		notes = append(notes, fmt.Sprintf("%d 行超过 %d 字符被裁掉，这些行未计入已读", clipped, hashline.MaxLineChars))
+	}
+
+	return strings.TrimSuffix(builder.String(), "\n") + "\n\n[" + strings.Join(notes, "；") + "]"
+}
+
+// clipLine 把单行裁到展示上限。
+func clipLine(text string) string {
+	runes := []rune(text)
+	if len(runes) <= hashline.MaxLineChars {
+		return text
+	}
+	return string(runes[:hashline.MaxLineChars])
 }
 
 // listDirectory 列出目录条目。
@@ -332,11 +390,18 @@ func listDirectory(ctx context.Context, absPath, rawPath string) (string, error)
 }
 
 // writeTool 写入文本文件，父目录不存在时创建。
-func writeTool(w *workspace) agent.Tool {
+//
+// 它会到盘上回读写入后的真实字节来算 tag，而不是用「我打算写的内容」：
+// 格式化器或写穿透可能在保存时改掉内容，拿意图算 tag 会发布一个
+// 根本不存在的版本，下一次 edit 就会对着已经离开的基准解析。
+// 同时它会剥掉粘贴进来的 read 窗口标记（`[path#TAG]` 头与 `N:` 行号）。
+func writeTool(w *workspace, snapshots *hashline.Store, sessionID string) agent.Tool {
 	return agent.Tool{
-		Name:        "write",
-		Description: "把内容写入文件，覆盖已有内容；父目录不存在时自动创建。修改已有文件时优先用 edit，避免整文件重写。相对路径基于工作目录，只能写工作区内的路径，越界会被直接拒绝。",
-		Policy:      agent.PolicyWrite,
+		Name: "write",
+		Description: "把内容写入文件，覆盖已有内容；父目录不存在时自动创建。写入后会返回新文件的 `tag`，" +
+			"紧接着用 edit 改它就不需要再 read。会剥离粘贴进来的 `[path#TAG]` 头与 `N:` 行号。" +
+			"修改已有文件优先用 edit，避免整文件重写。相对路径基于工作目录，只能写工作区内的路径，越界会被直接拒绝。",
+		Policy: agent.PolicyWrite,
 		Params: mustSchema(`{
 			"type": "object",
 			"properties": {
@@ -360,60 +425,74 @@ func writeTool(w *workspace) agent.Tool {
 			if err := ctx.Err(); err != nil {
 				return "", err
 			}
+			content := hashline.StripWriteMarkup(in.Content)
 			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 				return "", err
 			}
-			if err := os.WriteFile(path, []byte(in.Content), 0o644); err != nil {
+			if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 				return "", err
 			}
-			return fmt.Sprintf("已写入 %d 字节到 %s", len(in.Content), in.Path), nil
+
+			landed, err := os.ReadFile(path)
+			if err != nil {
+				return "", fmt.Errorf("写入后回读%s失败：%w", quotePath(in.Path), err)
+			}
+			file := hashline.NormalizeFile(landed)
+			tag := hashline.TagOfText(file.Text)
+			hashline.RecordPostWrite(snapshots, sessionID, hashline.CanonicalKey(path), file, tag)
+
+			return fmt.Sprintf("已写入 %d 字节到 %s\n%s",
+				len(content), in.Path, hashline.SectionHeader(in.Path, tag)), nil
 		},
 	}
 }
 
-// editTool 以「精确替换」的方式修改文件。
+// editTool 按行锚定修改文件（PI 的 ADR 0087 契约）。
 //
-// 与 Claude Code 的 Edit 语义一致：old_string 必须在文件中唯一出现，
-// 否则拒绝执行，避免改错位置。replace_all 为真时才允许多处替换。
+// 它只命名**位置**并给出新内容，从不要求模型复述已有字节。
+// 正确的两件事由宿主证明，而不是由模型的断言：
 //
-// tag 是可选的内容哈希：read 时不返回 tag（不增加模型负担），
-// 但模型可以自行填一个它认为的当前内容摘录；提供时会先校验文件里
-// 确实包含它，避免拿旧上下文里读到的文本去改已变过的文件。
-func editTool(w *workspace) agent.Tool {
+//   - tag 证明改的是刚看过的那一版（不必重现原文就能确认版本）；
+//   - seen_lines 证明锚定的行确实展示过（挡住「没看全就动手」）。
+//
+// 旧契约的 old_string/new_string 在 schema 里已删除，但运行时仍接受并
+// 降级成一条行锚定 op（见 hashline.LegacyReplaceOps）：本项目 edit 是
+// 唯一写路径，历史会话里的工具调用回放不得失真。
+func editTool(w *workspace, snapshots *hashline.Store, sessionID string) agent.Tool {
 	return agent.Tool{
 		Name: "edit",
-		Description: "在文件中把 old_string 替换为 new_string。old_string 必须唯一匹配，否则报错；" +
-			"需要替换全部出现时把 replace_all 设为 true。比 write 更安全，修改已有文件时优先使用。" +
-			"可选的 tag 用于校验文件未变：提供时会先确认文件里包含该文本。" +
+		Description: "修改已有文件中的行：只给出位置与新内容，不要复述原文。" +
+			"必填参数：path、tag（最近一次 read/grep/write/edit 返回的 4 位十六进制）、ops。" +
+			"ops 语法：`PUT N.=M:` 替换第 N–M 行（必须跟 `+内容` 行）；`PUT <N:` 在第 N 行前插入；" +
+			"`PUT >N:` 在第 N 行后插入；`PUT >$:` 追加到末尾；`CUT N.=M` 删除；" +
+			"`REM` 删除整个文件；`MV 目标路径` 在其它操作后重命名。" +
+			"删除用 CUT，不要用空的 PUT。body 行是一个 `+` 加该行的最终内容，单独一个 `+` 是空行；" +
+			"带 body 的 PUT 必须带行尾冒号（如 `PUT 48.=48:` 后跟 `+新内容`），不要 `-旧内容` 行、也不要上下文行。" +
+			"区间只圈住真正要改的行，纯插入用缺口定位符，不要用放宽的 PUT 重述幸存行。" +
+			"所有行号都基于 tag 那一版快照，1 起且不会被同一批里的其它操作撑动。" +
 			"相对路径基于工作目录，只能改工作区内的文件，越界会被直接拒绝。",
 		Policy: agent.PolicyWrite,
 		Params: mustSchema(`{
 			"type": "object",
 			"properties": {
 				"path": {"type": "string", "description": "文件路径，相对路径基于工作目录"},
-				"old_string": {"type": "string", "description": "要被替换的原文，必须精确匹配（含缩进）"},
-				"new_string": {"type": "string", "description": "替换后的内容"},
-				"replace_all": {"type": "boolean", "description": "是否替换全部出现，默认 false"},
-				"tag": {"type": "string", "description": "可选：校验文件仍包含这段文本，防止基于陈旧内容修改"}
+				"tag": {"type": "string", "description": "最近一次 read/grep/write/edit 为这个路径返回的 4 位十六进制"},
+				"ops": {"type": "string", "description": "一条或多条操作表头及其 + 内容行，换行分隔"}
 			},
-			"required": ["path", "old_string", "new_string"]
+			"required": ["path", "tag", "ops"]
 		}`),
 		Run: func(ctx context.Context, arguments string) (string, error) {
 			var in struct {
-				Path       string `json:"path"`
+				Path string `json:"path"`
+				Tag  string `json:"tag"`
+				Ops  string `json:"ops"`
+				// 旧契约字段：只为历史回放与旧习惯兼容，不写进 schema。
 				OldString  string `json:"old_string"`
 				NewString  string `json:"new_string"`
 				ReplaceAll bool   `json:"replace_all"`
-				Tag        string `json:"tag"`
 			}
 			if err := decodeArgs(arguments, &in); err != nil {
 				return "", err
-			}
-			if in.OldString == "" {
-				return "", errors.New("old_string 不能为空；新建文件请用 write")
-			}
-			if in.OldString == in.NewString {
-				return "", errors.New("old_string 与 new_string 完全相同，这次修改没有任何效果")
 			}
 
 			path, err := w.resolve(in.Path)
@@ -423,6 +502,9 @@ func editTool(w *workspace) agent.Tool {
 			info, err := os.Stat(path)
 			if err != nil {
 				return "", err
+			}
+			if info.IsDir() {
+				return "", fmt.Errorf("%s是目录；edit 只能改文件，列目录请用 read", quotePath(in.Path))
 			}
 			if info.Size() > maxPatchFileSize {
 				return "", fmt.Errorf("文件太大，无法用 edit 修改（%d 字节）；请改用更小的文件或 bash 处理", info.Size())
@@ -435,346 +517,177 @@ func editTool(w *workspace) agent.Tool {
 			if err != nil {
 				return "", err
 			}
-			original := string(raw)
-
-			// tag 是乐观锁，不是内容定位：只要文件里还能找到这段文本，
-			// 就说明模型看到的上下文没有整体失效。
-			if in.Tag != "" && !strings.Contains(original, in.Tag) {
-				return "", fmt.Errorf("tag 在 %s 中已不存在：文件内容已经变过，请重新用 read 读取后再修改", in.Path)
-			}
-
-			count := strings.Count(original, in.OldString)
-			switch {
-			case count == 0:
-				return "", fmt.Errorf("%s 里找不到 old_string，它可能已被改过；请重新用 read 读取后再改", in.Path)
-			case count > 1 && !in.ReplaceAll:
-				return "", fmt.Errorf(
-					"old_string 在 %s 里出现了 %d 次，请补充更多上下文使其唯一，或把 replace_all 设为 true",
-					in.Path, count)
-			}
-
-			updated := original
-			if in.ReplaceAll {
-				updated = strings.ReplaceAll(original, in.OldString, in.NewString)
-			} else {
-				updated = strings.Replace(original, in.OldString, in.NewString, 1)
-			}
-			if err := os.WriteFile(path, []byte(updated), 0o644); err != nil {
-				return "", err
-			}
-			return fmt.Sprintf("已在 %s 替换 %d 处", in.Path, count), nil
-		},
-	}
-}
-
-// findFilesTool 按文件名模式查找路径。
-func findFilesTool(w *workspace) agent.Tool {
-	return agent.Tool{
-		Name: "find",
-		Description: "按 glob 模式查找文件，如 **/*.go 或 internal/**/*.ts。" +
-			"结果按修改时间倒序，最多返回 400 条。搜索内容请用 grep。" +
-			"搜索根目录省略时用工作目录，且必须落在工作区内，越界会被直接拒绝。",
-		Policy: agent.PolicyRead,
-		Params: mustSchema(`{
-			"type": "object",
-			"properties": {
-				"pattern": {"type": "string", "description": "glob 模式，支持 ** 递归匹配"},
-				"path": {"type": "string", "description": "搜索根目录，省略表示工作目录"}
-			},
-			"required": ["pattern"]
-		}`),
-		Run: func(ctx context.Context, arguments string) (string, error) {
-			var in struct {
-				Pattern string `json:"pattern"`
-				Path    string `json:"path"`
-			}
-			if err := decodeArgs(arguments, &in); err != nil {
-				return "", err
-			}
-			if strings.TrimSpace(in.Pattern) == "" {
-				return "", errors.New("pattern 不能为空")
-			}
-			searchRoot := in.Path
-			if strings.TrimSpace(searchRoot) == "" {
-				searchRoot = "."
-			}
-			root, err := w.resolve(searchRoot)
+			tag, ops, err := resolveEditArguments(in.Path, in.Tag, in.Ops, in.OldString, in.NewString, in.ReplaceAll, raw)
 			if err != nil {
 				return "", err
 			}
 
-			matches, err := collectMatches(ctx, root, in.Pattern)
-			if err != nil {
-				return "", err
+			canonical := hashline.CanonicalKey(path)
+			result, editErr := hashline.ApplyEdit(in.Path, canonical, tag, ops, raw, sessionID, snapshots)
+			if editErr != nil {
+				return "", formatEditError(editErr)
 			}
-			if len(matches) == 0 {
-				return "（没有匹配的文件）", nil
+
+			if result.DeleteFile {
+				if err := os.Remove(path); err != nil {
+					return "", fmt.Errorf("删除%s失败：%w", quotePath(in.Path), err)
+				}
+				snapshots.InvalidatePath(sessionID, canonical)
+				return formatEditSuccess(in.Path, result, true), nil
 			}
-			return strings.Join(matches, "\n"), nil
+
+			bytes := hashline.EncodeBytes(result.File)
+			if result.MovedTo != "" {
+				return moveEditedFile(w, snapshots, sessionID, in.Path, path, canonical, result, bytes)
+			}
+
+			if err := os.WriteFile(path, bytes, 0o644); err != nil {
+				return "", fmt.Errorf("写入%s失败：%w", quotePath(in.Path), err)
+			}
+			hashline.RecordPostWrite(snapshots, sessionID, canonical, result.File, result.Tag)
+			return formatEditSuccess(in.Path, result, false), nil
 		},
 	}
 }
 
-// collectMatches 遍历目录并按模式筛选，返回相对路径。
-func collectMatches(ctx context.Context, root, pattern string) ([]string, error) {
-	type match struct {
-		path    string
-		modTime time.Time
-	}
-	var found []match
-	// find 与 grep 必须看到同一个文件集合：被 .gitignore 忽略的依赖目录
-	// 不应该在「按键名找文件」里又冒出来。
-	ignore := newIgnoreIndex(root)
-
-	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
-		if err != nil {
-			return nil // 单个目录不可读不应中断整体搜索
-		}
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr
-		}
-		if entry.IsDir() {
-			if shouldSkipDir(entry.Name()) && path != root {
-				return fs.SkipDir
-			}
-			if path != root && ignore.ignored(path, true) {
-				return fs.SkipDir
-			}
-			return nil
-		}
-		if ignore.ignored(path, false) {
-			return nil
-		}
-
-		rel, relErr := filepath.Rel(root, path)
-		if relErr != nil {
-			return nil
-		}
-		rel = filepath.ToSlash(rel)
-		if !matchGlob(pattern, rel) {
-			return nil
-		}
-		info, infoErr := entry.Info()
-		if infoErr != nil {
-			return nil
-		}
-		found = append(found, match{path: rel, modTime: info.ModTime()})
-		return nil
-	})
+// moveEditedFile 先写目标再删源，并把目标登记为新版本。
+func moveEditedFile(
+	w *workspace,
+	snapshots *hashline.Store,
+	sessionID, displayPath, sourcePath, canonical string,
+	result hashline.EditResult,
+	content []byte,
+) (string, error) {
+	destPath, err := w.resolve(result.MovedTo)
 	if err != nil {
-		return nil, err
-	}
-
-	// 最近修改的排前面，更符合「找相关代码」的直觉。
-	sort.Slice(found, func(i, j int) bool { return found[i].modTime.After(found[j].modTime) })
-
-	out := make([]string, 0, len(found))
-	for index, item := range found {
-		if index >= maxGlobResults {
-			out = append(out, fmt.Sprintf("…（共 %d 个匹配，仅列出前 %d 个）", len(found), maxGlobResults))
-			break
-		}
-		out = append(out, item.path)
-	}
-	return out, nil
-}
-
-// matchGlob 判断相对路径是否匹配模式，支持 ** 跨目录。
-func matchGlob(pattern, rel string) bool {
-	pattern = filepath.ToSlash(pattern)
-	// 无 ** 时交给 path.Match，语义与用户预期一致。
-	if !strings.Contains(pattern, "**") {
-		if ok, err := filepath.Match(pattern, rel); err == nil && ok {
-			return true
-		}
-		// 允许裸模式匹配任意层级，如 "*.go" 匹配 "a/b/c.go"。
-		if ok, err := filepath.Match(pattern, filepath.Base(rel)); err == nil && ok {
-			return true
-		}
-		return false
-	}
-
-	// ** 语义：拆成前后两段，前段可以是任意层级。
-	parts := strings.SplitN(pattern, "**/", 2)
-	prefix := strings.TrimSuffix(parts[0], "/")
-	suffix := parts[1]
-
-	candidates := []string{rel}
-	if prefix != "" {
-		candidates = nil
-		if !strings.HasPrefix(rel, prefix+"/") && rel != prefix {
-			return false
-		}
-		trimmed := strings.TrimPrefix(rel, prefix+"/")
-		candidates = []string{trimmed}
-	}
-
-	for _, candidate := range candidates {
-		// 后缀本身可能再含目录，逐层后缀匹配。
-		if ok, err := filepath.Match(suffix, candidate); err == nil && ok {
-			return true
-		}
-		segments := strings.Split(candidate, "/")
-		for start := 1; start < len(segments); start++ {
-			joined := strings.Join(segments[start:], "/")
-			if ok, err := filepath.Match(suffix, joined); err == nil && ok {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// grepTool 在文件内容中搜索正则。
-func grepTool(w *workspace) agent.Tool {
-	return agent.Tool{
-		Name: "grep",
-		Description: "在文件内容中按正则搜索，返回 文件:行号:内容。可用 glob 过滤文件名，" +
-			"如 **/*.go。最多返回 200 条匹配。搜索根目录省略时用工作目录，" +
-			"且必须落在工作区内，越界会被直接拒绝。",
-		Policy: agent.PolicyRead,
-		Params: mustSchema(`{
-			"type": "object",
-			"properties": {
-				"pattern": {"type": "string", "description": "正则表达式"},
-				"path": {"type": "string", "description": "搜索根目录，省略表示工作目录"},
-				"glob": {"type": "string", "description": "文件名过滤模式，如 **/*.go"},
-				"ignore_case": {"type": "boolean", "description": "是否忽略大小写"}
-			},
-			"required": ["pattern"]
-		}`),
-		Run: func(ctx context.Context, arguments string) (string, error) {
-			var in struct {
-				Pattern    string `json:"pattern"`
-				Path       string `json:"path"`
-				Glob       string `json:"glob"`
-				IgnoreCase bool   `json:"ignore_case"`
-			}
-			if err := decodeArgs(arguments, &in); err != nil {
-				return "", err
-			}
-			if strings.TrimSpace(in.Pattern) == "" {
-				return "", errors.New("pattern 不能为空")
-			}
-
-			expr := in.Pattern
-			if in.IgnoreCase {
-				expr = "(?i)" + expr
-			}
-			re, err := regexp.Compile(expr)
-			if err != nil {
-				return "", fmt.Errorf("正则表达式%s无效（%v）：请修正后重试", quotePath(in.Pattern), err)
-			}
-
-			searchRoot := in.Path
-			if strings.TrimSpace(searchRoot) == "" {
-				searchRoot = "."
-			}
-			root, err := w.resolve(searchRoot)
-			if err != nil {
-				return "", err
-			}
-			// 系统装了 rg 就用它：实测 17 万文件级仓库里 `rg --json` 0.08s，
-			// 纯 Go 兜底同一套扫描要 1.2s 以上。装不装 rg 不影响契约。
-			output, available, rgErr := searchWithRipgrep(ctx, root, in.Pattern, in.Glob, in.IgnoreCase)
-			if rgErr != nil {
-				return "", rgErr
-			}
-			if available {
-				return output, nil
-			}
-			// 没装或不可用：走纯 Go 兜底。兜底同样尊重 .gitignore。
-			return grepTree(ctx, root, re, in.Glob)
-		},
-	}
-}
-
-// grepTree 遍历目录并收集匹配行。
-//
-// 这是没装 rg 时的纯 Go 兜底路径，因此 .gitignore 要自己读：
-// rg 默认跳过被忽略的文件，两条路径的结果集必须一致，
-// 否则同一台机器装/卸 rg 会得到不一样的结果。
-func grepTree(ctx context.Context, root string, re *regexp.Regexp, globFilter string) (string, error) {
-	var (
-		builder strings.Builder
-		matches int
-	)
-	ignore := newIgnoreIndex(root)
-
-	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
-		if err != nil {
-			return nil
-		}
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr
-		}
-		if entry.IsDir() {
-			if shouldSkipDir(entry.Name()) && path != root {
-				return fs.SkipDir
-			}
-			if path != root && ignore.ignored(path, true) {
-				return fs.SkipDir
-			}
-			return nil
-		}
-		if matches >= maxGrepMatches {
-			return fs.SkipAll
-		}
-		if ignore.ignored(path, false) {
-			return nil
-		}
-
-		rel, relErr := filepath.Rel(root, path)
-		if relErr != nil {
-			return nil
-		}
-		rel = filepath.ToSlash(rel)
-		if globFilter != "" && !matchGlob(globFilter, rel) {
-			return nil
-		}
-
-		info, infoErr := entry.Info()
-		if infoErr != nil || info.Size() > maxPatchFileSize {
-			return nil
-		}
-
-		file, openErr := os.Open(path)
-		if openErr != nil {
-			return nil
-		}
-		defer file.Close()
-
-		scanner := bufio.NewScanner(file)
-		scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-		for lineNo := 1; scanner.Scan(); lineNo++ {
-			line := scanner.Text()
-			if !re.MatchString(line) {
-				continue
-			}
-			fmt.Fprintf(&builder, "%s:%d:%s\n", rel, lineNo, strings.TrimRight(line, "\r"))
-			matches++
-			if matches >= maxGrepMatches {
-				break
-			}
-			if builder.Len() >= maxGrepRunes {
-				break
-			}
-		}
-		if builder.Len() >= maxGrepRunes {
-			return fs.SkipAll
-		}
-		return nil
-	})
-	if err != nil && !errors.Is(err, fs.SkipAll) {
 		return "", err
 	}
-	if matches == 0 {
-		return "（没有匹配的行）", nil
+	// 目标解析到源文件本身时不能先写再删：那会把文件自己删掉。
+	if destPath == sourcePath {
+		return "", fmt.Errorf("MV 的目标%q解析到了源文件本身，这次调用会把文件删掉，请换一个目标路径", result.MovedTo)
 	}
-	if matches >= maxGrepMatches {
-		builder.WriteString(fmt.Sprintf("…（已达 %d 条上限，请缩小范围）\n", maxGrepMatches))
+	if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
+		return "", err
 	}
+	if err := os.WriteFile(destPath, content, 0o644); err != nil {
+		return "", fmt.Errorf("写入目标%q失败：%w", result.MovedTo, err)
+	}
+	if err := os.Remove(sourcePath); err != nil {
+		return "", fmt.Errorf("删除源文件%s失败：%w", quotePath(displayPath), err)
+	}
+	snapshots.InvalidatePath(sessionID, canonical)
+
+	destFile := hashline.NormalizeFile(content)
+	hashline.RecordPostWrite(snapshots, sessionID, hashline.CanonicalKey(destPath), destFile, result.Tag)
+
+	var builder strings.Builder
+	fmt.Fprintf(&builder, "已把 %s 改完并移动到 %s\n", displayPath, result.MovedTo)
+	builder.WriteString(hashline.SectionHeader(result.MovedTo, result.Tag))
+	writeOpsAndWarnings(&builder, result)
 	return builder.String(), nil
+}
+
+// resolveEditArguments 把新契约与旧字段归一成 tag + ops。
+//
+// 新契约优先；只有 tag 与 ops 都缺失时才走旧字段，并把它降级成一条
+// 行锚定 op。这样两种调用形态共用同一套应用与校验逻辑，不会出现
+// 两条写入路径各有各的 bug。
+func resolveEditArguments(
+	displayPath, tag, ops, oldString, newString string,
+	replaceAll bool,
+	live []byte,
+) (string, string, error) {
+	if tag != "" && ops != "" {
+		return tag, ops, nil
+	}
+	if oldString == "" {
+		if tag == "" {
+			return "", "", errors.New("tag 不能为空；没有 tag 就无法证明改的是刚看到的那一版，请先 read 该文件")
+		}
+		return "", "", errors.New("ops 不能为空：修改文件至少需要一条 PUT、CUT、REM 或 MV 操作")
+	}
+	if oldString == newString {
+		return "", "", errors.New("old_string 与 new_string 完全相同，这次修改没有任何效果")
+	}
+
+	file := hashline.NormalizeFile(live)
+	liveTag := hashline.TagOfText(file.Text)
+	matches := matchOffsets(file.Text, oldString)
+	switch {
+	case len(matches) == 0:
+		return "", "", fmt.Errorf("%s里找不到 old_string，它可能已被改过；请重新用 read 读取后再改", quotePath(displayPath))
+	case len(matches) > 1 && !replaceAll:
+		return "", "", fmt.Errorf("old_string 在%s里出现了 %d 次；新契约请改用 tag + 行区间 ops，只锚定要改的那几行",
+			quotePath(displayPath), len(matches))
+	}
+
+	var builder strings.Builder
+	for _, start := range matches {
+		op := hashline.LegacyReplaceOps(file.Text, start, oldString, newString)
+		if op == "" {
+			continue
+		}
+		builder.WriteString(op)
+		if !strings.HasSuffix(op, "\n") {
+			builder.WriteString("\n")
+		}
+	}
+	if builder.Len() == 0 {
+		return "", "", errors.New("new_string 与 old_string 相同，这次修改没有任何效果")
+	}
+	// 多处替换生成的区间都基于同一版快照，所以行号不会互相撑动。
+	// 唯一的例外是全部命中同一行的场景，那种情况交由 apply 的重叠检查拒绝。
+	return liveTag, builder.String(), nil
+}
+
+// matchOffsets 找出子串的全部起始字节位置。
+func matchOffsets(text, sub string) []int {
+	if sub == "" {
+		return nil
+	}
+	var offsets []int
+	for index := 0; index+len(sub) <= len(text); {
+		found := strings.Index(text[index:], sub)
+		if found < 0 {
+			break
+		}
+		abs := index + found
+		offsets = append(offsets, abs)
+		index = abs + len(sub)
+	}
+	return offsets
+}
+
+// formatEditError 把 hashline 的错误码翻成模型可行动的文案。
+//
+// 错误码保留在文本里：它是模型学到固定修法的唯一锚点，
+// 而哪些错误该重新 read、哪些该直接改语法必须能区分。
+func formatEditError(err *hashline.Error) error {
+	return fmt.Errorf("%s（%s）", err.Message, err.Code)
+}
+
+// formatEditSuccess 渲染编辑成功的结果，附上新文件的 `[path#TAG]` 头。
+func formatEditSuccess(displayPath string, result hashline.EditResult, deleted bool) string {
+	var builder strings.Builder
+	if deleted {
+		fmt.Fprintf(&builder, "已删除 %s\n", displayPath)
+	} else {
+		fmt.Fprintf(&builder, "已修改 %s\n", displayPath)
+		builder.WriteString(hashline.SectionHeader(displayPath, result.Tag))
+		builder.WriteByte('\n')
+	}
+	writeOpsAndWarnings(&builder, result)
+	return builder.String()
+}
+
+// writeOpsAndWarnings 输出生效的 op 回显与非致命警告。
+func writeOpsAndWarnings(builder *strings.Builder, result hashline.EditResult) {
+	if len(result.OpsEcho) > 0 {
+		builder.WriteString("生效的操作：" + strings.Join(result.OpsEcho, " / ") + "\n")
+	}
+	for _, warning := range result.Warnings {
+		builder.WriteString("[警告] " + warning + "\n")
+	}
 }
 
 // bashTool 执行 shell 命令。
