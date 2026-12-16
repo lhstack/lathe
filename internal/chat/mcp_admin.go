@@ -1,7 +1,6 @@
 // MCP 服务器的管理端用例：列表、保存、删除。
 //
-// 这里只做「把界面的一次操作落到配置文件，并让下一次对话看到新配置」，
-// 连接与降级逻辑仍在 mcps.Registry 里。
+// 这里只做「把界面的一次操作落到配置文件」，读取和连接复用在探测或对话开始时进行。
 //
 // 定位参数是工作目录而不是会话：项目级配置本来就属于目录，
 // 侧栏按目录进入时根本没有「当前会话」可用。
@@ -67,45 +66,38 @@ type MCPStatus struct {
 // retry 为 true 时清掉失败缓存重新试：「重新连接」按钮必须走这里，
 // 只重新调一次 Tools() 是不够的——失败一旦被记住，就直接返回缓存的那一条。
 func (s *Service) MCPStatus(ctx context.Context, workDir string, retry bool) (MCPStatus, error) {
-	configs, errs := mcps.Load(s.cfg.DataDir, workDir)
+	connections, errs := s.acquireMCP(workDir)
+	defer s.releaseMCP(workDir, connections)
 	status := MCPStatus{
 		WorkDir:      workDir,
-		Servers:      make([]MCPServerView, 0, len(configs)),
+		Servers:      make([]MCPServerView, 0, len(connections)),
 		Failures:     map[string]string{},
 		ConfigErrors: make([]string, 0, len(errs)),
 	}
-	for _, item := range configs {
-		status.Servers = append(status.Servers, mcpServerView(item))
-	}
 	for _, configErr := range errs {
 		status.ConfigErrors = append(status.ConfigErrors, configErr.Error())
-	}
-
-	registry, registryErrs := s.mcpRegistryFor(workDir)
-	for _, configErr := range registryErrs {
-		// 走到这里说明注册表是刚建的：同样的问题上面已经报过一次，只补漏。
-		if !containsString(status.ConfigErrors, configErr.Error()) {
-			status.ConfigErrors = append(status.ConfigErrors, configErr.Error())
-		}
-	}
-	if retry {
-		registry.Retry()
 	}
 
 	// 列工具会真的去连服务器，而界面不能被一台坏服务器拖死：
 	// 超出预算的连接尝试就当作失败，原因照实写进 Failures。
 	probeCtx, cancel := context.WithTimeout(ctx, mcpProbeTimeout)
 	defer cancel()
-	for _, info := range registry.Tools(probeCtx) {
-		status.Tools = append(status.Tools, MCPToolView{
-			Server:      info.Server,
-			Name:        info.Name,
-			ExposedName: info.Exposed,
-			Description: info.Description,
-		})
-	}
-	for name, failure := range registry.Errors() {
-		status.Failures[name] = failure.Error()
+	for _, conn := range connections {
+		status.Servers = append(status.Servers, mcpServerView(conn.config))
+		if retry {
+			conn.registry.Retry()
+		}
+		for _, info := range conn.registry.Tools(probeCtx) {
+			status.Tools = append(status.Tools, MCPToolView{
+				Server:      info.Server,
+				Name:        info.Name,
+				ExposedName: info.Exposed,
+				Description: info.Description,
+			})
+		}
+		for name, failure := range conn.registry.Errors() {
+			status.Failures[name] = failure.Error()
+		}
 	}
 	return status, nil
 }
@@ -125,52 +117,19 @@ func mcpServerView(item mcps.ScopedConfig) MCPServerView {
 	}
 }
 
-// SaveMCPServer 写入或更新一台服务器，并让该目录的注册表失效。
-//
-// 注册表按目录缓存，改完配置如果不作废，界面上的改动要等重启才生效；
-// 这里直接丢弃缓存，下一次对话重新读盘。
+// SaveMCPServer 写入或更新一台服务器。下一轮对话会重新读取配置。
 func (s *Service) SaveMCPServer(ctx context.Context, workDir string, cfg mcps.ServerConfig, scope string) error {
-	if err := mcps.SaveServer(s.cfg.DataDir, workDir, mcps.Scope(scope), cfg); err != nil {
-		return err
-	}
-	s.resetMCP(workDir)
-	return nil
+	return mcps.SaveServer(s.cfg.DataDir, workDir, mcps.Scope(scope), cfg)
 }
 
-// DeleteMCPServer 删除某台服务器，并让该目录的注册表失效。
+// DeleteMCPServer 从配置文件删除一台服务器。
 func (s *Service) DeleteMCPServer(ctx context.Context, workDir, name, scope string) error {
-	if err := mcps.DeleteServer(s.cfg.DataDir, workDir, mcps.Scope(scope), name); err != nil {
-		return err
-	}
-	s.resetMCP(workDir)
-	return nil
+	return mcps.DeleteServer(s.cfg.DataDir, workDir, mcps.Scope(scope), name)
 }
 
-// ImportMCPServers 整块导入一段 mcpServers JSON，并让该目录的注册表失效。
-//
-// 校验、保留凭据、整批原子写入都在 mcps.ImportJSON 里；
-// 这里负责让下一次对话看到新配置。
+// ImportMCPServers 校验并原子写入整块 mcpServers JSON。
 func (s *Service) ImportMCPServers(ctx context.Context, workDir, scope, document string) ([]mcps.ImportResult, error) {
-	results, err := mcps.ImportJSON(s.cfg.DataDir, workDir, mcps.Scope(scope), document)
-	if err != nil {
-		return nil, err
-	}
-	s.resetMCP(workDir)
-	return results, nil
-}
-
-// resetMCP 丢弃某个工作目录的注册表缓存，并关掉它已建立的连接。
-//
-// 旧注册表可能还有别的会话在用：关掉连接只会让它们下次调用时重连，
-// 不会改变它们已经注册给模型的工具集合。
-func (s *Service) resetMCP(workDir string) {
-	s.mcpMu.Lock()
-	previous := s.mcp[workDir]
-	delete(s.mcp, workDir)
-	s.mcpMu.Unlock()
-	if previous != nil {
-		previous.Close()
-	}
+	return mcps.ImportJSON(s.cfg.DataDir, workDir, mcps.Scope(scope), document)
 }
 
 // sortedKeys 返回 map 的键名列表，绝不返回值的任何片段。
@@ -184,14 +143,4 @@ func sortedKeys(source map[string]string) []string {
 	}
 	sort.Strings(keys)
 	return keys
-}
-
-// containsString 判断切片里是否已有同一内容。
-func containsString(items []string, want string) bool {
-	for _, item := range items {
-		if item == want {
-			return true
-		}
-	}
-	return false
 }

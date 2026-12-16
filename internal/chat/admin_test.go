@@ -2,6 +2,8 @@ package chat
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,11 +20,13 @@ func TestMCPStatusReportsConfigAndCredentials(t *testing.T) {
 	ctx := context.Background()
 	service, _, _, _ := newTestService(t)
 	workDir := t.TempDir()
+	server := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(server.Close)
 
 	err := service.SaveMCPServer(ctx, workDir, mcps.ServerConfig{
 		Name:      "remote",
 		Transport: mcps.TransportHTTP,
-		URL:       "https://example.invalid/mcp",
+		URL:       server.URL,
 		Headers:   map[string]string{"Authorization": "Bearer super-secret"},
 	}, string(mcps.ScopeProject))
 	if err != nil {
@@ -48,35 +52,12 @@ func TestMCPStatusReportsConfigAndCredentials(t *testing.T) {
 	if strings.Contains(rendered, "super-secret") {
 		t.Fatal("视图里出现了凭据值")
 	}
-	// 配置里的地址是不存在的域名，连接必然失败；这不能变成整体报错。
+	// 单台服务器连接失败时，配置仍可查看，不应让整页请求失败。
+	if status.Failures[got.Name] == "" {
+		t.Fatal("未报告本地测试服务器返回的 404")
+	}
 	if status.WorkDir != workDir {
 		t.Fatalf("workDir = %q, want %q", status.WorkDir, workDir)
-	}
-}
-
-// TestSaveMCPServerInvalidatesRegistry 验证改完配置后注册表被作废。
-//
-// 不做这一步的话，界面改了配置要等应用重启才生效，用户会以为保存失败。
-func TestSaveMCPServerInvalidatesRegistry(t *testing.T) {
-	ctx := context.Background()
-	service, _, _, _ := newTestService(t)
-	workDir := t.TempDir()
-
-	before, _ := service.mcpRegistryFor(workDir)
-	err := service.SaveMCPServer(ctx, workDir, mcps.ServerConfig{
-		Name:      "local",
-		Transport: mcps.TransportStdio,
-		Command:   filepath.Join(workDir, "missing-binary"),
-	}, string(mcps.ScopeProject))
-	if err != nil {
-		t.Fatalf("SaveMCPServer: %v", err)
-	}
-	after, _ := service.mcpRegistryFor(workDir)
-	if before == after {
-		t.Fatal("注册表未被作废：保存配置后仍复用旧注册表")
-	}
-	if len(after.Configs()) != 1 {
-		t.Fatalf("新注册表配置 = %+v", after.Configs())
 	}
 }
 

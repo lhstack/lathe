@@ -23,7 +23,6 @@ import (
 	"lathe/internal/attachments"
 	"lathe/internal/config"
 	"lathe/internal/events"
-	"lathe/internal/mcps"
 	"lathe/internal/media"
 	"lathe/internal/process"
 	"lathe/internal/provider"
@@ -73,10 +72,8 @@ type Service struct {
 	asker *asker
 	// subagents 管理后台运行的子代理任务。
 	subagents *subagent.Manager
-	// mcp 按会话缓存 MCP 注册表：项目级配置跟着会话的工作目录走，
-	// 同目录的会话共用一个注册表，避免为每个会话重复拉起子进程。
-	mcp map[string]*mcps.Registry
-	// mcpMu 保护 mcp 的惰性构建：不同会话可能同时发第一轮。
+	// mcp 保存各目录当前可复用的 MCP 连接，不是配置的读取来源。
+	mcp   map[string]map[string]*mcpConnection
 	mcpMu sync.Mutex
 
 	mu       sync.Mutex
@@ -120,7 +117,7 @@ func NewService(st *store.Store, emitter Emitter, cfg *config.Config) *Service {
 		files:     attachments.NewStore(cfg.DataDir),
 		asker:     newAsker(emitter),
 		subagents: subagent.NewManager(),
-		mcp:       make(map[string]*mcps.Registry),
+		mcp:       make(map[string]map[string]*mcpConnection),
 		sessions:  make(map[string]*runningSession),
 		queue:     make(map[string][]QueuedMessage),
 		todos:     make(map[string]*tools.TodoList),
@@ -1619,7 +1616,19 @@ func (s *Service) run(
 		return
 	}
 
-	a, err := s.buildAgent(ctx, session, reasoning)
+	workDir, err := s.effectiveWorkDir(ctx, sessionID)
+	if err != nil {
+		s.emitError(sessionID, err)
+		return
+	}
+	mcpConnections, configErrs := s.acquireMCP(workDir)
+	defer s.releaseMCP(workDir, mcpConnections)
+	for _, configErr := range configErrs {
+		// 坏配置文件只影响它自己，但不能默默咽下。
+		s.emitError(sessionID, configErr)
+	}
+
+	a, err := s.buildAgent(ctx, session, reasoning, workDir, mcpConnections)
 	if err != nil {
 		s.emitError(sessionID, err)
 		return
@@ -2370,7 +2379,7 @@ func (s *Service) ShellCatalog(ctx context.Context) (shell.Catalog, error) {
 }
 
 // buildAgent 按会话选择的供应商与模型装配 Agent。
-func (s *Service) buildAgent(ctx context.Context, session store.Session, reasoning string) (adk.Agent, error) {
+func (s *Service) buildAgent(ctx context.Context, session store.Session, reasoning, workDir string, mcpConnections []*mcpConnection) (adk.Agent, error) {
 	creds, model, err := s.credentials(ctx, session.ProviderID, session.ModelID, reasoning)
 	if err != nil {
 		return nil, err
@@ -2398,10 +2407,6 @@ func (s *Service) buildAgent(ctx context.Context, session store.Session, reasoni
 	chatModel = provider.WithRetry(chatModel, retryPolicy)
 	summaryModel = provider.WithRetry(summaryModel, retryPolicy)
 
-	workDir, err := s.effectiveWorkDir(ctx, session.ID)
-	if err != nil {
-		return nil, err
-	}
 	contextTokens, err := s.contextTokens(ctx, model.ContextWindow)
 	if err != nil {
 		return nil, err
@@ -2416,12 +2421,6 @@ func (s *Service) buildAgent(ctx context.Context, session store.Session, reasoni
 
 	// 工具集：内置工具 + 因项目/全局配置而生效的 MCP 工具 + read_skill
 	// + 按模型能力动态注册的 read_img / read_video / read_audio。
-	// MCP 注册表在这里才加载，保证新写的配置文件下一次发送就生效。
-	registry, configErrs := s.mcpRegistryFor(workDir)
-	for _, configErr := range configErrs {
-		// 坏配置文件只影响它自己，但不能默默咽下。
-		s.emitError(session.ID, configErr)
-	}
 	// shell 只读一次并同时传给前台与后台：两处各读一次会在
 	// 「读完之后设置被改」的窗口里拿到不同的值，而模型只看见一份描述。
 	shellID := s.commandShell(ctx)
@@ -2433,7 +2432,9 @@ func (s *Service) buildAgent(ctx context.Context, session store.Session, reasoni
 		SessionID:      session.ID,
 		OnTodosChanged: func(items []tools.TodoItem) { s.emitTodos(session.ID, items) },
 	})
-	agentTools = append(agentTools, registry.AgentTools(ctx)...)
+	for _, connection := range mcpConnections {
+		agentTools = append(agentTools, connection.registry.AgentTools(ctx)...)
+	}
 
 	skillList, skillErrs := s.loadSkills(workDir)
 	if len(skillErrs) > 0 {
@@ -2541,28 +2542,6 @@ func (s *Service) processManagerFor(workDir string) *process.Manager {
 	manager := process.NewManager()
 	s.procs[workDir] = manager
 	return manager
-}
-
-// mcpRegistryFor 返回（必要时构造）某个工作目录的 MCP 注册表。
-//
-// 按目录缓存而不是按会话：同目录的多个会话共享一套子进程，
-// 否则每开一个会话就多拉一组 MCP 服务器。配置在构造时读一次，
-// 因此改了配置文件只需重开一轮对话（新目录不复用旧注册表）就生效。
-//
-// 注册表内部按服务器降级：某台服务器起不来不会阻断整个 Agent。
-// 配置解析错误作为返回值交给调用方：它们必须带回具体的 sessionID 才能被界面展示，
-// 这里拿不到会话，不能自己发事件。
-func (s *Service) mcpRegistryFor(workDir string) (*mcps.Registry, []error) {
-	s.mcpMu.Lock()
-	defer s.mcpMu.Unlock()
-
-	if registry, ok := s.mcp[workDir]; ok {
-		return registry, nil
-	}
-	configs, errs := mcps.Load(s.cfg.DataDir, workDir)
-	registry := mcps.NewRegistry(configs, s.cfg.DataDir)
-	s.mcp[workDir] = registry
-	return registry, errs
 }
 
 // loadSkills 读取全局与项目技能。
