@@ -24,13 +24,13 @@ import (
 // 结构演进只做「加列 / 加表」这类向后兼容的增量变更，
 // 由 ensureColumns 与 schema 里的 CREATE TABLE IF NOT EXISTS 共同保证旧库可用；
 // 需要破坏性重建时才升级版本号并在迁移里显式处理。
-const schemaVersion = 13
+const schemaVersion = 14
 
 // schema 是数据库表结构。
 //
 // 设计要点：
 //   - providers 保存供应商的连接信息与凭据，protocol 记录请求协议
-//     （openai-chat / anthropic）；旧库的空串表示 OpenAI chat completions；
+//     旧库的空串表示 OpenAI chat completions；
 //   - models 属于某个 provider，同一 provider 内 model_name 唯一；
 //     models.max_output_tokens 是该模型单次回复的输出预算，0 表示跟随供应商语义
 //     （Anthropic 走服务端/窗口兜底，OpenAI 分支不下发该参数）。
@@ -85,12 +85,14 @@ CREATE TABLE IF NOT EXISTS sessions (
 	reasoning        TEXT NOT NULL DEFAULT '',
 	approval         TEXT NOT NULL DEFAULT 'suggest',
 	work_dir         TEXT NOT NULL DEFAULT '',
+	use_default_dir  INTEGER NOT NULL DEFAULT 0,
 	pinned           INTEGER NOT NULL DEFAULT 0,
 	archived         INTEGER NOT NULL DEFAULT 0,
 	summary          TEXT NOT NULL DEFAULT '',
 	summarized_until INTEGER NOT NULL DEFAULT 0,
 	compaction_provider_id TEXT NOT NULL DEFAULT '',
 	compaction_model_id    TEXT NOT NULL DEFAULT '',
+	compaction_sync        INTEGER NOT NULL DEFAULT 0,
 	context_used     INTEGER NOT NULL DEFAULT 0,
 	created_at       INTEGER NOT NULL,
 	updated_at       INTEGER NOT NULL
@@ -185,6 +187,8 @@ var columnAdditions = []columnAddition{
 	// 压缩配置为空表示沿用会话当前模型。
 	{table: "sessions", column: "compaction_provider_id", def: "TEXT NOT NULL DEFAULT ''"},
 	{table: "sessions", column: "compaction_model_id", def: "TEXT NOT NULL DEFAULT ''"},
+	{table: "sessions", column: "compaction_sync", def: "INTEGER NOT NULL DEFAULT 0"},
+	{table: "sessions", column: "use_default_dir", def: "INTEGER NOT NULL DEFAULT 0"},
 	// 上下文占用需要单独存：累计 prompt_tokens 是历史总和，压缩后不会回落，
 	// 用它当占用水位会让用户看到压完不变。
 	{table: "sessions", column: "context_used", def: "INTEGER NOT NULL DEFAULT 0"},
@@ -407,7 +411,7 @@ type Provider struct {
 	Name    string `json:"name"`
 	BaseURL string `json:"baseURL"`
 	APIKey  string `json:"-"`
-	// Protocol 是请求协议（openai-chat / anthropic），空串表示 OpenAI chat。
+	// Protocol 是请求协议，空串表示 OpenAI chat。
 	//
 	// 协议决定请求形状与推理参数，不能靠 BaseURL 推测。
 	Protocol  string `json:"protocol"`
@@ -449,6 +453,8 @@ type Session struct {
 	// 同时为空表示跟随会话当前模型（而不是“没有模型”）。
 	CompactionProviderID string `json:"compactionProviderId"`
 	CompactionModelID    string `json:"compactionModelId"`
+	// CompactionSync 只影响摘要请求。新旧会话默认都使用流式。
+	CompactionSync bool `json:"compactionSync"`
 	// ContextUsed 是最近一次请求的上下文占用水位（token）。
 	//
 	// 不能用累计 prompt_tokens：它是历史总和，压缩后也不会回落，
@@ -457,11 +463,13 @@ type Session struct {
 	// WorkDir 是创建会话时快照的工作目录。
 	// 空串表示沿用当时的全局默认值，读取时必须走 chat.Service.effectiveWorkDir 回落，
 	// 不能让调用方自行猜默认目录。
-	WorkDir   string `json:"workDir"`
-	Pinned    bool   `json:"pinned"`
-	Archived  bool   `json:"archived"`
-	CreatedAt int64  `json:"createdAt"`
-	UpdatedAt int64  `json:"updatedAt"`
+	WorkDir string `json:"workDir"`
+	// UseDefaultDir 记录创建入口，用于侧栏分组。实际目录始终取 WorkDir 快照。
+	UseDefaultDir bool  `json:"useDefaultDir"`
+	Pinned        bool  `json:"pinned"`
+	Archived      bool  `json:"archived"`
+	CreatedAt     int64 `json:"createdAt"`
+	UpdatedAt     int64 `json:"updatedAt"`
 }
 
 // SubAgent 是一个可复用的子代理定义。
@@ -500,6 +508,25 @@ type ToolCall struct {
 	ID        string `json:"id"`
 	Name      string `json:"name"`
 	Arguments string `json:"arguments"`
+	// Replay 只写入 SQLite，不随 Wails 消息或 transcript 导出。
+	Replay *ToolReplay `json:"-"`
+}
+
+// ToolReplay 仅保留工具续调所需的字段，不持久化任意 SDK Extra。
+type ToolReplay struct {
+	GeminiSignature []byte               `json:"geminiSignature,omitempty"`
+	ResponseItemID  string               `json:"responseItemId,omitempty"`
+	Reasoning       []EncryptedReasoning `json:"reasoning,omitempty"`
+}
+
+type EncryptedReasoning struct {
+	ID        string `json:"id"`
+	Encrypted string `json:"encrypted"`
+}
+
+type storedToolCall struct {
+	ToolCall
+	Metadata *ToolReplay `json:"metadata,omitempty"`
 }
 
 // Message 是一条持久化的会话消息。
@@ -806,12 +833,12 @@ func (s *Store) createSessionTx(ctx context.Context, tx *sql.Tx, sess Session) (
 	sess.CreatedAt = now
 	sess.UpdatedAt = now
 	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO sessions (id, title, provider_id, model_id, reasoning, approval, work_dir,
-		                      compaction_provider_id, compaction_model_id, context_used,
+		`INSERT INTO sessions (id, title, provider_id, model_id, reasoning, approval, work_dir, use_default_dir,
+		                      compaction_provider_id, compaction_model_id, compaction_sync, context_used,
 		                      created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		sess.ID, sess.Title, sess.ProviderID, sess.ModelID, sess.Reasoning, sess.Approval,
-		sess.WorkDir, sess.CompactionProviderID, sess.CompactionModelID, sess.ContextUsed,
+		sess.WorkDir, sess.UseDefaultDir, sess.CompactionProviderID, sess.CompactionModelID, sess.CompactionSync, sess.ContextUsed,
 		sess.CreatedAt, sess.UpdatedAt); err != nil {
 		return Session{}, fmt.Errorf("store: create session: %w", err)
 	}
@@ -826,8 +853,8 @@ func (s *Store) createSessionTx(ctx context.Context, tx *sql.Tx, sess Session) (
 // 同一毫秒创建（批量导入）时用 id 兜底，保证顺序稳定可重复。
 func (s *Store) ListSessions(ctx context.Context) ([]Session, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, title, provider_id, model_id, reasoning, approval, work_dir, pinned, archived,
-		        compaction_provider_id, compaction_model_id, context_used, created_at, updated_at
+		`SELECT id, title, provider_id, model_id, reasoning, approval, work_dir, use_default_dir, pinned, archived,
+		        compaction_provider_id, compaction_model_id, compaction_sync, context_used, created_at, updated_at
 		 FROM sessions ORDER BY pinned DESC, created_at DESC, id DESC`)
 	if err != nil {
 		return nil, fmt.Errorf("store: list sessions: %w", err)
@@ -838,8 +865,8 @@ func (s *Store) ListSessions(ctx context.Context) ([]Session, error) {
 	for rows.Next() {
 		var sess Session
 		if err := rows.Scan(&sess.ID, &sess.Title, &sess.ProviderID, &sess.ModelID,
-			&sess.Reasoning, &sess.Approval, &sess.WorkDir, &sess.Pinned, &sess.Archived,
-			&sess.CompactionProviderID, &sess.CompactionModelID, &sess.ContextUsed,
+			&sess.Reasoning, &sess.Approval, &sess.WorkDir, &sess.UseDefaultDir, &sess.Pinned, &sess.Archived,
+			&sess.CompactionProviderID, &sess.CompactionModelID, &sess.CompactionSync, &sess.ContextUsed,
 			&sess.CreatedAt, &sess.UpdatedAt); err != nil {
 			return nil, fmt.Errorf("store: scan session: %w", err)
 		}
@@ -855,11 +882,11 @@ func (s *Store) ListSessions(ctx context.Context) ([]Session, error) {
 func (s *Store) GetSession(ctx context.Context, sessionID string) (Session, error) {
 	var sess Session
 	err := s.db.QueryRowContext(ctx,
-		`SELECT id, title, provider_id, model_id, reasoning, approval, work_dir, pinned, archived,
-		        compaction_provider_id, compaction_model_id, context_used, created_at, updated_at
+		`SELECT id, title, provider_id, model_id, reasoning, approval, work_dir, use_default_dir, pinned, archived,
+		        compaction_provider_id, compaction_model_id, compaction_sync, context_used, created_at, updated_at
 		 FROM sessions WHERE id = ?`, sessionID).Scan(&sess.ID, &sess.Title, &sess.ProviderID,
-		&sess.ModelID, &sess.Reasoning, &sess.Approval, &sess.WorkDir, &sess.Pinned, &sess.Archived,
-		&sess.CompactionProviderID, &sess.CompactionModelID, &sess.ContextUsed,
+		&sess.ModelID, &sess.Reasoning, &sess.Approval, &sess.WorkDir, &sess.UseDefaultDir, &sess.Pinned, &sess.Archived,
+		&sess.CompactionProviderID, &sess.CompactionModelID, &sess.CompactionSync, &sess.ContextUsed,
 		&sess.CreatedAt, &sess.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Session{}, fmt.Errorf("store: session %q: %w", sessionID, ErrNotFound)
@@ -939,6 +966,22 @@ func (s *Store) SetSessionCompactionModel(ctx context.Context, sessionID, provid
 		return fmt.Errorf("store: set session compaction model: %w", err)
 	}
 	if affected == 0 {
+		return fmt.Errorf("store: session %q: %w", sessionID, ErrNotFound)
+	}
+	return nil
+}
+
+// SetSessionCompactionSync 独立保存摘要模式，不改变模型或会话排序。
+func (s *Store) SetSessionCompactionSync(ctx context.Context, sessionID string, synchronous bool) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE sessions SET compaction_sync = ? WHERE id = ?`, synchronous, sessionID)
+	if err != nil {
+		return fmt.Errorf("store: set compaction mode: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("store: check compaction mode: %w", err)
+	}
+	if n == 0 {
 		return fmt.Errorf("store: session %q: %w", sessionID, ErrNotFound)
 	}
 	return nil
@@ -1103,7 +1146,11 @@ func encodeToolCalls(calls []ToolCall) (string, error) {
 	if len(calls) == 0 {
 		return "[]", nil
 	}
-	raw, err := json.Marshal(calls)
+	rows := make([]storedToolCall, len(calls))
+	for i, call := range calls {
+		rows[i] = storedToolCall{ToolCall: call, Metadata: call.Replay}
+	}
+	raw, err := json.Marshal(rows)
 	if err != nil {
 		return "", fmt.Errorf("store: encode tool calls: %w", err)
 	}
@@ -1115,9 +1162,14 @@ func decodeToolCalls(raw string) ([]ToolCall, error) {
 	if raw == "" || raw == "[]" {
 		return nil, nil
 	}
-	var calls []ToolCall
-	if err := json.Unmarshal([]byte(raw), &calls); err != nil {
+	var rows []storedToolCall
+	if err := json.Unmarshal([]byte(raw), &rows); err != nil {
 		return nil, fmt.Errorf("store: decode tool calls: %w", err)
+	}
+	calls := make([]ToolCall, len(rows))
+	for i, row := range rows {
+		calls[i] = row.ToolCall
+		calls[i].Replay = row.Metadata
 	}
 	return calls, nil
 }
@@ -1374,7 +1426,8 @@ func (s *Store) BranchSession(ctx context.Context, sourceID, newID, title string
 		Reasoning:  source.Reasoning,
 		Approval:   source.Approval,
 		// 分支会话与源会话同属一个工作区，否则复制过来的相对路径会指向别处。
-		WorkDir: source.WorkDir,
+		WorkDir:       source.WorkDir,
+		UseDefaultDir: source.UseDefaultDir,
 	})
 	if err != nil {
 		return Session{}, err

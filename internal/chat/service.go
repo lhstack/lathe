@@ -83,6 +83,8 @@ type Service struct {
 	queue map[string][]QueuedMessage
 	// todos 按会话保存待办清单，只在内存中，不落库。
 	todos map[string]*tools.TodoList
+	// retries 保存当前请求的失败记录，耗尽时保留到下一轮，成功或停止即丢弃。
+	retries map[string][]events.Retry
 	// snapshots 保存每个会话「哪些行的哪一版被看见过」，是 edit 的 tag
 	// 与出处校验的唯一来源。只在内存中，不落库：重启后旧 tag 不被识别，
 	// 这正好逼着模型重新 read 一次。
@@ -105,6 +107,9 @@ type runningSession struct {
 	// stopped 标记本轮是被用户主动停止的（而不是自然结束或报错），
 	// 收尾时据此决定发出去的 done 事件是否带 Stopped。
 	stopped bool
+	// 已通知界面结束，后台还在收尾，执行槽尚未释放。
+	ended      bool
+	compacting *events.Compacting
 }
 
 // NewService 构造对话服务。
@@ -121,6 +126,7 @@ func NewService(st *store.Store, emitter Emitter, cfg *config.Config) *Service {
 		sessions:  make(map[string]*runningSession),
 		queue:     make(map[string][]QueuedMessage),
 		todos:     make(map[string]*tools.TodoList),
+		retries:   make(map[string][]events.Retry),
 		snapshots: hashline.NewStore(),
 		procs:     make(map[string]*process.Manager),
 		recorder:  reqlog.New(filepath.Join(cfg.DataDir, "logs")),
@@ -159,13 +165,14 @@ func (s *Service) CreateSession(ctx context.Context, title, workDir string) (sto
 		return store.Session{}, err
 	}
 	return s.store.CreateSession(ctx, store.Session{
-		ID:         uuid.NewString(),
-		Title:      title,
-		ProviderID: defaults.ProviderID,
-		ModelID:    defaults.ModelID,
-		Reasoning:  defaults.Reasoning,
-		Approval:   approvalMode,
-		WorkDir:    snapshot,
+		ID:            uuid.NewString(),
+		Title:         title,
+		ProviderID:    defaults.ProviderID,
+		ModelID:       defaults.ModelID,
+		Reasoning:     defaults.Reasoning,
+		Approval:      approvalMode,
+		WorkDir:       snapshot,
+		UseDefaultDir: strings.TrimSpace(workDir) == "",
 	})
 }
 
@@ -176,7 +183,14 @@ func (s *Service) CreateSession(ctx context.Context, title, workDir string) (sto
 func (s *Service) createWorkDirSnapshot(ctx context.Context, workDir string) (string, error) {
 	workDir = strings.TrimSpace(workDir)
 	if workDir == "" {
-		return s.defaultWorkDir(ctx)
+		defaultDir, err := s.defaultWorkDir(ctx)
+		if err != nil {
+			return "", fmt.Errorf("读取默认工作目录失败: %w", err)
+		}
+		workDir = strings.TrimSpace(defaultDir)
+		if workDir == "" {
+			return "", errors.New("请先在设置中指定默认工作目录")
+		}
 	}
 	abs, err := filepath.Abs(workDir)
 	if err != nil {
@@ -228,6 +242,7 @@ func (s *Service) SetSessionModel(ctx context.Context, sessionID, providerID, mo
 func (s *Service) DeleteSession(ctx context.Context, sessionID string) error {
 	s.mu.Lock()
 	running, busy := s.sessions[sessionID]
+	delete(s.retries, sessionID)
 	s.mu.Unlock()
 	if busy {
 		running.cancel()
@@ -389,6 +404,7 @@ func (s *Service) ClearMessages(ctx context.Context, sessionID string) error {
 		return err
 	}
 	s.clearTodos(sessionID)
+	s.clearRetries(sessionID)
 	// 清空后上下文占用水位不再有意义，一并归零。
 	s.resetContextUsage(ctx, sessionID)
 	return nil
@@ -651,18 +667,23 @@ func (s *Service) ReasoningLevels() []string {
 }
 
 // ReasoningLevelsFor 返回某个供应商可用的推理级别。
-//
-// 界面按当前供应商的协议取档位：Anthropic 没有 minimal，多了 xhigh/max。
 func (s *Service) ReasoningLevelsFor(ctx context.Context, providerID string) ([]string, error) {
-	protocol := config.ProtocolOpenAIChat
-	if strings.TrimSpace(providerID) != "" {
-		p, err := s.store.GetProvider(ctx, providerID)
-		if err != nil {
-			return nil, err
-		}
-		protocol = config.Protocol(p.Protocol)
+	protocol, err := s.providerProtocol(ctx, providerID)
+	if err != nil {
+		return nil, err
 	}
 	return config.ReasoningLevelsFor(protocol), nil
+}
+
+func (s *Service) providerProtocol(ctx context.Context, providerID string) (string, error) {
+	if strings.TrimSpace(providerID) == "" {
+		return config.ProtocolOpenAIChat, nil
+	}
+	p, err := s.store.GetProvider(ctx, providerID)
+	if err != nil {
+		return "", err
+	}
+	return config.Protocol(p.Protocol), nil
 }
 
 // CompactResult 是一次手动压缩的结果。
@@ -687,18 +708,36 @@ func (s *Service) Compact(ctx context.Context, sessionID string) (CompactResult,
 
 	// 压缩会重写历史，不能在模型正在写同一条会话时并发进行。
 	// 压缩期间发来的消息会入队等待；收尾必须走 finishRun 才能把队列排空。
-	runCtx, release, err := s.beginRun(ctx, sessionID)
+	runCtx, err := s.claimRunWithProgress(ctx, sessionID, &events.Compacting{
+		SessionID: sessionID, Manual: true, Sync: session.CompactionSync, StartedAt: time.Now().UnixMilli(),
+	})
 	if err != nil {
 		return CompactResult{}, err
 	}
 	defer func() {
-		release()
+		if runCtx.Err() != nil {
+			s.clearRetries(sessionID)
+		}
+		s.finishCompaction(sessionID)
 		s.finishRun(sessionID, context.WithoutCancel(ctx))
 	}()
 
-	// 摘要可能跑很久，先告诉界面开始了，否则整段时间里看起来就像卡住。
-	s.emitter.Emit(events.NameAgentCompacting, events.Compacting{SessionID: sessionID, Manual: true})
+	s.clearRetries(sessionID)
 
+	before, err := s.store.LoadSummary(runCtx, sessionID)
+	if err != nil {
+		return CompactResult{}, err
+	}
+	result, err := s.compactHistory(runCtx, session, session.Reasoning, true, &turnUsage{})
+	if err == nil {
+		s.emitSummaryIfChanged(context.WithoutCancel(runCtx), sessionID, before)
+	}
+	return result, err
+}
+
+// compactHistory 复用已占用的执行槽。手动和回合末自动压缩都从已落库的完整历史生成摘要。
+func (s *Service) compactHistory(runCtx context.Context, session store.Session, reasoning string, manual bool, usage *turnUsage) (CompactResult, error) {
+	sessionID := session.ID
 	history, err := s.loadHistory(runCtx, sessionID)
 	if err != nil {
 		return CompactResult{}, err
@@ -707,12 +746,7 @@ func (s *Service) Compact(ctx context.Context, sessionID string) (CompactResult,
 		return CompactResult{}, errors.New("这个会话还没有可压缩的历史消息")
 	}
 
-	before, err := s.store.LoadSummary(ctx, sessionID)
-	if err != nil {
-		return CompactResult{}, err
-	}
-
-	opts, err := s.compactOptions(runCtx, session)
+	settings, err := s.store.LoadSettings(runCtx)
 	if err != nil {
 		return CompactResult{}, err
 	}
@@ -722,7 +756,10 @@ func (s *Service) Compact(ctx context.Context, sessionID string) (CompactResult,
 		return CompactResult{}, err
 	}
 
-	summary, err := agent.Compact(runCtx, opts, history)
+	summary, err := agent.Compact(runCtx, agent.Options{
+		SummaryModel:   s.summaryModel(session, reasoning, settings, manual),
+		TranscriptPath: s.transcriptPath(sessionID),
+	}, history)
 	if err != nil {
 		return CompactResult{}, err
 	}
@@ -737,9 +774,9 @@ func (s *Service) Compact(ctx context.Context, sessionID string) (CompactResult,
 		return CompactResult{}, errors.New("还没有完整的一轮对话可以压缩，等这一轮回答完再试")
 	}
 
-	// 回读真实落库结果再推事件，不用局部变量推测。
-	// emitSummaryIfChanged 已包含占用水位归零，这里不重复调用。
-	s.emitSummaryIfChanged(runCtx, sessionID, before)
+	// 完整回合压缩后只剩摘要，旧回复的用量锚点不再有效。
+	usage.context = int64(agent.EstimateMessageTokens(schema.SystemMessage(summary)))
+	s.publishUsage(context.WithoutCancel(runCtx), sessionID, *usage)
 
 	return CompactResult{
 		SummarizedUntil: until,
@@ -749,7 +786,12 @@ func (s *Service) Compact(ctx context.Context, sessionID string) (CompactResult,
 
 // resetContextUsage 把上下文占用水位归零并推一条用量事件。
 func (s *Service) resetContextUsage(ctx context.Context, sessionID string) {
-	if err := s.store.SetSessionContextUsed(ctx, sessionID, 0); err != nil {
+	s.publishUsage(ctx, sessionID, turnUsage{})
+}
+
+// publishUsage 只在请求边界写入水位；流式临时值不写库，也不计入累计用量。
+func (s *Service) publishUsage(ctx context.Context, sessionID string, usage turnUsage) {
+	if err := s.store.SetSessionContextUsed(ctx, sessionID, int(usage.context)); err != nil {
 		s.emitError(sessionID, err)
 		return
 	}
@@ -760,44 +802,12 @@ func (s *Service) resetContextUsage(ctx context.Context, sessionID string) {
 	}
 	s.emitter.Emit(events.NameAgentUsage, events.Usage{
 		SessionID:             sessionID,
+		PromptTokens:          usage.prompt,
+		CompletionTokens:      usage.completion,
 		TotalPromptTokens:     totals.PromptTokens,
 		TotalCompletionTokens: totals.CompletionTokens,
-		ContextUsed:           0,
+		ContextUsed:           usage.context,
 	})
-}
-
-// compactOptions 组装手动压缩所需的 Agent 参数。
-//
-// 只填摘要真正用到的字段：手动压缩不跑模型对话，因此不需要工具与审批人。
-// 摘要模型可以与会话模型不同：用户在右栏选了专用模型时以它为准，
-// 未选才回落会话当前的供应商与模型。
-func (s *Service) compactOptions(ctx context.Context, session store.Session) (agent.Options, error) {
-	providerID, modelID := session.ProviderID, session.ModelID
-	if session.CompactionProviderID != "" || session.CompactionModelID != "" {
-		providerID, modelID = session.CompactionProviderID, session.CompactionModelID
-	}
-	creds, _, err := s.credentials(ctx, providerID, modelID, session.Reasoning)
-	if err != nil {
-		return agent.Options{}, err
-	}
-	// 摘要走的是非流式 Generate：Anthropic 对非流式请求的 max_tokens 有硬上限，
-	// 超过就直接要求改用流式、请求发不出去。这里把预算夹回保守值，
-	// 摘要本身也不需要大输出预算。
-	creds.NonStreaming = true
-	chatModel, err := provider.NewChatModel(ctx, creds)
-	if err != nil {
-		return agent.Options{}, err
-	}
-	settings, err := s.store.LoadSettings(ctx)
-	if err != nil {
-		return agent.Options{}, err
-	}
-	chatModel = provider.WithRetry(chatModel, s.modelRetryPolicy(session.ID, settings))
-	return agent.Options{
-		Model:          chatModel,
-		SummaryModel:   chatModel,
-		TranscriptPath: s.transcriptPath(session.ID),
-	}, nil
 }
 
 // Settings 返回全局偏好。
@@ -1125,6 +1135,7 @@ func (s *Service) persistAndStart(ctx context.Context, session store.Session, me
 // 登记（claimRun）与启动分开：准备工作可能失败，失败时必须能回退登记，
 // 否则会话会永久卡在「执行中」而没有任何人在跑。
 func (s *Service) launch(runCtx context.Context, session store.Session, reasoning, title string, history []*schema.Message) {
+	s.clearRetries(session.ID)
 	go func() {
 		s.run(runCtx, session, reasoning, title, history)
 		s.finishRun(session.ID, context.WithoutCancel(runCtx))
@@ -1136,13 +1147,17 @@ func (s *Service) launch(runCtx context.Context, session store.Session, reasonin
 // 所有入口（发送、重新生成、压缩）都必须先过这一关：同一会话任何时候只有一轮在跑，
 // 否则历史会互相覆写。
 func (s *Service) claimRun(ctx context.Context, sessionID string) (context.Context, error) {
+	return s.claimRunWithProgress(ctx, sessionID, nil)
+}
+
+func (s *Service) claimRunWithProgress(ctx context.Context, sessionID string, progress *events.Compacting) (context.Context, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, busy := s.sessions[sessionID]; busy {
 		return nil, errors.New("这个会话上一轮还没结束，请等它完成或先停止")
 	}
 	runCtx, cancel := context.WithCancel(ctx)
-	s.sessions[sessionID] = &runningSession{cancel: cancel, cancels: agent.NewToolCancels()}
+	s.sessions[sessionID] = &runningSession{cancel: cancel, cancels: agent.NewToolCancels(), compacting: progress}
 	return runCtx, nil
 }
 
@@ -1662,9 +1677,8 @@ func (s *Service) run(
 			}
 			break
 		}
-		// 压缩是中间件内部行为：不转发它的事件，界面就看不到任何进度，
-		// 也无法判断「自动压缩」到底有没有发生。
-		s.watchSummarizeAction(sessionID, event)
+		// 与流式回复在同一迭代器内按顺序处理，避免上一条回复覆盖下一次估算。
+		s.watchContextAction(context.WithoutCancel(ctx), sessionID, event, &usage)
 		if event.Output == nil || event.Output.MessageOutput == nil {
 			continue
 		}
@@ -1701,11 +1715,34 @@ func (s *Service) run(
 	// 否则：1) 界面会把它们永久显示成「运行中」；2) 下一轮历史发给模型会被直接拒掉。
 	s.repairDanglingToolCalls(finalizeCtx, sessionID)
 
-	s.emitUsage(finalizeCtx, sessionID, usage)
+	// 最后一次输出也可能跨过 95%，此时不会再进入 BeforeModel。只在回复完整
+	// 落库后检查，不截断生成、不重跑对话，也不把摘要故障记成这条回复失败。
+	var compactionErr error
+	if runErr == nil && !stopped && ctx.Err() == nil && usage.compactAfterReply {
+		s.recorder.Write(reqlog.Entry{Kind: reqlog.KindSummarize, SessionID: sessionID, Phase: "before",
+			Estimated: int(usage.context), Threshold: int(usage.threshold), Detail: "auto:turn-end"})
+		_, compactionErr = s.compactHistory(ctx, session, reasoning, false, &usage)
+		if isCanceled(compactionErr) {
+			compactionErr = nil
+		}
+		s.recorder.Write(reqlog.Entry{Kind: reqlog.KindSummarize, SessionID: sessionID, Phase: "after",
+			Detail: "auto:turn-end", Err: errorText(compactionErr)})
+	}
+	s.finishCompaction(sessionID)
+	s.logUsage(sessionID, usage)
+	if stopped || runErr == nil {
+		s.clearRetries(sessionID)
+	}
+	s.mu.Lock()
+	if run := s.sessions[sessionID]; run != nil {
+		run.ended = true
+	}
+	s.mu.Unlock()
 	s.emitter.Emit(events.NameAgentDone, events.Done{
-		SessionID: sessionID,
-		Content:   answer.String(),
-		Title:     updatedTitle,
+		SessionID:       sessionID,
+		CompactionError: errorText(compactionErr),
+		Content:         answer.String(),
+		Title:           updatedTitle,
 		// 前端靠这两个值把流式占位项对齐到已落库的消息。
 		MessageID: last.ID,
 		Seq:       last.Seq,
@@ -1822,12 +1859,17 @@ func (s *Service) takeStopped(sessionID string) bool {
 	return entry.stopped
 }
 
-// watchSummarizeAction 把中间件的压缩内部事件翻译成界面事件。
-//
-// 自动压缩与手动压缩共用同一中间件，但只有手动压缩会在 Compact 里显式发事件，
-// 自动压缩若不转发，用户就只能看到「上下文突然不长了」而无法归因。
-func (s *Service) watchSummarizeAction(sessionID string, event *adk.AgentEvent) {
+// watchContextAction 把请求前估算和压缩事件按执行顺序推送到界面。
+func (s *Service) watchContextAction(ctx context.Context, sessionID string, event *adk.AgentEvent, usage *turnUsage) {
 	if event == nil || event.Action == nil || event.Action.CustomizedAction == nil {
+		return
+	}
+	if estimate, ok := event.Action.CustomizedAction.(agent.EstimateEvent); ok {
+		usage.context = int64(estimate.Estimated)
+		if estimate.Threshold > 0 {
+			usage.threshold = int64(estimate.Threshold)
+		}
+		s.publishUsage(ctx, sessionID, *usage)
 		return
 	}
 	action, ok := event.Action.CustomizedAction.(*summarization.CustomizedAction)
@@ -1849,12 +1891,16 @@ func (s *Service) watchSummarizeAction(sessionID string, event *adk.AgentEvent) 
 			Messages:  beforeCount,
 			Detail:    "auto",
 		})
-		s.emitter.Emit(events.NameAgentCompacting, events.Compacting{SessionID: sessionID, Manual: false})
 	case summarization.ActionTypeAfterSummarize:
 		afterCount := 0
+		usage.context = 0
 		if action.After != nil {
 			afterCount = len(action.After.Messages)
+			for _, msg := range action.After.Messages {
+				usage.context += int64(agent.EstimateMessageTokens(msg))
+			}
 		}
+		s.publishUsage(ctx, sessionID, *usage)
 		s.recorder.Write(reqlog.Entry{
 			Kind:      reqlog.KindSummarize,
 			SessionID: sessionID,
@@ -1930,6 +1976,7 @@ const interruptedToolMarker = "本轮已停止，正在进行中的工具调用�
 // 才能保证历史回放时 ConcatMessages 的 toolCallID 配对成立。
 type assistantTurn struct {
 	chunks []*schema.Message
+	output agent.TextCounter
 }
 
 // add 追加一个片段。
@@ -2008,12 +2055,15 @@ func (s *Service) consumeAssistant(
 				continue
 			}
 			turn.add(chunk)
+			turn.output.Add(chunk.Content)
+			turn.output.Add(chunk.ReasoningContent)
 			answer.WriteString(chunk.Content)
 			if chunk.Content != "" || chunk.ReasoningContent != "" {
 				s.emitter.Emit(events.NameAgentDelta, events.Delta{
-					SessionID: sessionID,
-					Content:   chunk.Content,
-					Reasoning: chunk.ReasoningContent,
+					SessionID:   sessionID,
+					Content:     chunk.Content,
+					Reasoning:   chunk.ReasoningContent,
+					ContextUsed: usage.context + int64(turn.output.Tokens()),
 				})
 			}
 		}
@@ -2089,6 +2139,16 @@ func (s *Service) flushAssistant(
 	}
 	// 只有真的写进去才可以丢弃累积片段。
 	turn.chunks = nil
+	turn.output = agent.TextCounter{}
+	beforeReply := usage.context
+	if total := agent.ContextTokens(merged); total > 0 && !stopped {
+		usage.context = int64(total)
+	} else {
+		usage.context += int64(agent.EstimateMessageTokens(merged))
+	}
+	// 工具调用交给下一次 BeforeModel；本次请求刚压缩过且摘要本身仍超限时不重复压缩。
+	usage.compactAfterReply = len(merged.ToolCalls) == 0 && beforeReply < usage.threshold && usage.context >= usage.threshold
+	s.publishUsage(ctx, sessionID, *usage)
 	return stored, nil
 }
 
@@ -2096,8 +2156,10 @@ func (s *Service) flushAssistant(
 type turnUsage struct {
 	prompt     int64
 	completion int64
-	// context 是最近一次请求的输入侧 token，用于算上下文占用水位。
-	context int64
+	// context 是当前请求的水位；模型回报后用最新值校准，不取整轮最大值。
+	context           int64
+	threshold         int64
+	compactAfterReply bool
 	// flushedPrompt / flushedCompletion 记录已经写进消息行的部分。
 	//
 	// 一个回合要走多次模型（ReAct 循环），每次都会落一条助手消息。
@@ -2115,10 +2177,6 @@ func (u *turnUsage) collect(meta *schema.ResponseMeta) {
 	}
 	u.prompt += int64(meta.Usage.PromptTokens)
 	u.completion += int64(meta.Usage.CompletionTokens)
-	// 同一轮可能有多次模型调用（ReAct 循环），最后那次才反映充实的上下文。
-	if int64(meta.Usage.PromptTokens) > u.context {
-		u.context = int64(meta.Usage.PromptTokens)
-	}
 }
 
 // takePending 取出尚未落库的那部分用量，并推进已落库游标。
@@ -2144,26 +2202,9 @@ func (u turnUsage) empty() bool {
 	return u.prompt == 0 && u.completion == 0
 }
 
-// emitUsage 推送本轮与会话累计的 token 用量。
-func (s *Service) emitUsage(ctx context.Context, sessionID string, usage turnUsage) {
+// logUsage 在回合结束时只记录一次累计用量，不再覆盖实时水位。
+func (s *Service) logUsage(sessionID string, usage turnUsage) {
 	if usage.empty() {
-		return
-	}
-	totals, err := s.store.UsageTotals(ctx, sessionID)
-	if err != nil {
-		s.emitError(sessionID, err)
-		return
-	}
-	// 先用本轮上下文覆盖水位，再回读真实值：界面展示的必须是库里的值。
-	if usage.context > 0 {
-		if err := s.store.SetSessionContextUsed(ctx, sessionID, int(usage.context)); err != nil {
-			s.emitError(sessionID, err)
-			return
-		}
-	}
-	session, err := s.store.GetSession(ctx, sessionID)
-	if err != nil {
-		s.emitError(sessionID, err)
 		return
 	}
 	// 记录本次请求的真实用量：与估算值对照才能看出估算偏差，
@@ -2175,14 +2216,6 @@ func (s *Service) emitUsage(ctx context.Context, sessionID string, usage turnUsa
 		PromptTokens:     usage.prompt,
 		CompletionTokens: usage.completion,
 		TotalTokens:      usage.prompt + usage.completion,
-	})
-	s.emitter.Emit(events.NameAgentUsage, events.Usage{
-		SessionID:             sessionID,
-		PromptTokens:          usage.prompt,
-		CompletionTokens:      usage.completion,
-		TotalPromptTokens:     totals.PromptTokens,
-		TotalCompletionTokens: totals.CompletionTokens,
-		ContextUsed:           int64(session.ContextUsed),
 	})
 }
 
@@ -2197,6 +2230,7 @@ func toStoreToolCalls(calls []schema.ToolCall) []store.ToolCall {
 			ID:        call.ID,
 			Name:      call.Function.Name,
 			Arguments: call.Function.Arguments,
+			Replay:    provider.ToolReplay(call.Extra),
 		})
 	}
 	return out
@@ -2353,9 +2387,6 @@ func (s *Service) emitSummaryIfChanged(ctx context.Context, sessionID string, be
 		Summary:         after.Summary,
 		SummarizedUntil: after.SummarizedUntil,
 	})
-	// 自动压缩与手动压缩都必须让占用水位回落：摘要取代了被覆盖的原文，
-	// 沿用旧水位会让用户看到「压缩成功了但占用没变」——即本轮报告的问题。
-	s.resetContextUsage(ctx, sessionID)
 }
 
 // commandShell 读取持久化的 shell ID。
@@ -2389,15 +2420,6 @@ func (s *Service) buildAgent(ctx context.Context, session store.Session, reasoni
 	if err != nil {
 		return nil, err
 	}
-	// 摘要模型单独构造：summarization 走的是非流式 Generate，而 Anthropic 对
-	// 非流式请求的 max_tokens 有硬上限（超了 SDK 直接拒绝发送）。把同一份
-	// 大预算的实例拿去写摘要，会让新一轮的第一次自动压缩直接失败。
-	summarizeCreds := creds
-	summarizeCreds.NonStreaming = true
-	summaryModel, err := provider.NewChatModel(ctx, summarizeCreds)
-	if err != nil {
-		return nil, err
-	}
 	// 对话与摘要都只重试失败的模型请求，不重跑整个回合或压缩流程。
 	settings, err := s.store.LoadSettings(ctx)
 	if err != nil {
@@ -2405,15 +2427,8 @@ func (s *Service) buildAgent(ctx context.Context, session store.Session, reasoni
 	}
 	retryPolicy := s.modelRetryPolicy(session.ID, settings)
 	chatModel = provider.WithRetry(chatModel, retryPolicy)
-	summaryModel = provider.WithRetry(summaryModel, retryPolicy)
 
-	contextTokens, err := s.contextTokens(ctx, model.ContextWindow)
-	if err != nil {
-		return nil, err
-	}
-	// 压缩估算的基准取上一次请求的真实输入 token：
-	// 它是会话当前的上下文水位，比「全部字符 / 4」准确得多（中文尤其）。
-	contextBase := session.ContextUsed
+	contextTokens := effectiveContextTokens(settings.ContextTokens, model.ContextWindow)
 	instruction, err := s.instruction(ctx, session.ID)
 	if err != nil {
 		return nil, err
@@ -2471,15 +2486,15 @@ func (s *Service) buildAgent(ctx context.Context, session store.Session, reasoni
 	})...)
 
 	return agent.Build(ctx, agent.Options{
-		Model:         chatModel,
-		SummaryModel:  summaryModel,
-		Instruction:   instruction,
-		MaxIterations: settings.MaxIterations,
-		ContextTokens: contextTokens,
-		// 用真实水位做估算基准，而不是从 0 开始算全量字符。
-		ContextBaseTokens: contextBase,
-		TranscriptPath:    s.transcriptPath(session.ID),
-		OnEstimate: func(event agent.EstimateEvent) {
+		Model:          chatModel,
+		SummaryModel:   s.summaryModel(session, reasoning, settings, false),
+		Instruction:    instruction,
+		MaxIterations:  settings.MaxIterations,
+		ContextTokens:  contextTokens,
+		TranscriptPath: s.transcriptPath(session.ID),
+		OnEstimate: func(estimateCtx context.Context, event agent.EstimateEvent) {
+			// 估算来自 Agent 生产端，按 ADK 事件序列交给消费端刷新界面。
+			_ = adk.SendEvent(estimateCtx, &adk.AgentEvent{Action: &adk.AgentAction{CustomizedAction: event}})
 			s.recorder.Write(reqlog.Entry{
 				Kind:       reqlog.KindEstimate,
 				SessionID:  session.ID,
@@ -2495,9 +2510,15 @@ func (s *Service) buildAgent(ctx context.Context, session store.Session, reasoni
 		Approver: s.approverFor(session),
 		Cancels:  s.cancelsFor(session.ID),
 		// 模态内容只在本轮请求前注入，不落库、不回放。
-		Middlewares: []adk.ChatModelAgentMiddleware{media.NewInjectionHandler(loader)},
+		PendingMedia: loader.Peek,
+		Middlewares:  []adk.ChatModelAgentMiddleware{media.NewInjectionHandler(loader)},
+		OnSummaryWarning: func(_ context.Context, err error) {
+			s.finishCompaction(session.ID)
+			s.emitter.Emit(events.NameCompactionWarning, events.CompactionWarning{SessionID: session.ID, Message: err.Error()})
+		},
 		// 摘要必须先落库，随后才允许中间件用它替换内存历史。
 		OnSummarized: func(callbackCtx context.Context, summary string) error {
+			defer s.finishCompaction(session.ID)
 			if _, err := s.store.MarkSummarized(callbackCtx, session.ID, summary); err != nil {
 				return err
 			}
@@ -2519,7 +2540,8 @@ func (s *Service) buildAgent(ctx context.Context, session store.Session, reasoni
 // 这里只把协议层根本发不出去的模态过滤掉，避免注册一个注定失败的工具。
 func narrowCapabilities(protocol, capabilities string) []string {
 	supported := config.SplitCapabilities(capabilities)
-	if config.Protocol(protocol) != config.ProtocolAnthropic {
+	protocol = config.Protocol(protocol)
+	if protocol != config.ProtocolAnthropic && protocol != config.ProtocolOpenAIResponses {
 		return supported
 	}
 	out := make([]string, 0, len(supported))
@@ -2749,13 +2771,9 @@ func (s *Service) verifyReasoning(ctx context.Context, providerID, reasoning str
 	if level == "" {
 		return nil
 	}
-	protocol := config.ProtocolOpenAIChat
-	if strings.TrimSpace(providerID) != "" {
-		p, err := s.store.GetProvider(ctx, providerID)
-		if err != nil {
-			return err
-		}
-		protocol = config.Protocol(p.Protocol)
+	protocol, err := s.providerProtocol(ctx, providerID)
+	if err != nil {
+		return err
 	}
 	if config.IsValidReasoningFor(protocol, level) {
 		return nil
@@ -2895,16 +2913,7 @@ func (s *Service) workDirWithSource(ctx context.Context, sessionID string) (stri
 	return s.cfg.WorkDir, "env", nil
 }
 
-// contextTokens 返回压缩触发阈值：设置中大于 0 时优先，否则回落到模型窗口。
-func (s *Service) contextTokens(ctx context.Context, modelWindow int) (int, error) {
-	settings, err := s.store.LoadSettings(ctx)
-	if err != nil {
-		return 0, err
-	}
-	return effectiveContextTokens(settings.ContextTokens, modelWindow), nil
-}
-
-// effectiveContextTokens 统一计算生效的压缩阈值。
+// effectiveContextTokens 统一计算生效的上下文上限。
 //
 // 设置值优先，其次模型上下文窗口；两者都没给时回落到默认阈值。
 // 返回 0 会让 eino 的 TriggerCondition 在构造阶段直接报错，
@@ -2922,6 +2931,8 @@ func effectiveContextTokens(settingsValue, modelWindow int) int {
 
 // RuntimeInfo 是界面可见的运行期生效状态。
 type RuntimeInfo struct {
+	// DataDir 用于按本地数据库隔离侧栏项目偏好。
+	DataDir string `json:"dataDir"`
 	// WorkDir 是工具真正使用的工作目录。
 	WorkDir string `json:"workDir"`
 	// WorkDirSource 说明工作目录来源：session | settings | env。
@@ -2932,8 +2943,9 @@ type RuntimeInfo struct {
 	AgentsMDPath string `json:"agentsMDPath"`
 	// AgentsMDRunes 是实际注入的字符数（截断后）。
 	AgentsMDRunes int `json:"agentsMDRunes"`
-	// ContextTokens 是压缩触发阈值。
-	ContextTokens int `json:"contextTokens"`
+	// ContextTokens 是有效窗口；CompactionThreshold 是达到 95% 的触发点。
+	ContextTokens       int `json:"contextTokens"`
+	CompactionThreshold int `json:"compactionThreshold"`
 }
 
 // RuntimeInfo 返回当前生效的运行期参数，供界面展示。
@@ -2953,6 +2965,7 @@ func (s *Service) RuntimeInfo(ctx context.Context, sessionID string) (RuntimeInf
 	}
 
 	info := RuntimeInfo{
+		DataDir:       s.cfg.DataDir,
 		WorkDir:       workDir,
 		WorkDirSource: source,
 		ContextTokens: effectiveContextTokens(settings.ContextTokens, 0),
@@ -2965,12 +2978,13 @@ func (s *Service) RuntimeInfo(ctx context.Context, sessionID string) (RuntimeInf
 			return RuntimeInfo{}, err
 		}
 		model, err := s.store.GetModel(ctx, session.ModelID)
-		if err != nil {
-			// 模型可能已被删除，此时保持设置值与默认阈值的回落结果。
-			return info, nil
+		if err == nil {
+			info.ContextTokens = effectiveContextTokens(settings.ContextTokens, model.ContextWindow)
+		} else if !errors.Is(err, store.ErrNotFound) {
+			return RuntimeInfo{}, err
 		}
-		info.ContextTokens = effectiveContextTokens(settings.ContextTokens, model.ContextWindow)
 	}
+	info.CompactionThreshold = agent.CompactionThreshold(info.ContextTokens)
 
 	if workDir == "" {
 		return info, nil
@@ -3009,8 +3023,10 @@ func (s *Service) loadHistory(ctx context.Context, sessionID string) ([]*schema.
 
 	history := make([]*schema.Message, 0, len(messages)+1)
 	if summary.Summary != "" {
-		history = append(history, schema.SystemMessage(summary.Summary))
+		history = append(history, agent.ReplayedSummary(summary.Summary))
 	}
+	// 只有历史确实带签名时才查询当前协议；旧库和普通文本回放不增加查询。
+	var protocol string
 	for _, msg := range messages {
 		if msg.Seq <= summary.SummarizedUntil {
 			continue
@@ -3018,6 +3034,22 @@ func (s *Service) loadHistory(ctx context.Context, sessionID string) ([]*schema.
 		converted, err := s.toSchemaMessage(msg)
 		if err != nil {
 			return nil, err
+		}
+		for i, call := range msg.ToolCalls {
+			if call.Replay == nil || converted.Role != schema.Assistant {
+				continue
+			}
+			if protocol == "" {
+				session, err := s.store.GetSession(ctx, sessionID)
+				if err != nil {
+					return nil, err
+				}
+				protocol, err = s.providerProtocol(ctx, session.ProviderID)
+				if err != nil {
+					return nil, err
+				}
+			}
+			converted.ToolCalls[i].Extra = provider.ReplayExtra(protocol, call.Replay)
 		}
 		history = append(history, converted)
 	}
@@ -3035,9 +3067,16 @@ func (s *Service) toSchemaMessage(msg store.Message) (*schema.Message, error) {
 	case schema.User:
 		return schema.UserMessage(withAttachmentList(msg.Content, msg.Attachments)), nil
 	case schema.Assistant:
-		return schema.AssistantMessage(msg.Content, toSchemaToolCalls(msg.ToolCalls)), nil
+		assistant := schema.AssistantMessage(msg.Content, toSchemaToolCalls(msg.ToolCalls))
+		// 让回放和当轮模型输出使用同一个计数器。中断或失败的消息只估正文。
+		if !msg.Stopped && msg.Error == "" && msg.PromptTokens > 0 {
+			assistant.ResponseMeta = &schema.ResponseMeta{Usage: &schema.TokenUsage{
+				PromptTokens: int(msg.PromptTokens), CompletionTokens: int(msg.CompletionTokens),
+			}}
+		}
+		return assistant, nil
 	case schema.Tool:
-		return schema.ToolMessage(msg.Content, msg.ToolCallID), nil
+		return schema.ToolMessage(msg.Content, msg.ToolCallID, schema.WithToolName(msg.ToolName)), nil
 	default:
 		return schema.SystemMessage(msg.Content), nil
 	}
@@ -3158,6 +3197,7 @@ func (s *Service) modelRetryPolicy(sessionID string, settings store.Settings) pr
 		s.emitRetry(sessionID, attempt, max, err, wait)
 	}
 	policy.OnRecovered = func() {
+		s.clearRetries(sessionID)
 		s.emitter.Emit(events.NameAgentRetryOK, events.RetryOK{SessionID: sessionID})
 	}
 	return policy
@@ -3170,18 +3210,38 @@ func requestRetryPolicy(settings store.Settings) provider.RetryPolicy {
 	}
 }
 
+// SessionRetries 返回独立快照，切换面板不会中断后台请求或丢失失败详情。
+func (s *Service) SessionRetries(sessionID string) []events.Retry {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]events.Retry(nil), s.retries[sessionID]...)
+}
+
+func (s *Service) clearRetries(sessionID string) {
+	s.mu.Lock()
+	delete(s.retries, sessionID)
+	s.mu.Unlock()
+}
+
 // emitRetry 推送一次「请求失败、即将重试」。
 func (s *Service) emitRetry(sessionID string, attempt, max int, cause error, wait time.Duration) {
 	reason := "请求失败"
 	if cause != nil {
 		reason = cause.Error()
 	}
-	s.emitter.Emit(events.NameAgentRetry, events.Retry{
+	item := events.Retry{
 		SessionID:   sessionID,
 		Attempt:     attempt,
 		MaxAttempts: max,
 		Error:       reason,
 		DelayMs:     wait.Milliseconds(),
 		At:          time.Now().UnixMilli(),
-	})
+	}
+	s.mu.Lock()
+	if attempt == 1 {
+		delete(s.retries, sessionID)
+	}
+	s.retries[sessionID] = append(s.retries[sessionID], item)
+	s.mu.Unlock()
+	s.emitter.Emit(events.NameAgentRetry, item)
 }

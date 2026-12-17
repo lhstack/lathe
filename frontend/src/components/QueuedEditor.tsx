@@ -6,6 +6,7 @@ import { actionError } from '../lib/errors'
 import {
   checkAttachmentFile,
   kindOf,
+  pasteWithImages,
   readAttachmentFile,
 } from '../lib/images'
 import type { AttachmentDraft } from '../types/chat'
@@ -34,7 +35,7 @@ interface Props {
  * 3. **保持排队位置**：后端按 localId 原地替换正文与附件，
  *    CreatedAt 不动，因此编辑不会把这条消息扔到队尾。
  *
- * 粘贴与选文件的行为与 composer 完全一致（同一套 `imagesFromClipboard`
+ * 粘贴与选文件的行为与 composer 完全一致（同一套 `pasteWithImages`
  * 与 `readAttachmentFile`），避免「这里能粘、那里不能」的割裂感。
  */
 export default function QueuedEditor({ sessionId, item, onClose, onSaved }: Props) {
@@ -119,15 +120,9 @@ export default function QueuedEditor({ sessionId, item, onClose, onSaved }: Prop
 
   const handlePaste = useCallback(
     (event: React.ClipboardEvent<HTMLTextAreaElement>) => {
-      // 只接管「带图片」的粘贴：纯文本仍交给输入框自己处理。
-      const files = Array.from(event.clipboardData?.files ?? []).filter((file) =>
-        file.type.startsWith('image/'),
-      )
-      if (files.length === 0) return
-      event.preventDefault()
-      void addFiles(files)
+      pasteWithImages(event, addFiles, (reason) => message.warning(reason))
     },
-    [addFiles],
+    [addFiles, message],
   )
 
   const removeDraft = (id: string) => {

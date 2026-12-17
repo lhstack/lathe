@@ -101,11 +101,6 @@ func TestTurnUsageTakePendingResets(t *testing.T) {
 	if prompt != 200 || completion != 7 {
 		t.Fatalf("第二次应只取出新增的 200/7，got=%d/%d", prompt, completion)
 	}
-
-	// context 仍取本轮最大输入，用于「上下文占用」。
-	if usage.context != 200 {
-		t.Fatalf("context 应为本轮最大输入 200，got=%d", usage.context)
-	}
 }
 
 // logEntry 是测试用到的日志字段子集。
@@ -126,7 +121,7 @@ func TestEmitUsageWritesRequestLog(t *testing.T) {
 	service, st, _, modelID := newTestService(t)
 	newSession(t, st, modelID)
 
-	service.emitUsage(context.Background(), "s1",
+	service.logUsage("s1",
 		turnUsage{prompt: 1234, completion: 56, context: 1234})
 
 	entries := readRequestLog(t, service)

@@ -61,6 +61,13 @@ func TestSessionSettingsDoNotReorderList(t *testing.T) {
 	if err := st.SetSessionCompactionModel(ctx, "s1", providerID, modelID); err != nil {
 		t.Fatalf("set compaction model: %v", err)
 	}
+	if err := st.SetSessionCompactionSync(ctx, "s1", true); err != nil {
+		t.Fatalf("set compaction mode: %v", err)
+	}
+	sessions, err := st.ListSessions(ctx)
+	if err != nil || len(sessions) != 2 || sessions[0].CompactionSync || !sessions[1].CompactionSync || sessions[1].CompactionModelID != modelID {
+		t.Fatalf("compaction mode is not session-local: %+v, err=%v", sessions, err)
+	}
 	if err := st.SetSessionPinned(ctx, "s1", false); err != nil {
 		t.Fatalf("set pinned: %v", err)
 	}

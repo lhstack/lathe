@@ -17,12 +17,12 @@ func TestProtocolNormalizesEmptyToOpenAIChat(t *testing.T) {
 
 // TestIsValidProtocol 验证协议是白名单：只有明确登记的取值合法。
 func TestIsValidProtocol(t *testing.T) {
-	for _, protocol := range []string{"", ProtocolOpenAIChat, ProtocolAnthropic} {
+	for _, protocol := range []string{"", ProtocolOpenAIChat, ProtocolAnthropic, ProtocolOpenAIResponses, ProtocolGemini} {
 		if !IsValidProtocol(protocol) {
 			t.Fatalf("IsValidProtocol(%q) = false, want true", protocol)
 		}
 	}
-	for _, protocol := range []string{"openai-responses", "OpenAI", "anthropic-messages"} {
+	for _, protocol := range []string{"unsupported", "OpenAI", "anthropic-messages"} {
 		if IsValidProtocol(protocol) {
 			t.Fatalf("IsValidProtocol(%q) = true, want false", protocol)
 		}

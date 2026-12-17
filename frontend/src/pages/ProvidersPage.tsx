@@ -44,6 +44,45 @@ import { CapabilityField } from '../components/CapabilityPicker'
 
 const { Text } = Typography
 
+const protocolURLs: Record<string, string> = {
+  'openai-chat': 'https://api.openai.com/v1',
+  'openai-responses': 'https://api.openai.com/v1',
+  anthropic: 'https://api.anthropic.com',
+  gemini: 'https://generativelanguage.googleapis.com',
+}
+
+// 静态 confirm 弹窗不会随外层变量变化重绘，协议说明和地址提示由表单自己维护。
+function ProtocolFields({ initial, url, onProtocol, onURL }: {
+  initial: string
+  url?: string
+  onProtocol: (value: string) => void
+  onURL: (value: string) => void
+}) {
+  const [protocol, setProtocol] = useState(initial)
+  return (
+    <>
+      <Select
+        style={{ width: '100%' }}
+        value={protocol}
+        options={Object.entries(PROTOCOL_LABELS).map(([value, label]) => ({ value, label }))}
+        onChange={(value) => {
+          setProtocol(value)
+          onProtocol(value)
+        }}
+      />
+      <Text style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+        {PROTOCOL_HINTS[protocol]}。
+        {url && protocol !== initial && '切换协议不会自动更改地址或密钥，请核对端点和模型推理档位。'}
+      </Text>
+      <Input
+        defaultValue={url}
+        placeholder={`Base URL，${url ? '例如' : '留空用'} ${protocolURLs[protocol]}`}
+        onChange={(e) => onURL(e.target.value)}
+      />
+    </>
+  )
+}
+
 interface Props {
   /** 供应商列表变化时通知外层刷新选择器。 */
   onChanged: () => void
@@ -157,36 +196,12 @@ export default function ProvidersPage({ onChanged }: Props) {
         <Space direction="vertical" style={{ width: '100%' }} size={8}>
           <Input
             autoFocus
-            placeholder="名称，例如 OpenAI / 本地 Ollama / Anthropic"
+            placeholder="名称，例如 OpenAI / Gemini / 本地 Ollama / Anthropic"
             onChange={(e) => {
               name = e.target.value
             }}
           />
-          <Select
-            style={{ width: '100%' }}
-            defaultValue={protocol}
-            options={Object.entries(PROTOCOL_LABELS).map(([value, label]) => ({
-              value,
-              label,
-            }))}
-            onChange={(value) => {
-              protocol = value
-            }}
-          />
-          <Text style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-            {PROTOCOL_HINTS['openai-chat']}；{PROTOCOL_HINTS.anthropic}。
-            协议决定请求形状与推理参数，后期可在这里修改。
-          </Text>
-          <Input
-            placeholder={
-              protocol === 'anthropic'
-                ? 'Base URL，留空用 https://api.anthropic.com'
-                : 'Base URL，留空用 https://api.openai.com/v1'
-            }
-            onChange={(e) => {
-              baseURL = e.target.value
-            }}
-          />
+          <ProtocolFields initial={protocol} onProtocol={(v) => { protocol = v }} onURL={(v) => { baseURL = v }} />
           <Input.Password
             placeholder="API Key"
             onChange={(e) => {
@@ -266,30 +281,7 @@ export default function ProvidersPage({ onChanged }: Props) {
               name = e.target.value
             }}
           />
-          <Input
-            defaultValue={provider.baseURL}
-            placeholder="Base URL"
-            onChange={(e) => {
-              baseURL = e.target.value
-            }}
-          />
-          <Select
-            style={{ width: '100%' }}
-            defaultValue={protocol}
-            options={Object.entries(PROTOCOL_LABELS).map(([value, label]) => ({
-              value,
-              label,
-            }))}
-            onChange={(value) => {
-              protocol = value
-            }}
-          />
-          <Text style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-            {PROTOCOL_HINTS[protocol] ?? ''}
-            {protocol !== provider.protocol
-              ? '；切换协议后，模型上不适用于新协议的推理级别会在会话里被拒绝，需要重新选档。'
-              : ''}
-          </Text>
+          <ProtocolFields initial={protocol} url={provider.baseURL} onProtocol={(v) => { protocol = v }} onURL={(v) => { baseURL = v }} />
           <Input.Password
             placeholder={provider.hasAPIKey ? '留空则保留原密钥' : 'API Key'}
             onChange={(e) => {
@@ -840,7 +832,7 @@ export default function ProvidersPage({ onChanged }: Props) {
                         className={`provider-protocol${provider.protocol === 'anthropic' ? ' anthropic' : ''}`}
                         title={PROTOCOL_HINTS[provider.protocol] ?? ''}
                       >
-                        {provider.protocol === 'anthropic' ? 'Anthropic' : 'OpenAI 兼容'}
+                        {provider.protocol === 'openai-chat' ? 'OpenAI 兼容' : protocolLabel(provider.protocol)}
                       </span>
                       <span className="provider-count">{models.length} 个模型</span>
                       <span className="provider-host" title={provider.baseURL}>

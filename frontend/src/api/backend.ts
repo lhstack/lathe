@@ -2,7 +2,7 @@
 //
 // 字段名与 Go 侧 json tag 一一对应。
 
-import type { ApprovalPayload, AskPayload, QueuedItem } from './events'
+import type { ApprovalPayload, AskPayload, CompactingPayload, QueuedItem, RetryPayload } from './events'
 
 export interface ProviderModel {
   id: string
@@ -42,7 +42,7 @@ export interface ProviderView {
   id: string
   name: string
   baseURL: string
-  /** 请求协议：openai-chat | anthropic。决定推理参数形状。 */
+  /** 请求协议：openai-chat | openai-responses | anthropic | gemini。 */
   protocol: string
   hasAPIKey: boolean
   apiKeyPreview: string
@@ -59,10 +59,13 @@ export interface Session {
   approval: string
   /** 创建时快照的工作目录；会话创建后不可更改。 */
   workDir: string
+  /** 通过默认目录创建，独立于同路径的项目分组。 */
+  useDefaultDir: boolean
   /** 压缩摘要专用的供应商与模型；两者都为空表示跟随会话当前模型。 */
   compactionProviderId: string
   compactionModelId: string
-  /** 上下文占用水位（最近一次请求的输入侧 token），压缩后归零。 */
+  compactionSync: boolean
+  /** 最近一次请求边界的上下文占用，非会话累计用量。 */
   contextUsed: number
   /** 是否置顶。置顶会话在列表最前，不受更新时间影响。 */
   pinned: boolean
@@ -212,12 +215,14 @@ export interface ShellCatalog {
 
 /** 运行期生效状态，与 internal/chat.RuntimeInfo 一一对应。 */
 export interface RuntimeInfo {
+  dataDir: string
   workDir: string
   workDirSource: string
   agentsMDInjected: boolean
   agentsMDPath: string
   agentsMDRunes: number
   contextTokens: number
+  compactionThreshold: number
 }
 
 /** 一条命中关键词的消息，与 internal/store.MessageHit 一一对应。 */
@@ -439,6 +444,8 @@ declare global {
             running: boolean
             pending: number
             queued?: QueuedItem[]
+            retries?: RetryPayload[]
+            compacting?: CompactingPayload
           }>
           // 会话当前挂起中的审批与提问（切换会话后靠它恢复卡片）。
           PendingInteractions(sessionId: string): Promise<{
@@ -490,6 +497,8 @@ declare global {
           BrowseDirectories(path: string): Promise<DirTree>
           CreateDirectory(parentPath: string, name: string): Promise<string>
           PickDirectory(): Promise<string>
+          /** 粘贴事件缺少图片文件时获取系统位图，无位图返回空串。 */
+          ReadClipboardImage(): Promise<string>
           /** 把附件读成 data URL，用于气泡里的缩略图。 */
           ReadAttachment(path: string, mimeType: string): Promise<string>
           /** 附件在磁盘上的绝对路径，供「复制文件路径」与「在系统中打开」使用。 */
@@ -516,6 +525,7 @@ declare global {
           // 手动压缩历史
           CompactSession(sessionId: string): Promise<CompactResult>
           ClearSessionMessages(sessionId: string): Promise<void>
+          SetSessionCompactionSync(sessionId: string, synchronous: boolean): Promise<void>
           SetSessionCompactionModel(
             sessionId: string,
             providerId: string,
@@ -722,6 +732,7 @@ export const backend = {
   createDirectory: (parentPath: string, name: string) =>
     app().CreateDirectory(parentPath, name),
   pickDirectory: () => app().PickDirectory(),
+  readClipboardImage: () => app().ReadClipboardImage(),
   readAttachment: (path: string, mimeType: string) => app().ReadAttachment(path, mimeType),
   attachmentPath: (path: string) => app().AttachmentPath(path),
   revealAttachment: (path: string) => app().RevealAttachment(path),
@@ -741,6 +752,8 @@ export const backend = {
   clearSessionMessages: (sessionId: string) => app().ClearSessionMessages(sessionId),
   setSessionCompactionModel: (sessionId: string, providerId: string, modelId: string) =>
     app().SetSessionCompactionModel(sessionId, providerId, modelId),
+  setSessionCompactionSync: (sessionId: string, synchronous: boolean) =>
+    app().SetSessionCompactionSync(sessionId, synchronous),
   resolveAsk: (requestId: string, answer: string) => app().ResolveAsk(requestId, answer),
 
   listSubAgents: async () => (await app().ListSubAgents()) ?? [],

@@ -161,7 +161,20 @@ func (b *Browser) Read(rawPath string) (FileContent, error) {
 		return out, nil
 	}
 	if !utf8.Valid(chunk) {
-		chunk = trimInvalidTail(chunk)
+		// 只允许读取上限切断最后一个字符，不能把非 UTF-8 文件误判为短文本。
+		if out.Truncated {
+			last := len(chunk) - 1
+			for last > 0 && !utf8.RuneStart(chunk[last]) {
+				last--
+			}
+			if !utf8.FullRune(chunk[last:]) {
+				chunk = chunk[:last]
+			}
+		}
+		if !utf8.Valid(chunk) {
+			out.Binary = true
+			return out, nil
+		}
 	}
 	out.Content = string(chunk)
 	out.TotalLines = countLines(out.Content)
@@ -226,14 +239,6 @@ func indexByte(buf []byte, target byte) int {
 	return -1
 }
 
-// trimInvalidTail 去掉截断造成的残缺 UTF-8 尾部。
-func trimInvalidTail(buf []byte) []byte {
-	for len(buf) > 0 && !utf8.Valid(buf) {
-		buf = buf[:len(buf)-1]
-	}
-	return buf
-}
-
 // languageOf 按扩展名猜测语法高亮语言，未知返回空。
 func languageOf(path string) string {
 	switch strings.ToLower(filepath.Ext(path)) {
@@ -283,11 +288,6 @@ type BinaryContent struct {
 	Truncated bool `json:"truncated"`
 }
 
-// ReadBinary 读取工作区内的任意文件并编码为 data URL，供界面预览。
-//
-// 不做 MIME 白名单：预览是只读展示，用户明确要求任何文件都能预览。
-// 但边界仍然只有一个：路径必须落在工作区内（同一个 workspace.resolve），
-// 越界直接报错，不会变成「从界面读宿主任意文件」的通道。
 // ReadBinary 读取一个文件并编码为 data URL，供界面预览。
 //
 // 与 Read 同一套边界：允许工作区外的绝对路径，但只读、不进模型上下文。
@@ -314,11 +314,12 @@ func (b *Browser) ReadBinary(rawPath string) (BinaryContent, error) {
 	}
 	defer handle.Close()
 
-	buf := make([]byte, maxPreviewBytes+1)
-	n, readErr := io.ReadFull(handle, buf)
-	if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
-		return BinaryContent{}, readErr
+	// 小图片按实际内容分配，避免连续切换时为每张图预分配 24 MiB。
+	buf, err := io.ReadAll(io.LimitReader(handle, maxPreviewBytes+1))
+	if err != nil {
+		return BinaryContent{}, fmt.Errorf("读取预览文件失败: %w", err)
 	}
+	n := len(buf)
 	if n > maxPreviewBytes {
 		n = maxPreviewBytes
 		out.Truncated = true
@@ -344,7 +345,9 @@ func mimeOf(path string) string {
 		return "image/svg+xml"
 	case ".avif":
 		return "image/avif"
-	case ".mp4":
+	case ".ico":
+		return "image/x-icon"
+	case ".mp4", ".m4v":
 		return "video/mp4"
 	case ".webm":
 		return "video/webm"
@@ -352,11 +355,17 @@ func mimeOf(path string) string {
 		return "video/quicktime"
 	case ".mkv":
 		return "video/x-matroska"
+	case ".avi":
+		return "video/x-msvideo"
+	case ".ogv":
+		return "video/ogg"
+	case ".aac":
+		return "audio/aac"
 	case ".mp3":
 		return "audio/mpeg"
 	case ".wav":
 		return "audio/wav"
-	case ".ogg":
+	case ".ogg", ".oga", ".opus":
 		return "audio/ogg"
 	case ".m4a":
 		return "audio/mp4"

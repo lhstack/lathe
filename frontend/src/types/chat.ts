@@ -274,7 +274,7 @@ export interface ChatContextState {
   promptTokens: number
   completionTokens: number
   /**
-   * 上下文占用水位（最近一次请求的输入 token），压缩后归零。
+   * 当前上下文占用：最近一次有效请求的用量加增量估算。
    *
    * 与累计值分开：累计值是历史总和，用它算占比会让压缩看起来没生效。
    */

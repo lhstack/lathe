@@ -64,8 +64,7 @@ export default function ContextPanel({
   const done = context.todos.filter((todo) => todo.status === 'completed').length
   const total = context.todos.length
   const tokens = context.promptTokens + context.completionTokens
-  // 占用水位只看输入侧：输出 token 不进入下一轮的提示词，
-  // 而且水位是「最近一次请求」，压缩后会归零，不会像累计值那样只增不减。
+  // 水位由后端按压缩计数口径推送，流式估算会在拿到真实用量时校准。
   const used = context.contextUsed
   const limit = runtime?.contextTokens ?? 0
   const ratio = limit > 0 ? Math.min(used / limit, 1) : 0
@@ -110,7 +109,7 @@ export default function ContextPanel({
           </span>
         </div>
         {limit > 0 ? (
-          <div className="context-meter" title={`${used} / ${limit} tokens 后触发压缩`}>
+          <div className="context-meter" title={`当前占用约 ${used.toLocaleString()} tokens，达到 ${runtime?.compactionThreshold?.toLocaleString()} tokens（95%）自动压缩`}>
             <span
               className={`context-meter-fill${ratio > 0.85 ? ' warn' : ''}`}
               style={{ width: `${Math.max(ratio * 100, used > 0 ? 2 : 0)}%` }}

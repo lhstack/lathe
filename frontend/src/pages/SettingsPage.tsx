@@ -219,11 +219,10 @@ export default function SettingsPage({ onChanged }: Props) {
           </section>
 
           <section className="settings-card">
-            <div className="settings-card-head">历史压缩阈值</div>
+            <div className="settings-card-head">上下文上限与自动压缩</div>
             <div className="settings-card-desc">
-              会话历史超过该 token 数时触发 L2 摘要压缩。设为 0 表示跟随模型自身的上下文窗口
-              （当前生效{' '}
-              {runtime?.contextTokens ? runtime.contextTokens.toLocaleString() : '—'}）。
+              上下文占用达到上限的 95% 时自动压缩。设为 0 时跟随模型的上下文窗口。
+              {runtime && `当前上限 ${runtime.contextTokens.toLocaleString()}，压缩阈值 ${runtime.compactionThreshold.toLocaleString()} tokens。`}
             </div>
             <Space>
               <InputNumber

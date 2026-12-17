@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -334,10 +336,9 @@ func TestEmitSummaryIfChangedOnlyOnAdvance(t *testing.T) {
 		t.Fatalf("mark summarized: %v", err)
 	}
 	service.emitSummaryIfChanged(ctx, "s1", before)
-	// 摘要边界前移时，除压缩事件外还必须推一条用量事件把占用水位归零：
-	// 否则界面会停在压缩前的高位，表现为「压缩成功但占用没变」。
-	if len(emitter.names) != 2 || emitter.names[0] != "agent:summarize" || emitter.names[1] != "agent:usage" {
-		t.Fatalf("emitted %v, want [agent:summarize agent:usage]", emitter.names)
+	// 水位在压缩完成和后续模型回报时实时推送；回合末尾不能再次归零。
+	if len(emitter.names) != 1 || emitter.names[0] != "agent:summarize" {
+		t.Fatalf("emitted %v, want [agent:summarize]", emitter.names)
 	}
 }
 
@@ -554,8 +555,11 @@ func TestFlushAssistantMergesStreamChunks(t *testing.T) {
 	if len(messages[0].ToolCalls) != 1 || messages[0].ToolCalls[0].ID != "call_1" {
 		t.Fatalf("tool calls = %+v, want call_1", messages[0].ToolCalls)
 	}
-	if len(emitter.names) != 0 {
-		t.Fatalf("flush should not emit events, got %v", emitter.names)
+	if len(emitter.names) != 1 || emitter.names[0] != "agent:usage" {
+		t.Fatalf("flush should update usage once, got %v", emitter.names)
+	}
+	if state, err := st.GetSession(ctx, "s1"); err != nil || state.ContextUsed != 10 {
+		t.Fatalf("missing usage should estimate text and tool call: %d, %v", state.ContextUsed, err)
 	}
 }
 
@@ -876,6 +880,39 @@ func TestCreateSessionFallsBackToDefaultWorkDir(t *testing.T) {
 	}
 }
 
+func TestDefaultDirectoryGrouping(t *testing.T) {
+	ctx := t.Context()
+	service, st, _, _ := newTestService(t)
+	dir := t.TempDir()
+	service.cfg.WorkDir = dir
+	other, err := service.CreateSession(ctx, "默认", "")
+	if err != nil || other.WorkDir != dir || !other.UseDefaultDir {
+		t.Fatalf("default = %+v, err = %v", other, err)
+	}
+	project, err := service.CreateSession(ctx, "项目", dir)
+	if err != nil || project.WorkDir != dir || project.UseDefaultDir {
+		t.Fatalf("explicit = %+v, err = %v", project, err)
+	}
+	branch, err := st.BranchSession(ctx, other.ID, "branch", "分支", 0)
+	if err != nil || !branch.UseDefaultDir || branch.WorkDir != dir {
+		t.Fatalf("branch = %+v, err = %v", branch, err)
+	}
+	service.cfg.WorkDir = t.TempDir()
+	list, err := st.ListSessions(ctx)
+	if err != nil || len(list) != 3 {
+		t.Fatalf("sessions = %+v, err = %v", list, err)
+	}
+	for _, s := range list {
+		if s.WorkDir != dir || s.UseDefaultDir != (s.ID != project.ID) {
+			t.Fatalf("unexpected grouping after changing default: %+v", s)
+		}
+	}
+	service.cfg.WorkDir = filepath.Join(dir, "removed")
+	if _, err := service.CreateSession(ctx, "默认目录不存在", ""); err == nil {
+		t.Fatal("missing default directory should be rejected")
+	}
+}
+
 // TestCreateSessionRejectsMissingWorkDir 验证不存在的目录必须显式报错而不是静默回落。
 func TestCreateSessionRejectsMissingWorkDir(t *testing.T) {
 	ctx := context.Background()
@@ -1014,7 +1051,14 @@ func TestCompactFailureKeepsHistory(t *testing.T) {
 		t.Fatalf("load summary: %v", err)
 	}
 
-	// 测试环境没有可用的真实模型端点，摘要一定失败。
+	// 明确由本地端点拒绝摘要，不依赖外网是否可达或真实网关的超时策略。
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "summary rejected", http.StatusBadRequest)
+	}))
+	t.Cleanup(server.Close)
+	if err := st.UpdateProvider(ctx, store.Provider{ID: "p1", Name: "test", BaseURL: server.URL, Protocol: config.ProtocolOpenAIChat}); err != nil {
+		t.Fatal(err)
+	}
 	// 失败必须在摘要阶段，不能停在构造阶段：阈值缺失曾让
 	// /compact 直接报 “at least one of contextTokens or contextMessages ...”。
 	if _, err := service.Compact(ctx, "s1"); err == nil {

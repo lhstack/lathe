@@ -41,6 +41,7 @@ func Compact(ctx context.Context, opts Options, messages []*schema.Message) (str
 		return "", errors.New("agent: summarization middleware does not expose Summarize")
 	}
 
+	messages = summaryHistory(messages)
 	after, err := compactor.Summarize(ctx, &adk.ChatModelAgentState{Messages: messages})
 	if err != nil {
 		return "", fmt.Errorf("agent: summarize history: %w", err)

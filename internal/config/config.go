@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -31,21 +32,20 @@ const (
 // 供应商协议取值。
 //
 // 协议决定请求形状与推理参数，不能只看 BaseURL 猜：
-// OpenAI 兼容网关、Anthropic、Responses 三者的推理表达完全不同。
+// 不同协议的端点、鉴权和推理参数不同。
 // 空值一律按 OpenAI chat completions 处理（旧库的存量行就是这个含义）。
 const (
 	// ProtocolOpenAIChat 是 OpenAI / 兼容网关的 chat completions 协议。
-	ProtocolOpenAIChat = "openai-chat"
+	ProtocolOpenAIChat      = "openai-chat"
+	ProtocolOpenAIResponses = "openai-responses"
+	ProtocolGemini          = "gemini"
 	// ProtocolAnthropic 是 Anthropic Messages 协议。
 	ProtocolAnthropic = "anthropic"
 )
 
 // Protocols 返回当前支持的协议。
-//
-// 不含 Responses：其 eino 适配器是 AgenticMessage 体系，与现有装配不兼容，
-// 等单独迁移后再加进来。
 func Protocols() []string {
-	return []string{ProtocolOpenAIChat, ProtocolAnthropic}
+	return []string{ProtocolOpenAIChat, ProtocolOpenAIResponses, ProtocolAnthropic, ProtocolGemini}
 }
 
 // Protocol 把空值归一为默认协议。
@@ -59,16 +59,14 @@ func Protocol(raw string) string {
 
 // IsValidProtocol 判断协议是否受支持。空值合法（等同 OpenAI chat）。
 func IsValidProtocol(raw string) bool {
-	switch Protocol(raw) {
-	case ProtocolOpenAIChat, ProtocolAnthropic:
-		return true
-	default:
-		return false
-	}
+	return slices.Contains(Protocols(), Protocol(raw))
 }
 
 // DefaultAnthropicBaseURL 是 Anthropic 协议的默认端点。
 const DefaultAnthropicBaseURL = "https://api.anthropic.com"
+
+// DefaultGeminiBaseURL 不含版本号，SDK 与探测共用版本解析。
+const DefaultGeminiBaseURL = "https://generativelanguage.googleapis.com"
 
 // DefaultAnthropicModelName 是新建 Anthropic 供应商时登记的默认模型。
 const DefaultAnthropicModelName = "claude-sonnet-4-5"
@@ -93,7 +91,7 @@ const (
 // 驱动层不校验具体取值，供应商不支持时由服务端返回 400，错误必须原样上报，
 // 不得静默降级到其它级别。
 //
-// **两个协议各自定义档位**，不要用一份枚举跨协议硬套：
+// 各协议独立定义档位，不跨协议硬套。
 // Anthropic 的 effort 只有 low/medium/high/xhigh/max，没有 none/minimal。
 // 具体取值见 ReasoningLevelsFor / IsValidReasoningFor。
 const (
@@ -124,7 +122,10 @@ func anthropicReasoningLevels() []string {
 
 // ReasoningLevelsFor 返回某个协议下可选的推理级别。
 func ReasoningLevelsFor(protocol string) []string {
-	if Protocol(protocol) == ProtocolAnthropic {
+	switch Protocol(protocol) {
+	case ProtocolGemini:
+		return []string{ReasoningMinimal, ReasoningLow, ReasoningMedium, ReasoningHigh, ReasoningXHigh, ReasoningMax}
+	case ProtocolAnthropic:
 		return anthropicReasoningLevels()
 	}
 	return ReasoningLevels()

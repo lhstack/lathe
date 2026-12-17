@@ -1,48 +1,47 @@
 package agent
 
 import (
-	"context"
 	"unicode"
 
 	"github.com/cloudwego/eino/adk/middlewares/summarization"
 	"github.com/cloudwego/eino/schema"
 )
 
-// tokenEstimator 是压缩中间件使用的 token 估算器。
-//
-// 为什么必须自建：eino 的默认计数器 `defaultTypedTokenCounter` 有两个问题，
-// 合起来会让自动压缩在本项目里**永远不触发**：
-//
-//  1. 它的起点是「从末尾往前找第一条带 ResponseMeta.Usage.TotalTokens 的助手消息」。
-//     本项目历史由 SQLite 回放（chat.toSchemaMessage 只还原正文与工具调用），
-//     这条路径上没有任何消息带 ResponseMeta，于是 baseTokens 恒为 0，
-//     整个估算退化成「把全部消息的字符数加起来 / 4」。
-//
-//  2. `/ 4` 是英文经验值。中文（以及任何 CJK）在多数分词器里约 1 字 1 token，
-//     按 /4 算会低估约 4 倍。实测某轮真实 prompt 已到 250398（窗口 252000），
-//     而默认计数器只报 185801，只有阈值的 73.7%——阈值形同虚设。
-//
-// 这里改成两层：
-//   - 起点优先用宿主传入的真实水位（上一次请求供应商回报的 prompt_tokens）；
-//   - 增量按 CJK 感知的规则估算，CJK 字符按 1 token/字，其余按 4 字符/token。
-//
-// 估算仍然是估算（本机没有分词器），但它与真实值的偏差从「4 倍」收敛到可接受范围，
-// 而且一旦拿到真实水位，后续判断就是以真实值为基础的线性外推。
-type tokenEstimator struct {
-	// base 是起点：上一次真实请求的输入侧 token 数。0 表示拿不到，退化为全量估算。
-	base int
+// ContextTokens 使用最近一次完整请求的用量（已包含系统提示、工具定义和回复）。
+// 适配器已把缓存读写计入输入，不再额外叠加。只有输入时补估本条回复。
+func ContextTokens(msg *schema.Message) int {
+	if msg == nil || msg.Role != schema.Assistant || msg.ResponseMeta == nil || msg.ResponseMeta.Usage == nil {
+		return 0
+	}
+	u := msg.ResponseMeta.Usage
+	// 流式分片可能分别回报输入和输出，合并后的 total 只是其中较大的一个。
+	// 部分网关把唯一上报的一项同时填入 total，不能把纯输出当成整个窗口，
+	// 也不能因 total == prompt 而漏算刚刚生成的回复。
+	if u.TotalTokens > u.PromptTokens+u.CompletionTokens {
+		return u.TotalTokens
+	}
+	if u.PromptTokens <= 0 {
+		return 0
+	}
+	if u.CompletionTokens > 0 {
+		return u.PromptTokens + u.CompletionTokens
+	}
+	return u.PromptTokens + EstimateMessageTokens(msg)
 }
 
-// min 实现 summarizes.TokenCounter 的签名。
-//
-// 每次都从「消息列表 + 工具描述」重新算，而不是缓存中间结果：
-// 中间件会在一次请求前调一次，历史长度随时可能因压缩而变化。
-func (e tokenEstimator) count(_ context.Context, input *summarization.TokenCounterInput) (int, error) {
+// estimateContext 每次都从当前消息序列寻找用量锚点。压缩替换历史后，
+// 旧锚点随之消失；同一轮内多次调用模型也会自动切到最新的用量。
+func estimateContext(input *summarization.TokenCounterInput, pending func(string) []schema.MessageInputPart) (estimated, base int) {
 	if input == nil {
-		return e.base, nil
+		return 0, 0
+	}
+	for i := len(input.Messages) - 1; i >= 0; i-- {
+		if base := ContextTokens(input.Messages[i]); base > 0 {
+			return base + estimateMessagesTokens(input.Messages[i+1:], pending), base
+		}
 	}
 
-	// 工具描述本身也进提示词，必须计入，否则工具多的会话会被系统性低估。
+	// 没有可靠用量时才全量估算，包括工具定义。
 	toolTokens := 0
 	for _, tool := range input.Tools {
 		if tool == nil {
@@ -56,23 +55,28 @@ func (e tokenEstimator) count(_ context.Context, input *summarization.TokenCount
 		}
 	}
 
-	return e.base + estimateMessagesTokens(input.Messages) + toolTokens, nil
+	return estimateMessagesTokens(input.Messages, pending) + toolTokens, 0
 }
 
 // estimateMessagesTokens 汇总一组消息的估算 token。
-func estimateMessagesTokens(messages []*schema.Message) int {
+func estimateMessagesTokens(messages []*schema.Message, pending func(string) []schema.MessageInputPart) int {
 	total := 0
 	for _, message := range messages {
-		total += estimateMessageTokens(message)
+		total += EstimateMessageTokens(message)
+		// read_img 先把图片存入本轮 loader，真正的注入排在压缩之后。
+		// 已注入的块和已包含在 usage 中的图片都不能再加一遍。
+		if pending != nil && message != nil && message.Role == schema.Tool && message.ToolCallID != "" && len(message.UserInputMultiContent) == 0 {
+			total += estimateInputParts(pending(message.ToolCallID))
+		}
 	}
 	return total
 }
 
-// estimateMessageTokens 估算单条消息的 token。
+// EstimateMessageTokens 估算单条消息的 token。
 //
 // 覆盖历史回放里真实会出现的内容：正文、思考内容、工具调用参数、工具结果、
 // 以及多模态部分（图片等按固定占位计）。
-func estimateMessageTokens(message *schema.Message) int {
+func EstimateMessageTokens(message *schema.Message) int {
 	if message == nil {
 		return 0
 	}
@@ -85,36 +89,44 @@ func estimateMessageTokens(message *schema.Message) int {
 		total += estimateTextTokens(call.Function.Arguments)
 	}
 
-	// 多模态内容：文本部分按实际字符，图片/音频/视频按固定占位。
-	// 用户消息的附件清单也在 UserInputMultiContent 之外，正文已计入。
-	for _, part := range message.UserInputMultiContent {
-		if part.Text != "" {
-			total += estimateTextTokens(part.Text)
-			continue
-		}
-		total += multimodalTokenPlaceholder
+	total += estimateInputParts(message.UserInputMultiContent)
+	for _, part := range message.MultiContent {
+		total += estimatePart(part.Type, part.Text)
 	}
 
 	for _, part := range message.AssistantGenMultiContent {
-		if part.Text != "" {
-			total += estimateTextTokens(part.Text)
-			continue
-		}
 		if part.Reasoning != nil {
 			total += estimateTextTokens(part.Reasoning.Text)
 			continue
 		}
-		total += multimodalTokenPlaceholder
+		total += estimatePart(part.Type, part.Text)
 	}
 
 	return total
 }
 
-// multimodalTokenPlaceholder 是单个媒体部分的估算 token。
-//
-// 具体值取决于供应商的图像分块策略（常见 85~1600/张），
-// 这里取一个中间值：它只用于触发压缩的阈值判断，不影响实际发送内容。
-const multimodalTokenPlaceholder = 800
+func estimateInputParts(parts []schema.MessageInputPart) int {
+	total := 0
+	for _, part := range parts {
+		total += estimatePart(part.Type, part.Text)
+	}
+	return total
+}
+
+func estimatePart(kind schema.ChatMessagePartType, text string) int {
+	switch kind {
+	case schema.ChatMessagePartTypeImageURL:
+		// Pi 的图片块按 4800 字符 / 4 估算，与文件大小、Base64 长度无关。
+		return 1200
+	case schema.ChatMessagePartTypeText:
+		return estimateTextTokens(text)
+	default:
+		if text != "" {
+			return estimateTextTokens(text)
+		}
+		return 800 // 其他媒体沿用原占位值。
+	}
+}
 
 // estimateTextTokens 按字符构成估算 token。
 //
@@ -122,19 +134,26 @@ const multimodalTokenPlaceholder = 800
 // 这样同一个估算器同时适配中文项目与英文代码：纯代码文本仍走 /4，
 // 中文正文不会被低估 4 倍。
 func estimateTextTokens(text string) int {
-	if text == "" {
-		return 0
-	}
+	var counter TextCounter
+	counter.Add(text)
+	return counter.Tokens()
+}
 
-	cjk, other := 0, 0
+// TextCounter 跨流式分片累积，避免每个英文碎片都向上取整。
+type TextCounter struct{ units int }
+
+func (c *TextCounter) Add(text string) {
 	for _, r := range text {
 		if isCJK(r) {
-			cjk++
-			continue
+			c.units += 4
+		} else {
+			c.units++
 		}
-		other++
 	}
-	return cjk + (other+3)/4
+}
+
+func (c TextCounter) Tokens() int {
+	return (c.units + 3) / 4
 }
 
 // isCJK 判断一个字符是否属于「约 1 字 1 token」的表意文字范围。
@@ -165,17 +184,6 @@ func estimateJSONTokens(params any) int {
 		return estimateTextTokens(s.String())
 	}
 	return 0
-}
-
-// trimEstimatorBase 把真实水位收敛到合理区间。
-//
-// 负数按 0 处理（未回报）；超过阈值说明上次请求已经贴到窗口边缘，
-// 保留原值让下一次判断立刻触发压缩——这正是需要的信号，不能夹取。
-func trimEstimatorBase(base int) int {
-	if base <= 0 {
-		return 0
-	}
-	return base
 }
 
 // estimatorHint 返回本次估算采用的基准说明，用于日志排查。

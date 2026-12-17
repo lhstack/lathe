@@ -6,6 +6,9 @@
 // 注意语义：这里产出的 data URL 只用于「预览 + 上传落盘」，
 // 从不进入消息正文，也不会作为文本发给模型。
 
+import type { ClipboardEvent } from 'react'
+import { backend } from '../api/backend'
+import { actionError } from './errors'
 import type { AttachmentDraft, AttachmentView } from '../types/chat'
 
 /** 允许的 MIME 类型，与 internal/attachments 的白名单保持一致。 */
@@ -112,16 +115,96 @@ export function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
 }
 
-/** 剪贴板事件里取出图片文件；没有图片时返回空数组。 */
-export function imagesFromClipboard(data: DataTransfer | null): File[] {
-  if (!data) return []
-  const files: File[] = []
-  for (const item of Array.from(data.items)) {
-    if (item.kind !== 'file') continue
-    const file = item.getAsFile()
-    if (file && file.type.startsWith('image/')) {
-      files.push(file)
+/** 纯文本走原生粘贴。图文混合时分别处理选区和附件，不能让 preventDefault 丢掉文字。 */
+export async function pasteWithImages(
+  event: ClipboardEvent<HTMLTextAreaElement>,
+  addFiles: (files: File[]) => Promise<void>,
+  warn: (reason: string) => void,
+) {
+  const data = event.clipboardData
+  const files = Array.from(data.files).filter((file) => file.size && file.type.startsWith('image/'))
+  if (!files.length) {
+    for (const item of Array.from(data.items)) {
+      if (item.kind !== 'file') continue
+      const file = item.getAsFile()
+      if (file?.size && file.type.startsWith('image/')) files.push(file)
     }
   }
-  return files
+
+  const html = data.getData('text/html')
+  let text = data.getData('text/plain')
+  let images: HTMLImageElement[] = []
+  if (/<img\b/i.test(html)) {
+    // template 的内容不会执行脚本或加载资源。只使用剪贴板内的图片字节，
+    // 不根据外部 HTML 访问 file:// 路径或带跟踪参数的网络地址。
+    const template = document.createElement('template')
+    template.innerHTML = html
+    const fragment = template.content
+    images = Array.from(fragment.querySelectorAll('img'))
+    if (!text) {
+      fragment.querySelectorAll('style,script,noscript').forEach((node) => node.remove())
+      fragment.querySelectorAll('br,p,div,li,tr').forEach((node) => node.after('\n'))
+      text = (fragment.textContent ?? '').trim()
+    }
+  }
+  const imageHint = Array.from(data.items).some((item) => item.type.startsWith('image/'))
+  if (!files.length && !images.length && !imageHint) return
+  // await 之前完成选区替换，不能在位图返回时覆盖用户后续输入。
+  event.preventDefault()
+  if (text) {
+    const input = event.currentTarget
+    input.setRangeText(text, input.selectionStart, input.selectionEnd, 'end')
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+  }
+  // 文件足够时直接使用，避免同一张图的 file / HTML / 位图被重复添加。
+  if (files.length && files.length >= images.length) return addFiles(files)
+
+  let failure = ''
+  const slots = images.map((image, index) => {
+    const src = image.getAttribute('src') ?? ''
+    if (!/^data:/i.test(src)) return undefined
+    try {
+      return embeddedImage(src, index + 1)
+    } catch (err) {
+      failure = actionError('读取内嵌图片失败', err)
+      return undefined
+    }
+  })
+  if (!slots.length) slots.push(undefined)
+  // 先按文档顺序补入文件。Windows 只提供一张位图，且通常就是 file 的
+  // 另一种表示，因此 WebView 未提供任何图片字节时才调用系统剪贴板。
+  for (let i = 0; i < slots.length && files.length; i++) {
+    if (!slots[i]) slots[i] = files.shift()
+  }
+  if (!slots.some(Boolean)) {
+    try {
+      const bitmap = await backend.readClipboardImage()
+      if (bitmap) slots[0] = embeddedImage(bitmap, 1)
+    } catch (err) {
+      failure = actionError('读取剪贴板图片失败', err)
+    }
+  }
+  const attachments = slots.filter((file): file is File => Boolean(file))
+  const missing = slots.length - attachments.length
+  if (missing) warn(failure || `剪贴板中缺少 ${missing} 张图片的数据，请单独复制图片或添加附件`)
+  if (attachments.length) await addFiles(attachments)
+}
+
+function embeddedImage(src: string, index: number): File {
+  const header = /^data:(image\/(?:png|jpe?g|gif|webp));base64,/i.exec(src)
+  if (!header) throw new Error('不支持的剪贴板图片格式')
+  const mime = header[1].toLowerCase()
+  const encoded = src.slice(header[0].length).replace(/\s/g, '')
+  if (encoded.length > Math.ceil(MAX_IMAGE_BYTES / 3) * 4) throw new Error('剪贴板图片超过 8 MB')
+  let binary: string
+  try {
+    binary = atob(encoded)
+  } catch {
+    throw new Error('剪贴板图片数据不完整')
+  }
+  if (!binary.length) throw new Error('剪贴板图片为空')
+  if (binary.length > MAX_IMAGE_BYTES) throw new Error('剪贴板图片超过 8 MB')
+  const bytes = new Uint8Array(binary.length)
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
+  return new File([bytes], `粘贴图片-${index}.${mime.slice(6)}`, { type: mime })
 }

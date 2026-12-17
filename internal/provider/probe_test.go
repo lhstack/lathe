@@ -84,7 +84,7 @@ func TestProbeModelsKeepsOpenAIShape(t *testing.T) {
 
 // TestProbeModelsRejectsUnknownProtocol 验证未知协议不会被当成 OpenAI 兼容处理。
 func TestProbeModelsRejectsUnknownProtocol(t *testing.T) {
-	if _, err := ProbeModels(context.Background(), "openai-responses", "http://127.0.0.1:1", "sk-test"); err == nil {
+	if _, err := ProbeModels(context.Background(), "unsupported", "http://127.0.0.1:1", "sk-test"); err == nil {
 		t.Fatal("unknown protocol should be rejected")
 	}
 }

@@ -68,7 +68,7 @@ func TestAnthropicMaxTokensClampsToContextWindow(t *testing.T) {
 	cases := []struct {
 		window int
 		maxOut int
-		// nonStream 模拟压缩摘要那条非流式路径。
+		// nonStream 开启保守的输出预算上限。
 		nonStream bool
 		want      int
 	}{
@@ -84,7 +84,7 @@ func TestAnthropicMaxTokensClampsToContextWindow(t *testing.T) {
 		{window: 4000, maxOut: 32000, want: 4000},
 		// 预算为 0 与负数同义：不指定。
 		{window: 200000, maxOut: -5, want: anthropicMaxOutputTokens},
-		// 非流式（压缩摘要）必须夹回保守上限：Anthropic SDK 会对非流式请求
+		// 非流式请求必须夹回保守上限：Anthropic SDK 会对非流式请求
 		// 按 max_tokens 估算耗时，超了直接拒绝发送。
 		{window: 200000, maxOut: 65536, nonStream: true, want: anthropicMaxOutputTokens},
 		{window: 200000, maxOut: 2000, nonStream: true, want: 2000},
@@ -124,7 +124,7 @@ func TestNewChatModelRejectsUnknownProtocol(t *testing.T) {
 		BaseURL:      config.DefaultBaseURL,
 		APIKey:       "sk-test",
 		ModelName:    config.DefaultModelName,
-		Protocol:     "openai-responses",
+		Protocol:     "unsupported",
 	})
 	if err == nil {
 		t.Fatal("unknown protocol should be rejected")

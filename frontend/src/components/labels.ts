@@ -19,12 +19,16 @@ export const APPROVAL_HINTS: Record<string, string> = {
 /** 供应商协议：取值与后端 config.Protocol* 一致。 */
 export const PROTOCOL_LABELS: Record<string, string> = {
   'openai-chat': 'OpenAI 兼容（chat completions）',
+  'openai-responses': 'OpenAI Responses',
+  gemini: 'Google Gemini',
   anthropic: 'Anthropic Messages',
 }
 
 /** 协议的补充说明，用于供应商表单。 */
 export const PROTOCOL_HINTS: Record<string, string> = {
   'openai-chat': '适配 OpenAI 与绝大多数兼容网关，推理用 reasoning_effort',
+  'openai-responses': '使用 /responses，推理用 reasoning.effort，历史由本地管理',
+  gemini: '原生 Gemini API（默认 v1beta），使用 API Key，不是 OpenAI 兼容端点',
   anthropic: '官方 Anthropic 端点，推理是「thinking 开关 + output_config.effort」',
 }
 
@@ -48,8 +52,8 @@ export const REASONING_HINTS: Record<string, string> = {
   low: '少量推理，适合确定性强的机械任务',
   medium: '平衡档，多数任务的默认选择',
   high: '充分推理，适合复杂重构与多步排查',
-  xhigh: '比高更高的推理预算，仅 Anthropic 提供',
-  max: '推理预算拉满，仅 Anthropic 提供，耗时与费用最高',
+  xhigh: '比高更高的推理预算，仅部分模型支持',
+  max: '最高推理预算，仅部分模型支持，耗时与费用最高',
 }
 
 /**
@@ -133,6 +137,14 @@ export function protocolLabel(protocol: string): string {
 
 /** 返回某个协议下推理级别的说明。 */
 export function reasoningHint(protocol: string, level: string): string {
+  if (protocol === 'gemini' && level) {
+    const budgets: Record<string, number> = { minimal: 128, low: 1024, medium: 4096, high: 8192, xhigh: 16384, max: 24576 }
+    if (level === 'xhigh' || level === 'max') {
+      const budget = level === 'max' ? 'Pro 32768 / Flash 24576' : '16384'
+      return `Gemini 2.5：${budget} tokens；其他模型仅支持扩展档的网关可用（${level.toUpperCase()}），原生最高为 HIGH`
+    }
+    return `Gemini 2.5：${budgets[level]} tokens；其他模型：thinkingLevel = ${level.toUpperCase()}，支持档位因模型而异`
+  }
   const table = protocol === 'anthropic' ? ANTHROPIC_REASONING_HINTS : REASONING_HINTS
   return table[level] ?? ''
 }

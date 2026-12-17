@@ -92,7 +92,7 @@ func TestCreateProviderStillRequiresAPIKey(t *testing.T) {
 func TestCreateProviderRejectsUnknownProtocol(t *testing.T) {
 	app, _ := newTestApp(t)
 
-	if _, err := app.CreateProvider("openai", "", "sk-test", "", "openai-responses"); err == nil {
+	if _, err := app.CreateProvider("openai", "", "sk-test", "", "unsupported"); err == nil {
 		t.Fatal("unknown protocol should be rejected")
 	} else if !strings.Contains(err.Error(), "不支持的协议") {
 		t.Fatalf("err = %v, want unknown protocol error", err)
@@ -117,6 +117,22 @@ func TestCreateAnthropicProviderUsesAnthropicDefaults(t *testing.T) {
 	// 不再自动落默认模型：建完就是一个空供应商，模型由用户显式添加。
 	if len(view.Models) != 0 {
 		t.Fatalf("models = %+v, want 空（不自动添加默认模型）", view.Models)
+	}
+}
+
+func TestNewProtocolDefaults(t *testing.T) {
+	app, _ := newTestApp(t)
+	for protocol, base := range map[string]string{
+		config.ProtocolGemini:          config.DefaultGeminiBaseURL,
+		config.ProtocolOpenAIResponses: config.DefaultBaseURL,
+	} {
+		view, err := app.CreateProvider(protocol, "", "sk-test", "custom", protocol)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if view.BaseURL != base || view.Protocol != protocol || len(view.Models) != 1 || view.Models[0].Reasoning != "" {
+			t.Fatalf("unexpected %s defaults: %+v", protocol, view)
+		}
 	}
 }
 

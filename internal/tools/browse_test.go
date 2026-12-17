@@ -148,6 +148,45 @@ func TestBrowserReadTruncatesLargeFile(t *testing.T) {
 	}
 }
 
+func TestBrowserPreviewUTF8Boundary(t *testing.T) {
+	browser, root := newBrowser(t)
+	prefix := strings.Repeat("a", maxBrowseBytes-1)
+	for _, test := range []struct {
+		input  string
+		want   string
+		binary bool
+	}{
+		{prefix + "好", prefix, false},
+		{"abc\xffxyz", "", true},
+		{"\xff" + prefix + "好", "", true},
+	} {
+		if err := os.WriteFile(filepath.Join(root, "test.txt"), []byte(test.input), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		file, err := browser.Read("test.txt")
+		if err != nil || file.Content != test.want || file.Binary != test.binary {
+			t.Fatalf("preview: binary=%v len=%d err=%v", file.Binary, len(file.Content), err)
+		}
+	}
+}
+
+func TestBrowserPreviewMedia(t *testing.T) {
+	browser, root := newBrowser(t)
+	for name, mime := range map[string]string{
+		"a.PNG": "image/png", "b.ico": "image/x-icon", "c.pdf": "application/pdf",
+		"d.aac": "audio/aac", "e.avi": "video/x-msvideo", "f.opus": "audio/ogg",
+		"g.ogv": "video/ogg", "h.m4v": "video/mp4", "i.oga": "audio/ogg",
+	} {
+		if err := os.WriteFile(filepath.Join(root, name), []byte("img"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		file, err := browser.ReadBinary(name)
+		if err != nil || file.MimeType != mime || file.DataURL != "data:"+mime+";base64,aW1n" || file.Truncated {
+			t.Fatalf("preview %s: %+v, %v", name, file, err)
+		}
+	}
+}
+
 func TestBrowserRequiresPath(t *testing.T) {
 	browser, _ := newBrowser(t)
 	if _, err := browser.Read("   "); err == nil {

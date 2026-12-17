@@ -109,8 +109,8 @@ function Thumb({ item, onError }: { item: AttachmentView; onError?: (message: st
     return <div className="msg-attachment loading">载入中…</div>
   }
 
-  // 预览遮罩里的图片也要能右键：那是用户真正在看的大图。
-  const previewNode = (
+  // 原节点持有缩放、旋转、拖动事件和图片 ref。右键菜单只包裹它，不能换成新的 img。
+  const renderPreview = (image: React.ReactElement) => (
     <Dropdown
       trigger={['contextMenu']}
       menu={{
@@ -122,16 +122,11 @@ function Thumb({ item, onError }: { item: AttachmentView; onError?: (message: st
         },
       }}
     >
-      {/* 包一层 span：Dropdown 需要一个真实 DOM 作为事件落点，img 由 antd 渲染。 */}
       <span
-        style={{ display: 'inline-block' }}
+        style={{ display: 'contents' }}
         onContextMenu={(event) => event.stopPropagation()}
       >
-        <img
-          src={src}
-          alt={item.name || item.mimeType}
-          style={{ maxWidth: '100%', maxHeight: '80vh', objectFit: 'contain' }}
-        />
+        {image}
       </span>
     </Dropdown>
   )
@@ -149,8 +144,7 @@ function Thumb({ item, onError }: { item: AttachmentView; onError?: (message: st
         preview={{
           mask: '查看大图',
           toolbarRender: previewToolbar.toolbarRender,
-          // imageRender 用来把预览中的大图替换成带右键菜单的节点。
-          imageRender: () => previewNode,
+          imageRender: renderPreview,
           onVisibleChange: (visible) => setPreviewOpen(visible),
           visible: previewOpen,
         }}

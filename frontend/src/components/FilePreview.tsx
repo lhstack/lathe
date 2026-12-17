@@ -1,5 +1,10 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { App as AntApp, Modal, Spin } from 'antd'
+import { memo, useEffect, useMemo, useRef, useState } from 'react'
+import { App as AntApp, Button, Image, Modal, Spin } from 'antd'
+import { CopyOutlined, ReloadOutlined, ZoomInOutlined } from '@ant-design/icons'
+import ReactMarkdown from 'react-markdown'
+import remarkGfm from 'remark-gfm'
+import { previewKind } from '../lib/previewKind'
+import { formatBytes } from '../types/chat'
 import { backend, type BinaryContent, type FileContent } from '../api/backend'
 import { actionError } from '../lib/errors'
 import { highlightLines, languageForPath } from '../lib/highlight'
@@ -13,35 +18,96 @@ interface Props {
   onClose: () => void
 }
 
-/** 按扩展名判断是不是该走二进制预览（媒体类）。 */
-function looksLikeMedia(path: string): boolean {
-  // 先去掉 query / fragment：`a.png#L1` 也算图片。
-  const clean = path.split(/[?#]/)[0]
-  return /\.(png|jpe?g|gif|webp|bmp|svg|avif|ico|mp4|webm|mov|mkv|avi|mp3|wav|ogg|m4a|flac|aac|pdf)$/i.test(
-    clean,
-  )
+interface ViewProps {
+  sessionId: string
+  path: string
+  line?: number
+  size?: number
 }
 
-/** 把字节数格式化成人类可读文本。 */
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+/** 抽屉与正文链接共用预览。按路径读取，不依赖父组件的 onClose 等临时回调。 */
+export const FileContentView = memo(function FileContentView(props: ViewProps) {
+  const [attempt, setAttempt] = useState(0)
+  return (
+    <PreviewRequest
+      key={JSON.stringify([props.sessionId, props.path, attempt])}
+      {...props}
+      retry={() => setAttempt(attempt + 1)}
+    />
+  )
+})
+
+function PreviewRequest({ sessionId, path, line, size, retry }: ViewProps & { retry: () => void }) {
+  const [result, setResult] = useState<BinaryContent | FileContent>()
+  const [error, setError] = useState('')
+  const media = previewKind(path) !== 'text'
+  const tooLarge = media && size !== undefined && size > 24 * 1024 * 1024
+  useEffect(() => {
+    if (tooLarge) return
+    let active = true
+    // 连按方向键时跳过中间文件，尤其避免传输多份大图的 base64。
+    const timer = window.setTimeout(async () => {
+      try {
+        const item = media ? await backend.readWorkspaceBinary(sessionId, path)
+          : await backend.readWorkspaceFile(sessionId, path)
+        if (active) setResult(item)
+      } catch (err) {
+        if (active) setError(actionError('打开预览失败', err))
+      }
+    }, 70)
+    return () => {
+      active = false
+      window.clearTimeout(timer)
+    }
+  }, [sessionId, path, media, tooLarge])
+
+  if (tooLarge || (result && 'dataUrl' in result && result.truncated)) {
+    return <div className="preview-unsupported">文件超过 24 MB 预览上限，无法完整显示。</div>
+  }
+  if (error) return (
+    <div className="preview-unsupported" role="alert">
+      <p>{error}</p>
+      <Button size="small" icon={<ReloadOutlined />} onClick={retry}>重试</Button>
+    </div>
+  )
+  if (!result) return <div className="preview-loading"><Spin /></div>
+  if (!result.size) return <div className="preview-unsupported">空文件</div>
+  return 'dataUrl' in result ? <PreviewBody item={result} /> : <TextBody file={result} line={line} />
 }
 
 /** 按 MIME 选择预览元素：图片、视频、音频、PDF，其余一律给说明。 */
 function PreviewBody({ item }: { item: BinaryContent }) {
+  const [failed, setFailed] = useState(false)
+  const [dimensions, setDimensions] = useState('')
+  const [zoomed, setZoomed] = useState(false)
+  const fail = () => setFailed(true)
+  if (failed) return <div className="preview-unsupported">无法解码此文件，文件可能已损坏或当前系统不支持该格式。</div>
   if (item.mimeType.startsWith('image/')) {
-    return <img className="preview-image" src={item.dataUrl} alt={item.path} />
+    return (
+      <div className="preview-picture">
+        <div className="preview-canvas">
+          <Image className="preview-image" src={item.dataUrl} alt={item.path} onError={fail}
+            onLoad={({ target }) => {
+              // antd 会把事件监听器挂在外层容器，实际尺寸来自原生图片。
+              if (target instanceof HTMLImageElement) setDimensions(`${target.naturalWidth} × ${target.naturalHeight}`)
+            }}
+            preview={{ mask: false, visible: zoomed, onVisibleChange: setZoomed, zIndex: 1200 }} />
+        </div>
+        <div className="preview-actions">
+          <span>{dimensions}</span>
+          <Button type="text" size="small" icon={<ZoomInOutlined />} onClick={() => setZoomed(true)}>查看大图</Button>
+        </div>
+      </div>
+    )
   }
   if (item.mimeType.startsWith('video/')) {
-    return <video className="preview-video" src={item.dataUrl} controls />
+    return <video className="preview-video" src={item.dataUrl} controls onError={fail} />
   }
   if (item.mimeType.startsWith('audio/')) {
-    return <audio className="preview-audio" src={item.dataUrl} controls />
+    return <audio className="preview-audio" src={item.dataUrl} controls onError={fail} />
   }
   if (item.mimeType === 'application/pdf') {
-    return <iframe className="preview-frame" src={item.dataUrl} title={item.path} />
+    return <PDFView item={item} />
   }
   // 不做 MIME 白名单，但无法渲染的类型必须说清楚，而不是给一块空白。
   return (
@@ -51,8 +117,25 @@ function PreviewBody({ item }: { item: BinaryContent }) {
   )
 }
 
+// WebView 的 PDF 查看器需要可导航的 URL。换文件时及时释放 blob。
+function PDFView({ item }: { item: BinaryContent }) {
+  const [url, setURL] = useState('')
+  useEffect(() => {
+    const raw = atob(item.dataUrl.slice(item.dataUrl.indexOf(',') + 1))
+    const bytes = new Uint8Array(raw.length)
+    for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i)
+    const src = URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' }))
+    setURL(src)
+    return () => URL.revokeObjectURL(src)
+  }, [item])
+  return url ? <iframe className="preview-frame" src={url} title={item.path} /> : null
+}
+
 /** 文本预览：左侧固定行号列 + 高亮正文，目标行高亮。 */
 function TextBody({ file, line }: { file: FileContent; line?: number }) {
+  const { message } = AntApp.useApp()
+  const markdown = /\.(md|markdown|mdown)$/i.test(file.path)
+  const [reading, setReading] = useState(markdown && !line)
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const targetRef = useRef<HTMLDivElement | null>(null)
 
@@ -76,8 +159,8 @@ function TextBody({ file, line }: { file: FileContent; line?: number }) {
 
   // 逐行高亮：行号列要求每行是独立元素，不能整块 innerHTML。
   const highlighted = useMemo(
-    () => highlightLines(file.content, language),
-    [file.content, language],
+    () => reading || file.binary ? [] : highlightLines(file.content, language),
+    [file.content, file.binary, language, reading],
   )
 
   // 跳转到指定行：直接滚目标行元素，不做行高估算。
@@ -88,12 +171,12 @@ function TextBody({ file, line }: { file: FileContent; line?: number }) {
     if (!container || !target || !line || line <= 0) return
     // 让目标行大致落在可视区上部三分之一处，保留上文语境。
     container.scrollTop = Math.max(0, target.offsetTop - container.clientHeight / 3)
-  }, [file.content, line])
+  }, [file.content, line, reading])
 
   if (file.binary) {
     return (
       <div className="preview-unsupported">
-        这是一个二进制文件（{formatBytes(file.size)}），无法以文本方式显示。
+        此文件不是 UTF-8 文本，暂不支持预览（{formatBytes(file.size)}）。
       </div>
     )
   }
@@ -105,37 +188,51 @@ function TextBody({ file, line }: { file: FileContent; line?: number }) {
           文件较大，只显示了前面一部分（共 {formatBytes(file.size)}）。
         </div>
       ) : null}
-      <div className="preview-note">
-        共 {file.totalLines || lines.length} 行
-        {language ? ` · ${language}` : ''}
-        {line && line > 0 ? ` · 已跳转到第 ${line} 行` : ''}
+      <div className="preview-actions">
+        <span>{file.truncated ? '已加载' : '共'} {file.totalLines} 行{language ? ` · ${language}` : ''}
+          {!reading && line && line > 0 ? ` · 第 ${line} 行` : ''}</span>
+        {markdown && <Button size="small" type="text" onClick={() => setReading(!reading)}>{reading ? '源码' : '阅读'}</Button>}
+        <Button size="small" type="text" icon={<CopyOutlined />} onClick={async () => {
+          try {
+            await navigator.clipboard.writeText(file.content)
+            message.success(file.truncated ? '已复制已加载的部分' : '已复制文本')
+          } catch (err) {
+            message.error(actionError('复制失败', err))
+          }
+        }}>{file.truncated ? '复制片段' : '复制'}</Button>
       </div>
-      <div className="preview-code hljs" ref={scrollRef}>
-        {lines.map((text, index) => {
-          const number = index + 1
-          const focused = Boolean(line && line === number)
-          // `text` 只用于判断空行；内容本身由 highlighted[index] 渲染。
-          const empty = !text
-          return (
-            <div
-              key={number}
-              ref={focused ? targetRef : undefined}
-              className={`preview-code-line${focused ? ' focused' : ''}`}
-            >
-              <span className="preview-code-no">{number}</span>
-              <code
-                className="preview-code-text"
-                // 高亮结果是本地 highlight.js 输出，源码来自工作区文件。
-                dangerouslySetInnerHTML={{ __html: highlighted[index] || (empty ? '\u00a0' : '') }}
-              />
-            </div>
-          )
-        })}
-      </div>
+      {reading ? (
+        <div className="md-body preview-markdown">
+          {/* 文件内容不可信：不执行 HTML、不自动加载外部资源或跳出 WebView。 */}
+          <ReactMarkdown remarkPlugins={[remarkGfm]} components={{
+            img: ({ alt, src }) => <span>[图片：{alt || src}]</span>,
+            a: ({ children, href }) => <span title={href}>{children || href}</span>,
+          }}>{file.content}</ReactMarkdown>
+        </div>
+      ) : (
+        <div className="preview-code hljs" ref={scrollRef}>
+          {lines.map((text, index) => {
+            const number = index + 1
+            const focused = line === number
+            return (
+              <div
+                key={number}
+                ref={focused ? targetRef : undefined}
+                className={`preview-code-line${focused ? ' focused' : ''}`}
+              >
+                <span className="preview-code-no">{number}</span>
+                <code
+                  className="preview-code-text"
+                  dangerouslySetInnerHTML={{ __html: highlighted[index] || (!text ? '\u00a0' : '') }}
+                />
+              </div>
+            )
+          })}
+        </div>
+      )}
     </div>
   )
 }
-
 
 /**
  * 工作区文件预览弹层。
@@ -151,46 +248,6 @@ function TextBody({ file, line }: { file: FileContent; line?: number }) {
  * 放在里面会让「点击正文路径」永远打不开（真实报障）。
  */
 export default function FilePreview({ path, line, sessionId, onClose }: Props) {
-  const [binary, setBinary] = useState<BinaryContent | null>(null)
-  const [text, setText] = useState<FileContent | null>(null)
-  const [loading, setLoading] = useState(false)
-  const { message } = AntApp.useApp()
-
-  const load = useCallback(
-    async (target: string) => {
-      setLoading(true)
-      setBinary(null)
-      setText(null)
-      try {
-        if (looksLikeMedia(target)) {
-          const result = await backend.readWorkspaceBinary(sessionId, target)
-          setBinary(result)
-          if (result.truncated) {
-            message.warning('文件超过预览上限，只读取了前面一部分，可能无法正常显示')
-          }
-          return
-        }
-        const file = await backend.readWorkspaceFile(sessionId, target)
-        setText(file)
-      } catch (err) {
-        message.error(actionError('打开预览失败', err))
-        onClose()
-      } finally {
-        setLoading(false)
-      }
-    },
-    [message, onClose, sessionId],
-  )
-
-  useEffect(() => {
-    if (!path) {
-      setBinary(null)
-      setText(null)
-      return
-    }
-    void load(path)
-  }, [path, load])
-
   return (
     <Modal
       open={Boolean(path)}
@@ -200,15 +257,7 @@ export default function FilePreview({ path, line, sessionId, onClose }: Props) {
       onCancel={onClose}
       destroyOnClose
     >
-      {loading ? (
-        <div className="preview-loading">
-          <Spin />
-        </div>
-      ) : binary ? (
-        <PreviewBody item={binary} />
-      ) : text ? (
-        <TextBody file={text} line={line} />
-      ) : null}
+      {path && <FileContentView path={path} line={line} sessionId={sessionId} />}
     </Modal>
   )
 }

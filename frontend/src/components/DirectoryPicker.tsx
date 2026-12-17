@@ -20,6 +20,7 @@ interface Props {
   confirmText?: string
   onCancel: () => void
   onConfirm: (path: string) => void
+  defaultAction?: { hint: string; onClick: () => void }
 }
 
 /** 面包屑的一段：显示名 + 该段自己的绝对路径。 */
@@ -86,6 +87,7 @@ export default function DirectoryPicker({
   confirmText = '选择此目录',
   onCancel,
   onConfirm,
+  defaultAction,
 }: Props) {
   const [tree, setTree] = useState<DirTree | null>(null)
   const [current, setCurrent] = useState('')
@@ -210,20 +212,23 @@ export default function DirectoryPicker({
       onCancel={onCancel}
       width={640}
       destroyOnClose
-      footer={[
-        <Button key="mkdir" icon={<FolderAddOutlined />} onClick={createFolder}>
-          新建文件夹
-        </Button>,
-        <Button key="native" onClick={() => void pickNative()}>
-          系统选择框
-        </Button>,
-        <Button key="cancel" onClick={onCancel}>
-          取消
-        </Button>,
-        <Button key="ok" type="primary" icon={<CheckOutlined />} onClick={() => void confirm()}>
-          {confirmText}
-        </Button>,
-      ]}
+      footer={
+        <div className="dir-picker-footer">
+          {defaultAction && (
+            <Tooltip title={defaultAction.hint}>
+              <Button type="link" className="dir-picker-default" onClick={defaultAction.onClick}>
+                使用默认目录
+              </Button>
+            </Tooltip>
+          )}
+          <Button icon={<FolderAddOutlined />} onClick={createFolder}>新建文件夹</Button>
+          <Button onClick={() => void pickNative()}>系统选择框</Button>
+          <Button onClick={onCancel}>取消</Button>
+          <Button type="primary" icon={<CheckOutlined />} onClick={() => void confirm()}>
+            {confirmText}
+          </Button>
+        </div>
+      }
     >
       <div className="dir-picker">
         {/* 面包屑：路径长时逐级回退，比反复点「上一级」直观 */}

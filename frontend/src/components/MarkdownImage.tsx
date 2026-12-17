@@ -3,6 +3,7 @@ import { App as AntApp, Image } from 'antd'
 import { SoundOutlined, VideoCameraOutlined } from '@ant-design/icons'
 import { backend } from '../api/backend'
 import { isExternalURL } from '../lib/markdownTarget'
+import { previewKind } from '../lib/previewKind'
 
 /** 正文里出现的内联媒体类型。 */
 type MediaKind = 'image' | 'video' | 'audio' | 'other'
@@ -22,12 +23,10 @@ const THUMB_HEIGHT = 160
 
 /** 按扩展名判断内联媒体类型；无法判定时返回 other。 */
 function mediaKindOf(path: string): MediaKind {
-  const clean = path.split(/[?#]/)[0].toLowerCase()
+  const kind = previewKind(path)
   // 先看扩展名：外链也可能是视频/音频（`![v](https://x/a.mp4)`），
   // 一律当图片会把播放器变成一个破图。
-  if (/\.(mp4|webm|mov|mkv|avi)$/.test(clean)) return 'video'
-  if (/\.(mp3|wav|ogg|m4a|flac|aac)$/.test(clean)) return 'audio'
-  if (/\.(png|jpe?g|gif|webp|bmp|svg|avif|ico)$/.test(clean)) return 'image'
+  if (kind === 'video' || kind === 'audio' || kind === 'image') return kind
   // 外部地址常常没有扩展名（`picsum.photos/seed/x/600/400`），
   // 但它是 `![]()` 进来的，本身就是图片——不要因为猜不出类型而退回「文件」
   // （退回「文件」的后果是：点击去读本地盘，报「打开预览失败」。用户实测报障）

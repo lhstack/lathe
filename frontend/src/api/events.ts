@@ -11,6 +11,7 @@ export const EVENT_USAGE = 'agent:usage'
 export const EVENT_TODOS = 'agent:todos'
 export const EVENT_ASK = 'agent:ask'
 export const EVENT_COMPACTING = 'agent:compacting'
+export const EVENT_COMPACTION_WARNING = 'agent:compaction-warning'
 export const EVENT_QUEUED = 'agent:queued'
 /** 一次模型请求失败、即将重试；界面据此展示重试抽屉。 */
 export const EVENT_RETRY = 'agent:retry'
@@ -21,6 +22,8 @@ export interface DeltaPayload {
   sessionId: string
   content: string
   reasoning?: string
+  /** 当前流式输出的临时估算，结束时由 usage 校准。 */
+  contextUsed?: number
 }
 
 export interface UserPayload {
@@ -62,6 +65,7 @@ export interface ToolPayload {
 }
 
 export interface DonePayload {
+  compactionError?: string
   sessionId: string
   content: string
   /** 本轮更新后的会话标题；缺省表示标题未变。 */
@@ -117,7 +121,7 @@ export interface UsagePayload {
   completionTokens: number
   totalPromptTokens: number
   totalCompletionTokens: number
-  /** 上下文占用水位（最近一次请求的输入侧 token），压缩后归零。 */
+  /** 最近一次有效请求用量加新增内容的估算。 */
   contextUsed: number
 }
 
@@ -131,10 +135,15 @@ export interface AskPayload {
   options?: string[]
 }
 
-/** 压缩开始（手动或自动）。 */
+/** 压缩进度快照，startedAt 为开始时的毫秒时间戳。 */
 export interface CompactingPayload {
   sessionId: string
   manual: boolean
+  sync: boolean
+  model: string
+  startedAt: number
+  runes: number
+  finished: boolean
 }
 
 /** 消息已进入排队、开始执行或队列变化，等当前回合结束后执行。 */

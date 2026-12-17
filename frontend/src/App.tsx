@@ -37,6 +37,7 @@ import DirectoryPicker from './components/DirectoryPicker'
 import CommandPalette from './components/CommandPalette'
 import { approvalLabel } from './components/labels'
 import { actionError, humanizeError } from './lib/errors'
+import { loadProjects, mergeSessions, setProjectVisible, type SidebarProjects } from './lib/sidebarProjects'
 import {
   formatRelativeTime,
   formatTokens,
@@ -129,6 +130,13 @@ function saveContextOpen(open: boolean): void {
 export default function App() {
   const [view, setView] = useState<ViewKey>('chat')
   const [sessions, setSessions] = useState<Session[]>([])
+  const [projects, setProjects] = useState<SidebarProjects>({ dirs: [], removed: [] })
+  const projectKey = useRef('')
+  const listRequest = useRef(0)
+  const runtimeRequest = useRef(0)
+  const selection = useRef(0)
+  const creating = useRef(false)
+  const [creatingDir, setCreatingDir] = useState<string | null>(null)
   const [providers, setProviders] = useState<ProviderView[]>([])
   const [protocolLevels, setProtocolLevels] = useState<Record<string, string[]>>({})
   const [activeId, setActiveId] = useState('')
@@ -146,7 +154,7 @@ export default function App() {
     workDir: string
     kind: 'mcp' | 'skills'
   } | null>(null)
-  // 新建会话必须先选目录，选择器不再区分入口。
+  const [defaultDir, setDefaultDir] = useState('')
   const [newSessionPickerOpen, setNewSessionPickerOpen] = useState(false)
   // 审批记录与右侧面板的刷新信号。
   const [refreshKey, setRefreshKey] = useState(0)
@@ -159,16 +167,29 @@ export default function App() {
   const searchRef = useRef<HTMLInputElement | null>(null)
   const { message, modal } = AntApp.useApp()
 
+  useEffect(() => {
+    if (!projectKey.current) return
+    try {
+      localStorage.setItem(projectKey.current, JSON.stringify(projects))
+    } catch (err) {
+      message.warning(actionError('项目列表只在本次运行中生效，保存失败', err))
+    }
+  }, [projects, message])
+
   // 拉取会话列表；失败时返回 null 并提示，调用方可据此跳过后续动作。
   const refreshSessions = useCallback(async (): Promise<Session[] | null> => {
+    const request = ++listRequest.current
     try {
       const list = await backend.listSessions()
+      if (request !== listRequest.current) return null
+      setProjects((prev) => mergeSessions(prev, list))
       setSessions(list)
       setActiveId((current) =>
         list.some((s) => s.id === current) ? current : (list[0]?.id ?? ''),
       )
       return list
     } catch (err) {
+      if (request !== listRequest.current) return null
       message.error(actionError('加载会话失败', err))
       return null
     }
@@ -184,9 +205,12 @@ export default function App() {
 
   /** 重新读取运行期生效参数：工作目录、AGENTS.md 注入与压缩阈值。 */
   const refreshRuntime = useCallback(async (sessionId: string) => {
+    const request = ++runtimeRequest.current
     try {
-      setRuntime(await backend.runtimeInfo(sessionId))
+      const info = await backend.runtimeInfo(sessionId)
+      if (request === runtimeRequest.current) setRuntime(info)
     } catch (err) {
+      if (request !== runtimeRequest.current) return
       message.error(actionError('读取运行状态失败', err))
     }
   }, [message])
@@ -204,6 +228,14 @@ export default function App() {
         ])
         if (cancelled) return
         setProviders(providersData)
+        projectKey.current = `lathe.sidebar-projects:${info.dataDir}`
+        let saved: SidebarProjects = { dirs: [], removed: [] }
+        try {
+          saved = loadProjects(projectKey.current)
+        } catch (err) {
+          message.warning(actionError('无法恢复项目列表，已根据现有会话重新分组', err))
+        }
+        setProjects(mergeSessions(saved, sessionsData))
         setSessions(sessionsData)
         setProtocolLevels(levelData)
         setRuntime(info)
@@ -268,26 +300,60 @@ export default function App() {
   }, [])
 
   const activeSession = sessions.find((s) => s.id === activeId) ?? null
-  const workDir = runtime?.workDir ?? ''
+  const workDir = activeSession?.workDir || runtime?.workDir || ''
+
+  useEffect(() => {
+    if (!newSessionPickerOpen) return
+    let cancelled = false
+    setDefaultDir('')
+    backend.workDir().then((dir) => {
+      if (!cancelled) setDefaultDir(dir)
+    }).catch((err) => {
+      if (!cancelled) message.warning(actionError('读取默认目录失败', err))
+    })
+    return () => { cancelled = true }
+  }, [newSessionPickerOpen, message])
 
   const handleCreate = useCallback(
-    async (dir = '') => {
-      // 会话的工作目录在创建时快照且不可改，所以必须先选目录再建会话。
-      if (!dir) {
+    async (dir?: string) => {
+      // 无参数打开选择器，空串表示用户明确选择了默认目录。
+      if (dir === undefined) {
         setNewSessionPickerOpen(true)
         return
       }
+      if (creating.current) return
+      creating.current = true
+      setCreatingDir(dir)
+      const intent = ++selection.current
       try {
         const session = await backend.createSession('新对话', dir)
-        setSessions((prev) => [session, ...prev])
-        setActiveId(session.id)
-        setView('chat')
-        setRefreshKey((prev) => prev + 1)
+        // 旧的列表请求可能在创建后才返回，不能让它把刚建的会话和选中态覆盖掉。
+        ++listRequest.current
+        setSessions((prev) => [session, ...prev.filter((item) => item.id !== session.id)])
+        if (!session.useDefaultDir && session.workDir) {
+          setProjects((prev) => setProjectVisible(prev, session.workDir, true))
+          setCollapsedDirs((prev) => {
+            const next = prev.filter((path) => path !== session.workDir)
+            saveCollapsedDirs(next)
+            return next
+          })
+        }
+        if (selection.current === intent) {
+          setQuery('')
+          setHits([])
+          setActiveId(session.id)
+          setView('chat')
+          setRefreshKey((prev) => prev + 1)
+          requestAnimationFrame(() => document.querySelector('.sidebar .session-row.active')?.scrollIntoView({ block: 'nearest' }))
+        }
       } catch (err) {
         message.warning(humanizeError(err, '创建会话失败'))
         // 没有供应商/模型时后端会拒绝建会话，只有这种情况才引导去供应商页。
         // 若已配好供应商，失败就是其他原因，不能把用户甩到无关页面。
         if (providers.length === 0) setView('providers')
+      } finally {
+        creating.current = false
+        setCreatingDir(null)
       }
     },
     [message, providers.length],
@@ -304,7 +370,14 @@ export default function App() {
         onOk: async () => {
           try {
             await backend.deleteSession(session.id)
-            await refreshSessions()
+            ++listRequest.current
+            setSessions((prev) => prev.filter((item) => item.id !== session.id))
+            setHits((prev) => prev.filter((hit) => hit.sessionId !== session.id))
+            setActiveId((id) => {
+              if (id !== session.id) return id
+              const remaining = sessions.filter((item) => item.id !== id && !item.archived)
+              return remaining.find((item) => item.workDir === session.workDir)?.id ?? remaining[0]?.id ?? ''
+            })
             setRefreshKey((prev) => prev + 1)
             message.success('已删除')
           } catch (err) {
@@ -313,8 +386,30 @@ export default function App() {
         },
       })
     },
-    [message, modal, refreshSessions],
+    [message, modal, sessions],
   )
+
+  function removeProject(group: WorkDirGroup) {
+    const hasSessions = sessions.some((item) => !item.useDefaultDir && item.workDir === group.key)
+    modal.confirm({
+      title: `删除项目「${group.label}」？`,
+      content: (
+        <>
+          <p style={{ overflowWrap: 'anywhere' }}>{group.key}</p>
+          仅从侧栏移除，磁盘上的文件和目录都会保留。
+          {hasSessions && '现有对话会保留在「其他会话」、置顶或归档中。'}
+        </>
+      ),
+      okText: '删除项目',
+      okButtonProps: { danger: true },
+      cancelText: '取消',
+      onOk: () => {
+        setProjects((prev) => setProjectVisible(prev, group.key, false))
+        setExpandedDirs((prev) => prev.filter((dir) => dir !== group.key))
+        if (collapsedDirs.includes(group.key)) toggleDirGroup(group.key)
+      },
+    })
+  }
 
   /** 进入重命名态，预填当前标题。 */
   const startRename = (session: Session) => {
@@ -361,10 +456,11 @@ export default function App() {
   // 因此刷新后找不到目标时明确报错，不假裝切换成功。
   const handleSelectSession = useCallback(
     async (sessionId: string) => {
+      const intent = ++selection.current
       setView('chat')
       setRefreshKey((prev) => prev + 1)
       const list = await refreshSessions()
-      if (!list) return
+      if (!list || intent !== selection.current) return
       if (!list.some((s) => s.id === sessionId)) {
         message.warning('会话列表里没有这个会话，请刷新后重试')
         return
@@ -401,21 +497,26 @@ export default function App() {
   }
 
   /** 置顶会话单独成组，其余按工作目录分组；归档会话默认折叠。 */
-  const { pinned, workDirGroups, archived } = useMemo(() => {
+  const { pinned, workDirGroups, other, archived } = useMemo(() => {
     const keyword = query.trim().toLowerCase()
     const visible = sessions.filter(
       (s) => !keyword || (s.title || '未命名').toLowerCase().includes(keyword),
     )
     const pinnedList = visible.filter((s) => s.pinned && !s.archived)
     const archivedList = visible.filter((s) => s.archived)
+    const ordinary = visible.filter((s) => !s.pinned && !s.archived)
+    const removed = new Set(projects.removed)
+    const isOther = (s: Session) => s.useDefaultDir || removed.has(s.workDir)
     return {
       pinned: pinnedList,
       archived: archivedList,
+      other: ordinary.filter(isOther),
       workDirGroups: groupByWorkDir(
-        visible.filter((s) => !s.pinned && !s.archived),
+        ordinary.filter((s) => !isOther(s)),
+        keyword ? [] : projects.dirs,
       ),
     }
-  }, [sessions, query])
+  }, [projects, sessions, query])
 
   const currentModel = useMemo(() => {
     if (!activeSession) return ''
@@ -580,6 +681,7 @@ export default function App() {
           <Button
             type="primary"
             block
+            disabled={creatingDir !== null}
             icon={<PlusOutlined />}
             onClick={() => void handleCreate()}
             style={{ height: 32 }}
@@ -601,7 +703,7 @@ export default function App() {
         </div>
 
         <div className="sidebar-body">
-          {pinned.length === 0 && workDirGroups.length === 0 && archived.length === 0 && hits.length === 0 ? (
+          {!pinned.length && !workDirGroups.length && !archived.length && !other.length && !hits.length ? (
             <div className="sidebar-empty">
               {query ? '没有匹配的会话' : '还没有会话，点上方新建'}
             </div>
@@ -679,13 +781,26 @@ export default function App() {
                           <ReadOutlined />
                         </button>
                       </Tooltip>
+                      <Tooltip title="删除项目">
+                        <button
+                          type="button"
+                          aria-label="删除项目"
+                          className="icon-btn danger dir-group-action"
+                          disabled={creatingDir !== null}
+                          onClick={() => removeProject(group)}
+                        >
+                          <DeleteOutlined />
+                        </button>
+                      </Tooltip>
                       <Tooltip title="在这个目录新建会话">
                         <button
                           type="button"
                           className="icon-btn dir-group-action"
+                          aria-label="在这个目录新建会话"
+                          disabled={creatingDir !== null}
                           onClick={() => void handleCreate(group.key)}
                         >
-                          <PlusOutlined />
+                          {creatingDir === group.key ? <Spin size="small" /> : <PlusOutlined />}
                         </button>
                       </Tooltip>
                     </>
@@ -708,6 +823,13 @@ export default function App() {
               </div>
             )
           })}
+
+          {other.length > 0 && (
+            <div>
+              <div className="session-group-label">其他会话</div>
+              {other.map(renderSessionRow)}
+            </div>
+          )}
 
           {archived.length > 0 ? (
             <div>
@@ -896,6 +1018,13 @@ export default function App() {
         initialPath={workDir}
         title="新建对话：选择工作目录"
         confirmText="用这个目录新建"
+        defaultAction={{
+          hint: defaultDir ? `在 ${defaultDir} 新建，归入「其他会话」` : '使用默认工作目录，归入「其他会话」',
+          onClick: () => {
+            setNewSessionPickerOpen(false)
+            void handleCreate('')
+          },
+        }}
         onCancel={() => setNewSessionPickerOpen(false)}
         onConfirm={(path) => {
           setNewSessionPickerOpen(false)
@@ -935,11 +1064,10 @@ function workDirLabel(path: string): string {
 /**
  * 把会话按工作目录分组。
  *
- * 组内与组间都按**创建时间**降序（新的在上），与后端 ListSessions 一致。
- * 不能用 updatedAt：模型一回复它就会变，会话会在列表里跳位置。
+ * 目录按最近一次新建会话的顺序排列，删除最后一条时仍保留原位置。
  */
-function groupByWorkDir(sessions: Session[]): WorkDirGroup[] {
-  const groups = new Map<string, Session[]>()
+function groupByWorkDir(sessions: Session[], dirs: string[]): WorkDirGroup[] {
+  const groups = new Map<string, Session[]>(dirs.map((dir) => [dir, []]))
   for (const session of sessions) {
     const key = session.workDir || ''
     const bucket = groups.get(key)
@@ -955,5 +1083,4 @@ function groupByWorkDir(sessions: Session[]): WorkDirGroup[] {
       label: workDirLabel(key),
       items: [...items].sort((a, b) => b.createdAt - a.createdAt),
     }))
-    .sort((a, b) => (b.items[0]?.createdAt ?? 0) - (a.items[0]?.createdAt ?? 0))
 }

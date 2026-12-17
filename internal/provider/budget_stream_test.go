@@ -105,7 +105,7 @@ func TestAnthropicRequestSendsConfiguredOutputBudget(t *testing.T) {
 		{name: "未登记回落默认", window: 252000, maxOut: 0, want: anthropicMaxOutputTokens},
 		// 预算超过窗口时用窗口封顶。
 		{name: "超过窗口封顶", window: 4000, maxOut: 65536, want: 4000},
-		// 摘要这条非流式路径必须夹回保守上限。
+		// 摘要实例即使走 Stream 也沿用保守预算。
 		{name: "非流式夹回上限", window: 252000, maxOut: 65536, nonStream: true, want: anthropicMaxOutputTokens},
 	}
 	for _, item := range cases {

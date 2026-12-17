@@ -9,45 +9,31 @@ import (
 	"github.com/cloudwego/eino/schema"
 )
 
-// TestEstimatorBaseLiftsAboveThreshold 守住「真实水位能推动压缩触发」。
-//
-// 回归的正是实测问题：默认计数器对中文按 chars/4 估算，真实 250398 只报 185801，
-// 阈值 252000 永远不满足，自动压缩形同虚设。
-func TestEstimatorBaseLiftsAboveThreshold(t *testing.T) {
-	const threshold = 252000
-	// 中文正文：按 chars/4 只会算出 25 万字符 / 4，远低于真实值。
-	history := []*schema.Message{schema.UserMessage(strings.Repeat("测", 1000))}
-
-	// 没有基准：只按字符估，值很小。
-	plain := tokenEstimator{}
-	got, err := plain.count(context.Background(), &summarization.TokenCounterInput{Messages: history})
-	if err != nil {
-		t.Fatalf("count without base: %v", err)
+func TestEstimatorUsesOnlyTrailingMessages(t *testing.T) {
+	last := schema.AssistantMessage("已计入回复", nil)
+	last.ResponseMeta = &schema.ResponseMeta{Usage: &schema.TokenUsage{PromptTokens: 142824, CompletionTokens: 100}}
+	input := &summarization.TokenCounterInput{
+		Messages: []*schema.Message{schema.SystemMessage("系统"), schema.UserMessage(strings.Repeat("字", 133991)), last, schema.UserMessage("你打包一下")},
+		Tools:    []*schema.ToolInfo{{Name: "bash", Desc: "已计入工具"}},
 	}
-	if got >= threshold {
-		t.Fatalf("没有基准的估算不该超过阈值，got=%d threshold=%d", got, threshold)
+	var event EstimateEvent
+	count := newCountingFunc(Options{ContextTokens: 252000, OnEstimate: func(_ context.Context, e EstimateEvent) { event = e }})
+	got, err := count(t.Context(), input)
+	if err != nil || got != 142929 || event.BaseTokens != 142924 || event.Triggered {
+		t.Fatalf("history counted twice: %d, %+v, %v", got, event, err)
 	}
-
-	// 有真实基准：估算必须以它为基础线性外推，并随新增内容抬升。
-	// 250000 + 1000 汉字 = 251000，仍差 1000 到阈值：
-	// 这说明它确实在真实值上做加法，而不是从 0 重新估。
-	withBase := tokenEstimator{base: 250000}
-	got, err = withBase.count(context.Background(), &summarization.TokenCounterInput{Messages: history})
-	if err != nil {
-		t.Fatalf("count with base: %v", err)
+	// 同一轮的新用量取代旧锚点；缺少用量的尾部消息仍要估算。
+	next := schema.AssistantMessage("工具调用", nil)
+	next.ResponseMeta = &schema.ResponseMeta{Usage: &schema.TokenUsage{TotalTokens: 250398}}
+	input.Messages = append(input.Messages, next, schema.ToolMessage(strings.Repeat("字", 1602), "id"), schema.AssistantMessage("字", nil))
+	got, err = count(t.Context(), input)
+	if err != nil || got != 252001 || event.BaseTokens != 250398 || !event.Triggered {
+		t.Fatalf("missing increment: %d, %+v, %v", got, event, err)
 	}
-	if got < threshold-2000 {
-		t.Fatalf("真实水位 250000 应该让估算接近阈值 %d，got=%d", threshold, got)
-	}
-
-	// 再多一点内容就应当越过阈值（这正是修复前做不到的事）。
-	bigger := []*schema.Message{schema.UserMessage(strings.Repeat("测", 3000))}
-	got, err = withBase.count(context.Background(), &summarization.TokenCounterInput{Messages: bigger})
-	if err != nil {
-		t.Fatalf("count with base and bigger input: %v", err)
-	}
-	if got <= threshold {
-		t.Fatalf("真实水位 250000 + 3000 字符应超过阈值 %d，got=%d", threshold, got)
+	input.Messages = []*schema.Message{schema.UserMessage("摘要")}
+	got, err = count(t.Context(), input)
+	if err != nil || got != 8 || event.BaseTokens != 0 || event.Triggered {
+		t.Fatalf("stale base after compaction: %d, %+v, %v", got, event, err)
 	}
 }
 
@@ -75,10 +61,7 @@ func TestEstimatorCountsToolInfos(t *testing.T) {
 		Name: "bash",
 		Desc: strings.Repeat("命", 500),
 	}}
-	withTools, err := tokenEstimator{}.count(context.Background(), &summarization.TokenCounterInput{Tools: tools})
-	if err != nil {
-		t.Fatalf("count with tools: %v", err)
-	}
+	withTools, _ := estimateContext(&summarization.TokenCounterInput{Tools: tools}, nil)
 	if withTools < 500 {
 		t.Fatalf("工具描述 500 个汉字应至少估为 500 token，got=%d", withTools)
 	}
@@ -93,7 +76,7 @@ func TestSummarizeHandlerReportsEstimate(t *testing.T) {
 	var captured *EstimateEvent
 	opts := Options{
 		ContextTokens: 1000,
-		OnEstimate: func(event EstimateEvent) {
+		OnEstimate: func(_ context.Context, event EstimateEvent) {
 			eventCopy := event
 			captured = &eventCopy
 		},
@@ -112,14 +95,14 @@ func TestSummarizeHandlerReportsEstimate(t *testing.T) {
 	if captured == nil {
 		t.Fatal("OnEstimate 未被调用，日志将拿不到估算值")
 	}
-	if captured.Threshold != 1000 {
-		t.Fatalf("阈值应为 1000，got=%d", captured.Threshold)
+	if captured.Threshold != 950 {
+		t.Fatalf("阈值应为 950，got=%d", captured.Threshold)
 	}
 	if captured.Estimated < 2000 {
 		t.Fatalf("2000 个汉字应估出 ≥2000 token，got=%d", captured.Estimated)
 	}
 	if !captured.Triggered {
-		t.Fatalf("估算 %d 已超阈值 1000，Triggered 应为 true", captured.Estimated)
+		t.Fatalf("估算 %d 已超阈值 950，Triggered 应为 true", captured.Estimated)
 	}
 	if captured.Estimator == "" {
 		t.Fatal("Estimator 口径说明不应为空")
@@ -135,48 +118,34 @@ func TestSummarizeHandlerBuilds(t *testing.T) {
 	}
 }
 
-// TestEstimatorMatchesRealSessionProfile 用实测会话的字符构成验证修复后的口径。
-//
-// 真实数据（会话 aa8d4aff，压缩前）：
-//   - 正文+思考+工具参数合计 743207 字符
-//   - 供应商回报最后一次请求 prompt_tokens = 250398
-//   - 压缩阈值 252000
-//
-// 关键点：中文在 Go 里 len() 是 3 字节，框架按字节/4 估会把 1 个字算成 0.75 token；
-// 而真实分词器把 1 个汉字算作 1 token。这就是「真实已到 25 万、估算只有 18 万」的来源。
-func TestEstimatorMatchesRealSessionProfile(t *testing.T) {
-	// 构造与实测同量级的历史：约 74 万字符，中文为主。
-	history := []*schema.Message{
-		schema.UserMessage(repeatRune('中', 700000) + repeatRune('a', 43207)),
+func TestContextTokensIncompleteUsage(t *testing.T) {
+	msg := schema.AssistantMessage("回答", nil)
+	msg.ResponseMeta = &schema.ResponseMeta{Usage: &schema.TokenUsage{PromptTokens: 100}}
+	if got := ContextTokens(msg); got != 102 {
+		t.Fatalf("input only: %d", got)
 	}
-	input := &summarization.TokenCounterInput{Messages: history}
-
-	// 无基准（退化路径）：中文 1 字 1 token，估算应接近真实量级。
-	plain := tokenEstimator{}
-	got, err := plain.count(context.Background(), input)
-	if err != nil {
-		t.Fatalf("count: %v", err)
+	msg.ResponseMeta.Usage.TotalTokens = 100
+	if got := ContextTokens(msg); got != 102 {
+		t.Fatalf("input-only total: %d", got)
 	}
-	if got < 700000 {
-		t.Fatalf("70 万汉字应估出至少 70 万 token（1 字 1 token），got=%d", got)
-	}
-
-	// 有真实基准：直接以真实水位为起点，这才是修复的关键。
-	withBase := tokenEstimator{base: 250398}
-	got, err = withBase.count(context.Background(), input)
-	if err != nil {
-		t.Fatalf("count with base: %v", err)
-	}
-	if got <= 252000 {
-		t.Fatalf("以真实水位 250398 为基准再加历史内容，必须超过阈值 252000，got=%d", got)
+	msg.ResponseMeta.Usage = &schema.TokenUsage{CompletionTokens: 10, TotalTokens: 10}
+	if got := ContextTokens(msg); got != 0 {
+		t.Fatalf("output only cannot anchor context: %d", got)
 	}
 }
 
-// repeatRune 生成 n 个重复字符，避免测试里出现巨量字面量。
-func repeatRune(r rune, n int) string {
-	out := make([]rune, n)
-	for i := range out {
-		out[i] = r
+func TestCompactionAt95Percent(t *testing.T) {
+	if CompactionThreshold(101) != 96 {
+		t.Fatal("fractional threshold must round up")
 	}
-	return string(out)
+	for _, total := range []int{239399, 239400, 252000} {
+		var event EstimateEvent
+		count := newCountingFunc(Options{ContextTokens: 252000, OnEstimate: func(_ context.Context, e EstimateEvent) { event = e }})
+		msg := schema.AssistantMessage("锚点", nil)
+		msg.ResponseMeta = &schema.ResponseMeta{Usage: &schema.TokenUsage{TotalTokens: total}}
+		_, err := count(t.Context(), &summarization.TokenCounterInput{Messages: []*schema.Message{msg}})
+		if err != nil || event.Threshold != 239400 || event.Triggered != (total >= 239400) {
+			t.Fatalf("event=%+v err=%v", event, err)
+		}
+	}
 }

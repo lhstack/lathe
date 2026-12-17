@@ -17,7 +17,8 @@ const (
 	// NameAgentAsk 是一次带选项的提问，等待用户选择后才继续。
 	NameAgentAsk = "agent:ask"
 	// NameAgentCompacting 表示压缩已开始（自动或手动），供界面展示进度。
-	NameAgentCompacting = "agent:compacting"
+	NameAgentCompacting   = "agent:compacting"
+	NameCompactionWarning = "agent:compaction-warning"
 	// NameAgentQueued 表示消息已进入排队或作为引导插队，等当前回合结束后执行。
 	NameAgentQueued = "agent:queued"
 	// NameAgentRetry 表示一次模型请求失败，即将在 delayMs 后重试。
@@ -59,6 +60,8 @@ type Delta struct {
 	Content   string `json:"content"`
 	// Reasoning 是模型返回的思考内容（若供应商支持）。
 	Reasoning string `json:"reasoning,omitempty"`
+	// ContextUsed 为流式生成中的临时估算，最终由 Usage 校准。
+	ContextUsed int64 `json:"contextUsed,omitempty"`
 }
 
 // User 报告用户消息已落库。
@@ -111,8 +114,10 @@ type Tool struct {
 
 // Done 标记一轮对话正常结束。
 type Done struct {
-	SessionID string `json:"sessionId"`
-	Content   string `json:"content"`
+	// 回答已成功落库后，独立报告回合末自动摘要的失败。
+	CompactionError string `json:"compactionError,omitempty"`
+	SessionID       string `json:"sessionId"`
+	Content         string `json:"content"`
 	// Title 是本轮更新后的会话标题，空表示标题未变。
 	Title string `json:"title,omitempty"`
 	// MessageID 是最后一条助手消息落库后的真实 id。
@@ -212,14 +217,16 @@ type Summarize struct {
 	SummarizedUntil int64 `json:"summarizedUntil"`
 }
 
-// Compacting 报告压缩开始。
-//
-// 摘要模型可能跑很久，没有开始事件时界面在整段时间里都毫无反馈，
-// 用户无法区分「在压缩」和「卡住了」。
+// Compacting 是压缩进度快照，只推送正文字符数，不包含摘要或思考内容。
 type Compacting struct {
+	Sync      bool   `json:"sync"`
 	SessionID string `json:"sessionId"`
 	// Manual 为真表示用户主动 /compact 触发。
-	Manual bool `json:"manual"`
+	Manual    bool   `json:"manual"`
+	Model     string `json:"model"`
+	StartedAt int64  `json:"startedAt"`
+	Runes     int    `json:"runes"`
+	Finished  bool   `json:"finished"`
 }
 
 // Retry 是一次模型请求失败后的重试通知。
@@ -278,7 +285,7 @@ type Usage struct {
 	// TotalPromptTokens 与 TotalCompletionTokens 是会话累计值。
 	TotalPromptTokens     int64 `json:"totalPromptTokens"`
 	TotalCompletionTokens int64 `json:"totalCompletionTokens"`
-	// ContextUsed 是上下文占用水位（最近一次请求的输入侧 token）。
+	// ContextUsed 是最近有效请求用量加新增内容的估算。
 	//
 	// 与 TotalPromptTokens 的区别：后者是历史累加，压缩后不会回落；
 	// 界面只看这个值才能看出压缩的真实效果。
@@ -297,4 +304,10 @@ type TodoItem struct {
 type Todos struct {
 	SessionID string     `json:"sessionId"`
 	Items     []TodoItem `json:"items"`
+}
+
+// CompactionWarning 是仍可使用原文继续对话的自动压缩故障，不终止当前回合。
+type CompactionWarning struct {
+	SessionID string `json:"sessionId"`
+	Message   string `json:"message"`
 }

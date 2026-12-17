@@ -29,21 +29,19 @@ type Options struct {
 	Instruction string
 	// MaxIterations 限制单轮对话内的模型调用轮数。
 	MaxIterations int
-	// ContextTokens 是触发历史压缩的 token 阈值。
+	// ContextTokens 是有效上下文上限，达到 95% 即触发历史压缩。
 	ContextTokens int
-	// ContextBaseTokens 是上一次请求供应商回报的真实输入 token，用作估算基准。
-	//
-	// 不传（或传 0）时估算退化为「全量字符估算」，中文场景会低估约 4 倍、
-	// 导致压缩永不触发；能拿到真实水位时必须传。
-	ContextBaseTokens int
-	// OnEstimate 在每次请求前拿到估算值时被调用，供宿主记录排查日志。
-	// 未设置时不记录，不影响压缩判断。
-	OnEstimate func(event EstimateEvent)
+	// OnEstimate 在每次模型请求前发布当前水位，供界面与日志使用。
+	OnEstimate func(context.Context, EstimateEvent)
+	// PendingMedia 只读本轮工具已加载、下个中间件才会注入的媒体块。
+	PendingMedia func(callID string) []schema.MessageInputPart
 	// TranscriptPath 是完整历史落盘文件路径，会写进摘要文本供模型回读。
 	TranscriptPath string
 	// OnSummarized 在历史压缩完成后被调用，用于先落库再让摘要生效。
 	// 未设置时只清理内存历史，不做持久化。
 	OnSummarized func(ctx context.Context, summary string) error
+	// OnSummaryWarning 在未到硬上限且自动摘要请求失败时通知宿主，原历史仍可继续用。
+	OnSummaryWarning func(ctx context.Context, err error)
 	// Tools 是暴露给模型的工具。
 	Tools []Tool
 	// Approver 在需要人工确认的工具执行前被调用。
@@ -65,7 +63,7 @@ type Options struct {
 
 // EstimateEvent 描述一次压缩估算的结果。
 //
-// 它只用于排查与日志：压缩是否执行由中间件按同一组值自己决定。
+// 压缩是否执行由中间件按同一组值自己决定。
 type EstimateEvent struct {
 	// Estimated 是本次估算出的上下文 token。
 	Estimated int
@@ -77,7 +75,7 @@ type EstimateEvent struct {
 	Estimator string
 	// Messages 是参与估算的消息条数。
 	Messages int
-	// Triggered 表示这次估算超过了阈值（即将压缩）。
+	// Triggered 表示本次估算达到压缩阈值。
 	Triggered bool
 }
 
@@ -240,7 +238,6 @@ func Build(ctx context.Context, opts Options) (adk.Agent, error) {
 	if opts.MaxIterations <= 0 {
 		opts.MaxIterations = config.DefaultMaxIterations
 	}
-	opts.ContextTokens = contextTokenTrigger(opts.ContextTokens)
 
 	toolsConfig, err := buildToolsConfig(opts, newToolCallTracker())
 	if err != nil {
@@ -251,8 +248,12 @@ func Build(ctx context.Context, opts Options) (adk.Agent, error) {
 		return nil, err
 	}
 
-	// 压缩排在最前：先压缩再注入模态，避免刚注入的大段内容被再次计入阀值判断。
+	// 先估算并压缩，再将原始媒体注入主模型请求。
 	handlers := make([]adk.ChatModelAgentMiddleware, 0, len(opts.Middlewares)+1)
+	summarizeHandler, err = automaticSummary(summarizeHandler, opts)
+	if err != nil {
+		return nil, err
+	}
 	handlers = append(handlers, summarizeHandler)
 	handlers = append(handlers, opts.Middlewares...)
 
@@ -279,10 +280,11 @@ func Build(ctx context.Context, opts Options) (adk.Agent, error) {
 // 打开它会让每次 /compact 都报
 // "must be called within a ChatModelAgent Run() or Resume() execution context"。
 func newSummarizeHandler(ctx context.Context, opts Options, emitInternalEvents bool) (adk.ChatModelAgentMiddleware, error) {
-	threshold := contextTokenTrigger(opts.ContextTokens)
+	threshold := CompactionThreshold(opts.ContextTokens)
 	cfg := &summarization.Config{
-		Model:   opts.SummaryModel,
-		Trigger: &summarization.TriggerCondition{ContextTokens: threshold},
+		Model: opts.SummaryModel,
+		// Eino 使用严格大于，减 1 才能在刚好达到阈值时触发。
+		Trigger: &summarization.TriggerCondition{ContextTokens: max(1, threshold-1)},
 		// 框架只会把该路径写进摘要文本，transcript 由宿主负责落盘。
 		TranscriptFilePath: opts.TranscriptPath,
 		EmitInternalEvents: emitInternalEvents,
@@ -306,25 +308,20 @@ func newSummarizeHandler(ctx context.Context, opts Options, emitInternalEvents b
 // 把「估算 + 回调」抽在一处：测试与生产走同一份逻辑，
 // 也不会因为以后新增入口而漏掉日志上报。
 func newCountingFunc(opts Options) summarization.TokenCounterFunc {
-	threshold := contextTokenTrigger(opts.ContextTokens)
-	base := trimEstimatorBase(opts.ContextBaseTokens)
-	estimator := tokenEstimator{base: base}
+	threshold := CompactionThreshold(opts.ContextTokens)
 
 	return func(ctx context.Context, input *summarization.TokenCounterInput) (int, error) {
-		estimated, err := estimator.count(ctx, input)
-		if err != nil {
-			return 0, err
-		}
+		estimated, base := estimateContext(input, opts.PendingMedia)
 		// 日志在这里记：这是每次模型请求前唯一的估算点，
 		// 记下值才能事后回答「为什么没压缩」。
 		if opts.OnEstimate != nil {
-			opts.OnEstimate(EstimateEvent{
+			opts.OnEstimate(ctx, EstimateEvent{
 				Estimated:  estimated,
 				Threshold:  threshold,
 				BaseTokens: base,
 				Estimator:  estimatorHint(base),
 				Messages:   messageCount(input),
-				Triggered:  estimated > threshold,
+				Triggered:  estimated >= threshold,
 			})
 		}
 		return estimated, nil
@@ -339,16 +336,12 @@ func messageCount(input *summarization.TokenCounterInput) int {
 	return len(input.Messages)
 }
 
-// contextTokenTrigger 把未设置或非法的阈值收敛成默认值。
-//
-// eino 的 TriggerCondition 要求 token 阈值与消息条数阈值至少一个为正，
-// 传 0 会在 construction 阶段直接报错；因此兜底必须放在构造点，
-// 让 Build 与 Compact 两条入口共用同一处规则，避免新增入口时漏掉。
-func contextTokenTrigger(given int) int {
-	if given <= 0 {
-		return config.DefaultContextTokens
+// CompactionThreshold 向上取整至首个达到窗口 95% 的整数，避免浮点误差。
+func CompactionThreshold(window int) int {
+	if window <= 0 {
+		window = config.DefaultContextTokens
 	}
-	return given
+	return window - window/20
 }
 
 // summaryCallback 把中间件生成的摘要交给宿主在内存替换前落库。

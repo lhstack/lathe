@@ -95,10 +95,44 @@ func TestConversationAndSubAgentUseGlobalRetry(t *testing.T) {
 			if _, ok := bus.find(events.NameAgentRetryOK); !ok {
 				t.Fatal("retry recovery was not emitted")
 			}
+			if got := service.SessionRetries(session.ID); len(got) != 0 {
+				t.Fatalf("recovered request left retries: %+v", got)
+			}
+			first, _ := bus.find(events.NameAgentUsage)
+			delta, _ := bus.find(events.NameAgentDelta)
+			last, _ := bus.last(events.NameAgentUsage)
+			if first == nil || delta == nil || last == nil || first.(events.Usage).ContextUsed <= 0 || delta.(events.Delta).ContextUsed <= first.(events.Usage).ContextUsed || last.(events.Usage).ContextUsed != 2 {
+				t.Fatalf("expected request estimate, live output and calibrated usage: %+v, %+v, %+v", first, delta, last)
+			}
 			messages, err := st.ListMessages(ctx, session.ID)
 			if err != nil || len(messages) != 2 || messages[1].Content != "ok" {
 				t.Fatalf("messages=%+v err=%v, want one user message and one reply", messages, err)
 			}
 		})
+	}
+}
+
+func TestRetrySnapshotIsSessionScoped(t *testing.T) {
+	service, _, _, _ := newTestService(t)
+	a := service.modelRetryPolicy("a", store.Settings{})
+	b := service.modelRetryPolicy("b", store.Settings{})
+	a.OnRetry(1, 20, io.EOF, 0)
+	b.OnRetry(1, 20, io.EOF, 0)
+	a.OnRetry(2, 20, io.EOF, 0)
+	items := service.SessionRetries("a")
+	if len(items) != 2 || items[1].Attempt != 2 {
+		t.Fatalf("missing retries: %+v", items)
+	}
+	items[0].Attempt = 8
+	if service.SessionRetries("a")[0].Attempt != 1 {
+		t.Fatal("snapshot aliases live state")
+	}
+	a.OnRecovered()
+	if len(service.SessionRetries("a")) != 0 || len(service.SessionRetries("b")) != 1 {
+		t.Fatal("recovery leaked across sessions")
+	}
+	b.OnRetry(1, 20, io.ErrUnexpectedEOF, 0)
+	if got := service.SessionRetries("b"); len(got) != 1 || got[0].Error != io.ErrUnexpectedEOF.Error() {
+		t.Fatalf("new retry mixed with old errors: %+v", got)
 	}
 }

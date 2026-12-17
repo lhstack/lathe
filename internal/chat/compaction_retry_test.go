@@ -35,25 +35,32 @@ func TestCompactionUsesGlobalRetry(t *testing.T) {
 			var summaryCalls, streamCalls atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				var body struct {
-					Stream bool `json:"stream"`
+					Stream bool              `json:"stream"`
+					Tools  []json.RawMessage `json:"tools"`
 				}
 				if r.URL.Path != "/v1/messages" || json.NewDecoder(r.Body).Decode(&body) != nil {
 					http.Error(w, "unexpected Anthropic request", http.StatusBadRequest)
 					return
 				}
-				if body.Stream {
+				if !body.Stream {
+					t.Error("摘要平台只支持流式请求")
+					http.Error(w, "stream required", http.StatusBadRequest)
+					return
+				}
+				if len(body.Tools) > 0 {
 					streamCalls.Add(1)
 					w.Header().Set("Content-Type", "text/event-stream")
 					_, _ = io.WriteString(w, anthropicChatTestStream)
 					return
 				}
-				w.Header().Set("Content-Type", "application/json")
 				if int(summaryCalls.Add(1)) <= tc.failures {
+					w.Header().Set("Content-Type", "application/json")
 					w.WriteHeader(524)
 					_, _ = io.WriteString(w, `{"type":"error","error":{"type":"origin_response_timeout","message":"Cloudflare 524"}}`)
 					return
 				}
-				_, _ = io.WriteString(w, `{"id":"summary","type":"message","role":"assistant","model":"claude-sonnet-4-5","content":[{"type":"text","text":"测试摘要"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`)
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, strings.Replace(anthropicChatTestStream, `"text":"ok"`, `"text":"测试摘要"`, 1))
 			}))
 			t.Cleanup(server.Close)
 
@@ -67,7 +74,7 @@ func TestCompactionUsesGlobalRetry(t *testing.T) {
 				t.Fatal(err)
 			}
 			settings.WorkDir = t.TempDir()
-			settings.ContextTokens = 100
+			settings.ContextTokens = 64000
 			settings.RetryMax = tc.retryMax
 			settings.RetryDelayMs = 1
 			if err := service.SaveSettings(ctx, settings); err != nil {
@@ -76,7 +83,7 @@ func TestCompactionUsesGlobalRetry(t *testing.T) {
 			session := newSession(t, st, modelID)
 			for i := range 12 {
 				suffix := strconv.Itoa(i)
-				appendMessage(t, st, session.ID, "u"+suffix, "user", strings.Repeat("history ", 150))
+				appendMessage(t, st, session.ID, "u"+suffix, "user", strings.Repeat("history ", 2600))
 				appendMessage(t, st, session.ID, "a"+suffix, "assistant", "回答")
 			}
 
@@ -114,6 +121,19 @@ func TestCompactionUsesGlobalRetry(t *testing.T) {
 			}
 			if _, ok := bus.find(events.NameAgentRetryOK); ok != wantSuccess {
 				t.Fatalf("摘要恢复事件 = %v, want %v", ok, wantSuccess)
+			}
+			wantRecords := wantRetries
+			if wantSuccess {
+				wantRecords = 0
+			}
+			if got := len(service.SessionRetries(session.ID)); got != wantRecords {
+				t.Fatalf("retry snapshot after compaction: %d, want %d", got, wantRecords)
+			}
+			if tc.automatic && wantSuccess {
+				state, err := st.GetSession(ctx, session.ID)
+				if err != nil || state.ContextUsed != 2 {
+					t.Fatalf("post-compaction usage reset: %d, %v", state.ContextUsed, err)
+				}
 			}
 			summary, err := st.LoadSummary(ctx, session.ID)
 			if err != nil || (summary.SummarizedUntil > 0) != wantSuccess {

@@ -35,6 +35,7 @@ const PATTERNS: Array<{ match: RegExp; text: string }> = [
     match: /no such host|name resolution|dns/i,
     text: '无法解析这个域名，请检查网络或 Base URL 拼写',
   },
+  { match: /压缩摘要超时（5 分钟）/, text: '压缩摘要超时（5 分钟），已保留原始历史' },
   {
     match: /timeout|timed out|deadline exceeded|超时/i,
     text: '请求超时，服务没有在预期时间内响应',

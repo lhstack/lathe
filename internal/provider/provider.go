@@ -39,8 +39,7 @@ const anthropicMaxOutputTokens = 8192
 //
 // nonStreaming 为真时必须再夹回保守上限：Anthropic SDK 会对非流式请求按
 // max_tokens 估算耗时，超了直接报 "streaming is required for operations that may
-// take longer than 10 minutes"，请求根本发不出去。压缩摘要恰好走非流式（Generate），
-// 而摘要本身不需要大输出预算。
+// take longer than 10 minutes"，请求根本发不出去。摘要实例也沿用这份保守预算。
 func anthropicMaxTokensFor(contextWindow, maxOutputTokens int, nonStreaming bool) int {
 	limit := maxOutputTokens
 	if limit <= 0 {
@@ -75,12 +74,10 @@ type Credentials struct {
 	//
 	// 它覆盖思考、正文与工具参数之和：长思考的模型给得太小会只产出思考。
 	MaxOutputTokens int
-	// NonStreaming 表示这个模型实例只用于非流式调用（压缩摘要）。
-	//
-	// Anthropic 对非流式请求的 max_tokens 有硬上限，超了 SDK 直接拒绝发送；
-	// 而摘要输出不需要大预算，所以这条路上把预算夹回保守值。
+	// NonStreaming 启用 Anthropic 的保守输出预算（非流式调用及专用摘要实例）。
+	// 只影响 max_tokens，请求是否流式由 Generate / Stream 决定。
 	NonStreaming bool
-	// Protocol 是请求协议（config.ProtocolOpenAIChat / config.ProtocolAnthropic）。
+	// Protocol 是 config.Protocols 中的请求协议。
 	Protocol string
 }
 
@@ -111,10 +108,6 @@ const MockProviderName = "mock"
 const MockModelName = mockmodel.Name
 
 // NewChatModel 构造一个支持工具调用、按推理级别配置的 ChatModel。
-//
-// 按协议分支，而不是靠 BaseURL 猜：
-//   - openai-chat：OpenAI / 兼容网关的 chat completions，用 reasoning_effort；
-//   - anthropic：Anthropic Messages，推理是「开关 + effort」两件事。
 func NewChatModel(ctx context.Context, creds Credentials) (model.ToolCallingChatModel, error) {
 	if strings.TrimSpace(creds.ProviderName) == MockProviderName {
 		return mockmodel.ForModel(creds.ModelName), nil
@@ -126,7 +119,19 @@ func NewChatModel(ctx context.Context, creds Credentials) (model.ToolCallingChat
 		return nil, fmt.Errorf("provider: %s model name is empty", creds.ProviderName)
 	}
 
-	switch config.Protocol(creds.Protocol) {
+	protocol := config.Protocol(creds.Protocol)
+	if protocol == config.ProtocolGemini || protocol == config.ProtocolOpenAIResponses {
+		creds.Reasoning = strings.TrimSpace(creds.Reasoning)
+		if !config.IsValidReasoningFor(protocol, creds.Reasoning) {
+			return nil, fmt.Errorf("provider: 推理级别 %q 不适用于 %s，可选：%s",
+				creds.Reasoning, protocol, strings.Join(config.ReasoningLevelsFor(protocol), "|"))
+		}
+	}
+	switch protocol {
+	case config.ProtocolGemini:
+		return newGeminiModel(ctx, creds)
+	case config.ProtocolOpenAIResponses:
+		return newResponsesModel(creds), nil
 	case config.ProtocolAnthropic:
 		return newAnthropicModel(ctx, creds)
 	case config.ProtocolOpenAIChat:
@@ -252,11 +257,9 @@ func NewReasoningOption(level string) (*model.Option, error) {
 
 // ProbeModels 列出供应商提供的模型 ID。
 //
-// 两个协议的认证方式与路径不同，不能都用 OpenAI 的 Bearer + /models：
-//   - openai-chat：Authorization: Bearer <key>，GET {base}/models；
+// Gemini 需要单独处理分页和模型名，其他协议共用 data[].id 解析：
+//   - 两种 OpenAI 协议：Authorization: Bearer <key>，GET {base}/models；
 //   - anthropic：x-api-key + anthropic-version，GET {base}/v1/models。
-//
-// 两者的响应体都是 {data:[{id}]}，所以解析可共用。
 func ProbeModels(ctx context.Context, protocol, baseURL, apiKey string) ([]string, error) {
 	if strings.TrimSpace(apiKey) == "" {
 		return nil, errors.New("provider: api key is required to probe models")
@@ -268,9 +271,11 @@ func ProbeModels(ctx context.Context, protocol, baseURL, apiKey string) ([]strin
 
 	var endpoint string
 	switch config.Protocol(protocol) {
+	case config.ProtocolGemini:
+		return probeGeminiModels(reqCtx, base, strings.TrimSpace(apiKey))
 	case config.ProtocolAnthropic:
 		endpoint = base + "/v1/models"
-	case config.ProtocolOpenAIChat:
+	case config.ProtocolOpenAIChat, config.ProtocolOpenAIResponses:
 		endpoint = base + "/models"
 	default:
 		return nil, fmt.Errorf("provider: unknown protocol %q", protocol)

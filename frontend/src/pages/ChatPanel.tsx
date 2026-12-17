@@ -19,6 +19,7 @@ import {
   EVENT_APPROVAL,
   EVENT_ASK,
   EVENT_COMPACTING,
+  EVENT_COMPACTION_WARNING,
   EVENT_DELTA,
   EVENT_DONE,
   EVENT_ERROR,
@@ -65,7 +66,7 @@ import ComposerCompletion, {
 } from '../components/ComposerCompletion'
 import TodoPanel from '../components/TodoPanel'
 import { actionError, humanizeError } from '../lib/errors'
-import { checkAttachmentFile, draftToAttachment, imagesFromClipboard, kindOf, readAttachmentFile } from '../lib/images'
+import { checkAttachmentFile, draftToAttachment, kindOf, pasteWithImages, readAttachmentFile } from '../lib/images'
 import { CANCELLED_TOOL_RESULT, INTERRUPTED_TOOL_RESULT, TOOL_FAILURE_RESULT, turnStarts } from '../types/chat'
 import type {
   AttachmentDraft,
@@ -108,6 +109,25 @@ const SUGGESTIONS = [
   '读取 AGENTS.md，告诉我这个项目有哪些约定',
 ]
 
+function CompactionStatus({ progress }: { progress: CompactingPayload }) {
+  const [now, setNow] = useState(Date.now)
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 1000)
+    return () => window.clearInterval(timer)
+  }, [])
+  const seconds = Math.max(0, Math.floor((now - progress.startedAt) / 1000))
+  return (
+    <div className="status-bar">
+      <span className="status-chip working">
+        <LoadingOutlined className="spin" />
+        {progress.manual ? '正在手动压缩' : '正在自动压缩'}
+        {progress.model && ` · ${progress.model}`}
+        {progress.sync ? ' · 同步' : ` · 已生成 ${progress.runes.toLocaleString()} 字`} · {seconds}s
+      </span>
+    </div>
+  )
+}
+
 /** 单会话对话面板：订阅 agent:* 事件做流式渲染。 */
 export default function ChatPanel({
   session,
@@ -124,7 +144,7 @@ export default function ChatPanel({
 }: Props) {
   const [items, setItems] = useState<ChatItem[]>([])
   const [input, setInput] = useState('')
-  const [running, setRunning] = useState(false)
+  const [chatRunning, setRunning] = useState(false)
   const [loading, setLoading] = useState(false)
   // 待裁决的审批：并行工具调用会同时产生多个，必须全部保留。
   // 单槽 state 会被后到的覆盖，第一个永远收不到裁决 → 它所在分支被收尾成「已中断」。
@@ -134,6 +154,7 @@ export default function ChatPanel({
   // 而其余几个会让对应的 run_subagent/ask_user 永远阻塞。
   const [asks, setAsks] = useState<AskPayload[]>([])
   const [usage, setUsage] = useState<UsagePayload | null>(null)
+  const [streamContext, setStreamContext] = useState<number | null>(null)
   const [todos, setTodos] = useState<TodoPayloadItem[]>([])
   // 用户向上滚动后不再自动跟随，改为显示「回到底部」。
   const [pinned, setPinned] = useState(true)
@@ -143,11 +164,17 @@ export default function ChatPanel({
   const [queued, setQueued] = useState<QueuedItem[]>([])
   // 本轮已发生的重试记录：成功（retry-ok）后立即清空，
   // 因为抽屉的语义是「当前这一轮」，不是历史累积。
-  const [retries, setRetries] = useState<RetryPayload[]>([])
+  // null 表示尚未收到快照或事件；[] 表示明确已清空，不能被迟到的快照复活。
+  const [retries, setRetries] = useState<RetryPayload[] | null>(null)
+  const runEndedRef = useRef(false)
+  // 面板挂载时的运行快照可能晚于实时事件返回。
+  const liveRunRef = useRef(false)
   // 正在编辑的排队消息；null 表示编辑器关闭。
   const [editingQueued, setEditingQueued] = useState<QueuedItem | null>(null)
-  // 压缩进行中的提示；null 表示当前没在压缩。
-  const [compacting, setCompacting] = useState('')
+  // undefined 等待快照，null 表示已收到结束事件，迟到的快照不能恢复旧进度。
+  const [compacting, setCompacting] = useState<CompactingPayload | null>()
+  const finishedCompactionRef = useRef(0)
+  const running = chatRunning || Boolean(compacting)
   // 对话与轨迹是两个独立视图，轨迹有自己的滚动区，因此分开记录 tab。
   const [tab, setTab] = useState<ChatTab>('chat')
   // 补全弹层的派生状态；null 表示未触发。
@@ -156,6 +183,7 @@ export default function ChatPanel({
   const [turnCursor, setTurnCursor] = useState(0)
   // 本会话文件浏览抽屉；文件浏览跟着会话走，不再是独立视图。
   const [filesOpen, setFilesOpen] = useState(false)
+  const referenceCaret = useRef<number | null>(null)
   // 正文里的路径引用打开后要预览的路径；空表示弹层关闭。
   // 正文链接打开的预览目标；path 为空表示弹层关闭。
   // line 来自 `[x](a.go#L22)` 这类行号锚点，0 表示从头显示。
@@ -277,12 +305,8 @@ export default function ChatPanel({
         backend.sessionUsage(sessionId),
         backend.getSession(sessionId),
       ])
-      if (totals.promptTokens === 0 && totals.completionTokens === 0 && state.contextUsed === 0) {
-        setUsage(null)
-        return
-      }
-      // 历史回放时没有本轮用量，只展示会话累计值与库里的占用水位。
-      setUsage({
+      // 回读慢于实时事件时，不能用旧快照覆盖新用量。面板以 session.id 为 key。
+      setUsage((current) => current ?? {
         sessionId,
         promptTokens: 0,
         completionTokens: 0,
@@ -291,7 +315,7 @@ export default function ChatPanel({
         contextUsed: state.contextUsed,
       })
     } catch {
-      setUsage(null)
+      // 回读失败不影响后续实时事件。
     }
   }, [sessionId])
 
@@ -313,6 +337,8 @@ export default function ChatPanel({
   }, [sessionId])
 
   useEffect(() => {
+    let active = true
+    liveRunRef.current = false
     resetTypewriter()
     streamIdRef.current = ''
     pendingUserIdsRef.current = []
@@ -321,7 +347,7 @@ export default function ChatPanel({
     setQueued([])
     pendingUserIdsRef.current = []
     pendingUserDraftsRef.current.clear()
-    setCompacting('')
+    setCompacting(undefined)
     setPinned(true)
     setTab('chat')
     setCompletion(null)
@@ -331,19 +357,30 @@ export default function ChatPanel({
     // 先问运行状态再回读历史：回合可能仍在跑（例如卡在审批），
     // 这时未配对的工具调用要画成「运行中」而不是「已中断」。
     void (async () => {
+      runEndedRef.current = false
       let runningNow = false
-      let state: Awaited<ReturnType<typeof backend.sessionRunState>> | null = null
       try {
-        state = await backend.sessionRunState(sessionId)
-        runningNow = state.running
-        setRunning(state.running)
+        const state = await backend.sessionRunState(sessionId)
+        if (!active) return
+        setRetries((current) => {
+          const snapshot = state.retries ?? []
+          if (!current) return snapshot
+          // 回读期间可能正好收到第 N 次重试；保留这组事件之前的记录。
+          const first = current[0]
+          if (!first || first.attempt === 1) return current
+          return [...snapshot.filter((item) => item.attempt < first.attempt), ...current]
+        })
+        setCompacting((live) => live === undefined ? state.compacting ?? null : live)
+        runningNow = state.running && !state.compacting?.manual && !runEndedRef.current
+        if (!liveRunRef.current) setRunning(runningNow)
         setPending(state.pending)
         setQueued(state.queued ?? [])
       } catch {
         // 查不到就按空闲处理：宁可不显示停止按钮，也不要凭空报错。
       }
+      if (!active) return
       const loaded = await loadHistory(runningNow)
-      if (!runningNow) return
+      if (!active || !runningNow || runEndedRef.current || streamIdRef.current) return
       // 回合还在跑：把流式气泡接回已有的回合气泡。
       //
       // 不接的话，后续 delta / tool 事件会 ensureStreamId() 新建一个
@@ -371,6 +408,7 @@ export default function ChatPanel({
         setAsks(value.asks ?? [])
       })
       .catch(() => {})
+    return () => { active = false }
   }, [loadHistory, loadUsage, loadTodos, resetTypewriter, sessionId])
 
   // 事件只在当前会话内生效。
@@ -411,7 +449,10 @@ export default function ChatPanel({
       // 首个增量就是「这一轮真的开始了」的权威信号：
       // 发送后到首个 delta 之间可能有一段空窗（排队、建连、模型预热），
       // 那条路径上界面不能先变成空闲，否则停止按钮会消失、用户以为发丢了。
+      liveRunRef.current = true
+      runEndedRef.current = false
       setRunning(true)
+      if (payload.contextUsed != null) setStreamContext(payload.contextUsed)
       if (payload.content) {
         const id = ensureStreamId()
         bufferRef.current += payload.content
@@ -429,6 +470,12 @@ export default function ChatPanel({
 
     const offUser = onEvent<UserPayload>(EVENT_USER, (payload) => {
       if (!isCurrent(payload.sessionId)) return
+      liveRunRef.current = true
+      runEndedRef.current = false
+      turnStartedAtRef.current = Date.now()
+      stoppedRef.current = false
+      setRunning(true)
+      setRetries([])
       // 按后端回传的占位 id 配对：引导插队会改变落库顺序，
       // 按到达顺序认领会把真实 id/seq 贴到错的用户气泡上。
       const localId = payload.localId || pendingUserIdsRef.current[0]
@@ -507,6 +554,10 @@ export default function ChatPanel({
 
     const offDone = onEvent<DonePayload>(EVENT_DONE, (payload) => {
       if (!isCurrent(payload.sessionId)) return
+      liveRunRef.current = true
+      runEndedRef.current = !payload.more
+      if (payload.compactionError) message.warning(actionError('自动压缩失败，已保留历史', payload.compactionError))
+      if (!payload.error || payload.stopped || payload.more) setRetries([])
       const id = streamIdRef.current
       const elapsed = turnStartedAtRef.current ? Date.now() - turnStartedAtRef.current : 0
       if (id) {
@@ -576,17 +627,19 @@ export default function ChatPanel({
         // 队列里还有下一轮：保持「执行中」，不结算、不报完成。
         // 下一轮的 delta 会重新建/复用流式气泡。
         turnStartedAtRef.current = Date.now()
-        setCompacting('')
+        setCompacting(null)
         onFinished(payload.title)
         return
       }
       setRunning(false)
-      setCompacting('')
+      setCompacting(null)
       onFinished(payload.title)
     })
 
     const offError = onEvent<ErrorPayload>(EVENT_ERROR, (payload) => {
       if (!isCurrent(payload.sessionId)) return
+      liveRunRef.current = true
+      runEndedRef.current = true
       const id = streamIdRef.current
       const elapsed = turnStartedAtRef.current ? Date.now() - turnStartedAtRef.current : 0
       // 流式错误同样是后端原文，统一走收口函数后再展示。
@@ -628,20 +681,38 @@ export default function ChatPanel({
       turnStartedAtRef.current = 0
       stoppedRef.current = false
       setRunning(false)
+      setCompacting(null)
     })
 
     const offSummarize = onEvent<SummarizePayload>(EVENT_SUMMARIZE, (payload) => {
       if (!isCurrent(payload.sessionId)) return
-      setCompacting('')
+      // 摘要写入与执行结束是两个事件。由 compacting.finished 结算进度。
       // 压缩会改写历史，重新回读才是实事（本地拼接会与摘要边界错位）。
       void loadHistory()
     })
 
     // 压缩可能跑很久：没有开始事件时整段时间界面毫无反馈，
     // 用户无法区分「在压缩」与「卡住了」。自动压缩也会走这条。
+    const offCompactionWarning = onEvent<ErrorPayload>(EVENT_COMPACTION_WARNING, (payload) => {
+      if (isCurrent(payload.sessionId)) message.warning(actionError('自动压缩失败，继续使用原历史', payload.message))
+    })
     const offCompacting = onEvent<CompactingPayload>(EVENT_COMPACTING, (payload) => {
       if (!isCurrent(payload.sessionId)) return
-      setCompacting(payload.manual ? '正在压缩历史…' : '上下文过长，正在自动压缩…')
+      // 桥上滞后的进度不能把已结束的压缩重新挂起。
+      if (payload.startedAt <= finishedCompactionRef.current) return
+      if (payload.finished) finishedCompactionRef.current = payload.startedAt
+      if (payload.manual) {
+        liveRunRef.current = true
+        runEndedRef.current = true
+        setRunning(false)
+        if (!payload.finished && payload.runes === 0) setRetries([])
+      }
+      setCompacting((prev) => {
+        if (prev?.model && prev.startedAt > payload.startedAt) return prev
+        if (payload.finished) return null
+        if (prev?.startedAt === payload.startedAt && prev.runes > payload.runes) return prev
+        return payload
+      })
     })
 
     // 重试不回答就永远看不到：失败-等待-再试可能持续很久，
@@ -649,7 +720,11 @@ export default function ChatPanel({
     const offRetry = onEvent<RetryPayload>(EVENT_RETRY, (payload) => {
       if (!isCurrent(payload.sessionId)) return
       // 第一次重试开启一组新记录，不与上一次失败的请求混在一起。
-      setRetries((prev) => (payload.attempt === 1 ? [payload] : [...prev, payload]))
+      setRetries((prev) => {
+        if (payload.attempt === 1) return [payload]
+        if (prev?.some((item) => item.attempt === payload.attempt && item.at === payload.at)) return prev
+        return [...(prev ?? []), payload]
+      })
     })
 
     // 重试成功：本轮重试结束，抽屉必须销毁。
@@ -685,6 +760,7 @@ export default function ChatPanel({
 
     const offUsage = onEvent<UsagePayload>(EVENT_USAGE, (payload) => {
       if (!isCurrent(payload.sessionId)) return
+      setStreamContext(null)
       setUsage(payload)
     })
 
@@ -706,6 +782,7 @@ export default function ChatPanel({
       offError()
       offSummarize()
       offCompacting()
+      offCompactionWarning()
       offQueued()
       offRetry()
       offRetryOK()
@@ -714,7 +791,7 @@ export default function ChatPanel({
       offUsage()
       offTodos()
     }
-  }, [sessionId, onFinished, resetTypewriter, startTypewriter, flushTypewriter, loadHistory])
+  }, [sessionId, message, onFinished, resetTypewriter, startTypewriter, flushTypewriter, loadHistory])
 
   // 流式输出在浏览器测量底部标记前完成跟随，避免大段新内容把跟随状态关掉。
   useLayoutEffect(() => {
@@ -827,7 +904,8 @@ export default function ChatPanel({
         await backend.sendTrackedMessage(sessionId, text, '', localUserId, files)
         // 进入执行态：空闲时后端会立即开始，首条 delta 之前也要能看到停止按钮。
         // 忙时这次只是排队，不置 running（真正的开始信号来自 delta 或队列变化）。
-        if (!running && pending === 0) {
+        if (!running && pending === 0 && pendingUserIdsRef.current.includes(localUserId)) {
+          liveRunRef.current = true
           setRunning(true)
           turnStartedAtRef.current = Date.now()
           stoppedRef.current = false
@@ -909,16 +987,11 @@ export default function ChatPanel({
     [message],
   )
 
-  /** 粘贴时优先挿图片；纯文本粘贴仍交给输入框自己处理。 */
   const handlePaste = useCallback(
     (event: ClipboardEvent<HTMLTextAreaElement>) => {
-      const files = imagesFromClipboard(event.clipboardData)
-      if (files.length === 0) return
-      // 不阻止默认：图片不会被当成文本插入，但保留其它内容的行为更自然。
-      event.preventDefault()
-      void addAttachmentFiles(files)
+      pasteWithImages(event, addAttachmentFiles, (reason) => message.warning(reason))
     },
-    [addAttachmentFiles],
+    [addAttachmentFiles, message],
   )
 
   /** 移除一个待发送的附件。 */
@@ -966,6 +1039,7 @@ export default function ChatPanel({
     // 失败而留在「运行中 + 审批卡」的旧画面上。失败已经由下面的提示告知。
     setApprovals([])
     setAsks([])
+    setRetries([])
 
     void backend.stopMessage(sessionId).catch((err: unknown) => {
       message.error(actionError('停止失败', err))
@@ -984,23 +1058,26 @@ export default function ChatPanel({
       return
     }
     // 本地先亮起：后端事件要等连接建好才到，中间会有一段完全无反馈的空白。
-    setCompacting('正在压缩历史…')
+    liveRunRef.current = true
+    const provisional = { sessionId, manual: true, sync: session.compactionSync, model: '', startedAt: Date.now(), runes: 0, finished: false }
+    setCompacting(provisional)
+    stoppedRef.current = false
     try {
       const result = await backend.compactSession(sessionId)
+      setRetries([])
       message.success(
         `已压缩到第 ${result.summarizedUntil} 条消息，摘要 ${result.summaryRunes} 字`,
       )
-      // 重新拉取消息：边界前的内容已在列表里显示为历史，刷新后与数据库一致。
-      const history = await backend.listMessages(sessionId)
-      setItems(groupHistory(history))
+      // 摘要事件负责回读。这里再覆盖一次会冲掉刚起跑的排队消息。
       setTurnCursor(0)
       onFinished(session.title)
     } catch (err) {
-      message.error(actionError('压缩历史失败', err))
+      if (!stoppedRef.current) message.error(actionError('压缩历史失败', err))
     } finally {
-      setCompacting('')
+      // RPC 已结束时即使桥丢了一条 finished，也不能卡在「执行中」。
+      setCompacting((current) => current?.manual ? null : current)
     }
-  }, [running, sessionId, session.title, message, onFinished])
+  }, [running, sessionId, session.title, session.compactionSync, message, onFinished])
 
   /** 清空会话的聊天记录与摘要，保留标题、工作目录与模型设置。 */
   const handleClear = useCallback(() => {
@@ -1017,6 +1094,7 @@ export default function ChatPanel({
       onOk: async () => {
         try {
           await backend.clearSessionMessages(sessionId)
+          setRetries([])
           setItems([])
           // 待办清单随历史一起清掉（后端已删，这里同步本地）：
           // 只清 items 不补这一行，面板会继续挂着上一份清单，
@@ -1046,6 +1124,7 @@ export default function ChatPanel({
       return
     }
     setRunning(true)
+    setRetries([])
     setPinned(true)
     setTab('chat')
     streamIdRef.current = ''
@@ -1236,6 +1315,18 @@ export default function ChatPanel({
     [completion, applyCompletion],
   )
 
+  // 只插入相对路径，不自动发送、不把预览内容塞进对话。
+  function referenceFile(path: string) {
+    const start = inputRef.current?.selectionStart ?? input.length
+    const end = inputRef.current?.selectionEnd ?? start
+    const prefix = input.slice(0, start)
+    const inserted = `${/\S$/.test(prefix) ? ' ' : ''}@${path} `
+    referenceCaret.current = start + inserted.length
+    setInput(prefix + inserted + input.slice(end))
+    setCompletion(null)
+    setFilesOpen(false)
+  }
+
   const handleSuggestion = (text: string) => {
     if (onSuggest) {
       onSuggest(text)
@@ -1262,9 +1353,9 @@ export default function ChatPanel({
       running,
       promptTokens: usage?.totalPromptTokens ?? 0,
       completionTokens: usage?.totalCompletionTokens ?? 0,
-      contextUsed: usage?.contextUsed ?? 0,
+      contextUsed: streamContext ?? usage?.contextUsed ?? session.contextUsed,
     })
-  }, [onContext, todos, running, usage])
+  }, [onContext, todos, running, usage, streamContext, session.contextUsed])
 
   /** 跳到指定轮：滚到该轮用户消息的位置，切换回对话视图。 */
   const jumpToTurn = useCallback(
@@ -1440,7 +1531,7 @@ export default function ChatPanel({
                 sessionId={sessionId}
               />
             )}
-            {running ? (
+            {running && !compacting ? (
               <div
                 className="thread-inner"
                 style={{ paddingTop: 0, paddingBottom: 10, color: 'var(--text-muted)', fontSize: 11.5 }}
@@ -1461,13 +1552,7 @@ export default function ChatPanel({
         </>
       )}
 
-      {compacting ? (
-        <div className="status-bar">
-          <span className="status-chip working">
-            <LoadingOutlined className="spin" /> {compacting}
-          </span>
-        </div>
-      ) : null}
+      {compacting ? <CompactionStatus progress={compacting} /> : null}
 
       {/* 排队与提问都是可展开的抽屉：不抢输入区，多重提问也能同时存在。 */}
       <QueueDrawer
@@ -1492,7 +1577,7 @@ export default function ChatPanel({
           消息很长时那个位置在视野外，用户就看不到「正在重试」，
           只能感觉界面卡住然后突然报错。
           只在「本轮正在重试」时出现，成功后销毁。 */}
-      <RetryDrawer items={retries} active={running || Boolean(compacting)} />
+      {retries?.length ? <RetryDrawer items={retries} active={running} /> : null}
 
       {/* 输入区不再被审批卡替换：审批可能多个并存，放在抽屉里
           既不遮挡上下文，也不会让用户以为必须先裁决才能输入。 */}
@@ -1637,9 +1722,16 @@ export default function ChatPanel({
         width={720}
         open={filesOpen}
         onClose={() => setFilesOpen(false)}
+        afterOpenChange={(open) => {
+          const caret = referenceCaret.current
+          if (open || caret === null) return
+          referenceCaret.current = null
+          inputRef.current?.focus()
+          inputRef.current?.setSelectionRange(caret, caret)
+        }}
         styles={{ body: { padding: 0, display: 'flex', minHeight: 0 } }}
       >
-        <SessionFiles sessionId={sessionId} open={filesOpen} />
+        <SessionFiles sessionId={sessionId} open={filesOpen} onReference={referenceFile} />
       </Drawer>
       {/* 预览必须单独挂在 Drawer 之外：Drawer 关闭时不会挂载子节点，
           放在里面会让「点击正文路径」永远打不开弹层（这正是真实报障）。 */}

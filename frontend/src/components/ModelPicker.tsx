@@ -175,10 +175,10 @@ export default function ModelPicker({
     const next = providers.find((p) => p.id === providerId)
     const modelId = next?.models?.[0]?.id ?? ''
     // 换了协议后旧档位可能不存在（如 anthropic 没有 minimal），
-    // 这时先落到 none，避免后端直接报错把整个切换拦下。
+    // 不兼容时跟随新模型的默认值，避免强制下发不受支持的 none。
     const nextLevels = protocolLevels[next?.protocol ?? 'openai-chat'] ?? []
     const current = session?.reasoning ?? ''
-    const reasoning = current === '' || nextLevels.includes(current) ? current : 'none'
+    const reasoning = nextLevels.includes(current) ? current : ''
     void apply(providerId, modelId, reasoning)
   }
 
@@ -237,7 +237,7 @@ export default function ModelPicker({
           onChange={(reasoning) =>
             void apply(effectiveProviderId ?? '', effectiveModelId ?? '', reasoning)
           }
-          options={levels.map((level) => ({
+          options={['', ...levels].map((level) => ({
             value: level,
             label: reasoningLabel(level),
           }))}

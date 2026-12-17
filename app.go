@@ -10,6 +10,7 @@ import (
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 
 	"lathe/internal/chat"
+	"lathe/internal/clipboard"
 	"lathe/internal/config"
 	"lathe/internal/events"
 	"lathe/internal/mcps"
@@ -150,9 +151,12 @@ func (a *App) CreateProvider(name, baseURL, apiKey, modelName, protocol string) 
 	protocol = config.Protocol(protocol)
 	isMock := name == provider.MockProviderName
 	if baseURL == "" {
-		if protocol == config.ProtocolAnthropic {
+		switch protocol {
+		case config.ProtocolGemini:
+			baseURL = config.DefaultGeminiBaseURL
+		case config.ProtocolAnthropic:
 			baseURL = config.DefaultAnthropicBaseURL
-		} else {
+		default:
 			baseURL = config.DefaultBaseURL
 		}
 	}
@@ -215,8 +219,11 @@ func (a *App) CreateProvider(name, baseURL, apiKey, modelName, protocol string) 
 
 // defaultReasoningFor 返回新登记模型的默认推理级别。
 //
-// 两个协议都从 none 起步：用户没有主动选档位时不应默默开思考。
-func defaultReasoningFor(string) string {
+// Gemini 和 Responses 的部分模型不支持 none，留空跟随模型默认。
+func defaultReasoningFor(protocol string) string {
+	if protocol == config.ProtocolGemini || protocol == config.ProtocolOpenAIResponses {
+		return ""
+	}
 	return config.ReasoningNone
 }
 
@@ -573,7 +580,9 @@ type SessionRunState struct {
 	// Pending 是排队中的消息条数。
 	Pending int `json:"pending"`
 	// Queued 是排队消息的快照，供界面渲染可展开的队列列表。
-	Queued []events.QueuedItem `json:"queued,omitempty"`
+	Queued     []events.QueuedItem `json:"queued,omitempty"`
+	Retries    []events.Retry      `json:"retries,omitempty"`
+	Compacting *events.Compacting  `json:"compacting,omitempty"`
 }
 
 // SessionRunState 读取会话的执行与排队状态。
@@ -584,10 +593,13 @@ func (a *App) SessionRunState(sessionID string) (SessionRunState, error) {
 	}
 	id := strings.TrimSpace(sessionID)
 	queued := service.QueuedMessages(id)
+	running, compacting := service.RunProgress(id)
 	return SessionRunState{
-		Running: service.IsRunning(id),
-		Pending: service.PendingMessages(id),
-		Queued:  queued,
+		Running:    running,
+		Pending:    len(queued),
+		Queued:     queued,
+		Retries:    service.SessionRetries(id),
+		Compacting: compacting,
 	}, nil
 }
 
@@ -625,6 +637,11 @@ func (a *App) RevealAttachment(path string) error {
 		return err
 	}
 	return revealInFileManager(abs)
+}
+
+// ReadClipboardImage 在粘贴事件缺少图片文件时读取系统位图。
+func (a *App) ReadClipboardImage() (string, error) {
+	return clipboard.ImageURL()
 }
 
 // ReadAttachment 把图片附件读成 data URL，供消息气泡显示缩略图。
@@ -746,6 +763,15 @@ func (a *App) SetSessionCompactionModel(sessionID, providerID, modelID string) e
 		return err
 	}
 	return service.SetSessionCompactionModel(a.ctx, sessionID, providerID, modelID)
+}
+
+// SetSessionCompactionSync 设置会话的摘要请求模式。
+func (a *App) SetSessionCompactionSync(sessionID string, synchronous bool) error {
+	service, err := a.chatService()
+	if err != nil {
+		return err
+	}
+	return service.SetSessionCompactionSync(a.ctx, strings.TrimSpace(sessionID), synchronous)
 }
 
 // ResolveAsk 把用户对带选项提问的回答回传给挂起的工具。

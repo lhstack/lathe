@@ -27,6 +27,7 @@ import {
   type SubAgentView,
 } from '../api/backend'
 import { formatDuration } from '../types/chat'
+import { actionError } from '../lib/errors'
 import { shellLabel } from './labels'
 
 const { Text } = Typography
@@ -123,6 +124,19 @@ export default function SessionConfigPanel({ session, providers, onChanged }: Pr
     }
   }
 
+  const changeCompactionMode = async (synchronous: boolean) => {
+    if (!sessionId) return
+    setSaving(true)
+    try {
+      await backend.setSessionCompactionSync(sessionId, synchronous)
+      onChanged()
+    } catch (err) {
+      message.error(actionError('保存摘要请求模式失败', err))
+    } finally {
+      setSaving(false)
+    }
+  }
+
   const saveAgent = async (draft: SubAgentView) => {
     try {
       await backend.saveSubAgent(draft)
@@ -158,9 +172,26 @@ export default function SessionConfigPanel({ session, providers, onChanged }: Pr
       <section className="context-section">
         <div className="context-head">
           <ScissorOutlined /> 压缩摘要
+          <div className="compaction-mode" role="radiogroup" aria-label="摘要请求模式">
+            {[
+              { label: '流式', sync: false, hint: '实时显示摘要生成字数' },
+              { label: '同步', sync: true, hint: '等待一次性返回完整摘要' },
+            ].map(({ label, sync, hint }) => (
+              <label key={label} title={hint}>
+                <input
+                  type="radio"
+                  name="compaction-mode"
+                  disabled={saving || !sessionId}
+                  checked={Boolean(session?.compactionSync) === sync}
+                  onChange={() => void changeCompactionMode(sync)}
+                />
+                <span>{label}</span>
+              </label>
+            ))}
+          </div>
         </div>
         <Text className="context-hint">
-          留空表示跟随会话当前模型；上下文超过阈值时用它生成摘要。
+          自动和手动压缩共用此模式与模型。
         </Text>
         <Select
           style={{ width: '100%', marginTop: 6 }}
