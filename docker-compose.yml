@@ -1,0 +1,32 @@
+services:
+  lathe:
+    image: alpine:3.23.5-tini
+    container_name: lathe
+    restart: always
+    environment:
+      LATHE_WEB_TOKEN: token
+      LATHE_WEB_ADDR: 0.0.0.0
+      AGENT_DATA_DIR: /data #数据目录
+      AGENT_WORK_DIR: /workdir #工作目录
+      LATHE_WEB_PORT: 55786
+      # 工具链缓存 / 全局安装目录（需挂载 ./cache 才能持久化）
+      UV_CACHE_DIR: "/cache/uv"
+      UV_TOOL_DIR: "/cache/uv-tools"
+      UV_TOOL_BIN_DIR: "/cache/bin"
+      NPM_CONFIG_CACHE: "/cache/npm"
+      # npm i -g 装到这里，而不是 /usr/local
+      NPM_CONFIG_PREFIX: "/cache/npm-global"
+      PATH: "/cache/bin:/cache/npm-global/bin:/usr/local/bin:/root/.local/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin"
+    cpus: 2
+    mem_limit: 4G
+    ports:
+      - 55786:55786
+    volumes:
+      - ./data:/data
+      - ./workdir:/workdir
+      - ./lathe:/lathe
+    command: /lathe
+    logging:
+      options:
+        max-file: 1
+        max-size: '16k'

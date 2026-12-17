@@ -57,6 +57,17 @@
 }
 @end
 
+void latheSetWindowAppearance(int dark) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSAppearanceName name = dark ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua;
+        NSAppearance *appearance = [NSAppearance appearanceNamed:name];
+        NSWindow *window = NSApp.mainWindow;
+        if (window) {
+            window.appearance = appearance;
+        }
+    });
+}
+
 // Wails 在后台协程调用 OnStartup，AppKit 操作只能投递到已有的主循环。
 void latheInstallTray(uintptr_t handle) {
     dispatch_async(dispatch_get_main_queue(), ^{

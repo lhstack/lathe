@@ -473,6 +473,7 @@ declare global {
           CancelToolCall(sessionId: string, callId: string): Promise<void>
           // 从界面退出应用（与托盘「退出」同一条路径）。
           Quit(): Promise<void>
+          SetNativeAppearance(mode: 'light' | 'dark'): Promise<void>
           ReasoningLevels(): Promise<string[]>
           Protocols(): Promise<string[]>
           ProtocolReasoningLevels(): Promise<Record<string, string[]>>
@@ -695,6 +696,7 @@ export const backend = {
   cancelToolCall: (sessionId: string, callId: string) =>
     app().CancelToolCall(sessionId, callId),
   quit: () => app().Quit(),
+  setNativeAppearance: (mode: 'light' | 'dark') => app().SetNativeAppearance(mode),
   regenerateMessage: (sessionId: string) => app().RegenerateMessage(sessionId),
   searchMessages: async (keyword: string, limit: number) =>
     (await app().SearchMessages(keyword, limit)) ?? [],

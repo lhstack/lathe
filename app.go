@@ -65,6 +65,15 @@ func (a *App) Quit() {
 	a.quit()
 }
 
+// SetNativeAppearance 设置桌面窗口的原生外观。Web 版本不调用此方法。
+func (a *App) SetNativeAppearance(mode string) error {
+	if mode != "light" && mode != "dark" {
+		return fmt.Errorf("app: unsupported appearance %q", mode)
+	}
+	setNativeAppearance(mode)
+	return nil
+}
+
 // startup 保存 Wails 上下文。
 func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx

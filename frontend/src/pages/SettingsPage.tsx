@@ -20,6 +20,7 @@ import {
   type Settings as SettingsType,
 } from '../api/backend'
 import { isWeb } from '../api/web'
+import { useThemeMode } from '../theme'
 import DirectoryPicker from '../components/DirectoryPicker'
 import {
   APPROVAL_HINTS,
@@ -64,6 +65,7 @@ export default function SettingsPage({ onChanged }: Props) {
   const [saving, setSaving] = useState(false)
   const [pickerOpen, setPickerOpen] = useState(false)
   const { message } = AntApp.useApp()
+  const { mode, setMode } = useThemeMode()
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -195,7 +197,7 @@ export default function SettingsPage({ onChanged }: Props) {
             <div className="settings-hint">
               当前默认：<code>{runtime?.workDir || '未确定'}</code>
               {runtime
-                ? `（来源：${runtime.workDirSource === 'settings' ? '设置' : '启动参数'}）`
+                ? `（来源：${runtime.workDirSource === 'settings' ? '设置' : runtime.workDirSource === 'env' ? '启动参数' : '应用默认'}）`
                 : ''}
             </div>
           </section>
@@ -362,6 +364,18 @@ export default function SettingsPage({ onChanged }: Props) {
         </div>
 
         <div className="settings-column">
+          <section className="settings-card">
+            <div className="settings-card-head">外观主题</div>
+            <div className="settings-card-desc">选择 Lathe 的亮色或暗色外观。主题偏好保存在此浏览器中。</div>
+            <Segmented
+              value={mode}
+              onChange={(value) => setMode(value as 'dark' | 'light')}
+              options={[
+                { value: 'dark', label: '暗色' },
+                { value: 'light', label: '亮色' },
+              ]}
+            />
+          </section>
           <section className="settings-card">
             <div className="settings-card-head">项目规则注入</div>
             <div className="settings-card-desc">

@@ -27,6 +27,34 @@
   --warning-soft: rgba(224, 164, 88, 0.12);
   --danger: #ec6a6a;
   --danger-soft: rgba(236, 106, 106, 0.12);
+  --scrollbar-thumb: #2f2f38;
+  --scrollbar-hover: #45454f;
+  --inline-code: #24242b;
+  --code-bg: #0e0e12;
+  --code-head: #15151a;
+  --code-fg: #abb2bf;
+  --code-keyword: #c678dd;
+  --code-red: #e06c75;
+  --code-number: #d19a66;
+  --code-green: #98c379;
+  --code-blue: #61aeee;
+  --code-yellow: #e6c07b;
+  --code-muted: #5c6370;
+  --success-solid: #4caf7d;
+  --warning-solid: #e0a458;
+  --error-solid: #e06c75;
+  --preview-bg: #17171c;
+  --preview-highlight: #2a2f3a;
+  --diff-add-fg: #7fd8b4;
+  --diff-del-fg: #f09a9a;
+  --diff-add-bg: rgba(69, 201, 154, 0.1);
+  --diff-del-bg: rgba(236, 106, 106, 0.1);
+  --hover-overlay: rgba(255, 255, 255, 0.08);
+  --file-icon-muted: #91919f;
+  --file-icon-folder: #dfb571;
+  --file-icon-media: #bda4f6;
+  --file-icon-pdf: #f38686;
+  --shadow-panel: 0 8px 28px rgba(0, 0, 0, 0.45);
 
   /* 尺寸 */
   --radius: 10px;
@@ -43,9 +71,64 @@
   --mono: 'Cascadia Code', 'JetBrains Mono', Consolas, 'Courier New', monospace;
 
   /* 阴影 */
-  --shadow-panel: 0 8px 28px rgba(0, 0, 0, 0.45);
 }
 
+:root[data-theme='light'] {
+  color-scheme: light;
+  --bg-root: #f4f6f9;
+  --bg-sidebar: #eef1f5;
+  --bg-panel: #ffffff;
+  --bg-elevated: #f7f8fa;
+  --bg-input: #ffffff;
+  --bg-hover: #e9edf3;
+  --border-subtle: #e3e6eb;
+  --border-default: #d5d9e0;
+  --border-strong: #b9c0ca;
+  --text-primary: #20242b;
+  --text-secondary: #4f5866;
+  --text-muted: #727c8b;
+  --accent: #356fd1;
+  --accent-hover: #285db8;
+  --accent-soft: rgba(53, 111, 209, 0.11);
+  --success: #18825f;
+  --success-soft: rgba(24, 130, 95, 0.1);
+  --warning: #a56508;
+  --warning-soft: rgba(165, 101, 8, 0.1);
+  --danger: #c33d42;
+  --danger-soft: rgba(195, 61, 66, 0.1);
+  --shadow-panel: 0 8px 28px rgba(26, 38, 55, 0.14);
+  --scrollbar-thumb: #c4cad3;
+  --scrollbar-hover: #aab2be;
+  --inline-code: #edf0f4;
+  --code-bg: #f5f6f8;
+  --code-head: #eceff3;
+  --code-fg: #303846;
+  --code-keyword: #8b42a8;
+  --code-red: #b8323c;
+  --code-number: #a55b14;
+  --code-green: #267a3c;
+  --code-blue: #1e5fae;
+  --code-yellow: #8d6500;
+  --code-muted: #737b86;
+  --success-solid: #18825f;
+  --warning-solid: #a56508;
+  --error-solid: #b8323c;
+  --preview-bg: #f7f8fa;
+  --preview-highlight: #dce8fa;
+  --diff-add-fg: #267a3c;
+  --diff-del-fg: #b8323c;
+  --diff-add-bg: rgba(24, 130, 95, 0.12);
+  --diff-del-bg: rgba(195, 61, 66, 0.1);
+  --hover-overlay: rgba(32, 45, 62, 0.06);
+  --file-icon-muted: #697586;
+  --file-icon-folder: #96630b;
+  --file-icon-media: #7150b2;
+  --file-icon-pdf: #b94242;
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+}
 * {
   box-sizing: border-box;
 }
@@ -89,13 +172,13 @@ body {
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: #2f2f38;
+  background: var(--scrollbar-thumb);
   border-radius: 6px;
   border: 2px solid transparent;
   background-clip: content-box;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: #45454f;
+  background: var(--scrollbar-hover);
   background-clip: content-box;
 }
 
@@ -108,6 +191,38 @@ body {
   grid-template-rows: minmax(0, 1fr) 26px;
   height: 100%;
   overflow: hidden;
+}
+
+.web-login {
+  min-height: 100%;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: var(--bg-root);
+  color: var(--text-primary);
+}
+
+.web-login-card {
+  width: min(100%, 380px);
+  display: grid;
+  gap: 16px;
+  padding: 28px;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius);
+  background: var(--bg-panel);
+  box-shadow: var(--shadow-panel);
+}
+
+.web-login-title {
+  font-size: 20px;
+  font-weight: 650;
+  text-align: center;
+}
+
+.web-login-subtitle {
+  color: var(--text-secondary);
+  font-size: 12px;
+  text-align: center;
 }
 
 .boot-screen {
@@ -495,7 +610,7 @@ body {
 }
 
 .icon-btn:hover {
-  background: rgba(255, 255, 255, 0.08);
+  background: var(--hover-overlay);
   color: var(--text-primary);
 }
 
@@ -1037,7 +1152,7 @@ body {
 
 .turn-status.completed {
   border-color: rgba(76, 175, 125, 0.35);
-  color: #4caf7d;
+  color: var(--success-solid);
 }
 
 /* 正在生成：与「已完成」区分开，避免同一个气泡同时出现两种结论。 */
@@ -1048,7 +1163,7 @@ body {
 
 .turn-status.stopped {
   border-color: rgba(224, 164, 88, 0.45);
-  color: #e0a458;
+  color: var(--warning-solid);
 }
 
 .turn-status.error {
@@ -1096,7 +1211,7 @@ body {
 }
 
 .msg-action.active {
-  color: #4caf7d;
+  color: var(--success-solid);
 }
 
 .msg-action.active.bad {
@@ -1270,13 +1385,13 @@ body {
 }
 
 .diff-line.add {
-  background: rgba(69, 201, 154, 0.1);
-  color: #7fd8b4;
+  background: var(--diff-add-bg);
+  color: var(--diff-add-fg);
 }
 
 .diff-line.del {
-  background: rgba(236, 106, 106, 0.1);
-  color: #f09a9a;
+  background: var(--diff-del-bg);
+  color: var(--diff-del-fg);
 }
 
 .diff-line.meta {
@@ -2034,7 +2149,7 @@ body {
 }
 
 .approval-inline-title {
-  color: #e0a458;
+  color: var(--warning-solid);
   font-weight: 600;
 }
 
@@ -2721,7 +2836,7 @@ button.dir-picker-crumb:hover {
 .md-body code {
   font-family: var(--mono);
   font-size: 0.88em;
-  background: #24242b;
+  background: var(--inline-code);
   padding: 0.15em 0.4em;
   border-radius: var(--radius-xs);
 }
@@ -2752,14 +2867,14 @@ button.dir-picker-crumb:hover {
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-sm);
   overflow: hidden;
-  background: #0e0e12;
+  background: var(--code-bg);
 }
 .code-block-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
   padding: 5px 10px;
-  background: #15151a;
+  background: var(--code-head);
   border-bottom: 1px solid var(--border-subtle);
   font-size: 11px;
   color: var(--text-muted);
@@ -2798,7 +2913,7 @@ button.dir-picker-crumb:hover {
    用整包 highlight.js，所以这里必须覆盖全部 token 类，少一类就有一类语言
    显示为默认前景色。 */
 .hljs {
-  color: #abb2bf;
+  color: var(--code-fg);
   background: transparent;
 }
 
@@ -2806,19 +2921,19 @@ button.dir-picker-crumb:hover {
 .hljs-keyword,
 .hljs-formula,
 .hljs-selector-tag {
-  color: #c678dd;
+  color: var(--code-keyword);
 }
 
 .hljs-section,
 .hljs-name,
 .hljs-deletion,
 .hljs-subst {
-  color: #e06c75;
+  color: var(--code-red);
 }
 
 .hljs-literal,
 .hljs-number {
-  color: #d19a66;
+  color: var(--code-number);
 }
 
 .hljs-string,
@@ -2827,7 +2942,7 @@ button.dir-picker-crumb:hover {
 .hljs-attribute,
 .hljs-meta .hljs-string,
 .hljs-attr {
-  color: #98c379;
+  color: var(--code-green);
 }
 
 .hljs-variable,
@@ -2836,7 +2951,7 @@ button.dir-picker-crumb:hover {
 .hljs-selector-class,
 .hljs-selector-attr,
 .hljs-selector-pseudo {
-  color: #d19a66;
+  color: var(--code-number);
 }
 
 .hljs-symbol,
@@ -2845,17 +2960,17 @@ button.dir-picker-crumb:hover {
 .hljs-meta,
 .hljs-selector-id,
 .hljs-title {
-  color: #61aeee;
+  color: var(--code-blue);
 }
 
 .hljs-built_in,
 .hljs-title.class_,
 .hljs-class .hljs-title {
-  color: #e6c07b;
+  color: var(--code-yellow);
 }
 
 .hljs-comment {
-  color: #5c6370;
+  color: var(--code-muted);
   font-style: italic;
 }
 
@@ -3173,7 +3288,7 @@ button.dir-picker-crumb:hover {
 }
 
 .context-meter-fill.warn {
-  background: #d89614;
+  background: var(--warning-solid);
 }
 
 .context-hint {
@@ -3597,10 +3712,10 @@ button.dir-picker-crumb:hover {
 .files-row:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
 .files-row > .anticon-right { font-size: 10px; color: var(--text-muted); }
 .files-icon { flex: none; font-size: 16px; }
-.files-icon.folder { color: #dfb571; }
+.files-icon.folder { color: var(--file-icon-folder); }
 .files-icon.image { color: var(--success); }
-.files-icon.audio, .files-icon.video { color: #bda4f6; }
-.files-icon.pdf { color: #f38686; }
+.files-icon.audio, .files-icon.video { color: var(--file-icon-media); }
+.files-icon.pdf { color: var(--file-icon-pdf); }
 .files-icon.text { color: var(--accent-hover); }
 
 .files-name > span, .files-name small {
@@ -3618,7 +3733,7 @@ button.dir-picker-crumb:hover {
 
 .files-name small {
   font-size: 11px;
-  color: #91919f;
+  color: var(--file-icon-muted);
   line-height: 16px;
   font-variant-numeric: tabular-nums;
 }
@@ -4916,7 +5031,7 @@ code.detail-value {
 
 /* 正在重试时用暖色描边提示「这是暂时状态」，成功/结束后自然消失。 */
 .retry-drawer.active {
-  border-color: #7a5a2a;
+  border-color: var(--warning);
 }
 
 .retry-head {
@@ -4940,7 +5055,7 @@ code.detail-value {
 }
 
 .retry-icon {
-  color: #d9a441;
+  color: var(--warning-solid);
   font-size: 11px;
 }
 
@@ -5000,7 +5115,7 @@ code.detail-value {
   margin: 4px 0 0;
   max-height: 44px;
   overflow: auto;
-  color: #e06c75;
+  color: var(--error-solid);
   font-family: var(--mono);
   font-size: 10.5px;
   line-height: 1.45;
@@ -5126,7 +5241,7 @@ code.detail-value {
   padding: 0;
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
-  background: #17171c;
+  background: var(--preview-bg);
   overflow: hidden;
   cursor: pointer;
   position: relative;
@@ -5215,7 +5330,7 @@ code.detail-value {
   max-height: 60vh;
   overflow: auto;
   overscroll-behavior: contain;
-  background: #17171c;
+  background: var(--preview-bg);
   border-radius: var(--radius-sm);
   font-family: var(--mono);
   font-size: 12.5px;
@@ -5230,7 +5345,7 @@ code.detail-value {
 
 .preview-code-line.focused {
   /* 跳转目标行：底色标注，比“已跳转到第 N 行”一行文字更直接。 */
-  background: #2a2f3a;
+  background: var(--preview-highlight);
 }
 
 .preview-code-no {

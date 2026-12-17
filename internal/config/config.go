@@ -323,29 +323,33 @@ type Config struct {
 	DataDir string
 	// WorkDir 是内置工具解析相对路径与执行命令的基准目录。
 	WorkDir string
+	// WorkDirSource 标记默认工作目录来自应用默认值或启动环境变量。
+	WorkDirSource string
 }
 
 // Load 解析运行期参数。
 //
 // AGENT_DATA_DIR 可覆盖数据目录，AGENT_WORK_DIR 可覆盖工作目录；
-// 默认数据目录取用户主目录下的 .lathe，默认工作目录取进程当前目录。
+// 默认数据目录取用户主目录下的 .lathe，默认工作目录取 .lathe/working。
 func Load() (*Config, error) {
+	base, err := os.UserHomeDir()
+	if err != nil {
+		return nil, fmt.Errorf("config: resolve user home dir: %w", err)
+	}
 	dataDir := strings.TrimSpace(os.Getenv("AGENT_DATA_DIR"))
 	if dataDir == "" {
-		base, err := os.UserHomeDir()
-		if err != nil {
-			return nil, fmt.Errorf("config: resolve user home dir: %w", err)
-		}
 		dataDir = filepath.Join(base, AppDirName)
 	}
 
 	workDir := strings.TrimSpace(os.Getenv("AGENT_WORK_DIR"))
+	workDirSource := "default"
 	if workDir == "" {
-		cwd, err := os.Getwd()
-		if err != nil {
-			return nil, fmt.Errorf("config: resolve work dir: %w", err)
+		workDir = filepath.Join(base, AppDirName, "working")
+		if err := os.MkdirAll(workDir, 0o700); err != nil {
+			return nil, fmt.Errorf("config: create default work dir: %w", err)
 		}
-		workDir = cwd
+	} else {
+		workDirSource = "env"
 	}
-	return &Config{DataDir: dataDir, WorkDir: workDir}, nil
+	return &Config{DataDir: dataDir, WorkDir: workDir, WorkDirSource: workDirSource}, nil
 }

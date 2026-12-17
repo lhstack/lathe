@@ -9,10 +9,8 @@ import (
 
 // TestLoadDefaultsToPrivateHomeDirectory 验证数据目录默认位于用户主目录，并保留显式覆盖。
 func TestLoadDefaultsToPrivateHomeDirectory(t *testing.T) {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		t.Fatalf("UserHomeDir(): %v", err)
-	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
 	t.Setenv("AGENT_DATA_DIR", "")
 	t.Setenv("AGENT_WORK_DIR", "")
 	cfg, err := Load()
@@ -22,14 +20,31 @@ func TestLoadDefaultsToPrivateHomeDirectory(t *testing.T) {
 	if want := filepath.Join(home, ".lathe"); cfg.DataDir != want {
 		t.Fatalf("DataDir = %q, want %q", cfg.DataDir, want)
 	}
+	if want := filepath.Join(home, ".lathe", "working"); cfg.WorkDir != want {
+		t.Fatalf("WorkDir = %q, want %q", cfg.WorkDir, want)
+	}
+	if cfg.WorkDirSource != "default" {
+		t.Fatalf("WorkDirSource = %q, want default", cfg.WorkDirSource)
+	}
+	info, err := os.Stat(cfg.WorkDir)
+	if err != nil {
+		t.Fatalf("default work dir was not created: %v", err)
+	}
+	if got := info.Mode().Perm(); got != 0o700 {
+		t.Fatalf("default work dir mode = %04o, want 0700", got)
+	}
 	override := filepath.Join(home, "existing-lathe")
 	t.Setenv("AGENT_DATA_DIR", override)
+	t.Setenv("AGENT_WORK_DIR", override)
 	cfg, err = Load()
 	if err != nil {
-		t.Fatalf("Load() with AGENT_DATA_DIR: %v", err)
+		t.Fatalf("Load() with overrides: %v", err)
 	}
 	if cfg.DataDir != override {
 		t.Fatalf("DataDir override = %q, want %q", cfg.DataDir, override)
+	}
+	if cfg.WorkDir != override || cfg.WorkDirSource != "env" {
+		t.Fatalf("work dir override = %q (%q), want %q (env)", cfg.WorkDir, cfg.WorkDirSource, override)
 	}
 }
 

@@ -6,6 +6,7 @@ package main
 #cgo LDFLAGS: -framework Cocoa -framework UniformTypeIdentifiers
 #include <stdint.h>
 void latheInstallTray(uintptr_t handle);
+void latheSetWindowAppearance(int dark);
 */
 import "C"
 
@@ -18,7 +19,19 @@ import (
 )
 
 // macOS 的红色关闭按钮由 Wails 的 HideWindowOnClose 处理。
-// OnBeforeClose 收到的是真正的退出请求（包括 Dock、⌘Q），不能再拦截。
+// 标题栏外观需要通过 AppKit 同步到原生窗口，单靠前端 CSS 不会改变它。
+func setNativeAppearance(mode string) {
+	C.latheSetWindowAppearance(boolToCInt(mode == "dark"))
+}
+
+func boolToCInt(value bool) C.int {
+	if value {
+		return 1
+	}
+	return 0
+}
+
+// tray 管理 macOS 菜单栏图标。
 type tray struct {
 	once       sync.Once
 	showWindow func()

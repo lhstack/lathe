@@ -1,5 +1,5 @@
 // 浏览器和桌面共用同一个构建。只在本机 HTTP 宿主下启用 Web 传输。
-export const isWeb = !window.go?.main?.App && location.protocol === 'http:' && location.hostname === '127.0.0.1'
+export const isWeb = !window.go?.main?.App && (location.protocol === 'http:' || location.protocol === 'https:')
 
 type Handler = (payload: unknown) => void
 const listeners = new Map<string, Set<Handler>>()
@@ -14,32 +14,32 @@ export function subscribe(name: string, handler: Handler) {
 }
 
 // 在请求快照和允许发送消息之前，确保事件队列已经注册。
-export async function connectWeb() {
-  const fragment = new URLSearchParams(location.hash.slice(1))
-  if (fragment.has('token')) {
-    sessionStorage.setItem('lathe-token', fragment.get('token')!)
-    history.replaceState(null, '', location.pathname)
-  }
-  token = sessionStorage.getItem('lathe-token') ?? ''
-  if (!token) throw new Error('请用终端显示的完整链接打开 Lathe')
-  const response = await post('events', [])
-  if (!response.body) throw new Error('浏览器不支持流式读取')
-  connected = true
-  void consumeEvents(response.body).catch(() => {
+export async function connectWeb(accessToken: string) {
+  token = accessToken.trim()
+  if (!token) throw new Error('请输入访问令牌')
+  try {
+    await post('auth', [], token)
+    const eventResponse = await post('events', [])
+    if (!eventResponse.body) throw new Error('浏览器不支持流式读取')
+    connected = true
+    void consumeEvents(eventResponse.body).catch(() => {
+      connected = false
+      const notice = document.createElement('dialog')
+      notice.textContent = '事件连接已断开，请刷新页面同步会话。如果服务已重启，请重新输入启动日志中的令牌。'
+      const reload = document.createElement('button')
+      reload.textContent = '刷新'
+      reload.onclick = () => location.reload()
+      notice.append(reload)
+      notice.oncancel = (event) => event.preventDefault()
+      document.body.append(notice)
+      notice.showModal()
+    })
+  } catch (err) {
+    token = ''
     connected = false
-    const notice = document.createElement('dialog')
-    notice.textContent = '事件连接已断开，请刷新页面同步会话。如果服务已重启，请使用终端中的新链接。'
-    const reload = document.createElement('button')
-    reload.textContent = '刷新'
-    reload.onclick = () => location.reload()
-    notice.append(reload)
-    notice.oncancel = (event) => event.preventDefault()
-    document.body.append(notice)
-    notice.showModal()
-  })
+    throw err
+  }
 }
-
-// 服务端固定写入一行 JSON + 空行，心跳和 ready 用 SSE 注释帧。
 async function consumeEvents(body: ReadableStream<Uint8Array>) {
   const reader = body.getReader()
   const decoder = new TextDecoder()
@@ -64,11 +64,11 @@ async function consumeEvents(body: ReadableStream<Uint8Array>) {
   }
 }
 
-async function post(path: string, args: unknown[]) {
+async function post(path: string, args: unknown[], authToken = token) {
   const response = await fetch(`/api/${path}`, {
     method: 'POST',
     redirect: 'error',
-    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    headers: { Authorization: `Bearer ${authToken}`, 'Content-Type': 'application/json' },
     body: JSON.stringify(args),
   })
   if (!response.ok) throw new Error((await response.text()).trim())

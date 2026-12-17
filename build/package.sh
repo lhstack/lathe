@@ -9,7 +9,9 @@ NSIS="${MAKENSIS:-makensis}"
 case "$MODE" in all|desktop|web) ;; *) echo "usage: $0 [all|desktop|web]" >&2; exit 2 ;; esac
 [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "VERSION must be numeric major.minor.patch" >&2; exit 2; }
 OUT_FINAL="$ROOT/build/packages/$VERSION"
-if [[ -e "$OUT_FINAL" ]]; then echo "refusing to overwrite existing release directory: $OUT_FINAL" >&2; exit 1; fi
+OVERWRITE_RELEASE="${OVERWRITE_RELEASE:-0}"
+[[ "$OVERWRITE_RELEASE" == 0 || "$OVERWRITE_RELEASE" == 1 ]] || { echo "OVERWRITE_RELEASE must be 0 or 1" >&2; exit 2; }
+if [[ -e "$OUT_FINAL" && "$OVERWRITE_RELEASE" != 1 ]]; then echo "refusing to overwrite existing release directory: $OUT_FINAL (set OVERWRITE_RELEASE=1 to replace after a successful build)" >&2; exit 1; fi
 for command in go npm rsync; do command -v "$command" >/dev/null || { echo "missing required tool: $command" >&2; exit 1; }; done
 if [[ "$MODE" != web ]]; then
  command -v pkgbuild >/dev/null || { echo "desktop installers require macOS pkgbuild" >&2; exit 1; }
@@ -53,7 +55,7 @@ build_web(){
  (cd "$SRC" && CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go build -tags 'web,production' -trimpath -ldflags '-s -w' -o "$bin" .)
  mv "$bin" "$stage/lathe$ext"
  cat >"$stage/README.txt" <<'EOF'
-Run this program from a terminal. It listens on 127.0.0.1 only and prints a temporary browser link containing a private token. Do not share the link or forward the port. Press Ctrl+C to exit. Application data is stored in ~/.lathe; AGENT_DATA_DIR overrides the directory.
+Run this program from a terminal. It listens on 127.0.0.1:3210 by default and writes its access token to the startup log. Set LATHE_WEB_PORT to choose a fixed port, LATHE_WEB_ADDR=0.0.0.0 for Docker publishing, and LATHE_WEB_TOKEN to configure a token of at least 16 characters. Enter the logged token in the browser; refresh requires signing in again. For external access, publish only behind an HTTPS reverse proxy. Press Ctrl+C to exit. Application data is stored in ~/.lathe; AGENT_DATA_DIR overrides the directory.
 EOF
  case "$goos" in windows) (cd "$WORK" && zip -X -qr "$OUT/$name.zip" "$name") ;; *) tar -C "$WORK" -czf "$OUT/$name.tar.gz" "$name" ;; esac
 }
@@ -149,7 +151,10 @@ fi
  shasum -a 256 * > SHA256SUMS.txt
 )
 mkdir -p "$(dirname "$OUT_FINAL")"
-if [[ -e "$OUT_FINAL" ]]; then echo "refusing to overwrite existing release directory: $OUT_FINAL" >&2; exit 1; fi
+if [[ -e "$OUT_FINAL" ]]; then
+ if [[ "$OVERWRITE_RELEASE" != 1 ]]; then echo "refusing to overwrite existing release directory: $OUT_FINAL" >&2; exit 1; fi
+ rm -rf "$OUT_FINAL"
+fi
 mv "$OUT" "$OUT_FINAL"
 printf 'Release artifacts: %s\n' "$OUT_FINAL"
 ls -lh "$OUT_FINAL"

@@ -237,5 +237,6 @@ function workDirSourceLabel(source?: string): string {
   if (source === 'session') return '本会话'
   if (source === 'settings') return '设置'
   if (source === 'env') return '启动参数'
+  if (source === 'default') return '应用默认'
   return '—'
 }

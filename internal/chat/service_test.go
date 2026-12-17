@@ -932,6 +932,7 @@ func TestWorkDirSourceResolvesSettingsThenEnv(t *testing.T) {
 	// 未设设置值时取启动参数。
 	env := t.TempDir()
 	service.cfg.WorkDir = env
+	service.cfg.WorkDirSource = "env"
 	dir, source, err := service.workDirWithSource(ctx, "")
 	if err != nil {
 		t.Fatalf("workDirWithSource: %v", err)

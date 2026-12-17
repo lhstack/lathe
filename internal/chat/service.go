@@ -2910,7 +2910,7 @@ func (s *Service) workDirWithSource(ctx context.Context, sessionID string) (stri
 	if settings.WorkDir != "" {
 		return settings.WorkDir, "settings", nil
 	}
-	return s.cfg.WorkDir, "env", nil
+	return s.cfg.WorkDir, s.cfg.WorkDirSource, nil
 }
 
 // effectiveContextTokens 统一计算生效的上下文上限。
@@ -2935,7 +2935,7 @@ type RuntimeInfo struct {
 	DataDir string `json:"dataDir"`
 	// WorkDir 是工具真正使用的工作目录。
 	WorkDir string `json:"workDir"`
-	// WorkDirSource 说明工作目录来源：session | settings | env。
+	// WorkDirSource 说明工作目录来源：session | settings | env | default.
 	WorkDirSource string `json:"workDirSource"`
 	// AgentsMDInjected 表示本轮会把工作区 AGENTS.md 注入系统提示词。
 	AgentsMDInjected bool `json:"agentsMDInjected"`

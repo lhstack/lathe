@@ -13,8 +13,11 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -28,9 +31,13 @@ func main() {
 func runWeb() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	addr, port, err := webListenAddress()
 	if err != nil {
-		return fmt.Errorf("listen: %w", err)
+		return err
+	}
+	listener, err := listenWeb(addr, port)
+	if err != nil {
+		return err
 	}
 	defer listener.Close()
 	app, err := openApp()
@@ -39,13 +46,11 @@ func runWeb() error {
 	}
 	defer app.shutdown(ctx)
 	app.startup(ctx)
-	host := listener.Addr().String()
-	var key [32]byte
-	if _, err := rand.Read(key[:]); err != nil {
-		return fmt.Errorf("generate Web access token: %w", err)
+	token, err := webAccessToken()
+	if err != nil {
+		return err
 	}
-	token := hex.EncodeToString(key[:])
-	handler, err := webHandler(app, host, token)
+	handler, err := webHandler(app, token)
 	if err != nil {
 		return err
 	}
@@ -53,7 +58,8 @@ func runWeb() error {
 		BaseContext: func(net.Listener) context.Context { return ctx }}
 	result := make(chan error, 1)
 	go func() { result <- server.Serve(listener) }()
-	fmt.Printf("Lathe Web（仅本机，请勿分享链接；Ctrl+C 退出）\nhttp://%s/#token=%s\n", host, token)
+	log.Printf("Lathe Web listening on %s; access token: %s", listener.Addr(), token)
+	log.Printf("Open Lathe in a browser and enter the access token above. For Docker, publish the configured port and place the service behind an HTTPS reverse proxy.")
 	select {
 	case err := <-result:
 		return fmt.Errorf("serve: %w", err)
@@ -63,7 +69,48 @@ func runWeb() error {
 	}
 }
 
-func webHandler(app *App, host, token string) (http.Handler, error) {
+func webListenAddress() (string, string, error) {
+	addr := strings.TrimSpace(os.Getenv("LATHE_WEB_ADDR"))
+	if addr == "" {
+		addr = "127.0.0.1"
+	}
+	port := os.Getenv("LATHE_WEB_PORT")
+	if port == "" {
+		port = "3210"
+	}
+	value, err := strconv.Atoi(port)
+	if err != nil || value < 1 || value > 65535 {
+		return "", "", fmt.Errorf("LATHE_WEB_PORT must be an integer from 1 to 65535: %q", port)
+	}
+	if strings.ContainsAny(addr, " \t\r\n/\\") {
+		return "", "", fmt.Errorf("LATHE_WEB_ADDR must be an IP address or hostname: %q", addr)
+	}
+	return addr, strconv.Itoa(value), nil
+}
+
+func listenWeb(addr, port string) (net.Listener, error) {
+	listener, err := net.Listen("tcp", net.JoinHostPort(addr, port))
+	if err != nil {
+		return nil, fmt.Errorf("listen on %s: %w", net.JoinHostPort(addr, port), err)
+	}
+	return listener, nil
+}
+
+func webAccessToken() (string, error) {
+	if token, exists := os.LookupEnv("LATHE_WEB_TOKEN"); exists {
+		if len(token) < 16 || strings.TrimSpace(token) != token || strings.ContainsAny(token, "\r\n") {
+			return "", fmt.Errorf("LATHE_WEB_TOKEN must be at least 16 characters, contain no surrounding whitespace, and contain no line breaks")
+		}
+		return token, nil
+	}
+	var key [32]byte
+	if _, err := rand.Read(key[:]); err != nil {
+		return "", fmt.Errorf("generate Web access token: %w", err)
+	}
+	return hex.EncodeToString(key[:]), nil
+}
+
+func webHandler(app *App, token string) (http.Handler, error) {
 	dist, err := fs.Sub(assets, "frontend/dist")
 	if err != nil {
 		return nil, err
@@ -72,6 +119,9 @@ func webHandler(app *App, host, token string) (http.Handler, error) {
 	app.webEvents = events
 	mux := http.NewServeMux()
 	mux.Handle("GET /", http.FileServerFS(dist))
+	mux.HandleFunc("POST /api/auth", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
 	mux.Handle("POST /api/events", events)
 	mux.Handle("POST /api/call/{method}", webRPC(app))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -79,13 +129,16 @@ func webHandler(app *App, host, token string) (http.Handler, error) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https: http:; media-src 'self' data: blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
-		if r.Host != host {
-			http.Error(w, "仅限本机访问", 403)
-			return
-		}
-		if r.Method == http.MethodPost && (r.Header.Get("Origin") != "http://"+host || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+token)) != 1) {
-			http.Error(w, "请用终端显示的完整链接重新打开 Lathe", 403)
-			return
+		if r.Method == http.MethodPost {
+			origin, err := url.Parse(r.Header.Get("Origin"))
+			if err != nil || (origin.Scheme != "http" && origin.Scheme != "https") || origin.Host == "" || origin.User != nil || origin.Path != "" || origin.RawQuery != "" || origin.Fragment != "" || !strings.EqualFold(origin.Host, r.Host) {
+				http.Error(w, "请求来源与主机不匹配", http.StatusForbidden)
+				return
+			}
+			if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+token)) != 1 {
+				http.Error(w, "访问令牌错误或未提供", http.StatusUnauthorized)
+				return
+			}
 		}
 		mux.ServeHTTP(w, r)
 	}), nil
