@@ -31,9 +31,17 @@ func TestCatalogUsesPlatformDefault(t *testing.T) {
 		t.Fatalf("windows effective = %+v, fallback = %v", windows.Effective, windows.Fallback)
 	}
 
-	unix := buildCatalog(PlatformUnix, "", fakeProbe(map[string]bool{IDBash: true}))
-	if unix.ConfiguredID != IDBash {
-		t.Fatalf("unix default = %q, want %q", unix.ConfiguredID, IDBash)
+	unix := buildCatalog(PlatformUnix, "", fakeProbe(map[string]bool{IDZsh: true, IDBash: true, IDSh: true}))
+	if unix.ConfiguredID != IDZsh || unix.Effective == nil || unix.Effective.ID != IDZsh {
+		t.Fatalf("unix default = %+v, want zsh", unix)
+	}
+	bashOnly := buildCatalog(PlatformUnix, "", fakeProbe(map[string]bool{IDBash: true, IDSh: true}))
+	if bashOnly.Effective == nil || bashOnly.Effective.ID != IDBash || !bashOnly.Fallback {
+		t.Fatalf("Unix without zsh = %+v, want bash fallback", bashOnly)
+	}
+	shOnly := buildCatalog(PlatformUnix, "", fakeProbe(map[string]bool{IDSh: true}))
+	if shOnly.Effective == nil || shOnly.Effective.ID != IDSh || !shOnly.Fallback {
+		t.Fatalf("Unix with only sh = %+v, want sh fallback", shOnly)
 	}
 }
 
@@ -103,8 +111,8 @@ func TestCatalogRejectsForeignPlatformID(t *testing.T) {
 	}
 
 	unix := buildCatalog(PlatformUnix, IDWindowsPowerShell, fakeProbe(map[string]bool{IDBash: true}))
-	if unix.ConfiguredID != IDBash {
-		t.Fatalf("unix configured = %q, want %q", unix.ConfiguredID, IDBash)
+	if unix.ConfiguredID != IDZsh {
+		t.Fatalf("unix configured = %q, want %q", unix.ConfiguredID, IDZsh)
 	}
 }
 
@@ -278,10 +286,11 @@ func TestResolveForRejectsForeignPlatform(t *testing.T) {
 		t.Fatalf("err = %v，应说明只能在 Windows 上使用", err)
 	}
 
-	for _, id := range []string{IDZsh, IDSh} {
-		if _, err := resolveFor(PlatformUnix, id); err == nil || !strings.Contains(err.Error(), "macOS") {
-			t.Fatalf("Unix 上不应解析 macOS 专用候选 %q: %v", id, err)
-		}
+	if !belongsToPlatform(IDZsh, PlatformUnix) || !belongsToPlatform(IDBash, PlatformUnix) || !belongsToPlatform(IDSh, PlatformUnix) {
+		t.Fatal("Unix must support zsh, bash, and sh")
+	}
+	if belongsToPlatform(IDZsh, PlatformWindows) || belongsToPlatform(IDSh, PlatformWindows) {
+		t.Fatal("Windows must not support Unix shells")
 	}
 	if _, err := resolveFor(PlatformWindows, IDBash); err == nil {
 		t.Fatal("Windows 上不应解析 bash")

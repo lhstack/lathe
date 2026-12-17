@@ -10,7 +10,7 @@ const (
 	PlatformWindows Platform = iota
 	// PlatformUnix 是 macOS 之外的 Unix 平台。
 	PlatformUnix
-	// PlatformDarwin 是有独立默认 shell 的 macOS。
+	// PlatformDarwin 是 macOS（与其他 Unix 共用 shell 优先级）。
 	PlatformDarwin
 )
 

@@ -45,7 +45,7 @@ macOS 上的包尚未签名及公证。如果 Gatekeeper 提示“安装包已�
 2. 打开「供应商」，添加兼容的供应商并登记模型。无需凭据的本地验证可以使用内置离线 Mock 供应商。
 3. 进入「对话」，新建会话并选择工作目录。可在「设置」中配置命令 shell 和全局重试策略。
 
-macOS 未指定命令 shell 时依次尝试 `zsh`、`bash`、`sh`；已明确选择且仍可用的 shell 优先。Windows 默认使用 Windows PowerShell，Linux 默认使用 Bash。发行版数据默认存放在 `~/.lathe`，可通过 `AGENT_DATA_DIR` 覆盖。
+Unix（macOS、Linux）未指定命令 shell 时按 `zsh`、`bash`、`sh` 的顺序选择首个可用项；已明确选择且仍可用的 shell 优先。Windows 默认使用 Windows PowerShell。发行版数据默认存放在 `~/.lathe`，可通过 `AGENT_DATA_DIR` 覆盖。
 
 ## 从源码构建
 

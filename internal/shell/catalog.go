@@ -32,7 +32,7 @@ const (
 	IDBash = "bash"
 	// IDZsh 是 macOS 的默认候选。
 	IDZsh = "zsh"
-	// IDSh 是 macOS 上提供 POSIX shell 语法的 sh。
+	// IDSh 是 Unix 上提供 POSIX shell 语法的 sh。
 	IDSh = "sh"
 )
 
@@ -126,7 +126,7 @@ func isWindowsID(id string) bool {
 // platformDefaultID 返回平台默认 shell。
 //
 // Windows 默认 PowerShell 5.1（系统自带、无需额外安装）；
-// macOS 优先 zsh，其他 Unix 默认 bash。
+// Unix 按 zsh → bash → sh 的优先顺序选择。
 func platformDefaultID(platform Platform) string {
 	switch platform {
 	case PlatformWindows:
@@ -134,7 +134,7 @@ func platformDefaultID(platform Platform) string {
 	case PlatformDarwin:
 		return IDZsh
 	default:
-		return IDBash
+		return IDZsh
 	}
 }
 
@@ -156,7 +156,9 @@ func choicesFor(platform Platform) []Option {
 		}
 	default:
 		return []Option{
-			{ID: IDBash, Label: "bash", Dialect: DialectPosix, IsDefault: true},
+			{ID: IDZsh, Label: "zsh", Dialect: DialectPosix, IsDefault: true},
+			{ID: IDBash, Label: "bash", Dialect: DialectPosix},
+			{ID: IDSh, Label: "sh (POSIX)", Dialect: DialectPosix},
 		}
 	}
 }
@@ -216,7 +218,7 @@ func belongsToPlatform(id string, platform Platform) bool {
 	case PlatformDarwin:
 		return id == IDZsh || id == IDBash || id == IDSh
 	default:
-		return id == IDBash
+		return id == IDZsh || id == IDBash || id == IDSh
 	}
 }
 

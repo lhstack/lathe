@@ -38,8 +38,10 @@ func unsupportedShellOnPlatform(id string) string {
 	switch id {
 	case IDBash:
 		return "bash 只能在 Unix 上使用；Windows 请选择 Git Bash"
-	case IDZsh, IDSh:
-		return id + " 目前只支持在 macOS 上使用"
+	case IDZsh:
+		return id + " 仅支持 Unix 系统"
+	case IDSh:
+		return id + " 仅支持 Unix 系统"
 	default:
 		return id + " 只能在 Windows 上使用"
 	}
