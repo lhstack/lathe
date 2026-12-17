@@ -10,6 +10,7 @@ import {
   FolderOpenOutlined,
   SaveOutlined,
 } from '@ant-design/icons'
+import { isWeb } from '../api/web'
 import { backend } from '../api/backend'
 import type { AttachmentView } from '../types/chat'
 
@@ -120,11 +121,11 @@ export function attachmentMenuItems(dataUrl: string) {
       label: '复制文件路径',
       // 未落盘的草稿没有磁盘路径，复制路径对它无意义。
     },
-    {
+    ...(isWeb ? [] : [{
       key: 'reveal',
       icon: <FolderOpenOutlined />,
       label: '在系统中打开',
-    },
+    }]),
     { type: 'divider' as const },
     {
       key: 'save',

@@ -1,38 +1,27 @@
+//go:build !web
+
 package main
 
 import (
 	"context"
-	"embed"
 	"log"
+	"runtime"
 
 	"github.com/wailsapp/wails/v2"
 	"github.com/wailsapp/wails/v2/pkg/options"
 	"github.com/wailsapp/wails/v2/pkg/options/assetserver"
 	"github.com/wailsapp/wails/v2/pkg/options/windows"
 
-	"lathe/internal/chat"
 	"lathe/internal/config"
-	"lathe/internal/store"
 )
 
-//go:embed all:frontend/dist
-var assets embed.FS
-
 func main() {
-	cfg, err := config.Load()
+	app, err := openApp()
 	if err != nil {
-		log.Fatalf("load config: %v", err)
+		log.Fatal(err)
 	}
 
-	st, err := store.Open(cfg.DataDir)
-	if err != nil {
-		log.Fatalf("open store: %v", err)
-	}
-
-	app := NewApp(cfg, st)
-	app.AttachService(chat.NewService(st, app, cfg))
-
-	// 托盘与窗口生命周期：关闭按钮隐藏到托盘，真正退出只走托盘菜单。
+	// 托盘与窗口生命周期：关窗和退出分开，真正退出仍由 Wails 收尾。
 	var trayHost tray
 	// 界面上的「退出」也走同一条路，不能另开一条 os.Exit。
 	app.SetQuitHandler(trayHost.quit)
@@ -55,9 +44,10 @@ func main() {
 			trayHost.start()
 		},
 		OnShutdown: app.shutdown,
-		// 返回 true 表示阻止关闭：Windows 上改为隐藏到托盘。
-		OnBeforeClose: trayHost.onBeforeClose,
-		Bind:          []any{app},
+		// macOS 由原生 windowShouldClose 隐藏，不能在退出回调拦截 Dock 或 ⌘Q。
+		HideWindowOnClose: runtime.GOOS == "darwin",
+		OnBeforeClose:     trayHost.onBeforeClose,
+		Bind:              []any{app},
 		Windows: &windows.Options{
 			Theme:                windows.Dark,
 			WebviewIsTransparent: false,

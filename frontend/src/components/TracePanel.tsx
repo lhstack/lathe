@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { memo, useMemo, useState } from 'react'
 import { Empty, Input } from 'antd'
 import { CaretDownOutlined, CaretRightOutlined, SearchOutlined } from '@ant-design/icons'
 import { looksLikeDiff } from './DiffBlock'
@@ -7,9 +7,7 @@ import {
   formatDuration,
   summarizeToolArguments,
   toolLabel,
-  turnNumberOf,
   type ChatItem,
-  type ChatRole,
   type ToolCallView,
 } from '../types/chat'
 
@@ -21,9 +19,8 @@ interface Props {
 interface TraceRow {
   key: string
   turn: number
-  kind: 'request' | 'tool'
-  role: ChatRole
-  /** 请求：助手正文摘要；工具：工具名。 */
+  kind: 'request' | 'reasoning' | 'answer' | 'tool'
+  /** 消息类型或工具名。 */
   title: string
   /** 工具参数摘要。 */
   subtitle: string
@@ -49,7 +46,7 @@ const STATUS_TEXT: Record<string, string> = {
  * 与对话视图的关系：同一个数据源（ListMessages 组装出的 ChatItem），
  * 只换一种排布——对话视图看结论，轨迹视图看过程。
  */
-export default function TracePanel({ items }: Props) {
+function TracePanel({ items }: Props) {
   const [keyword, setKeyword] = useState('')
   const [expanded, setExpanded] = useState<Record<string, boolean>>({})
 
@@ -65,6 +62,13 @@ export default function TracePanel({ items }: Props) {
         row.detail.toLowerCase().includes(needle),
     )
   }, [rows, keyword])
+
+  // 最近一条回复直接展示正文，旧轮次保留摘要，手动收起后不随流式输出重开。
+  const lastAnswer = useMemo(() => {
+    for (let i = filtered.length - 1; i >= 0; i -= 1) {
+      if (filtered[i].kind === 'answer') return filtered[i].key
+    }
+  }, [filtered])
 
   if (items.length === 0) {
     return (
@@ -99,12 +103,13 @@ export default function TracePanel({ items }: Props) {
           <div className="trace-empty">没有匹配的轨迹记录</div>
         ) : (
           filtered.map((row) => {
-            const open = Boolean(expanded[row.key])
+            const open = expanded[row.key] ?? (row.key === lastAnswer)
             return (
-              <div key={row.key} className={`trace-row ${row.kind} ${row.status}`}>
+              <div key={row.key} className={`trace-row ${row.status}`} data-kind={row.kind}>
                 <button
                   type="button"
                   className="trace-head"
+                  aria-expanded={open}
                   onClick={() => setExpanded((prev) => ({ ...prev, [row.key]: !open }))}
                 >
                   {open ? (
@@ -113,10 +118,10 @@ export default function TracePanel({ items }: Props) {
                     <CaretRightOutlined style={{ fontSize: 10 }} />
                   )}
                   <span className="trace-turn">第 {row.turn} 轮</span>
-                  <span className={`trace-kind ${row.kind}`}>
-                    {row.kind === 'tool' ? row.title : '请求'}
+                  <span className="trace-kind">
+                    {row.title}
                   </span>
-                  <span className="trace-subtitle">{row.subtitle}</span>
+                  <span className="trace-subtitle">{open && row.kind === 'answer' ? '' : row.subtitle}</span>
                   {row.durationMs > 0 ? (
                     <span className="trace-duration">{formatDuration(row.durationMs)}</span>
                   ) : null}
@@ -144,19 +149,21 @@ export default function TracePanel({ items }: Props) {
   )
 }
 
+export default memo(TracePanel)
+
 /** 把对话项摊平成轨迹行：每次工具调用单独一行，与 dsh 的 Trajectory 一致。 */
 function buildRows(items: ChatItem[]): TraceRow[] {
   const rows: TraceRow[] = []
 
-  items.forEach((item, index) => {
-    const turn = turnNumberOf(items, index)
+  let turn = 0
+  items.forEach((item) => {
     if (item.role === 'user') {
+      turn += 1
       rows.push({
         key: `${item.id}-request`,
         turn,
         kind: 'request',
-        role: 'user',
-        title: '用户',
+        title: '用户提问',
         subtitle: firstLine(item.content),
         status: 'ok',
         durationMs: 0,
@@ -173,9 +180,8 @@ function buildRows(items: ChatItem[]): TraceRow[] {
       rows.push({
         key: `${item.id}-reasoning`,
         turn,
-        kind: 'request',
-        role: 'assistant',
-        title: '思考',
+        kind: 'reasoning',
+        title: '模型思考',
         subtitle: firstLine(item.reasoning),
         status: 'ok',
         durationMs: 0,
@@ -192,9 +198,8 @@ function buildRows(items: ChatItem[]): TraceRow[] {
       rows.push({
         key: `${item.id}-answer`,
         turn,
-        kind: 'request',
-        role: 'assistant',
-        title: '回答',
+        kind: 'answer',
+        title: '模型回复',
         subtitle: firstLine(item.content),
         status: 'ok',
         durationMs: item.durationMs,
@@ -218,7 +223,6 @@ function toolRow(turn: number, itemID: string, tool: ToolCallView): TraceRow {
     key: `${itemID}-tool-${tool.callId || tool.index}`,
     turn,
     kind: 'tool',
-    role: 'assistant',
     title: tool.name,
     subtitle: summarizeToolArguments(tool.arguments) || toolLabel(tool.name),
     status: tool.status,

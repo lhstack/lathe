@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { memo, useState } from 'react'
 import { App as AntApp, Tooltip } from 'antd'
 import {
   CaretDownOutlined,
@@ -26,7 +26,6 @@ import {
   formatRelativeTime,
   formatTokens,
   TURN_STATUS_LABELS,
-  turnNumberOf,
   turnStatus,
   type AttachmentView,
   type ChatItem,
@@ -351,7 +350,7 @@ function ToolGroup({
 }
 
 /** 助手消息：思考 → 工具调用 → 正文 → 错误 → 操作条。 */
-function AssistantMessage(props: {
+const AssistantMessage = memo(function AssistantMessage(props: {
   item: ChatItem
   index: number
   turn: number
@@ -411,10 +410,10 @@ function AssistantMessage(props: {
       ) : null}
     </div>
   )
-}
+})
 
 /** 消息列表：用户气泡右对齐，助手为无边框正文，工具调用穿插其中。 */
-export default function MessageList({
+function MessageList({
   items,
   onRegenerate,
   onFeedback,
@@ -424,12 +423,10 @@ export default function MessageList({
   onOpenPath,
   sessionId,
 }: Props) {
-  if (items.length === 0) {
-    return null
-  }
+  if (items.length === 0) return null
 
-  // 最后一轮的下标：只有它才能作为分支起点。
-  const lastTurnIndex = items.map((item) => item.role).lastIndexOf('user')
+  const { branchSeq, lastTurnIndex } = indexTurns(items)
+  let turn = 0
 
   return (
     <div className="thread-inner">
@@ -443,6 +440,7 @@ export default function MessageList({
         }
 
         if (item.role === 'user') {
+          turn += 1
           return (
             <div key={item.id} className="msg-user" data-index={index}>
               <div className="msg-user-stack">
@@ -477,16 +475,13 @@ export default function MessageList({
           )
         }
 
-        // 分支点取「这一轮最后一条已落库消息」的序号：
-        // 用户消息的序号会把这一轮的回答排掉，助手消息才是真正边界。
-        const turn = turnNumberOf(items, index)
         return (
           <AssistantMessage
             key={item.id}
             item={item}
             index={index}
             turn={turn}
-            branchSeq={turnBranchSeq(items, index)}
+            branchSeq={branchSeq[index]}
             isLastTurn={lastTurnIndex >= 0 && index > lastTurnIndex}
             onRegenerate={onRegenerate}
             onFeedback={onFeedback}
@@ -502,13 +497,22 @@ export default function MessageList({
   )
 }
 
-/** 找到第 index 条消息之后、同轮次内最后一条已落库消息的序号。 */
-function turnBranchSeq(items: ChatItem[], index: number): number {
-  const turn = turnNumberOf(items, index)
+export default memo(MessageList)
+
+/** 从后往前记录本轮最后一条已落库消息，避免每个气泡重复扫描历史。 */
+function indexTurns(items: ChatItem[]) {
+  const branchSeq: number[] = new Array(items.length)
+  let lastTurnIndex = -1
   let seq = 0
-  for (let i = index; i < items.length; i += 1) {
-    if (i > index && turnNumberOf(items, i) !== turn) break
-    if (items[i].seq > 0) seq = items[i].seq
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    const item = items[i]
+    if (item.role === 'user') {
+      if (lastTurnIndex < 0) lastTurnIndex = i
+      seq = 0
+      continue
+    }
+    if (seq === 0 && item.seq > 0) seq = item.seq
+    branchSeq[i] = seq
   }
-  return seq
+  return { branchSeq, lastTurnIndex }
 }

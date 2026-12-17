@@ -1,4 +1,6 @@
-// 后端绑定：直接调用 Wails 注入的 window.go.main.App，避免依赖代码生成。
+import { isWeb, webApp } from './web'
+
+// 桌面直接调用 Wails 注入的 window.go.main.App，Web 通过同签名的 HTTP 接口调用。
 //
 // 字段名与 Go 侧 json tag 一一对应。
 
@@ -492,6 +494,7 @@ declare global {
           SetSessionArchived(sessionId: string, archived: boolean): Promise<void>
           ListApprovals(sessionId: string, limit: number): Promise<ApprovalRecord[] | null>
           BrowseDir(sessionId: string, path: string): Promise<DirListing>
+          WorkspaceFilePaths(sessionId: string): Promise<{ paths: string[]; truncated: boolean }>
           ReadWorkspaceFile(sessionId: string, path: string): Promise<FileContent>
           ReadWorkspaceBinary(sessionId: string, path: string): Promise<BinaryContent>
           BrowseDirectories(path: string): Promise<DirTree>
@@ -593,6 +596,7 @@ export interface CompactResult {
 
 /** 返回已注入的 Wails 绑定，未注入时抛出明确错误。 */
 function app() {
+  if (isWeb) return webApp
   const bound = window.go?.main?.App
   if (!bound) {
     throw new Error('后端绑定不可用：请在应用窗口内运行')
@@ -724,6 +728,7 @@ export const backend = {
     (await app().ListApprovals(sessionId, limit)) ?? [],
 
   browseDir: (sessionId: string, path: string) => app().BrowseDir(sessionId, path),
+  workspaceFilePaths: (sessionId: string) => app().WorkspaceFilePaths(sessionId),
   readWorkspaceFile: (sessionId: string, path: string) =>
     app().ReadWorkspaceFile(sessionId, path),
   readWorkspaceBinary: (sessionId: string, path: string) =>

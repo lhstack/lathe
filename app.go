@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
 
 	"github.com/google/uuid"
@@ -23,10 +24,11 @@ import (
 
 // App 是 Wails 绑定层：这里导出的方法即前端可调用的 API。
 type App struct {
-	ctx     context.Context
-	cfg     *config.Config
-	store   *store.Store
-	service *chat.Service
+	ctx       context.Context
+	cfg       *config.Config
+	store     *store.Store
+	service   *chat.Service
+	webEvents chat.Emitter
 	// quit 是宿主注册的「真正退出」入口。
 	//
 	// 不能让这里直接调 runtime.Quit：那样会绕过托盘把 quitting 置位，
@@ -75,12 +77,16 @@ func (a *App) shutdown(_ context.Context) {
 		a.service.Close()
 	}
 	if err := a.store.Close(); err != nil {
-		runtime.LogErrorf(a.ctx, "close store: %v", err)
+		log.Printf("close store: %v", err)
 	}
 }
 
 // Emit 实现 chat.Emitter，把事件推给前端。
 func (a *App) Emit(name string, payload any) {
+	if a.webEvents != nil {
+		a.webEvents.Emit(name, payload)
+		return
+	}
 	runtime.EventsEmit(a.ctx, name, payload)
 }
 
@@ -1022,6 +1028,15 @@ func (a *App) BrowseDir(sessionID, path string) (tools.DirListing, error) {
 		return tools.DirListing{}, err
 	}
 	return browser.List(path)
+}
+
+// WorkspaceFilePaths 为 @ 补全提供会话工作区的相对文件路径，不读取文件正文。
+func (a *App) WorkspaceFilePaths(sessionID string) (tools.FilePaths, error) {
+	browser, err := a.browserFor(sessionID)
+	if err != nil {
+		return tools.FilePaths{}, err
+	}
+	return browser.FilePaths(a.ctx)
 }
 
 // ReadWorkspaceFile 读取工作区内的文本文件，超过上限会截断。

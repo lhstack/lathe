@@ -5,12 +5,37 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
 	"lathe/internal/config"
 )
+
+// TestOpenCreatesPrivateDataDirectory 验证新建的数据目录仅允许当前用户访问。
+func TestOpenCreatesPrivateDataDirectory(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows 权限由 ACL 管理")
+	}
+	parent := t.TempDir()
+	dataDir := filepath.Join(parent, ".lathe")
+	st, err := Open(dataDir)
+	if err != nil {
+		t.Fatalf("Open(): %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close(): %v", err)
+	}
+	info, err := os.Stat(dataDir)
+	if err != nil {
+		t.Fatalf("stat data dir: %v", err)
+	}
+	if got := info.Mode().Perm(); got != 0o700 {
+		t.Fatalf("data directory mode = %04o, want 0700", got)
+	}
+}
 
 // newTestStore 在临时目录创建独立数据库。
 func newTestStore(t *testing.T) *Store {

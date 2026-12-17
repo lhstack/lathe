@@ -9,7 +9,7 @@
 // 产出三份文件，都由本文件唯一确定，不允许手工编辑：
 //   - build/appicon.png        256x256 源图，wails 约定位置
 //   - build/windows/icon.ico   多尺寸 ico，供 `wails build` 使用
-//   - rsrc_windows_amd64.syso  模块根下的资源对象，go build 会自动链接
+//   - rsrc_windows_{amd64,arm64}.syso 模块根下的资源对象，go build 按架构自动链接
 //
 // `.syso` 是二进制产物，但它是「可执行文件带图标」的唯一途径：
 // Go 没有运行期改 EXE 图标的入口，资源必须在链接期注入。
@@ -25,6 +25,8 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 
 	"github.com/tc-hib/winres"
 	"github.com/tc-hib/winres/version"
@@ -50,6 +52,19 @@ var appVersion = [4]uint16{0, 0, 1, 0}
 // "ProductVersion" 键。资源管理器「文件版本」「产品版本」两栏读的是字符串键——
 // 只赋固定区字段会让产品版本栏留空，只有文件版本能显示。
 func appVersionString() string {
+	if release := strings.TrimSpace(os.Getenv("LATHE_VERSION")); release != "" {
+		parts := strings.Split(release, ".")
+		if len(parts) == 3 {
+			if _, err := strconv.ParseUint(parts[0], 10, 16); err == nil {
+				if _, err := strconv.ParseUint(parts[1], 10, 16); err == nil {
+					if _, err := strconv.ParseUint(parts[2], 10, 16); err == nil {
+						return release + ".0"
+					}
+				}
+			}
+		}
+		fail(fmt.Errorf("LATHE_VERSION must be numeric major.minor.patch: %q", release))
+	}
 	return fmt.Sprintf("%d.%d.%d.%d", appVersion[0], appVersion[1], appVersion[2], appVersion[3])
 }
 
@@ -255,11 +270,13 @@ func main() {
 	}
 	fmt.Println("wrote", icoPath)
 
-	sysoPath := filepath.Join(root, "rsrc_windows_amd64.syso")
-	if err := writeResourceObject(sysoPath, icon); err != nil {
-		fail(err)
+	for _, arch := range []winres.Arch{winres.ArchAMD64, winres.ArchARM64} {
+		sysoPath := filepath.Join(root, "rsrc_windows_"+string(arch)+".syso")
+		if err := writeResourceObject(sysoPath, icon, arch); err != nil {
+			fail(err)
+		}
+		fmt.Println("wrote", sysoPath)
 	}
-	fmt.Println("wrote", sysoPath)
 }
 
 // writeResourceObject 生成 go build 会自动链接的资源对象。
@@ -271,7 +288,7 @@ func main() {
 //
 // 清单里必须保留 DPI 感知：宿主是无控制台的 GUI 程序，
 // 少了它，高分屏下整个窗口会被系统位图拉伸成模糊的一团。
-func writeResourceObject(path string, icon *winres.Icon) error {
+func writeResourceObject(path string, icon *winres.Icon, arch winres.Arch) error {
 	rs := winres.ResourceSet{}
 	if err := rs.SetIcon(winres.RT_ICON, icon); err != nil {
 		return fmt.Errorf("set icon: %w", err)
@@ -304,7 +321,7 @@ func writeResourceObject(path string, icon *winres.Icon) error {
 		return err
 	}
 	defer out.Close()
-	if err := rs.WriteObject(out, winres.ArchAMD64); err != nil {
+	if err := rs.WriteObject(out, arch); err != nil {
 		return fmt.Errorf("write resource object: %w", err)
 	}
 	return nil

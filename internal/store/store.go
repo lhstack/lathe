@@ -369,7 +369,7 @@ type Store struct {
 
 // Open 打开（并在缺失时创建）数据目录下的 SQLite 数据库。
 func Open(dataDir string) (*Store, error) {
-	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return nil, fmt.Errorf("store: create data dir: %w", err)
 	}
 	dsn := fmt.Sprintf("file:%s?%s",

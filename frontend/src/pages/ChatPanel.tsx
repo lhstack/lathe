@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { ClipboardEvent } from 'react'
 import { Input, App as AntApp, Drawer, Segmented, Tooltip } from 'antd'
 import {
@@ -61,6 +61,7 @@ import TracePanel from '../components/TracePanel'
 import ComposerCompletion, {
   completionRange,
   detectCompletion,
+  type CompletionHandle,
   type CompletionState,
   type SlashCommand,
 } from '../components/ComposerCompletion'
@@ -179,6 +180,8 @@ export default function ChatPanel({
   const [tab, setTab] = useState<ChatTab>('chat')
   // 补全弹层的派生状态；null 表示未触发。
   const [completion, setCompletion] = useState<CompletionState | null>(null)
+  const completionRef = useRef<CompletionHandle>(null)
+  const completionCaret = useRef<number | null>(null)
   // 当前查看的轮次（1 起）；0 表示跟随最新一轮。
   const [turnCursor, setTurnCursor] = useState(0)
   // 本会话文件浏览抽屉；文件浏览跟着会话走，不再是独立视图。
@@ -1111,6 +1114,11 @@ export default function ChatPanel({
     })
   }, [running, sessionId, session.title, message, modal, onFinished])
 
+  // 导航和重新生成共用轮次索引，输入草稿不需要重新扫描历史。
+  const turns = useMemo(() => turnStarts(items), [items])
+  const lastUser = turns[turns.length - 1] ?? -1
+  const canRegenerate = lastUser >= 0 && lastUser < items.length - 1
+
   /**
    * 重新生成：后端删掉上一轮输出后重跑，前端丢弃最后一条用户消息之后的所有项。
    *
@@ -1118,8 +1126,7 @@ export default function ChatPanel({
    */
   const handleRegenerate = useCallback(async () => {
     if (running) return
-    const lastUser = items.map((it) => it.role).lastIndexOf('user')
-    if (lastUser < 0 || lastUser === items.length - 1) {
+    if (!canRegenerate) {
       message.warning('最后一轮没有可重做的回答')
       return
     }
@@ -1142,7 +1149,7 @@ export default function ChatPanel({
       void loadHistory()
       message.error(actionError('重新生成失败', err))
     }
-  }, [running, items, sessionId, message, resetTypewriter, loadHistory])
+  }, [running, canRegenerate, lastUser, sessionId, message, resetTypewriter, loadHistory])
 
   /** 记录用户对一条回复的评价；同一评价再点一次视为撤销。 */
   const handleFeedback = useCallback(
@@ -1240,16 +1247,14 @@ export default function ChatPanel({
     setPickerOpen(true)
   }, [])
 
-  /** 把补全触发词与已输入的关键词替换成选定内容。 */
-  const applyCompletion = useCallback(
-    (state: CompletionState, text: string) => {
-      const [start, end] = completionRange(state)
-      setInput((prev) => prev.slice(0, start) + text + prev.slice(end))
-      setCompletion(null)
-      inputRef.current?.focus()
-    },
-    [],
-  )
+  // 受控文本更新后再设光标，避免在句中插入时光标跳到末尾。
+  useLayoutEffect(() => {
+    const caret = completionCaret.current
+    if (caret === null) return
+    completionCaret.current = null
+    inputRef.current?.focus()
+    inputRef.current?.setSelectionRange(caret, caret)
+  }, [input, completion])
 
   /** 斜杠命令：先替换文本，再执行对应动作。 */
   const handlePickSlash = useCallback(
@@ -1306,13 +1311,16 @@ export default function ChatPanel({
   /** 文件引用：把 `@关键词` 换成 `@相对路径`，便于模型自己读文件。 */
   const handlePickFile = useCallback(
     (entry: { path: string; isDir: boolean }) => {
-      const state = completion
-      if (!state) return
-      // 目录以斜杠结尾，继续补全下一级。
-      const inserted = `@${entry.path}${entry.isDir ? '/' : ' '}`
-      applyCompletion(state, inserted)
+      if (completion?.kind !== 'file') return
+      const [start, end] = completionRange(completion)
+      const keyword = entry.path + (entry.isDir ? '/' : '')
+      const inserted = `@${keyword}${entry.isDir ? '' : ' '}`
+      completionCaret.current = start + inserted.length
+      setInput((prev) => prev.slice(0, start) + inserted + prev.slice(end))
+      // 程序写入不会触发 onChange：选中目录时主动转入下一层。
+      setCompletion(entry.isDir ? { kind: 'file', start, keyword } : null)
     },
-    [completion, applyCompletion],
+    [completion],
   )
 
   // 只插入相对路径，不自动发送、不把预览内容塞进对话。
@@ -1336,13 +1344,12 @@ export default function ChatPanel({
     inputRef.current?.focus()
   }
 
+  const handleOpenPath = useCallback((path: string, line?: number) => {
+    setPreviewPath({ path, line: line ?? 0 })
+  }, [])
+
   const canSend = (input.trim().length > 0 || drafts.length > 0) && !running
   const showEmpty = !loading && items.length === 0
-  // 历史末尾存在助手输出时才允许重新生成。
-  const lastUserIndex = items.map((it) => it.role).lastIndexOf('user')
-  const canRegenerate = lastUserIndex >= 0 && lastUserIndex < items.length - 1
-  // 轮次列表：用于头部「第 N / M 轮」与跳到指定轮。
-  const turns = turnStarts(items)
   const currentTurn = turnCursor > 0 ? turnCursor : turns.length
 
   // 把实时状态上报给外层：待办、运行中、会话累计用量。
@@ -1522,12 +1529,12 @@ export default function ChatPanel({
             ) : (
               <MessageList
                 items={items}
-                onRegenerate={() => void handleRegenerate()}
+                onRegenerate={handleRegenerate}
                 onFeedback={handleFeedback}
                 onBranch={handleBranchRow}
                 onDelete={handleDeleteMessage}
                 onCancelTool={handleCancelTool}
-                onOpenPath={(path, line) => setPreviewPath({ path, line: line ?? 0 })}
+                onOpenPath={handleOpenPath}
                 sessionId={sessionId}
               />
             )}
@@ -1584,6 +1591,8 @@ export default function ChatPanel({
       <div className="composer-wrap">
           {completion ? (
             <ComposerCompletion
+              key={completion.kind}
+              ref={completionRef}
               state={completion}
               sessionId={sessionId}
               onPickSlash={handlePickSlash}
@@ -1622,18 +1631,31 @@ export default function ChatPanel({
               onChange={(e) => {
                 setInput(e.target.value)
                 const caret = e.target.selectionStart ?? e.target.value.length
-                setCompletion(detectCompletion(e.target.value, caret))
+                setCompletion(detectCompletion(e.target.value, caret, completion))
+              }}
+              onBlur={() => setCompletion(null)}
+              onSelect={(e) => {
+                if (!completion) return
+                const { selectionStart, selectionEnd } = e.currentTarget
+                if (selectionStart !== selectionEnd || selectionStart !== completionRange(completion)[1]) {
+                  setCompletion(null)
+                }
               }}
               placeholder="发消息，/ 命令，@ 引用文件，可粘贴图片或添加文件"
               autoSize={{ minRows: 1, maxRows: 10 }}
               variant="borderless"
               style={{ padding: 0, background: 'transparent', fontSize: 14 }}
               onPaste={handlePaste}
-              onPressEnter={(e) => {
-                if (!e.shiftKey) {
+              onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing || e.keyCode === 229 || e.shiftKey) return
+                if (completionRef.current?.handleKey(e.key)) {
+                  e.preventDefault()
+                  e.stopPropagation()
+                  return
+                }
+                if (e.key === 'Enter') {
                   e.preventDefault()
                   setCompletion(null)
-                  // Enter 一律只是发送/排队：插队是队列表上的独立动作。
                   void handleSend()
                 }
               }}

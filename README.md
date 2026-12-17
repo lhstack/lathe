@@ -2,7 +2,7 @@
 
 Lathe 是一个桌面 AI Agent 应用，面向在本地工作目录里阅读代码、编辑文件和执行任务的工作流。应用使用 Go、Wails、React 和 SQLite，Agent 内核基于 [Eino](https://github.com/cloudwego/eino)。
 
-[开始使用](#开始使用) · [界面截图](#界面截图) · [从源码构建](#从源码构建)
+[开始使用](#开始使用) · [桌面版与 Web 版](#桌面版与-web-版) · [界面截图](#界面截图) · [从源码构建](#从源码构建)
 
 [![Lathe 对话页：会话分组、工具调用、待办清单和会话状态](docs/screenshots/chat.webp)](docs/screenshots/chat.webp)
 
@@ -27,13 +27,21 @@ Lathe 是一个桌面 AI Agent 应用，面向在本地工作目录里阅读代�
 | **用量 · 按会话查看 token 消耗** | **设置 · 配置工作目录、重试与命令 shell** |
 | [![Token 统计与会话用量](docs/screenshots/usage.webp)](docs/screenshots/usage.webp) | [![运行设置与命令 shell 配置](docs/screenshots/settings.webp)](docs/screenshots/settings.webp) |
 
+## 桌面版与 Web 版
+
+桌面安装包分为 macOS arm64 / amd64 `.pkg` 与 Windows amd64 / arm64 NSIS `.exe`，Windows 安装器可在安装向导中选择目录。Web 包分为 Windows amd64 / arm64 `.zip`、Linux amd64 / arm64 `.tar.gz` 和 macOS arm64 / amd64 `.tar.gz`。安装桌面包后从应用启动；Web 包解压后，在终端运行其中的 `lathe`（Windows 为 `lathe.exe`），再打开终端打印的本机地址。
+
+桌面版和 Web 版首次启动时自动创建 `~/.lathe`，新文件权限为仅当前用户可访问。`AGENT_DATA_DIR` 可继续覆盖此目录。旧版默认数据位于操作系统用户配置目录中的 Lathe；已有数据不会自动迁移。若要继续使用旧会话，启动前设置 `AGENT_DATA_DIR` 指向旧数据目录。迁移时请先退出 Lathe，再完整备份并手动搬移整个数据目录。
+
+macOS 上的包尚未签名及公证。如果 Gatekeeper 提示“安装包已损坏，无法打开”，请先确认安装包来自 Lathe 官方发布，下载完成后与同版本的 `SHA256SUMS.txt` 对照校验。确认可信后，可在系统设置的「隐私与安全性」里允许该安装包；也可以在终端执行 `xattr -d com.apple.quarantine <安装包路径>` 后重新打开。此操作会移除 macOS 下载隔离标记，**只对已核验可信的包执行**。正式公开分发建议通过 Apple Developer ID 签名并完成公证；本项目当前打包流程不代替该流程。
+
 ## 开始使用
 
 1. 从 [GitHub Releases](https://github.com/lhstack/lathe/releases) 获取对应平台的构建（如已有发布），或按下文从源码构建。
 2. 打开「供应商」，添加兼容的供应商并登记模型。无需凭据的本地验证可以使用内置离线 Mock 供应商。
 3. 进入「对话」，新建会话并选择工作目录。可在「设置」中配置命令 shell 和全局重试策略。
 
-macOS 未指定命令 shell 时依次尝试 `zsh`、`bash`、`sh`；已明确选择且仍可用的 shell 优先。Windows 默认使用 Windows PowerShell，Linux 默认使用 Bash。
+macOS 未指定命令 shell 时依次尝试 `zsh`、`bash`、`sh`；已明确选择且仍可用的 shell 优先。Windows 默认使用 Windows PowerShell，Linux 默认使用 Bash。发行版数据默认存放在 `~/.lathe`，可通过 `AGENT_DATA_DIR` 覆盖。
 
 ## 从源码构建
 
@@ -75,7 +83,7 @@ go test ./internal/shell ./internal/provider ./internal/store
 npm --prefix frontend run build
 ```
 
-模型请求可用离线 Mock 供应商验证；如需隔离冒烟测试数据，可在启动前设置 `AGENT_DATA_DIR` 指向单独的目录。未指定时，数据存放在系统用户配置目录下的 `Lathe` 目录中。
+模型请求可用离线 Mock 供应商验证；如需隔离冒烟测试数据，可在启动前设置 `AGENT_DATA_DIR` 指向单独的目录。未指定时，桌面与 Web 版本均将数据存放在用户主目录的 `.lathe` 中。跨平台发行包使用 `build/package.sh [all|desktop|web]` 生成，产物位于 `build/packages/<版本>/`；脚本不会覆盖已有版本目录。
 
 ## 许可证
 

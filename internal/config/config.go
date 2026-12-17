@@ -78,11 +78,11 @@ const DefaultAnthropicModelLabel = "Claude Sonnet 4.5"
 const (
 	// AppName 是窗口标题与界面品牌名。
 	AppName = "Lathe"
-	// AppDirName 是用户配置目录下的数据目录名（%APPDATA%\Lathe）。
+	// AppDirName 是用户主目录下的数据目录名。
 	//
 	// 全局 MCP 与 Skills 也放在这里，不读写其它工具的配置目录，
 	// 避免与 Claude Code / Codex 互相踩文件。
-	AppDirName = "lathe"
+	AppDirName = ".lathe"
 )
 
 // 推理级别取值。
@@ -328,13 +328,13 @@ type Config struct {
 // Load 解析运行期参数。
 //
 // AGENT_DATA_DIR 可覆盖数据目录，AGENT_WORK_DIR 可覆盖工作目录；
-// 默认数据目录取用户配置目录下的 Lathe，默认工作目录取进程当前目录。
+// 默认数据目录取用户主目录下的 .lathe，默认工作目录取进程当前目录。
 func Load() (*Config, error) {
 	dataDir := strings.TrimSpace(os.Getenv("AGENT_DATA_DIR"))
 	if dataDir == "" {
-		base, err := os.UserConfigDir()
+		base, err := os.UserHomeDir()
 		if err != nil {
-			return nil, fmt.Errorf("config: resolve user config dir: %w", err)
+			return nil, fmt.Errorf("config: resolve user home dir: %w", err)
 		}
 		dataDir = filepath.Join(base, AppDirName)
 	}

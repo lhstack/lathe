@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
+import { isWeb } from '../api/web'
+import DirectoryPicker from '../components/DirectoryPicker'
 import {
   App as AntApp,
   Button,
@@ -167,14 +169,19 @@ export default function SkillsPanel({ workDir, lockScope }: Props) {
    * 重名一律跳过、不覆盖（覆盖已在用的技能是破坏性的），
    * 因此结果里必须把「跳过」和「失败」分开呈现，不能让用户以为全成功了。
    */
-  const importBatch = async () => {
+  const [choosingSource, setChoosingSource] = useState(false)
+  const importBatch = async (picked?: string) => {
     if (!lockScope) {
       message.warning('批量导入需要先确定作用域：从侧栏的项目分组进入，或使用全局技能页')
       return
     }
+    if (isWeb && !picked) {
+      setChoosingSource(true)
+      return
+    }
     let source = ''
     try {
-      source = await backend.pickSkillSourceDir()
+      source = picked ?? await backend.pickSkillSourceDir()
     } catch (err) {
       message.error(actionError('打开目录选择框失败', err))
       return
@@ -203,6 +210,16 @@ export default function SkillsPanel({ workDir, lockScope }: Props) {
 
   return (
     <>
+      {choosingSource && <DirectoryPicker
+        open
+        title="选择技能来源目录"
+        initialPath={workDir}
+        onCancel={() => setChoosingSource(false)}
+        onConfirm={(path) => {
+          setChoosingSource(false)
+          return importBatch(path)
+        }}
+      />}
       <div className="admin-panel-head">
         <div className="admin-panel-sub">
           {status

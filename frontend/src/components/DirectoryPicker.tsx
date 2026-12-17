@@ -8,6 +8,7 @@ import {
   HomeOutlined,
   ReloadOutlined,
 } from '@ant-design/icons'
+import { isWeb } from '../api/web'
 import { backend, type DirTree } from '../api/backend'
 import { actionError, humanizeError } from '../lib/errors'
 
@@ -222,7 +223,7 @@ export default function DirectoryPicker({
             </Tooltip>
           )}
           <Button icon={<FolderAddOutlined />} onClick={createFolder}>新建文件夹</Button>
-          <Button onClick={() => void pickNative()}>系统选择框</Button>
+          {!isWeb && <Button onClick={() => void pickNative()}>系统选择框</Button>}
           <Button onClick={onCancel}>取消</Button>
           <Button type="primary" icon={<CheckOutlined />} onClick={() => void confirm()}>
             {confirmText}

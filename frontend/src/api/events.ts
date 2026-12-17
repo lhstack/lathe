@@ -228,7 +228,10 @@ declare global {
  * 订阅一个后端事件，返回取消订阅函数。
  * 在 wails 之外（纯浏览器预览）运行时会退化为空订阅。
  */
+import { isWeb, subscribe } from './web'
+
 export function onEvent<T>(name: string, handler: (payload: T) => void): () => void {
+  if (isWeb) return subscribe(name, (payload) => handler(payload as T))
   const runtime = window.runtime
   if (!runtime) {
     return () => {}

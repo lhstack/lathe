@@ -1,0 +1,81 @@
+//go:build web
+
+package main
+
+import (
+	"encoding/json"
+	"io"
+	"net/http"
+	"reflect"
+	"strings"
+)
+
+// 对照 frontend/src/api/backend.ts 显式授权；宿主生命周期、事件注入、剪贴板和系统对话框不对外开放。
+const webMethods = `
+ListProviders CreateProvider UpdateProvider DeleteProvider ClearProviderKey TestProvider SyncModels CreateModel UpdateModel DeleteModel
+CreateSession ListSessions GetSession ListMessages RenameSession DeleteSession SetSessionModel SetSessionPinned SetSessionArchived
+SendMessage SendTrackedMessage SendQueuedMessage SendTrackedQueuedMessage SteerQueuedMessage CancelQueuedMessage EditQueuedMessage QueuedMessageDetail
+SessionRunState PendingInteractions AttachmentPath ReadAttachment StopMessage CancelToolCall RegenerateMessage SearchMessages ExportSessionMarkdown
+SetMessageFeedback DeleteMessage BranchSession CompactSession ClearSessionMessages SetSessionCompactionModel SetSessionCompactionSync ResolveAsk
+ListSubAgents SaveSubAgent DeleteSubAgent SessionSubAgents SetSessionSubAgents BackgroundTasks StopBackgroundTask
+ReasoningLevels Protocols ProtocolReasoningLevels ReasoningLevelsForProtocol ApprovalModes SetSessionApproval ResolveApproval ListApprovals
+SessionUsage UsageTotals UsageBySession WorkDir GetSettings SaveSettings ShellCatalog RuntimeInfo BrowseDir WorkspaceFilePaths ReadWorkspaceFile
+ReadWorkspaceBinary BrowseDirectories CreateDirectory SessionTodos MCPStatus SaveMCPServer DeleteMCPServer SkillStatus SaveSkill DeleteSkill ImportSkills`
+
+func webRPC(app *App) http.HandlerFunc {
+	methods := make(map[string]reflect.Value)
+	for _, name := range strings.Fields(webMethods) {
+		fn := reflect.ValueOf(app).MethodByName(name)
+		if !fn.IsValid() {
+			panic("missing Web method: " + name)
+		}
+		methods[name] = fn
+	}
+	return func(w http.ResponseWriter, r *http.Request) {
+		method, ok := methods[r.PathValue("method")]
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		// 包含 base64 附件的请求也需要传输上限；单个附件的类型和大小仍由业务层校验。
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 128<<20))
+		if err != nil {
+			http.Error(w, "请求读取失败或超过 128 MiB", 413)
+			return
+		}
+		var raw []json.RawMessage
+		if json.Unmarshal(body, &raw) != nil || raw == nil || len(raw) != method.Type().NumIn() {
+			http.Error(w, "请求参数数量或格式错误", 400)
+			return
+		}
+		args := make([]reflect.Value, len(raw))
+		for i, arg := range raw {
+			dest := reflect.New(method.Type().In(i))
+			kind := dest.Elem().Kind()
+			if (string(arg) == "null" && kind != reflect.Map && kind != reflect.Slice) || json.Unmarshal(arg, dest.Interface()) != nil {
+				http.Error(w, "请求参数类型错误", 400)
+				return
+			}
+			args[i] = dest.Elem()
+		}
+		values := method.Call(args)
+		if last := values[len(values)-1]; last.Type() == reflect.TypeFor[error]() {
+			if !last.IsNil() {
+				http.Error(w, last.Interface().(error).Error(), 400)
+				return
+			}
+			values = values[:len(values)-1]
+		}
+		var result any
+		if len(values) > 0 {
+			result = values[0].Interface()
+		}
+		response, err := json.Marshal(result)
+		if err != nil {
+			http.Error(w, "结果序列化失败", 500)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Write(response)
+	}
+}

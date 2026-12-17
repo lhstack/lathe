@@ -1,18 +1,16 @@
-import { useEffect, useMemo, useState } from 'react'
-import { backend, type DirEntry } from '../api/backend'
+import { forwardRef, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { FileOutlined, FolderOutlined, RightOutlined } from '@ant-design/icons'
+import { backend, type DirEntry, type DirListing } from '../api/backend'
 import { actionError } from '../lib/errors'
 
 /** 斜杠命令：触发词到操作的映射。 */
 export interface SlashCommand {
-  /** 输入时的触发词，不含斜杠。 */
   name: string
   label: string
   hint: string
-  /** 命令分组：切换类与动作类分开呈现。 */
   group: '切换' | '动作'
 }
 
-/** 内置命令表，与 dsh 的 `/` 菜单对齐。 */
 export const SLASH_COMMANDS: SlashCommand[] = [
   { name: 'model', label: '模型', hint: '打开模型弹层，直接切模型', group: '切换' },
   { name: 'mode', label: '审批模式', hint: '打开模型弹层，直接切审批档位', group: '切换' },
@@ -25,229 +23,205 @@ export const SLASH_COMMANDS: SlashCommand[] = [
   { name: 'search', label: '命令面板', hint: '打开命令面板（等同 Ctrl+K）', group: '动作' },
 ]
 
-/** 文件补全候选项上限，避免大目录把弹层撑爆。 */
-const MAX_FILE_OPTIONS = 12
-
-/** 补全状态：由输入框内容派生，不做额外同步。 */
 export interface CompletionState {
-  /** 当前触发方式。 */
   kind: 'slash' | 'file'
-  /** 已输入的关键词（不含触发符）。 */
   keyword: string
-  /** 触发符在文本中的下标，用于替换。 */
   start: number
 }
 
-/**
- * 从输入文本推断补全状态。
- *
- * 只识别「触发符前面是行首或空白」的情况：`a/b` 这种路径片段不该弹菜单。
- */
-export function detectCompletion(text: string, caret: number): CompletionState | null {
+/** 只认行首或空白后的触发词。已经选中的目录名可能包含空格或 @。 */
+export function detectCompletion(text: string, caret: number, previous?: CompletionState | null): CompletionState | null {
   const upto = text.slice(0, caret)
-  for (const token of ['/', '@'] as const) {
-    const start = upto.lastIndexOf(token)
-    if (start < 0) continue
-    const before = start === 0 ? '' : upto[start - 1]
-    if (before && !/\s/.test(before)) continue
-    const keyword = upto.slice(start + 1)
-    // 关键词里出现空白说明命令已经输入完，不再补全。
-    if (/\s/.test(keyword)) continue
-    return { kind: token === '/' ? 'slash' : 'file', keyword, start }
+  if (previous?.kind === 'file') {
+    const prefix = previous.keyword.slice(0, previous.keyword.lastIndexOf('/') + 1)
+    const keyword = upto.slice(previous.start + 1)
+    if (upto[previous.start] === '@' && keyword.startsWith(prefix) && !/\s/.test(keyword.slice(prefix.length))) {
+      return { ...previous, keyword }
+    }
   }
-  return null
+  const match = /(?:^|\s)([@/])(\S*)$/.exec(upto)
+  if (!match) return null
+  const [, token, keyword] = match
+  return { kind: token === '/' ? 'slash' : 'file', keyword, start: caret - keyword.length - 1 }
 }
+
+export function completionRange(state: CompletionState): [number, number] {
+  return [state.start, state.start + 1 + state.keyword.length]
+}
+
+type FileOption = Pick<DirEntry, 'name' | 'path' | 'isDir'>
+type PathIndex = Awaited<ReturnType<typeof backend.workspaceFilePaths>>
 
 interface Props {
   state: CompletionState
-  /** 当前会话 id：`@` 补全的根目录与工具沙箱保持一致。 */
   sessionId: string
   onPickSlash: (command: SlashCommand) => void
-  onPickFile: (entry: DirEntry) => void
+  onPickFile: (entry: FileOption) => void
   onClose: () => void
 }
 
-/** 补全弹层：斜杠命令按分组列出，`@` 走工作区目录浏览。 */
-export default function ComposerCompletion({
-  state,
-  sessionId,
-  onPickSlash,
-  onPickFile,
-  onClose,
-}: Props) {
-  const [entries, setEntries] = useState<DirEntry[]>([])
-  const [loading, setLoading] = useState(false)
-  const [error, setError] = useState('')
-  const [active, setActive] = useState(0)
-
-  // `@` 补全需要向工作区要目录内容；失败时把错误显示出来，不静默留空。
-  useEffect(() => {
-    if (state.kind !== 'file') {
-      setEntries([])
-      setError('')
-      return
-    }
-    let cancelled = false
-    setLoading(true)
-    // 关键词里的最后一段是文件名前缀，前面的部分是目录。
-    const slash = state.keyword.lastIndexOf('/')
-    const dir = slash >= 0 ? state.keyword.slice(0, slash) : ''
-    void backend
-      .browseDir(sessionId, dir)
-      .then((listing) => {
-        if (cancelled) return
-        setEntries(listing.entries ?? [])
-        setError('')
-      })
-      .catch((err: unknown) => {
-        if (cancelled) return
-        setEntries([])
-        setError(actionError('读取目录失败', err))
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false)
-      })
-    return () => {
-      cancelled = true
-    }
-  }, [state.kind, state.keyword, sessionId])
-
-  const slashMatches = useMemo(() => {
-    if (state.kind !== 'slash') return []
-    const needle = state.keyword.toLowerCase()
-    return SLASH_COMMANDS.filter(
-      (command) =>
-        command.name.includes(needle) || command.label.includes(state.keyword),
-    )
-  }, [state.kind, state.keyword])
-
-  const fileMatches = useMemo(() => {
-    if (state.kind !== 'file') return []
-    const needle = state.keyword.slice(state.keyword.lastIndexOf('/') + 1).toLowerCase()
-    return entries
-      .filter((entry) => entry.name.toLowerCase().includes(needle))
-      .slice(0, MAX_FILE_OPTIONS)
-  }, [state.kind, state.keyword, entries])
-
-  const total = state.kind === 'slash' ? slashMatches.length : fileMatches.length
-
-  // 命令按分组呈现；选中下标必须跨分组连续，否则方向键会跳错项。
-  const slashGroups = useMemo(() => {
-    const groups: {
-      group: SlashCommand['group']
-      items: { command: SlashCommand; index: number }[]
-    }[] = []
-    slashMatches.forEach((command, index) => {
-      const tail = groups[groups.length - 1]
-      if (tail && tail.group === command.group) {
-        tail.items.push({ command, index })
-        return
-      }
-      groups.push({ group: command.group, items: [{ command, index }] })
-    })
-    return groups
-  }, [slashMatches])
-
-  // 关键词变化后把选中项归零，否则会停在已经不存在的位置。
-  useEffect(() => {
-    setActive(0)
-  }, [state.kind, state.keyword])
-
-  // 方向键与回车在输入框里处理，这里只负责把选中项暴露给外部。
-  useEffect(() => {
-    const handler = (event: KeyboardEvent) => {
-      if (total === 0) return
-      if (event.key === 'ArrowDown') {
-        event.preventDefault()
-        setActive((prev) => (prev + 1) % total)
-      } else if (event.key === 'ArrowUp') {
-        event.preventDefault()
-        setActive((prev) => (prev - 1 + total) % total)
-      } else if (event.key === 'Escape') {
-        event.preventDefault()
-        onClose()
-      }
-    }
-    window.addEventListener('keydown', handler, true)
-    return () => window.removeEventListener('keydown', handler, true)
-  }, [total, onClose])
-
-  const pickActive = () => {
-    if (state.kind === 'slash') {
-      const command = slashMatches[active]
-      if (command) onPickSlash(command)
-      return
-    }
-    const entry = fileMatches[active]
-    if (entry) onPickFile(entry)
-  }
-
-  // 把 click/enter 交给父组件：父组件持有输入框与光标位置。
-  useEffect(() => {
-    const handler = (event: KeyboardEvent) => {
-      if (event.key !== 'Enter' || event.shiftKey) return
-      if (total === 0) return
-      event.preventDefault()
-      event.stopPropagation()
-      pickActive()
-    }
-    window.addEventListener('keydown', handler, true)
-    return () => window.removeEventListener('keydown', handler, true)
-  })
-
-  if (state.kind === 'slash' && slashMatches.length === 0) {
-    return null
-  }
-
-  return (
-    <div className="composer-cmd">
-      <div className="composer-cmd-head">
-        {state.kind === 'slash' ? '命令' : '工作区文件'}
-        {loading ? <span className="composer-cmd-hint">加载中…</span> : null}
-      </div>
-      {error ? <div className="composer-cmd-error">{error}</div> : null}
-      {state.kind === 'slash'
-        ? slashGroups.map((section) => (
-            <div key={section.group} className="composer-cmd-section">
-              <div className="composer-cmd-section-head">{section.group}</div>
-              {section.items.map(({ command, index }) => (
-                <button
-                  key={command.name}
-                  type="button"
-                  className={`composer-cmd-item${index === active ? ' active' : ''}`}
-                  onMouseEnter={() => setActive(index)}
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => onPickSlash(command)}
-                >
-                  <span className="composer-cmd-icon">/{command.name}</span>
-                  <span className="composer-cmd-label">{command.label}</span>
-                  <span className="composer-cmd-hint">{command.hint}</span>
-                </button>
-              ))}
-            </div>
-          ))
-        : fileMatches.map((entry, index) => (
-            <button
-              key={entry.path}
-              type="button"
-              className={`composer-cmd-item${index === active ? ' active' : ''}`}
-              onMouseEnter={() => setActive(index)}
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={() => onPickFile(entry)}
-            >
-              <span className="composer-cmd-icon">{entry.isDir ? '/' : '·'}</span>
-              <span className="composer-cmd-label">{entry.name}</span>
-              <span className="composer-cmd-hint">{entry.isDir ? '目录' : entry.path}</span>
-            </button>
-          ))}
-      {state.kind === 'file' && !loading && fileMatches.length === 0 && !error ? (
-        <div className="composer-cmd-error">当前目录没有匹配的文件</div>
-      ) : null}
-    </div>
-  )
+export interface CompletionHandle {
+  handleKey: (key: string) => boolean
 }
 
-/** 供父组件在选中补全项后裁掉已输入的触发词与关键词。 */
-export function completionRange(state: CompletionState): [number, number] {
-  return [state.start, state.start + 1 + state.keyword.length]
+/** 只接收当前输入框转发的按键，不在 window 上拦截其他输入框的回车。 */
+const ComposerCompletion = forwardRef<CompletionHandle, Props>(function ComposerCompletion(
+  { state, sessionId, onPickSlash, onPickFile, onClose }, ref,
+) {
+  const files = state.kind === 'file'
+  const keyword = state.keyword
+  const prefix = files ? keyword.slice(0, keyword.lastIndexOf('/') + 1) : ''
+  const needle = keyword.slice(prefix.length).toLowerCase()
+  const { options, loading, error, truncated } = useFileOptions(sessionId, files, prefix, needle)
+  const commands = files ? [] : SLASH_COMMANDS.filter(
+    (command) => command.name.includes(needle) || command.label.includes(keyword),
+  )
+  const slashGroups = (['切换', '动作'] as const).map((group) => ({
+    group,
+    items: commands.map((command, index) => ({ command, index })).filter(({ command }) => command.group === group),
+  })).filter((section) => section.items.length > 0)
+  const total = files ? options.length : commands.length
+  const [active, setActive] = useState(0)
+  const list = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => setActive(0), [state.kind, keyword])
+  useLayoutEffect(() => {
+    const box = list.current
+    const row = box?.querySelector<HTMLElement>('.active')
+    if (!box || !row) return
+    const top = row.offsetTop
+    if (top < box.scrollTop) box.scrollTop = top
+    else if (top + row.offsetHeight > box.scrollTop + box.clientHeight) {
+      box.scrollTop = top + row.offsetHeight - box.clientHeight
+    }
+  }, [active, total, keyword])
+
+  useImperativeHandle(ref, () => ({
+    handleKey(key) {
+      if (!files && !total) return false
+      if (key === 'Escape') {
+        onClose()
+        return true
+      }
+      if (key === 'ArrowDown' || key === 'ArrowUp') {
+        if (total) setActive((prev) => (prev + (key === 'ArrowDown' ? 1 : -1) + total) % total)
+        return true
+      }
+      if (key !== 'Enter' && !(files && key === 'Tab')) return false
+      // 加载中、空目录、无匹配和错误都不能让回车落到发送逻辑。
+      if (files && options[active]) onPickFile(options[active])
+      if (!files && commands[active]) onPickSlash(commands[active])
+      return true
+    },
+  }))
+
+  if (!files && !total) return null
+  const itemProps = (index: number) => ({
+    type: 'button' as const,
+    tabIndex: -1,
+    className: `composer-cmd-item${index === active ? ' active' : ''}`,
+    onMouseMove: () => setActive(index),
+  })
+  return (
+    <div className={`composer-cmd${files ? ' composer-files' : ''}`} onMouseDown={(e) => e.preventDefault()}>
+      <div className="composer-cmd-head">
+        {files ? '工作区文件' : '命令'}
+        {prefix && <span className="composer-cmd-hint" title={prefix}>{prefix}</span>}
+        {loading && <span role="status">加载中…</span>}
+      </div>
+      <div className="composer-cmd-list" ref={list}>
+        {files ? options.map((entry, index) => {
+          const parent = entry.path.slice(0, -entry.name.length)
+          return (
+            <button key={entry.path} {...itemProps(index)} title={entry.path} onClick={() => onPickFile(entry)}>
+              {entry.isDir ? <FolderOutlined className="composer-folder" /> : <FileOutlined />}
+              <span className="composer-file-name">{entry.name}</span>
+              {entry.isDir ? <RightOutlined className="composer-enter-dir" /> : parent !== prefix && (
+                <span className="composer-file-parent">{parent}</span>
+              )}
+            </button>
+          )
+        }) : slashGroups.map((section) => (
+          <div key={section.group} className="composer-cmd-section">
+            <div className="composer-cmd-section-head">{section.group}</div>
+            {section.items.map(({ command, index }) => (
+              <button key={command.name} {...itemProps(index)} onClick={() => onPickSlash(command)}>
+                <span className="composer-cmd-icon">/{command.name}</span>
+                <span className="composer-cmd-label">{command.label}</span>
+                <span className="composer-cmd-hint">{command.hint}</span>
+              </button>
+            ))}
+          </div>
+        ))}
+        {error && <div className="composer-cmd-error" role="alert">{error}</div>}
+        {files && !loading && !total && !error && (
+          <div className="composer-files-note">{needle ? '未找到匹配项' : '当前目录为空'}</div>
+        )}
+        {truncated && <div className="composer-files-note">仅列出部分路径，可输入子目录继续查找</div>}
+      </div>
+      {files && <div className="composer-files-keys">↑↓ 选择　Enter / Tab 确认　Esc 关闭</div>}
+    </div>
+  )
+})
+
+export default ComposerCompletion
+
+/** 目录只在路径改变时读取。输入文件名时再按需获取一次工作区路径，关闭补全即释放。 */
+function useFileOptions(sessionId: string, files: boolean, prefix: string, needle: string) {
+  const [directory, setDirectory] = useState<{ prefix: string; listing?: DirListing; error?: string }>()
+  const [index, setIndex] = useState<{ result?: PathIndex; error?: string }>()
+  useEffect(() => {
+    if (!files) return
+    let cancelled = false
+    void backend.browseDir(sessionId, prefix.slice(0, -1)).then((listing) => {
+      if (!cancelled) setDirectory({ prefix, listing })
+    }).catch((err: unknown) => {
+      if (!cancelled) setDirectory({ prefix, error: actionError('读取目录失败', err) })
+    })
+    return () => { cancelled = true }
+  }, [sessionId, files, prefix])
+
+  const search = files && !prefix && Boolean(needle)
+  const [started, setStarted] = useState(false)
+  useEffect(() => {
+    if (!search || started) return
+    const timer = window.setTimeout(() => setStarted(true), 160)
+    return () => window.clearTimeout(timer)
+  }, [search, needle, started])
+  useEffect(() => {
+    if (!started) return
+    let cancelled = false
+    void backend.workspaceFilePaths(sessionId).then((result) => {
+      if (!cancelled) setIndex({ result })
+    }).catch((err: unknown) => {
+      if (!cancelled) setIndex({ error: actionError('搜索工作区失败', err) })
+    })
+    return () => { cancelled = true }
+  }, [sessionId, started])
+
+  const current = directory?.prefix === prefix ? directory : undefined
+  const paths = search ? index?.result : undefined
+  const options = useMemo(() => matchFiles(current?.listing?.entries ?? [], needle, paths?.paths),
+    [current, needle, paths])
+  return {
+    options,
+    loading: files && (!current || (search && !index)),
+    error: current?.error || (search && index?.error),
+    truncated: current?.listing?.truncated || paths?.truncated,
+  }
+}
+
+/** 当前目录优先；跨目录按文件名匹配，保留父路径以区分重名文件。 */
+function matchFiles(entries: FileOption[], needle: string, paths?: string[]): FileOption[] {
+  const local = entries.filter((entry) => entry.name.toLowerCase().includes(needle))
+  if (!needle || !paths) return local
+  const seen = new Set(local.map((entry) => entry.path))
+  const matches: FileOption[] = []
+  for (const path of paths) {
+    const name = path.slice(path.lastIndexOf('/') + 1)
+    if (name.toLowerCase().includes(needle) && !seen.has(path)) {
+      matches.push({ name, path, isDir: false })
+      if (matches.length === 12) break
+    }
+  }
+  return [...local, ...matches]
 }

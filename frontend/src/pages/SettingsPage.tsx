@@ -19,6 +19,7 @@ import {
   type ShellCatalog,
   type Settings as SettingsType,
 } from '../api/backend'
+import { isWeb } from '../api/web'
 import DirectoryPicker from '../components/DirectoryPicker'
 import {
   APPROVAL_HINTS,
@@ -417,7 +418,7 @@ export default function SettingsPage({ onChanged }: Props) {
             </div>
           </section>
 
-          <section className="settings-card">
+          {!isWeb && <section className="settings-card">
             <div className="settings-card-head">退出应用</div>
             <div className="settings-card-desc">
               点关闭只会收进托盘，不会退出；托盘图标被 Windows 收进溢出浮层或因故不可见时，
@@ -428,7 +429,7 @@ export default function SettingsPage({ onChanged }: Props) {
                 退出应用
               </Button>
             </div>
-          </section>
+          </section>}
         </div>
       </div>
 

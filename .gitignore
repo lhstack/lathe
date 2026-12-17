@@ -1,5 +1,6 @@
 # 构建产物
 build/bin/
+build/packages/
 *.exe
 new-agent
 

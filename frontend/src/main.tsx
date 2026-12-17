@@ -3,9 +3,21 @@ import ReactDOM from 'react-dom/client'
 import { ConfigProvider, App as AntApp, theme } from 'antd'
 import zhCN from 'antd/locale/zh_CN'
 import App from './App'
+import { connectWeb, isWeb } from './api/web'
+import { humanizeError } from './lib/errors'
 import './index.css'
 
-ReactDOM.createRoot(document.getElementById('root')!).render(
+const root = document.getElementById('root')!
+if (isWeb) {
+  void connectWeb().then(render).catch((err) => {
+    root.textContent = humanizeError(err, '无法连接 Lathe，请检查终端中的启动地址')
+  })
+} else {
+  render()
+}
+
+function render() {
+  ReactDOM.createRoot(root).render(
   <React.StrictMode>
     <ConfigProvider
       locale={zhCN}
@@ -30,4 +42,5 @@ ReactDOM.createRoot(document.getElementById('root')!).render(
       </AntApp>
     </ConfigProvider>
   </React.StrictMode>,
-)
+  )
+}

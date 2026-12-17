@@ -7,6 +7,7 @@
 // 从不进入消息正文，也不会作为文本发给模型。
 
 import type { ClipboardEvent } from 'react'
+import { isWeb } from '../api/web'
 import { backend } from '../api/backend'
 import { actionError } from './errors'
 import type { AttachmentDraft, AttachmentView } from '../types/chat'
@@ -176,7 +177,7 @@ export async function pasteWithImages(
   for (let i = 0; i < slots.length && files.length; i++) {
     if (!slots[i]) slots[i] = files.shift()
   }
-  if (!slots.some(Boolean)) {
+  if (!isWeb && !slots.some(Boolean)) {
     try {
       const bitmap = await backend.readClipboardImage()
       if (bitmap) slots[0] = embeddedImage(bitmap, 1)

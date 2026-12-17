@@ -1,9 +1,37 @@
 package config
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
+
+// TestLoadDefaultsToPrivateHomeDirectory 验证数据目录默认位于用户主目录，并保留显式覆盖。
+func TestLoadDefaultsToPrivateHomeDirectory(t *testing.T) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatalf("UserHomeDir(): %v", err)
+	}
+	t.Setenv("AGENT_DATA_DIR", "")
+	t.Setenv("AGENT_WORK_DIR", "")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load(): %v", err)
+	}
+	if want := filepath.Join(home, ".lathe"); cfg.DataDir != want {
+		t.Fatalf("DataDir = %q, want %q", cfg.DataDir, want)
+	}
+	override := filepath.Join(home, "existing-lathe")
+	t.Setenv("AGENT_DATA_DIR", override)
+	cfg, err = Load()
+	if err != nil {
+		t.Fatalf("Load() with AGENT_DATA_DIR: %v", err)
+	}
+	if cfg.DataDir != override {
+		t.Fatalf("DataDir override = %q, want %q", cfg.DataDir, override)
+	}
+}
 
 // TestProtocolNormalizesEmptyToOpenAIChat 验证旧库的空协议按 OpenAI chat 处理。
 func TestProtocolNormalizesEmptyToOpenAIChat(t *testing.T) {
