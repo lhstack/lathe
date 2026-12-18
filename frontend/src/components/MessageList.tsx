@@ -1,4 +1,4 @@
-import { forwardRef, memo, useCallback, useEffect, useRef, useState } from 'react'
+import { forwardRef, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { App as AntApp, Tooltip } from 'antd'
 import {
   CaretDownOutlined,
@@ -70,6 +70,8 @@ interface Props {
   onOpenPath?: (path: string, line?: number) => void
   /** 暴露虚拟列表定位入口，使轨迹/待办仍可跳到原消息索引。 */
   onVirtualizerReady?: (scroll: (index: number, align?: 'start' | 'end') => void) => void
+  /** 当前视口首个可见消息所属轮次。 */
+  onCurrentTurnChange?: (turn: number) => void
   onAtBottomChange?: (atBottom: boolean) => void
 }
 
@@ -445,10 +447,12 @@ const virtualComponents = { List: VirtualList, Header: HistoryHeader }
 
 function MessageList({
   items, onRegenerate, onFeedback, onBranch, onDelete, onCancelTool, onOpenPath, sessionId,
-  onVirtualizerReady, onAtBottomChange, firstItemIndex = 0, earlierTurns = 0,
+  onVirtualizerReady, onCurrentTurnChange, onAtBottomChange, firstItemIndex = 0, earlierTurns = 0,
   hasOlderMessages = false, historyTruncated = false, loadingOlderMessages = false, onLoadOlder,
 }: Props) {
   const listRef = useRef<VirtuosoHandle>(null)
+  const visibleScrollerRef = useRef<HTMLElement | null>(null)
+  const visibleTurnFrameRef = useRef<number | null>(null)
   const loadOlder = useCallback(() => {
     if (hasOlderMessages && !loadingOlderMessages) onLoadOlder?.()
   }, [hasOlderMessages, loadingOlderMessages, onLoadOlder])
@@ -457,7 +461,51 @@ function MessageList({
     if (index >= 0) listRef.current?.scrollToIndex({ index, align, behavior: 'auto' })
   }, [])
   useEffect(() => { onVirtualizerReady?.(scrollTo) }, [onVirtualizerReady, scrollTo])
-  const { branchSeq, lastTurnIndex, turnByIndex } = indexTurns(items, earlierTurns)
+  const { branchSeq, lastTurnIndex, turnByIndex } = useMemo(() => indexTurns(items, earlierTurns), [items, earlierTurns])
+  const turnByIndexRef = useRef(turnByIndex)
+  turnByIndexRef.current = turnByIndex
+  const onCurrentTurnChangeRef = useRef(onCurrentTurnChange)
+  onCurrentTurnChangeRef.current = onCurrentTurnChange
+  const refreshVisibleTurn = useCallback(() => {
+    const scroller = visibleScrollerRef.current
+    if (!scroller) return
+    const scrollerBounds = scroller.getBoundingClientRect()
+    const viewportTop = scrollerBounds.top + scroller.clientTop
+    const viewportBottom = viewportTop + scroller.clientHeight
+    let firstVisible: { index: number; top: number } | null = null
+    for (const element of scroller.querySelectorAll<HTMLElement>('[data-index]')) {
+      const bounds = element.getBoundingClientRect()
+      if (bounds.bottom <= viewportTop || bounds.top >= viewportBottom) continue
+      const index = Number(element.dataset.index)
+      if (!Number.isInteger(index) || index < 0) continue
+      if (!firstVisible || bounds.top < firstVisible.top) firstVisible = { index, top: bounds.top }
+    }
+    if (!firstVisible) return
+    const turn = turnByIndexRef.current[firstVisible.index]
+    if (turn > 0) onCurrentTurnChangeRef.current?.(turn)
+  }, [])
+  const scheduleVisibleTurnRefresh = useCallback(() => {
+    if (visibleTurnFrameRef.current !== null) window.cancelAnimationFrame(visibleTurnFrameRef.current)
+    visibleTurnFrameRef.current = window.requestAnimationFrame(() => {
+      visibleTurnFrameRef.current = null
+      refreshVisibleTurn()
+    })
+  }, [refreshVisibleTurn])
+  const handleScrollerRef = useCallback((element: HTMLElement | Window | null) => {
+    const next = element instanceof HTMLElement ? element : null
+    if (visibleScrollerRef.current === next) return
+    visibleScrollerRef.current?.removeEventListener('scroll', scheduleVisibleTurnRefresh)
+    visibleScrollerRef.current = next
+    next?.addEventListener('scroll', scheduleVisibleTurnRefresh, { passive: true })
+    scheduleVisibleTurnRefresh()
+  }, [scheduleVisibleTurnRefresh])
+  useEffect(() => {
+    scheduleVisibleTurnRefresh()
+    return () => {
+      visibleScrollerRef.current?.removeEventListener('scroll', scheduleVisibleTurnRefresh)
+      if (visibleTurnFrameRef.current !== null) window.cancelAnimationFrame(visibleTurnFrameRef.current)
+    }
+  }, [scheduleVisibleTurnRefresh])
   if (items.length === 0) return null
 
   return (
@@ -509,6 +557,8 @@ function MessageList({
       }}
       components={virtualComponents}
       atBottomStateChange={onAtBottomChange}
+      scrollerRef={handleScrollerRef}
+      rangeChanged={scheduleVisibleTurnRefresh}
       followOutput="auto"
       increaseViewportBy={{ top: 700, bottom: 900 }}
       style={{ height: '100%' }}

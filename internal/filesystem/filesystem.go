@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 
+	"lathe/internal/textfile"
 	"lathe/internal/tools"
 )
 
@@ -28,6 +29,7 @@ type Entry struct {
 	Path      string `json:"path"`
 	IsDir     bool   `json:"isDir"`
 	IsSymlink bool   `json:"isSymlink"`
+	Editable  bool   `json:"editable"`
 	Size      int64  `json:"size"`
 	ModTime   int64  `json:"modTime"`
 }
@@ -45,6 +47,8 @@ type Preview struct {
 	DataURL    string `json:"dataUrl"`
 	Size       int64  `json:"size"`
 	TotalLines int    `json:"totalLines"`
+	Revision   string `json:"revision"`
+	Editable   bool   `json:"editable"`
 	Binary     bool   `json:"binary"`
 	Truncated  bool   `json:"truncated"`
 }
@@ -107,7 +111,9 @@ func List(raw string) (Listing, error) {
 				isDir = targetInfo.IsDir()
 			}
 		}
-		out.Entries = append(out.Entries, Entry{Name: item.Name(), Path: entryPath, IsDir: isDir, IsSymlink: item.Type()&os.ModeSymlink != 0, Size: info.Size(), ModTime: info.ModTime().UnixMilli()})
+		entry := Entry{Name: item.Name(), Path: entryPath, IsDir: isDir, IsSymlink: item.Type()&os.ModeSymlink != 0, Size: info.Size(), ModTime: info.ModTime().UnixMilli()}
+		entry.Editable = !entry.IsDir && !entry.IsSymlink && textfile.IsEditableFile(entryPath, info.Mode(), info.Size())
+		out.Entries = append(out.Entries, entry)
 	}
 	return out, nil
 }
@@ -156,7 +162,7 @@ func ReadPreview(raw string) (Preview, error) {
 		return Preview{}, err
 	}
 	mimeType := mime.TypeByExtension(filepath.Ext(path))
-	return Preview{Path: path, Name: filepath.Base(path), MimeType: mimeType, Content: text.Content, Size: text.Size, TotalLines: text.TotalLines, Binary: text.Binary, Truncated: text.Truncated}, nil
+	return Preview{Path: path, Name: filepath.Base(path), MimeType: mimeType, Content: text.Content, Size: text.Size, TotalLines: text.TotalLines, Revision: text.Revision, Editable: text.Editable, Binary: text.Binary, Truncated: text.Truncated}, nil
 }
 
 func isMediaExt(path string) bool {
@@ -166,6 +172,15 @@ func isMediaExt(path string) bool {
 	default:
 		return false
 	}
+}
+
+// SaveText updates one explicitly selected regular text file outside a session workspace.
+func SaveText(rawPath, content, expectedRevision string) (string, error) {
+	path := strings.TrimSpace(rawPath)
+	if path == "" || !filepath.IsAbs(path) {
+		return "", errors.New("文件路径必须是绝对路径")
+	}
+	return textfile.Save(path, content, expectedRevision)
 }
 
 // Delete removes selected host files/directories recursively, but never a filesystem root.

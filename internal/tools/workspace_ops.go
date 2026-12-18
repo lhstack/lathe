@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"lathe/internal/textfile"
 )
 
 // DownloadContent carries a file or ZIP archive across the Wails bridge.
@@ -16,6 +18,15 @@ type DownloadContent struct {
 	Name     string `json:"name"`
 	MimeType string `json:"mimeType"`
 	Data     string `json:"data"` // base64
+}
+
+// WriteText saves a workspace-relative text file only when its revision still matches.
+func (b *Browser) WriteText(rawPath, content, expectedRevision string) (string, error) {
+	abs, err := b.workspace.resolve(rawPath)
+	if err != nil {
+		return "", err
+	}
+	return textfile.Save(abs, content, expectedRevision)
 }
 
 // Delete removes workspace-relative files and directories. The workspace root itself is never removable.

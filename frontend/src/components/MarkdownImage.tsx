@@ -191,20 +191,22 @@ export default function MarkdownImage({ src, alt, sessionId, onOpen }: Props) {
     )
   }
   const image = (
-    <Image
-      className="md-media md-media-image"
-      src={previewItems[0]}
-      alt={alt ?? src}
-      width={THUMB_WIDTH}
-      height={THUMB_HEIGHT}
-      style={{ objectFit: 'contain' }}
-      // 缩略图与大图预览层分别包裹，预览层渲染在 Portal 内。
-      preview={{
-        mask: '预览',
-        src: previewItems[0],
-        imageRender: (previewImage) => withResourceMenu(previewImage as ReactElement),
-      }}
-    />
+    <div className="md-media md-media-image-frame">
+      <Image
+        className="md-media-image"
+        src={previewItems[0]}
+        alt={alt ?? src}
+        width={THUMB_WIDTH}
+        height={THUMB_HEIGHT}
+        style={{ objectFit: 'contain' }}
+        // 缩略图与大图预览层分别包裹，预览层渲染在 Portal 内。
+        preview={{
+          mask: '预览',
+          src: previewItems[0],
+          imageRender: (previewImage) => withResourceMenu(previewImage as ReactElement),
+        }}
+      />
+    </div>
   )
   return withResourceMenu(image)
 }

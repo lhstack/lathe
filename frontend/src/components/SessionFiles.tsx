@@ -12,6 +12,7 @@ import { actionError } from '../lib/errors'
 import { previewKind } from '../lib/previewKind'
 import { formatBytes, formatRelativeTime } from '../types/chat'
 import { FileContentView } from './FilePreview'
+import TextFileEditor, { type EditableTextFile } from './TextFileEditor'
 import { languageForPath } from '../lib/highlight'
 
 interface Props {
@@ -49,6 +50,7 @@ function Browser({ sessionId, onReference }: Omit<Props, 'open'>) {
   const [query, setQuery] = useState('')
   const [sort, setSort] = useState('name')
   const [revision, setRevision] = useState(0)
+  const [editingFile, setEditingFile] = useState<EditableTextFile | null>(null)
   const search = useRef<InputRef>(null)
   const tree = useRef<HTMLDivElement>(null)
   const crumbs = useRef<HTMLElement>(null)
@@ -189,6 +191,21 @@ function Browser({ sessionId, onReference }: Omit<Props, 'open'>) {
     openEntry(entry)
   }
 
+  async function beginTextEdit(path: string) {
+    try {
+      const file = await backend.readWorkspaceFile(sessionId, path)
+      if (!file.editable || file.binary || file.truncated) {
+        message.info('此文件不支持编辑（仅限 200 KiB 内的 UTF-8 文本文件）')
+        return
+      }
+      setSelected(path)
+      setSelectedPaths([path])
+      setEditingFile({ path: file.path, content: file.content, revision: file.revision })
+    } catch (err) {
+      message.error(actionError('打开编辑器失败', err))
+    }
+  }
+
   function beginOperation(kind: 'move' | 'rename') {
     if (!selectedPaths.length) return
     setOperation(kind)
@@ -294,12 +311,14 @@ function Browser({ sessionId, onReference }: Omit<Props, 'open'>) {
                   { key: 'move', icon: <FolderOutlined />, label: `移动${selectedPaths.length > 1 ? ` ${selectedPaths.length} 项` : ''}` },
                   { key: 'rename', icon: <EditOutlined />, label: '重命名', disabled: selectedPaths.length > 1 },
                   { key: 'download', icon: <DownloadOutlined />, label: `下载${selectedPaths.length > 1 ? ` ${selectedPaths.length} 项` : ''}` },
+                  ...(entry.editable ? [{ key: 'edit', icon: <EditOutlined />, label: '编辑文本' }] : []),
                   { key: 'delete', icon: <DeleteOutlined />, label: `删除${selectedPaths.length > 1 ? ` ${selectedPaths.length} 项` : ''}`, danger: true },
                 ],
                 onClick: ({ key }) => {
                   if (key === 'move') beginOperation('move')
                   if (key === 'rename') beginOperation('rename')
                   if (key === 'download') void downloadSelection()
+                  if (key === 'edit') void beginTextEdit(entry.path)
                   if (key === 'delete') deleteSelection()
                 },
               }}>
@@ -343,11 +362,24 @@ function Browser({ sessionId, onReference }: Omit<Props, 'open'>) {
                   {expanded ? <FullscreenExitOutlined /> : <FullscreenOutlined />}
                 </button>
               </div>
-              <FileContentView key={`${revision}:${file.path}`} sessionId={sessionId} path={file.path} size={file.size} />
+              <FileContentView
+                key={`${revision}:${file.path}`}
+                sessionId={sessionId}
+                path={file.path}
+                size={file.size}
+                allowEdit
+                onSaveText={(path, content, expectedRevision) => backend.saveWorkspaceText(sessionId, path, content, expectedRevision)}
+              />
             </>
           )}
         </div>
       </div>
+      <TextFileEditor
+        file={editingFile}
+        onClose={() => setEditingFile(null)}
+        onSave={(path, content, expectedRevision) => backend.saveWorkspaceText(sessionId, path, content, expectedRevision)}
+        onSaved={() => void load(current, cursor, true)}
+      />
       <Modal
         open={Boolean(operation)}
         title={operation === 'move' ? `移动 ${selectedPaths.length} 项` : operation === 'rename' ? '重命名' : operation === 'create-file' ? '新建文件' : operation === 'create-directory' ? '新建文件夹' : ''}

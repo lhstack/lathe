@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useState, type MouseEvent as ReactMous
 import type { ColumnsType } from 'antd/es/table'
 import { backend, type FileSystemEntry, type FileSystemListing, type FileSystemPreview } from '../api/backend'
 import { FileSystemPreviewView } from '../components/FilePreview'
+import TextFileEditor, { type EditableTextFile } from '../components/TextFileEditor'
 import DirectoryPicker from '../components/DirectoryPicker'
 import { actionError } from '../lib/errors'
 import { formatBytes, formatRelativeTime } from '../types/chat'
@@ -23,13 +24,14 @@ function saveDownload(name: string, mimeType: string, base64: string) {
   window.setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
-export default function FileSystemPage() {
+export default function FileSystemPage({ compact }: { compact: boolean }) {
   const { message, modal } = AntApp.useApp()
   const [listing, setListing] = useState<FileSystemListing | null>(null)
   const [pathInput, setPathInput] = useState('')
   const [selected, setSelected] = useState<string[]>([])
   const [loading, setLoading] = useState(false)
   const [preview, setPreview] = useState<FileSystemPreview | null>(null)
+  const [editingFile, setEditingFile] = useState<EditableTextFile | null>(null)
   const [moveOpen, setMoveOpen] = useState(false)
   const [moveTargets, setMoveTargets] = useState<string[]>([])
   const [renameTarget, setRenameTarget] = useState<FileSystemEntry | null>(null)
@@ -47,6 +49,8 @@ export default function FileSystemPage() {
       setPathInput(next.path)
       setSelected([])
     } catch (err) {
+      setListing(null)
+      setSelected([])
       message.error(actionError('读取目录失败', err))
     } finally {
       setLoading(false)
@@ -68,6 +72,18 @@ export default function FileSystemPage() {
   const openPreview = async (entry: FileSystemEntry) => {
     try { setPreview(await backend.fileSystemPreview(entry.path)) }
     catch (err) { message.error(actionError('打开预览失败', err)) }
+  }
+
+  const beginTextEdit = async (entry: FileSystemEntry) => {
+    try {
+      const file = await backend.fileSystemPreview(entry.path)
+      if (!file.editable || file.binary || file.truncated) {
+        message.info('此文件不支持编辑（仅限 200 KiB 内的 UTF-8 文本文件）')
+        return
+      }
+      setEditingFile({ path: file.path, content: file.content, revision: file.revision })
+      setContextMenu(null)
+    } catch (err) { message.error(actionError('打开编辑器失败', err)) }
   }
 
   const download = async (paths: string[]) => {
@@ -154,14 +170,17 @@ export default function FileSystemPage() {
   const columns: ColumnsType<FileSystemEntry> = useMemo(() => [
     { title: '名称', dataIndex: 'name', render: (_, item) => <span className={`fs-name-cell${item.isDir ? ' is-dir' : ''}`}>
       {item.isDir ? <FolderOutlined /> : <FileOutlined />}
-      <span className="fs-entry-name">{item.name}</span>
+      <span className="fs-entry-name">
+        {item.name}
+        {compact && <small>{item.isDir ? '文件夹' : formatBytes(item.size)} · {formatRelativeTime(item.modTime)}</small>}
+      </span>
       {item.isSymlink ? <Text type="secondary" className="fs-link-badge">链接</Text> : null}
     </span> },
-    { title: '大小', dataIndex: 'size', width: 125, render: (size, item) => item.isDir ? '—' : formatBytes(size) },
-    { title: '种类', width: 150, render: (_, item) => item.isDir ? '文件夹' : `${item.name.split('.').pop()?.toUpperCase() || '文件'} 文件` },
-    { title: '修改日期', dataIndex: 'modTime', width: 180, render: (time) => formatRelativeTime(time) },
+    { title: '大小', hidden: compact, dataIndex: 'size', width: 125, render: (size, item) => item.isDir ? '—' : formatBytes(size) },
+    { title: '种类', hidden: compact, width: 150, render: (_, item) => item.isDir ? '文件夹' : `${item.name.split('.').pop()?.toUpperCase() || '文件'} 文件` },
+    { title: '修改日期', hidden: compact, dataIndex: 'modTime', width: 180, render: (time) => formatRelativeTime(time) },
     { title: '', key: 'more', width: 44, align: 'center', render: (_, item) => <Button className="fs-more" type="text" icon={<MoreOutlined />} aria-label={`${item.name} 的操作`} onClick={(event) => showContextMenu(event, item)} /> },
-  ], [selected])
+  ], [selected, compact])
 
   const rowSelection = {
     selectedRowKeys: selected,
@@ -173,6 +192,7 @@ export default function FileSystemPage() {
     const item = contextMenu.entry!
     const paths = contextMenu.paths
     return [
+      ...(!item.isDir && item.editable && paths.length === 1 ? [{ label: '编辑文本', icon: <EditOutlined />, run: () => void beginTextEdit(item) }] : []),
       ...(!item.isDir && paths.length === 1 ? [{ label: '快速预览', icon: <EyeOutlined />, run: () => void openPreview(item) }] : []),
       { label: paths.length > 1 ? `移动所选项目（${paths.length}）…` : '移动到…', icon: <ScissorOutlined />, run: () => startMove(paths) },
       { label: paths.length > 1 ? '压缩并下载所选项目' : item.isDir ? '压缩并下载' : '下载', icon: <DownloadOutlined />, run: () => void download(paths) },
@@ -210,6 +230,7 @@ export default function FileSystemPage() {
       <span className="fs-toolbar-spacer" />
       <Button icon={<ScissorOutlined />} disabled={!selected.length} onClick={() => startMove(selected)}>移动</Button>
       <Button icon={<DownloadOutlined />} disabled={!selected.length} onClick={() => void download(selected)}>压缩下载</Button>
+      {compact && <Button icon={<FolderAddOutlined />} aria-label="新建文件夹" onClick={() => { setCreateKind('directory'); setCreateName('') }} />}
       <Button icon={<FileAddOutlined />} onClick={() => { setCreateKind('file'); setCreateName('') }}>新建</Button>
     </div>
     {listing?.truncated ? <div className="filesystem-notice">目录项目超过 1000 个，仅显示前 1000 项。</div> : null}
@@ -218,10 +239,12 @@ export default function FileSystemPage() {
       showContextMenu(event, null)
     }}>
       <Table<FileSystemEntry>
-        className="filesystem-table"
+        className={`filesystem-table${listing && !listing.entries.length ? ' is-empty' : ''}`}
+        locale={{ emptyText: null }}
         rowKey="path"
         size="middle"
         loading={loading}
+        tableLayout={compact ? 'fixed' : 'auto'}
         columns={columns}
         dataSource={listing?.entries ?? []}
         pagination={false}
@@ -230,16 +253,17 @@ export default function FileSystemPage() {
           onContextMenu: (event) => showContextMenu(event, item),
           onClick: (event) => {
             if ((event.target as HTMLElement).closest('.ant-table-selection-column, .fs-more')) return
+            if (compact) return item.isDir ? void load(item.path) : void openPreview(item)
             setSelected((current) => {
               if (event.metaKey || event.ctrlKey) return current.includes(item.path) ? current.filter((path) => path !== item.path) : [...current, item.path]
               return current.length === 1 && current[0] === item.path ? current : [item.path]
             })
           },
-          onDoubleClick: () => item.isDir ? void load(item.path) : void openPreview(item),
+          onDoubleClick: compact ? undefined : () => item.isDir ? void load(item.path) : void openPreview(item),
         })}
       />
       {!loading && listing?.entries.length === 0 ? <div className="filesystem-empty" onContextMenu={(event) => showContextMenu(event, null)}>
-        <FolderOutlined /><span>此文件夹为空</span><span>右键可新建文件或文件夹</span>
+        <FolderOutlined /><span>此文件夹为空</span><span>{compact ? '使用上方工具栏新建文件或文件夹' : '右键可新建文件或文件夹'}</span>
       </div> : null}
     </div>
     {contextMenu ? <div className="filesystem-context-menu" style={{ left: contextMenu.x, top: contextMenu.y }} onContextMenu={(event) => event.preventDefault()}>
@@ -260,7 +284,13 @@ export default function FileSystemPage() {
       <Input autoFocus value={createName} onChange={(event) => setCreateName(event.target.value)} onPressEnter={() => void createEntry()} placeholder={createKind === 'directory' ? '文件夹名称' : '文件名（可包含扩展名）'} />
     </Modal>
     <Modal className="filesystem-preview-modal" title={preview?.name} open={preview !== null} footer={null} width={900} onCancel={() => setPreview(null)} destroyOnClose>
-      {preview ? <div className="filesystem-preview"><FileSystemPreviewView item={preview} /></div> : null}
+      {preview ? <div className="filesystem-preview"><FileSystemPreviewView item={preview} onSaveText={(path, content, revision) => backend.fileSystemSaveText(path, content, revision)} /></div> : null}
     </Modal>
+    <TextFileEditor
+      file={editingFile}
+      onClose={() => setEditingFile(null)}
+      onSave={(path, content, expectedRevision) => backend.fileSystemSaveText(path, content, expectedRevision)}
+      onSaved={() => void load(listing?.path ?? '')}
+    />
   </main>
 }

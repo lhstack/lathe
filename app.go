@@ -88,6 +88,11 @@ func (a *App) FileSystemPreview(path string) (filesystem.Preview, error) {
 	return filesystem.ReadPreview(path)
 }
 
+// FileSystemSaveText saves an explicitly selected host text file outside any session workspace.
+func (a *App) FileSystemSaveText(path, content, expectedRevision string) (string, error) {
+	return filesystem.SaveText(path, content, expectedRevision)
+}
+
 // FileSystemDelete removes selected host files/directories after explicit UI confirmation.
 func (a *App) FileSystemDelete(paths []string) error {
 	return filesystem.Delete(paths)
@@ -1256,6 +1261,15 @@ func (a *App) ReadWorkspaceFile(sessionID, path string) (tools.FileContent, erro
 		return tools.FileContent{}, err
 	}
 	return browser.Read(path)
+}
+
+// SaveWorkspaceText saves text only within the specified session's workspace.
+func (a *App) SaveWorkspaceText(sessionID, path, content, expectedRevision string) (string, error) {
+	browser, err := a.browserFor(sessionID)
+	if err != nil {
+		return "", err
+	}
+	return browser.WriteText(path, content, expectedRevision)
 }
 
 // ReadWorkspaceBinary 读取工作区内的文件并编码成 data URL，供界面预览。

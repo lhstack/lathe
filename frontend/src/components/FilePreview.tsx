@@ -1,6 +1,6 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import { App as AntApp, Button, Image, Modal, Spin } from 'antd'
-import { CopyOutlined, DownloadOutlined, ReloadOutlined, ZoomInOutlined } from '@ant-design/icons'
+import { CopyOutlined, DownloadOutlined, EditOutlined, ReloadOutlined, ZoomInOutlined } from '@ant-design/icons'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { previewKind } from '../lib/previewKind'
@@ -12,6 +12,7 @@ import * as mammoth from 'mammoth/mammoth.browser'
 import * as pdfjs from 'pdfjs-dist'
 import { highlightLines, languageForPath } from '../lib/highlight'
 import WorkspaceResourceContextMenu from './WorkspaceResourceContextMenu'
+import TextFileEditor, { type EditableTextFile } from './TextFileEditor'
 
 interface Props {
   /** 要预览的工作区相对路径；为空表示关闭。 */
@@ -27,6 +28,8 @@ interface ViewProps {
   path: string
   line?: number
   size?: number
+  allowEdit?: boolean
+  onSaveText?: (path: string, content: string, expectedRevision: string) => Promise<string>
 }
 
 /** 抽屉与正文链接共用预览。按路径读取，不依赖父组件的 onClose 等临时回调。 */
@@ -41,7 +44,7 @@ export const FileContentView = memo(function FileContentView(props: ViewProps) {
   )
 })
 
-function PreviewRequest({ sessionId, path, line, size, retry }: ViewProps & { retry: () => void }) {
+function PreviewRequest({ sessionId, path, line, size, allowEdit, onSaveText, retry }: ViewProps & { retry: () => void }) {
   const [result, setResult] = useState<BinaryContent | FileContent>()
   const [error, setError] = useState('')
   const media = previewKind(path) !== 'text'
@@ -75,10 +78,10 @@ function PreviewRequest({ sessionId, path, line, size, retry }: ViewProps & { re
     </div>
   )
   if (!result) return <div className="preview-loading"><Spin /></div>
-  if (!result.size) return <div className="preview-unsupported">空文件</div>
+  if (!result.size && 'dataUrl' in result) return <div className="preview-unsupported">空文件</div>
   return 'dataUrl' in result
     ? <WorkspaceResourceContextMenu sessionId={sessionId} path={path}><PreviewBody item={result} /></WorkspaceResourceContextMenu>
-    : <WorkspaceResourceContextMenu sessionId={sessionId} path={path}><TextBody file={result} line={line} /></WorkspaceResourceContextMenu>
+    : <WorkspaceResourceContextMenu sessionId={sessionId} path={path}><TextBody file={result} line={line} allowEdit={allowEdit} onSaveText={onSaveText} /></WorkspaceResourceContextMenu>
 }
 
 /** 按 MIME 选择预览元素：图片、视频、音频、PDF，其余一律给说明。 */
@@ -125,12 +128,18 @@ function PreviewBody({ item }: { item: BinaryContent }) {
 
   )
 }
-export function FileSystemPreviewView({ item }: { item: import('../api/backend').FileSystemPreview }) {
+export function FileSystemPreviewView({
+  item,
+  onSaveText,
+}: {
+  item: import('../api/backend').FileSystemPreview
+  onSaveText?: (path: string, content: string, expectedRevision: string) => Promise<string>
+}) {
   if (item.dataUrl) {
     return <PreviewBody item={{ path: item.path, dataUrl: item.dataUrl, mimeType: item.mimeType, size: item.size, truncated: item.truncated }} />
   }
   if (item.binary) return <div className="preview-unsupported">该二进制文件暂不支持预览。</div>
-  return <TextBody file={{ path: item.path, content: item.content, size: item.size, language: '', totalLines: item.totalLines, binary: false, truncated: item.truncated }} />
+  return <TextBody file={{ path: item.path, content: item.content, size: item.size, language: '', revision: item.revision, editable: item.editable, totalLines: item.totalLines, binary: false, truncated: item.truncated }} allowEdit onSaveText={onSaveText} />
 }
 
 function SpreadsheetView({ item }: { item: BinaryContent }) {
@@ -203,78 +212,86 @@ function DocxView({ item }: { item: BinaryContent }) {
   return text ? <pre className="docx-preview">{text}</pre> : <div className="preview-loading"><Spin /></div>
 }
 
-/** 文本预览：左侧固定行号列 + 高亮正文，目标行高亮。 */
-function TextBody({ file, line }: { file: FileContent; line?: number }) {
+/** 文本预览：左侧固定行号列 + 高亮正文，并为可安全写入的文本提供编辑入口。 */
+function TextBody({
+  file,
+  line,
+  allowEdit = false,
+  onSaveText,
+}: {
+  file: FileContent
+  line?: number
+  allowEdit?: boolean
+  onSaveText?: (path: string, content: string, expectedRevision: string) => Promise<string>
+}) {
   const { message } = AntApp.useApp()
-  const markdown = /\.(md|markdown|mdown)$/i.test(file.path)
-  const [reading, setReading] = useState(markdown && !line)
+  const [currentFile, setCurrentFile] = useState(file)
+  const [editing, setEditing] = useState<EditableTextFile | null>(null)
+  const [reading, setReading] = useState(/\.(md|markdown|mdown)$/i.test(file.path) && !line)
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const targetRef = useRef<HTMLDivElement | null>(null)
 
-  // 行数来自后端统计（`totalLines`），但行内容以实际切片为准：
-  // 后端按「末尾换行不额外算一行」计数，与行号列观感一致。
+  useEffect(() => {
+    setCurrentFile(file)
+    setReading(/\.(md|markdown|mdown)$/i.test(file.path) && !line)
+  }, [file.path, file.revision, file.content, line])
+
   const lines = useMemo(() => {
-    if (!file.content) return [] as string[]
-    const rows = file.content.split('\n')
-    // 文件以换行结尾时 split 会多出一个空串，行号列不该为它单列一行。
+    if (!currentFile.content) return [] as string[]
+    const rows = currentFile.content.split('\n')
     if (rows.length > 1 && rows[rows.length - 1] === '') rows.pop()
     return rows
-  }, [file.content])
+  }, [currentFile.content])
 
-  // 语言优先按路径推断：后端的 `language` 只覆盖十来个常见扩展名，
-  // 这里用整包 highlight.js 的映射表，覆盖范围大得多；两个都没有时
-  // 交给自动探测（`highlightLines` 内部处理）。
   const language = useMemo(
-    () => languageForPath(file.path) || file.language || '',
-    [file.path, file.language],
+    () => languageForPath(currentFile.path) || currentFile.language || '',
+    [currentFile.path, currentFile.language],
   )
-
-  // 逐行高亮：行号列要求每行是独立元素，不能整块 innerHTML。
   const highlighted = useMemo(
-    () => reading || file.binary ? [] : highlightLines(file.content, language),
-    [file.content, file.binary, language, reading],
+    () => reading || currentFile.binary ? [] : highlightLines(currentFile.content, language),
+    [currentFile.content, currentFile.binary, language, reading],
   )
 
-  // 跳转到指定行：直接滚目标行元素，不做行高估算。
-  // 估算在长行折行时会偏，这里用真实 DOM 定位。
   useEffect(() => {
     const container = scrollRef.current
     const target = targetRef.current
     if (!container || !target || !line || line <= 0) return
-    // 让目标行大致落在可视区上部三分之一处，保留上文语境。
     container.scrollTop = Math.max(0, target.offsetTop - container.clientHeight / 3)
-  }, [file.content, line, reading])
+  }, [currentFile.content, line, reading])
 
-  if (file.binary) {
-    return (
-      <div className="preview-unsupported">
-        此文件不是 UTF-8 文本，暂不支持预览（{formatBytes(file.size)}）。
-      </div>
-    )
+  if (currentFile.binary) {
+    return <div className="preview-unsupported">此文件不是 UTF-8 文本，暂不支持预览（{formatBytes(currentFile.size)}）。</div>
+  }
+
+  const markdown = /\.(md|markdown|mdown)$/i.test(currentFile.path)
+  const canEdit = currentFile.editable && allowEdit && Boolean(onSaveText)
+  const openEditor = () => setEditing({ path: currentFile.path, content: currentFile.content, revision: currentFile.revision })
+  const saveEditedText = async (path: string, content: string, expectedRevision: string) => {
+    if (!onSaveText) throw new Error('当前入口不允许保存此文件')
+    return onSaveText(path, content, expectedRevision)
   }
 
   return (
     <div className="preview-text">
-      {file.truncated ? (
-        <div className="preview-note">
-          文件较大，只显示了前面一部分（共 {formatBytes(file.size)}）。
-        </div>
+      {currentFile.truncated ? (
+        <div className="preview-note">文件较大，只显示了前面一部分（共 {formatBytes(currentFile.size)}）。</div>
       ) : null}
       <div className="preview-actions">
-        <span>{file.truncated ? '已加载' : '共'} {file.totalLines} 行{language ? ` · ${language}` : ''}
+        <span>{currentFile.truncated ? '已加载' : '共'} {currentFile.totalLines} 行{language ? ` · ${language}` : ''}
           {!reading && line && line > 0 ? ` · 第 ${line} 行` : ''}</span>
         {markdown && <Button size="small" type="text" onClick={() => setReading(!reading)}>{reading ? '源码' : '阅读'}</Button>}
+        {canEdit && <Button size="small" type="text" icon={<EditOutlined />} aria-label="编辑文本" onClick={openEditor}>编辑</Button>}
         <Button
           className="preview-copy-btn"
           size="small"
           type="text"
           icon={<CopyOutlined />}
-          title={file.truncated ? '复制已加载的片段' : '复制文本'}
-          aria-label={file.truncated ? '复制已加载的片段' : '复制文本'}
+          title={currentFile.truncated ? '复制已加载的片段' : '复制文本'}
+          aria-label={currentFile.truncated ? '复制已加载的片段' : '复制文本'}
           onClick={async () => {
             try {
-              await navigator.clipboard.writeText(file.content)
-              message.success(file.truncated ? '已复制已加载的部分' : '已复制文本')
+              await navigator.clipboard.writeText(currentFile.content)
+              message.success(currentFile.truncated ? '已复制已加载的部分' : '已复制文本')
             } catch (err) {
               message.error(actionError('复制失败', err))
             }
@@ -283,11 +300,10 @@ function TextBody({ file, line }: { file: FileContent; line?: number }) {
       </div>
       {reading ? (
         <div className="md-body preview-markdown">
-          {/* 文件内容不可信：不执行 HTML、不自动加载外部资源或跳出 WebView。 */}
           <ReactMarkdown remarkPlugins={[remarkGfm]} components={{
             img: ({ alt, src }) => <span>[图片：{alt || src}]</span>,
             a: ({ children, href }) => <span title={href}>{children || href}</span>,
-          }}>{file.content}</ReactMarkdown>
+          }}>{currentFile.content}</ReactMarkdown>
         </div>
       ) : (
         <div className="preview-code hljs" ref={scrollRef}>
@@ -295,21 +311,31 @@ function TextBody({ file, line }: { file: FileContent; line?: number }) {
             const number = index + 1
             const focused = line === number
             return (
-              <div
-                key={number}
-                ref={focused ? targetRef : undefined}
-                className={`preview-code-line${focused ? ' focused' : ''}`}
-              >
+              <div key={number} ref={focused ? targetRef : undefined} className={`preview-code-line${focused ? ' focused' : ''}`}>
                 <span className="preview-code-no">{number}</span>
-                <code
-                  className="preview-code-text"
-                  dangerouslySetInnerHTML={{ __html: highlighted[index] || (!text ? '\u00a0' : '') }}
-                />
+                <code className="preview-code-text" dangerouslySetInnerHTML={{ __html: highlighted[index] || (!text ? '\u00a0' : '') }} />
               </div>
             )
           })}
         </div>
       )}
+      <TextFileEditor
+        file={editing}
+        onClose={() => setEditing(null)}
+        onSave={saveEditedText}
+        onSaved={(content, revision) => {
+          const size = new TextEncoder().encode(content).length
+          const body = content.endsWith('\n') ? content.slice(0, -1) : content
+          setCurrentFile((previous) => ({
+            ...previous,
+            content,
+            revision,
+            size,
+            totalLines: content ? body.split('\n').length : 0,
+            truncated: false,
+          }))
+        }}
+      />
     </div>
   )
 }
@@ -359,7 +385,13 @@ export default function FilePreview({ path, line, sessionId, onClose }: Props) {
       onCancel={onClose}
       styles={{ body: { minWidth: 0, maxWidth: '100%', overflow: 'hidden' } }}
     >
-      {path && <FileContentView path={path} line={line} sessionId={sessionId} />}
+      {path && <FileContentView
+        path={path}
+        line={line}
+        sessionId={sessionId}
+        allowEdit={!/^(?:[a-z]:[\\/]|[\\/]{1,2})/i.test(path)}
+        onSaveText={(filePath, content, revision) => backend.saveWorkspaceText(sessionId, filePath, content, revision)}
+      />}
     </Modal>
   )
 }

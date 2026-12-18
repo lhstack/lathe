@@ -3608,6 +3608,7 @@ button.dir-picker-crumb:hover {
 .filesystem-table .ant-table-thead > tr > th::before { display: none !important; }
 .filesystem-table .ant-table-tbody > tr > td { height: 34px; padding: 4px 10px; border-bottom: 1px solid var(--border-subtle); background: transparent; color: var(--text-primary); font-size: 11.5px; }
 .filesystem-table .ant-table-tbody > tr.ant-table-placeholder > td { background: var(--bg-root) !important; color: var(--text-muted); }
+.filesystem-table.is-empty .ant-table-tbody > tr.ant-table-placeholder { display: none; }
 .filesystem-table .ant-table-tbody > tr:hover > td { background: var(--bg-hover) !important; }
 .filesystem-table .ant-table-tbody > tr.ant-table-row-selected > td { background: var(--accent-soft) !important; }
 .filesystem-table .ant-table-selection-column { padding-left: 8px !important; padding-right: 6px !important; }
@@ -3635,6 +3636,10 @@ button.dir-picker-crumb:hover {
 .filesystem-preview .pdf-preview { max-height: min(72vh, 820px); }
 .filesystem-preview .preview-text { height: 100%; }
 .filesystem-preview .preview-code { max-height: 72vh; }
+.text-file-editor { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.text-file-editor-path { overflow: hidden; color: var(--text-muted); font: 11px var(--font-mono, monospace); text-overflow: ellipsis; white-space: nowrap; }
+.text-file-editor textarea.ant-input { max-height: 64vh; overflow: auto !important; font: 12px/1.6 var(--font-mono, monospace); tab-size: 2; }
+.text-file-editor-note { color: var(--text-muted); font-size: 11px; }
 
 /* ---------- 交互终端 ---------- */
 
@@ -5298,6 +5303,342 @@ code.detail-value {
   border-radius: var(--radius-sm);
 }
 
+/* ---------- 窄屏 / 平板 / H5 自适应 ---------- */
+
+/* 桌面打开两个侧栏后，对话区也可能比平板窄；按实际内容宽度排工具栏。 */
+.main-pane { container-type: inline-size; }
+.chat-head-title, .page-head > *, .admin-panel-head > * { min-width: 0; }
+.empty-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 6px; }
+.empty-state { min-height: 0; overflow-y: auto; justify-content: safe center; }
+.provider-row { flex: none; }
+.settings-card .ant-space, .provider-models-head, .provider-models-head .ant-space { flex-wrap: wrap; }
+.settings-card, .tasks-body, .context-panel-body, .mcp-body, .skills-body, .mcp-form-hint { overflow-wrap: anywhere; }
+.rail { overflow-y: auto; }
+.rail-btn, .rail-brand { flex: none; }
+.terminal-pane { position: relative; }
+.terminal-status { bottom: 10px; }
+
+@container (max-width: 680px) {
+  .chat-head { flex-wrap: wrap; padding: 6px 12px; gap: 6px; }
+  .chat-head-title { flex: 1; }
+  .chat-head-actions { flex: 1 0 100%; min-width: 0; }
+  .chat-head-actions .model-trigger { flex-shrink: 1; min-width: 0; margin-left: auto; white-space: nowrap; }
+  .model-trigger-name { min-width: 0; }
+  .msg-actions, .msg-user-actions, .msg-actions-status, .trace-toolbar, .approval-inline-actions { flex-wrap: wrap; gap: 5px; }
+  .msg-actions-buttons { flex-wrap: wrap; }
+  .thread-inner { padding: 14px 12px 10px; gap: 18px; }
+  .composer-wrap { padding: 6px 10px 8px; }
+  .composer { padding: 8px; }
+  .composer-bar { gap: 4px; }
+  .composer-hint { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .empty-state { padding: 16px; }
+}
+
+/* 平板和手机共用顶栏。两侧面板由 Drawer 挂到网格外，不保留桌面列。 */
+@media (width < 1024px) {
+  .shell.no-sidebar {
+    height: var(--app-viewport-height, 100dvh);
+    padding: 0 env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+    grid-template-rows: 46px minmax(0, 1fr) 26px;
+  }
+  .mobile-topbar {
+    grid-area: 1 / 1 / 2 / -1;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding-inline: 8px;
+    border-bottom: 1px solid var(--border-subtle);
+    background: var(--bg-sidebar);
+  }
+  .mobile-topbar-title {
+    flex: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    padding-inline: 4px;
+    font-size: 14px;
+    font-weight: 600;
+  }
+  .mobile-topbar button {
+    flex: none;
+    width: 42px;
+    height: 42px;
+    border: 0;
+    border-radius: var(--radius-sm);
+    color: var(--text-secondary);
+    background: transparent;
+    font-size: 18px;
+    cursor: pointer;
+  }
+  .mobile-topbar button:active { color: var(--accent); background: var(--accent-soft); }
+  .rail { grid-row: 2; }
+  .rail-btn { width: 40px; height: 40px; font-size: 17px; }
+  .shell.no-sidebar :is(.main-pane, .page-pane) { grid-row: 2; }
+  .status-strip { grid-row: 3; }
+  .chat-head-title, .sidebar-title, .strip-hint { display: none; }
+  .chat-head { gap: 6px; padding-inline: 10px; }
+  .ant-drawer .sidebar, .ant-drawer .context-panel { width: 100%; height: 100%; }
+  .ant-drawer .ant-drawer-content {
+    padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+  }
+  .ant-drawer .ant-drawer-content-wrapper { max-width: 100%; max-height: 100%; }
+  .ant-drawer.ant-drawer-open { bottom: auto; height: var(--app-viewport-height, 100dvh); }
+  .context-toggle-btn, .sidebar .icon-btn { width: 32px; height: 32px; }
+  .session-row { min-height: 42px; flex-wrap: wrap; }
+  .session-row .session-row-actions { display: flex; }
+  .session-row .session-row-time { display: none; }
+  .session-row-title { min-width: 0; }
+  .dir-group-action { opacity: 1; }
+  .settings-body { grid-template-columns: minmax(0, 1fr); }
+  .filesystem-table .fs-more { opacity: 1; width: 34px; height: 36px; }
+  .filesystem-table .fs-entry-name small { display: block; color: var(--text-muted); font-weight: 400; }
+  .filesystem-table .ant-table-tbody > tr > td { padding-inline: 5px; }
+  .filesystem-context-menu { max-height: calc(100dvh - 16px); overflow: auto; }
+  .filesystem-context-menu button { height: 40px; font-size: 13px; }
+  .composer-drafts { max-height: 84px; overflow-y: auto; padding: 5px; }
+  .composer textarea.ant-input { max-height: calc(var(--app-viewport-height, 100dvh) * .22) !important; overflow-y: auto !important; }
+  .composer-icon-btn, .send-btn { flex: none; width: 34px; height: 34px; }
+  .composer-cmd { max-height: calc(var(--app-viewport-height, 100dvh) * .4); overflow: auto; }
+  .main-pane { overflow-y: auto; }
+  .model-picker-panel { max-width: calc(100vw - 48px); max-height: calc(var(--app-viewport-height, 100dvh) - 96px); overflow-y: auto; padding: 6px; }
+  .web-login { height: 100dvh; min-height: 0; padding: 16px; align-items: safe center; overflow-y: auto; }
+  .web-login-card { min-width: 0; padding: 22px; }
+}
+
+@media (width < 768px) {
+  :root { --thread-bubble: min(92%, 620px); }
+  .shell.no-sidebar {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: 46px minmax(0, 1fr) 22px 56px;
+  }
+  .shell.no-sidebar :is(.main-pane, .page-pane) { grid-column: 1; }
+  .rail {
+    grid-row: 4;
+    display: grid;
+    grid-auto-flow: column;
+    grid-auto-columns: minmax(0, 1fr);
+    padding: 3px 6px;
+    border: 0;
+    border-top: 1px solid var(--border-subtle);
+    background: var(--bg-sidebar);
+  }
+  .more-nav { display: grid; grid-template-columns: repeat(auto-fit, minmax(84px, 1fr)); gap: 8px; }
+  :is(.rail, .more-nav) .rail-btn {
+    flex-direction: column;
+    width: 100%;
+    height: 48px;
+    padding: 0;
+    gap: 4px;
+    touch-action: manipulation;
+  }
+  .rail-btn span:not(.anticon) { font-size: 11px; line-height: 14px; }
+  .more-nav .rail-btn { height: 60px; background: var(--bg-hover); color: var(--text-primary); }
+  .more-nav .rail-btn.active { color: var(--accent); background: var(--accent-soft); }
+  .status-strip { justify-content: center; padding-inline: 8px; }
+  .status-strip > :not(.strip-state) { display: none; }
+  .chat-turn-nav .icon-btn { width: 30px; height: 28px; font-size: 18px; }
+  .model-trigger { gap: 4px; padding: 6px; }
+  .model-trigger-name { max-width: 110px; }
+  .msg-actions-buttons, .msg-user-actions { opacity: 1; }
+  .suggestion-grid { grid-template-columns: minmax(0, 1fr); }
+  .msg-tools {
+    max-height: 84px;
+    overscroll-behavior-y: auto;
+  }
+
+  .empty-state > * { flex: none; }
+  .empty-state > .empty-actions { max-width: 100%; }
+  .admin-panel-head, .page-head .ant-space, .admin-panel-head .ant-space { flex-wrap: wrap; }
+  .admin-panel-head { padding: 8px 12px; gap: 6px; }
+  .page-head .ant-space, .admin-panel-head .ant-space { max-width: 100%; }
+  .terminal-pane .page-head { flex-wrap: nowrap; }
+  .terminal-pane .page-sub { white-space: nowrap; overflow: hidden; }
+  .terminal-pane .ant-space { flex: none; }
+
+  .page-head {
+    align-items: flex-start;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 12px 14px 10px;
+  }
+
+  .page-head > :first-child { min-width: 0; }
+  .page-head .page-sub {
+    max-width: 100%;
+    overflow: visible;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .providers-body,
+  .mcp-body,
+  .skills-body,
+  .settings-body,
+  .tasks-body,
+  .usage-body { padding: 10px 12px 18px; }
+
+  .settings-body { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+  .settings-column { gap: 10px; }
+  .settings-card,
+  .settings-info { padding: 11px; }
+  .settings-card .settings-kv { flex-direction: column; align-items: flex-start; gap: 2px; }
+  .settings-enum-row { align-items: flex-start; }
+  .settings-actions, .settings-card .ant-space { flex-wrap: wrap; }
+  .settings-card :is(.ant-space-item, .ant-input-number-group-wrapper, .ant-select) { min-width: 0; max-width: 100%; }
+  .provider-row-head { flex-wrap: wrap; padding-right: 6px; }
+  .provider-row-main { flex: 1 1 calc(100% - 28px); flex-wrap: wrap; gap: 5px; }
+  .provider-host { flex-basis: 100%; order: 1; }
+  .provider-name { max-width: min(38vw, 180px); }
+  .provider-row-actions { margin-left: auto; }
+  .provider-row-body { padding: 8px 9px 10px; }
+  .model-table { min-width: 0; }
+  .model-row.model-head { display: none; }
+  .model-row:not(.model-head) {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: 5px 9px;
+    padding: 9px 0;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+  .model-row:not(.model-head) > :nth-child(3)::before,
+  .model-row:not(.model-head) > :nth-child(4)::before,
+  .model-row:not(.model-head) > :nth-child(5)::before,
+  .model-row:not(.model-head) > :nth-child(6)::before {
+    display: block;
+    margin-bottom: 2px;
+    color: var(--text-muted);
+    font-family: inherit;
+    font-size: 9px;
+    font-weight: 400;
+  }
+  .model-row:not(.model-head) > :nth-child(3)::before { content: '上下文'; }
+  .model-row:not(.model-head) > :nth-child(4)::before { content: '输出上限'; }
+  .model-row:not(.model-head) > :nth-child(5)::before { content: '推理'; }
+  .model-row:not(.model-head) > :nth-child(6)::before { content: '模态'; }
+  .model-row:not(.model-head) .model-actions { grid-column: 1 / -1; justify-content: flex-start; }
+
+  .mcp-row-head,
+  .skill-row-head { flex-wrap: wrap; }
+  .mcp-row-name,
+  .skill-row-name { min-width: 0; max-width: 100%; }
+  .mcp-row-target { flex-basis: 100%; order: 2; white-space: normal; overflow-wrap: anywhere; }
+  .mcp-row-actions { margin-left: auto; }
+  .skill-row-desc, .skill-row-meta { white-space: normal; }
+  .skill-row-desc { flex-basis: 100%; order: 2; }
+  .mcp-tool-row { flex-wrap: wrap; }
+  .mcp-tool-name { max-width: 100%; }
+  .ant-modal .ant-space { flex-wrap: wrap; }
+
+  .usage-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; }
+  .usage-card { min-width: 0; padding: 9px; }
+  .usage-card-value { font-size: 16px; }
+  .usage-row.usage-header { display: none; }
+  .usage-row:not(.usage-header) {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 8px 6px;
+    padding: 10px;
+  }
+  .usage-row:not(.usage-header) > :first-child { grid-column: 1 / -1; }
+  .usage-row:not(.usage-header) > :nth-child(n + 2):nth-child(-n + 5) {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2px;
+    min-width: 0;
+    font-size: 11px;
+  }
+  .usage-row:not(.usage-header) > :nth-child(2)::before { content: '消息'; }
+  .usage-row:not(.usage-header) > :nth-child(3)::before { content: '输入'; }
+  .usage-row:not(.usage-header) > :nth-child(4)::before { content: '输出'; }
+  .usage-row:not(.usage-header) > :nth-child(5)::before { content: '缓存命中'; }
+  .usage-row:not(.usage-header) > :nth-child(2)::before,
+  .usage-row:not(.usage-header) > :nth-child(3)::before,
+  .usage-row:not(.usage-header) > :nth-child(4)::before,
+  .usage-row:not(.usage-header) > :nth-child(5)::before,
+  .usage-row:not(.usage-header) > :last-child::before {
+    color: var(--text-muted);
+    font-size: 9px;
+    font-weight: 400;
+  }
+  .usage-row:not(.usage-header) > :last-child {
+    grid-column: 1 / -1;
+    display: block;
+    width: 100%;
+  }
+  .usage-total .usage-bar-text::before { content: '合计 '; }
+
+  .filesystem-head { padding: 10px 12px; }
+  .filesystem-head .ant-space { gap: 4px !important; }
+  .filesystem-pathbar { flex-wrap: wrap; gap: 6px; padding: 8px 10px; }
+  .filesystem-pathbar .ant-input { flex: 1 1 calc(100% - 70px); min-width: 0; }
+  .fs-path-current { flex: 1 0 100%; margin-left: 0; }
+  .filesystem-toolbar { flex-wrap: wrap; gap: 4px; min-height: 0; padding: 6px 8px; }
+  .filesystem-toolbar .fs-toolbar-spacer { display: none; }
+  .filesystem-toolbar .ant-btn { padding-inline: 7px; }
+  .filesystem-list-region { padding: 4px 6px 12px; }
+  .filesystem-table .ant-table-thead > tr > th { padding-inline: 6px; }
+  .filesystem-preview-modal .ant-modal-body { max-height: 72vh; }
+  .filesystem-preview { height: min(68vh, 720px); min-height: 180px; }
+
+  .tasks-body { gap: 14px; }
+  .tasks-head { flex-wrap: wrap; }
+  .tasks-records { min-width: 0; }
+  .task-record-head { flex-wrap: wrap; }
+  .terminal-host { padding: 6px; }
+  .terminal-status { right: 10px; bottom: 8px; }
+  .ant-modal .ant-space,
+  .ant-modal .ant-space-item { min-width: 0; max-width: 100%; }
+  .ant-modal .ant-input,
+  .ant-modal .ant-input-number,
+  .ant-modal .ant-select { max-width: 100%; }
+
+  .ant-modal-root .ant-modal-wrap {
+    display: flex;
+    align-items: safe center;
+    justify-content: center;
+    height: var(--app-viewport-height, 100dvh);
+    padding: 12px 0;
+    box-sizing: border-box;
+    overflow-y: auto;
+  }
+  .ant-modal-root .ant-modal {
+    top: auto;
+    flex: none;
+    padding: 0;
+    max-width: calc(100% - 24px);
+    margin: 0 auto;
+  }
+  .ant-modal-root .ant-modal-content {
+    display: flex;
+    flex-direction: column;
+    max-height: calc(var(--app-viewport-height, 100dvh) - 24px);
+    padding: 16px;
+    overflow-wrap: anywhere;
+  }
+  .text-file-editor textarea.ant-input { max-height: 56dvh; }
+  .ant-modal .ant-modal-header, .ant-modal .ant-modal-footer { flex: none; }
+  .ant-modal .ant-modal-body { min-height: 0; overflow-y: auto; }
+  .ant-modal .ant-modal-title { padding-right: 24px; }
+  .cmdk-foot { flex-wrap: wrap; }
+  .dir-picker-list { max-height: min(32dvh, 220px); }
+  .preview-actions { flex-wrap: wrap; }
+  .files-view-head, .files-head { padding: 6px; }
+  .files-pane .icon-btn { width: 32px; height: 32px; }
+}
+
+@media (width < 1024px) and (display-mode: standalone) {
+  .shell.no-sidebar { padding-top: env(safe-area-inset-top); }
+}
+
+@media (width < 1024px) and (height < 500px) {
+  .shell.no-sidebar { grid-template-rows: 42px minmax(0, 1fr) 0 auto; }
+  .shell .status-strip { display: none; }
+  .sidebar-foot { display: none; }
+  .chat-head { min-height: 0; gap: 4px; padding-block: 4px; }
+  .composer-wrap { padding-block: 4px; }
+  .page-head { padding-block: 6px; }
+}
+
+
 .preview-audio {
   display: block;
   width: 100%;
@@ -5347,19 +5688,32 @@ code.detail-value {
   color: inherit;
 }
 
-/* antd Image 生成的包裹层：把固定尺寸交给它，内部 img 填满并保持比例。 */
-.md-body .md-media-image {
+/* antd Image 会把 className 加到内部 img，而不是组件外层；
+   独立的固定尺寸 frame 负责裁切圆角与定位悬浮遮罩，避免遮罩按图片固有尺寸计算。 */
+.md-body .md-media-image-frame {
   display: block;
+  width: 240px;
+  height: 160px;
+  padding: 0;
+  border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   overflow: hidden;
 }
 
-.md-body .md-media-image .ant-image-img {
+.md-body .md-media-image-frame > .ant-image {
+  position: relative;
+  display: block;
+  width: 100% !important;
+  height: 100% !important;
+  overflow: hidden;
+}
+
+.md-body .md-media-image-frame .md-media-image {
+  display: block;
   width: 100% !important;
   height: 100% !important;
   /* contain 而不是 cover：不裁切内容，用户能看出完整构图。 */
   object-fit: contain !important;
-  display: block;
 }
 
 /* 视频/音频/加载中的占位块：与图片同尺寸，切换时不跳动。 */

@@ -926,6 +926,10 @@ export default function ChatPanel({
     if (pinned && items.length > 0) messageScrollRef.current?.(items.length - 1, 'end')
   }, [items.length, running, tab, loading])
 
+  const handleCurrentTurnChange = useCallback((turn: number) => {
+    setTurnCursor((current) => current === turn ? current : turn)
+  }, [])
+
   const handleAtBottomChange = useCallback((atBottom: boolean) => setPinned(atBottom), [])
 
   useEffect(() => {
@@ -1629,6 +1633,7 @@ export default function ChatPanel({
               <MessageList
                 items={items}
                 firstItemIndex={firstItemIndex}
+                earlierTurns={earlierTurns}
                 hasOlderMessages={hasOlderMessages}
                 historyTruncated={historyTruncated}
                 loadingOlderMessages={loadingOlderMessages}
@@ -1641,6 +1646,7 @@ export default function ChatPanel({
                 onOpenPath={handleOpenPath}
                 sessionId={sessionId}
                 onVirtualizerReady={handleVirtualizerReady}
+                onCurrentTurnChange={handleCurrentTurnChange}
                 onAtBottomChange={handleAtBottomChange}
               />
             )}

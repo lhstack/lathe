@@ -69,6 +69,42 @@ func TestWorkspaceRenameMoveDeleteAndZipDownload(t *testing.T) {
 	}
 }
 
+func TestWorkspaceWriteTextChecksRevisionAndWorkspaceBoundary(t *testing.T) {
+	root := t.TempDir()
+	browser := NewBrowser(root)
+	path := filepath.Join(root, "Main.java")
+	original := []byte("class Main {}\n")
+	if err := os.WriteFile(path, original, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	preview, err := browser.Read("Main.java")
+	if err != nil || !preview.Editable || preview.Revision == "" {
+		t.Fatalf("preview = %+v, err = %v", preview, err)
+	}
+	if _, err := browser.WriteText("Main.java", "class Main { int value; }\n", preview.Revision); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := browser.WriteText("Main.java", "stale", preview.Revision); err == nil {
+		t.Fatal("stale revision must be rejected")
+	}
+	outside := filepath.Join(t.TempDir(), "outside.txt")
+	if err := os.WriteFile(outside, []byte("outside"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := browser.WriteText(outside, "changed", ""); err == nil {
+		t.Fatal("absolute path outside workspace must be rejected")
+	}
+	link := filepath.Join(root, "outside-link.txt")
+	if err := os.Symlink(outside, link); err == nil {
+		if _, err := browser.WriteText("outside-link.txt", "changed", preview.Revision); err == nil {
+			t.Fatal("workspace symlink to outside file must be rejected")
+		}
+	}
+	if data, err := os.ReadFile(outside); err != nil || string(data) != "outside" {
+		t.Fatalf("outside file changed: %q, err=%v", data, err)
+	}
+}
+
 func TestWorkspaceCreateFileAndDirectoryStayInsideWorkspace(t *testing.T) {
 	root := t.TempDir()
 	browser := NewBrowser(root)

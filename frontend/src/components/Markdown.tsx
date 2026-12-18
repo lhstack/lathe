@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from 'react'
+import { isValidElement, useEffect, useRef, useState, type ReactNode } from 'react'
 import { CheckOutlined, CopyOutlined } from '@ant-design/icons'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
@@ -85,25 +85,116 @@ function urlTransform(url: string): string {
   // 后续由 parseMarkdownTarget 决定是交给浏览器还是预览弹层。
   return value
 }
-function LocalHTMLMedia({ src, kind, sessionId }: { src: string; kind: 'audio' | 'video'; sessionId: string }) {
-  const [dataUrl, setDataUrl] = useState('')
-  const [failed, setFailed] = useState(false)
-  // HTML <audio>/<video> 不经过 Markdown 链接组件，必须在这里也走同一套
-  // file:// 与百分号编码解析，否则媒体路径会把 %20 原样交给后端。
-  const target = parseMarkdownTarget(src)
-  const localPath = target.kind === 'path' ? target.value : src
+interface MediaSource {
+  src: string
+  type?: string
+}
+
+function mediaSourcesFrom(children: ReactNode): MediaSource[] {
+  if (Array.isArray(children)) return children.flatMap(mediaSourcesFrom)
+  if (!isValidElement<{ src?: unknown; type?: unknown; children?: ReactNode }>(children)) return []
+  if (children.type === 'source') {
+    const src = typeof children.props.src === 'string' ? children.props.src : ''
+    if (!src) return []
+    return [{ src, type: typeof children.props.type === 'string' ? children.props.type : undefined }]
+  }
+  return mediaSourcesFrom(children.props.children)
+}
+
+function mediaSourcesFromNode(value: unknown): MediaSource[] {
+  if (!value || typeof value !== 'object') return []
+  const node = value as { tagName?: unknown; properties?: Record<string, unknown>; children?: unknown[] }
+  if (node.tagName === 'source') {
+    const src = typeof node.properties?.src === 'string' ? node.properties.src : ''
+    if (!src) return []
+    return [{ src, type: typeof node.properties?.type === 'string' ? node.properties.type : undefined }]
+  }
+  return Array.isArray(node.children) ? node.children.flatMap(mediaSourcesFromNode) : []
+}
+
+function mediaSources(children: ReactNode, node: unknown): MediaSource[] {
+  const rendered = mediaSourcesFrom(children)
+  if (rendered.length) return rendered
+  return mediaSourcesFromNode(node)
+}
+
+interface HTMLMediaProps {
+  autoPlay?: boolean
+  controls?: boolean
+  loop?: boolean
+  muted?: boolean
+  preload?: string
+}
+
+interface HTMLVideoProps extends HTMLMediaProps {
+  height?: number | string
+  poster?: string
+  playsInline?: boolean
+  width?: number | string
+}
+
+function validPreload(value?: string): HTMLMediaProps['preload'] {
+  return value === 'none' || value === 'metadata' || value === 'auto' ? value : undefined
+}
+
+function mediaDimension(value?: number | string): number | undefined {
+  if (value === undefined || value === '') return undefined
+  const dimension = typeof value === 'number' ? value : Number(value)
+  return Number.isFinite(dimension) && dimension > 0 ? dimension : undefined
+}
+
+function LocalHTMLMedia({
+  src,
+  sources,
+  kind,
+  sessionId,
+  autoPlay,
+  controls = true,
+  loop,
+  muted,
+  preload,
+  height,
+  poster,
+  playsInline,
+  width,
+}: { src?: string; sources: MediaSource[]; kind: 'audio' | 'video'; sessionId: string } & HTMLVideoProps) {
+  const [resolvedSources, setResolvedSources] = useState<MediaSource[]>([])
+  const [failed, setFailed] = useState('')
+  const mediaRef = useRef<HTMLMediaElement | null>(null)
+  const targets = src ? [{ src }] : sources
   useEffect(() => {
     let active = true
-    void backend.readWorkspaceBinary(sessionId, localPath).then((item) => { if (active) setDataUrl(item.dataUrl) })
-      .catch(() => { if (active) setFailed(true) })
+    setResolvedSources([])
+    setFailed('')
+    if (targets.length === 0) return () => { active = false }
+    void Promise.all(targets.map(async (source) => {
+      const target = parseMarkdownTarget(source.src)
+      if (target.kind === 'external') return source
+      const localPath = target.kind === 'path' ? target.value : source.src
+      const binary = await backend.readWorkspaceBinary(sessionId, localPath)
+      if (binary.truncated) throw new Error(`媒体文件超过 24 MiB 预览上限：${localPath}`)
+      return { ...source, src: binary.dataUrl, type: source.type || binary.mimeType }
+    })).then((resolved) => {
+      if (active) setResolvedSources(resolved)
+    }).catch((err: unknown) => {
+      if (!active) return
+      setFailed(err instanceof Error ? err.message : String(err))
+    })
     return () => { active = false }
-  }, [sessionId, localPath])
-  if (failed) return <span className="md-media md-media-fallback">无法加载媒体：{localPath}</span>
-  if (!dataUrl) return <span className="md-media md-media-fallback">媒体加载中：{localPath}</span>
+  }, [sessionId, targets.map((item) => `${item.src}\u0000${item.type ?? ''}`).join('\u0001')])
+
+  useEffect(() => {
+    if (resolvedSources.length) mediaRef.current?.load()
+  }, [resolvedSources])
+
+  if (failed) return <span className="md-media md-media-fallback">无法加载媒体：{failed}</span>
+  if (!resolvedSources.length) return <span className="md-media md-media-fallback">媒体加载中：{targets.map((item) => item.src).join('、')}</span>
+  const sourcesContent = resolvedSources.map((source) => <source key={source.src} src={source.src} type={source.type} />)
   return kind === 'audio'
-    ? <audio className="preview-audio" src={dataUrl} controls />
-    : <video className="preview-video" src={dataUrl} controls />
+    ? <audio ref={(element) => { mediaRef.current = element }} className="preview-audio" autoPlay={autoPlay} controls={controls} loop={loop} muted={muted} preload={preload} onError={() => setFailed('浏览器无法解码此音频格式')}>{sourcesContent}</audio>
+    : <video ref={(element) => { mediaRef.current = element }} className="preview-video" autoPlay={autoPlay} controls={controls} height={height} loop={loop} muted={muted} playsInline={playsInline} poster={poster} preload={preload} width={width} onError={() => setFailed('浏览器无法解码此视频格式')}>{sourcesContent}</video>
 }
+
 
 /** Markdown 正文渲染器，支持安全 HTML、表格、代码高亮与路径引用打开。 */
 export default function Markdown({ content, sessionId, onOpenPath }: Props) {
@@ -112,8 +203,8 @@ export default function Markdown({ content, sessionId, onOpenPath }: Props) {
     tagNames: [...(defaultSchema.tagNames ?? []), 'audio', 'video', 'source', 'track'],
     attributes: {
       ...defaultSchema.attributes,
-      audio: ['controls', 'preload'],
-      video: ['controls', 'preload', 'width', 'height', 'poster'],
+      audio: ['src', 'controls', 'preload', 'autoPlay', 'loop', 'muted'],
+      video: ['src', 'controls', 'preload', 'autoPlay', 'loop', 'muted', 'playsInline', 'width', 'height', 'poster'],
       source: ['src', 'type'],
       track: ['src', 'kind', 'srclang', 'label', 'default'],
     },
@@ -133,17 +224,29 @@ export default function Markdown({ content, sessionId, onOpenPath }: Props) {
         rehypePlugins={[rehypeRaw, [rehypeSanitize, htmlSchema]]}
         urlTransform={urlTransform}
         components={{
-          audio({ src, children, ...props }) {
+          audio({ src, children, node, autoPlay, controls, loop, muted, preload }) {
             const address = typeof src === 'string' ? src : ''
-            if (!address) return <audio controls {...props}>{children}</audio>
-            if (/^https?:/i.test(address)) return <audio controls src={address} {...props}>{children}</audio>
-            return <LocalHTMLMedia src={address} kind="audio" sessionId={sessionId ?? ''} />
+            const sources = mediaSources(children, node)
+            const mediaProps: HTMLMediaProps = { autoPlay, controls: controls ?? true, loop, muted, preload: validPreload(preload) }
+            if (!address && sources.length === 0) return <audio {...mediaProps} />
+            const directIsExternal = /^https?:/i.test(address)
+            if (directIsExternal) return <audio {...mediaProps} src={address} />
+            if (address || sources.some((source) => !/^https?:/i.test(source.src))) {
+              return <LocalHTMLMedia {...mediaProps} src={address || undefined} sources={sources} kind="audio" sessionId={sessionId ?? ''} />
+            }
+            return <audio {...mediaProps}>{sources.map((source) => <source key={source.src} src={source.src} type={source.type} />)}</audio>
           },
-          video({ src, children, ...props }) {
+          video({ src, children, node, autoPlay, controls, height, loop, muted, playsInline, poster, preload, width }) {
             const address = typeof src === 'string' ? src : ''
-            if (!address) return <video controls {...props}>{children}</video>
-            if (/^https?:/i.test(address)) return <video controls src={address} {...props}>{children}</video>
-            return <LocalHTMLMedia src={address} kind="video" sessionId={sessionId ?? ''} />
+            const sources = mediaSources(children, node)
+            const mediaProps: HTMLVideoProps = { autoPlay, controls: controls ?? true, height: mediaDimension(height), loop, muted, playsInline, poster, preload: validPreload(preload), width: mediaDimension(width) }
+            if (!address && sources.length === 0) return <video {...mediaProps} />
+            const directIsExternal = /^https?:/i.test(address)
+            if (directIsExternal) return <video {...mediaProps} src={address} />
+            if (address || sources.some((source) => !/^https?:/i.test(source.src))) {
+              return <LocalHTMLMedia {...mediaProps} src={address || undefined} sources={sources} kind="video" sessionId={sessionId ?? ''} />
+            }
+            return <video {...mediaProps}>{sources.map((source) => <source key={source.src} src={source.src} type={source.type} />)}</video>
           },
 
           // 行内代码**永远**保持原样：正文里的 `internal/wire/wire.go:22:2` 这类

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { App as AntApp, Button, Drawer, Input, Spin, Tooltip } from 'antd'
 import {
   ApiOutlined,
+  AppstoreOutlined,
   InboxOutlined,
   BarChartOutlined,
   CaretDownOutlined,
@@ -12,6 +13,8 @@ import {
   DeleteOutlined,
   EditOutlined,
   FolderOutlined,
+  InfoCircleOutlined,
+  MenuOutlined,
   MessageOutlined,
   PlusOutlined,
   PushpinFilled,
@@ -63,6 +66,15 @@ const NAV_ITEMS: { key: ViewKey; icon: React.ReactNode }[] = [
   { key: 'files', icon: <FolderOpenOutlined /> },
   { key: 'settings', icon: <SettingOutlined /> },
 ]
+
+const PHONE_TABS: ViewKey[] = ['chat', 'tasks', 'files', 'settings']
+const desktopViewport = window.matchMedia('(min-width: 1024px)')
+const tabletViewport = window.matchMedia('(min-width: 768px)')
+
+function viewportLayout() {
+  if (desktopViewport.matches) return 'desktop'
+  return tabletViewport.matches ? 'tablet' : 'phone'
+}
 
 /** 只在这些视图下展示右侧上下文面板。 */
 const CONTEXT_VIEWS: ViewKey[] = ['chat']
@@ -176,8 +188,49 @@ export default function App() {
   const [expandedDirs, setExpandedDirs] = useState<string[]>([])
   // 右侧面板默认收起：只留一条窄栏，把宽度让给对话。
   const [contextOpen, setContextOpen] = useState(() => loadContextOpen())
+  // 抽屉只在当前视口有效，不覆盖桌面的右栏展开偏好。
+  const [layout, setLayout] = useState(viewportLayout)
+  const [drawer, setDrawer] = useState<'sessions' | 'context' | 'more' | null>(null)
+  const compact = layout !== 'desktop'
+  const phone = layout === 'phone'
   const searchRef = useRef<HTMLInputElement | null>(null)
   const { message, modal } = AntApp.useApp()
+
+  // visualViewport 在 H5 软键盘弹出时提供实际可见高度，避免 composer 被键盘盖住。
+  useEffect(() => {
+    const viewport = window.visualViewport
+    const syncViewport = () => {
+      const height = viewport?.height || window.innerHeight
+      document.documentElement.style.setProperty('--app-viewport-height', `${Math.round(height)}px`)
+    }
+    syncViewport()
+    window.addEventListener('resize', syncViewport)
+    window.addEventListener('orientationchange', syncViewport)
+    viewport?.addEventListener('resize', syncViewport)
+    return () => {
+      window.removeEventListener('resize', syncViewport)
+      window.removeEventListener('orientationchange', syncViewport)
+      viewport?.removeEventListener('resize', syncViewport)
+      document.documentElement.style.removeProperty('--app-viewport-height')
+    }
+  }, [])
+
+  useEffect(() => {
+    const update = () => {
+      setLayout(viewportLayout())
+      setDrawer(null)
+    }
+    desktopViewport.addEventListener('change', update)
+    tabletViewport.addEventListener('change', update)
+    return () => {
+      desktopViewport.removeEventListener('change', update)
+      tabletViewport.removeEventListener('change', update)
+    }
+  }, [])
+
+  useEffect(() => {
+    setDrawer(null)
+  }, [view])
 
   useEffect(() => {
     if (!projectKey.current) return
@@ -370,6 +423,7 @@ export default function App() {
           setQuery('')
           setHits([])
           setActiveId(session.id)
+          setDrawer(null)
           setView('chat')
           setRefreshKey((prev) => prev + 1)
           requestAnimationFrame(() => document.querySelector('.sidebar .session-row.active')?.scrollIntoView({ block: 'nearest' }))
@@ -500,6 +554,7 @@ export default function App() {
   const handleSelectSession = useCallback(
     async (sessionId: string) => {
       const intent = ++selection.current
+      setDrawer(null)
       setView('chat')
       setRefreshKey((prev) => prev + 1)
       const list = await refreshSessions()
@@ -568,6 +623,15 @@ export default function App() {
     const model = provider?.models?.find((m) => m.id === activeSession.modelId)
     return model?.label || model?.name || ''
   }, [activeSession, providers])
+
+  const showContext = CONTEXT_VIEWS.includes(view)
+  const contextExpanded = compact ? drawer === 'context' : contextOpen
+  const closeDrawer = () => setDrawer(null)
+  const toggleContextOpen = () => {
+    if (compact) return closeDrawer()
+    setContextOpen(!contextOpen)
+    saveContextOpen(!contextOpen)
+  }
 
   const totalTokens = context.promptTokens + context.completionTokens
   // 会话列只在对话视图出现，其余视图为全宽主区。
@@ -689,38 +753,7 @@ export default function App() {
     )
   }
 
-  return (
-    <div
-      className={`app-shell shell${CONTEXT_VIEWS.includes(view) ? ' with-context' : ''}${
-        CONTEXT_VIEWS.includes(view) && !contextOpen ? ' context-collapsed' : ''
-      }${showSidebar ? '' : ' no-sidebar'}`}
-    >
-      {/* 第一列：图标轨道 */}
-      <nav className="rail">
-        <div className="rail-brand" title="Lathe">
-          <span className="brand-dot" />
-        </div>
-        {NAV_ITEMS.map((item) => (
-          <Tooltip key={item.key} title={VIEW_LABELS[item.key]} placement="right">
-            <button
-              type="button"
-              className={`rail-btn${view === item.key ? ' active' : ''}`}
-              onClick={() => setView(item.key)}
-            >
-              {item.icon}
-            </button>
-          </Tooltip>
-        ))}
-        <div className="rail-spacer" />
-        <Tooltip title="搜索与命令 (Ctrl+K)" placement="right">
-          <button type="button" className="rail-btn" onClick={() => setPaletteOpen(true)}>
-            <SearchOutlined />
-          </button>
-        </Tooltip>
-      </nav>
-
-      {/* 第二列：会话列表，仅在对话视图出现 */}
-      {showSidebar ? (
+  const sidebar = showSidebar ? (
       <aside className="sidebar">
         <div className="sidebar-head">
           <div className="sidebar-title">
@@ -900,7 +933,102 @@ export default function App() {
           </button>
         </div>
       </aside>
+  ) : null
+
+  const contextPanel = showContext ? (
+    <ContextPanel
+      session={activeSession}
+      context={context}
+      workDir={workDir}
+      runtime={runtime}
+      refreshKey={refreshKey}
+      collapsed={!contextExpanded}
+      onToggle={toggleContextOpen}
+    >
+      {contextExpanded && activeSession ? (
+        <SessionConfigPanel session={activeSession} providers={providers} onChanged={handleSessionChanged} />
       ) : null}
+    </ContextPanel>
+  ) : null
+
+  const renderNavItem = (item: typeof NAV_ITEMS[number]) => (
+    <Tooltip key={item.key} title={phone ? null : VIEW_LABELS[item.key]} placement="right">
+      <button
+        type="button"
+        className={`rail-btn${view === item.key ? ' active' : ''}`}
+        aria-label={VIEW_LABELS[item.key]}
+        aria-current={view === item.key ? 'page' : undefined}
+        onClick={() => {
+          closeDrawer()
+          setView(item.key)
+        }}
+      >
+        {item.icon}
+        {phone && <span>{item.key === 'tasks' ? '任务' : VIEW_LABELS[item.key]}</span>}
+      </button>
+    </Tooltip>
+  )
+
+  // 抽屉挂到 portal，不能再为它保留桌面网格的列。
+  return (
+    <div className={`app-shell shell${compact || !showSidebar ? ' no-sidebar' : ''}${
+      !compact && showContext ? ` with-context${contextOpen ? '' : ' context-collapsed'}` : ''
+    }`}>
+      {compact && (
+        <header className="mobile-topbar">
+          {showSidebar && (
+            <button type="button" aria-label="打开会话列表" aria-expanded={drawer === 'sessions'}
+              onClick={() => setDrawer('sessions')}>
+              <MenuOutlined />
+            </button>
+          )}
+          <span className="mobile-topbar-title">
+            {showSidebar ? activeSession?.title || VIEW_LABELS.chat : 'Lathe'}
+          </span>
+          <button type="button" aria-label="搜索与命令" onClick={() => setPaletteOpen(true)}>
+            <SearchOutlined />
+          </button>
+          {showContext && (
+            <button type="button" aria-label="打开会话状态面板" aria-expanded={contextExpanded}
+              onClick={() => setDrawer('context')}>
+              <InfoCircleOutlined />
+            </button>
+          )}
+        </header>
+      )}
+      <nav className="rail" aria-label="主导航">
+        {!phone && <div className="rail-brand" title="Lathe"><span className="brand-dot" /></div>}
+        {NAV_ITEMS.filter(({ key }) => !phone || PHONE_TABS.includes(key)).map(renderNavItem)}
+        {phone && (
+          <button type="button" className={`rail-btn${PHONE_TABS.includes(view) ? '' : ' active'}`}
+            aria-expanded={drawer === 'more'} onClick={() => setDrawer('more')}>
+            <AppstoreOutlined /><span>更多</span>
+          </button>
+        )}
+        {!compact && (
+          <>
+            <div className="rail-spacer" />
+            <Tooltip title="搜索与命令 (Ctrl+K)" placement="right">
+              <button type="button" className="rail-btn" aria-label="搜索与命令" onClick={() => setPaletteOpen(true)}>
+                <SearchOutlined />
+              </button>
+            </Tooltip>
+          </>
+        )}
+      </nav>
+      {phone && (
+        <Drawer title="更多功能" placement="bottom" height="auto" open={drawer === 'more'} onClose={closeDrawer}>
+          <nav className="more-nav" aria-label="更多功能">
+            {NAV_ITEMS.filter(({ key }) => !PHONE_TABS.includes(key)).map(renderNavItem)}
+          </nav>
+        </Drawer>
+      )}
+      {compact && sidebar ? (
+        <Drawer placement="left" title="会话列表" width="min(90vw, 360px)" open={drawer === 'sessions'}
+          styles={{ body: { padding: 0 } }} onClose={closeDrawer}>
+          {sidebar}
+        </Drawer>
+      ) : sidebar}
 
       {/* 主区：随视图切换 */}
       {view === 'chat' ? (
@@ -927,7 +1055,7 @@ export default function App() {
                   ? '先在「供应商」页添加一个供应商，或添加离线 Mock 供应商试用'
                   : '点击「新建对话」并先选一个工作目录，或按 Ctrl+K 搜索'}
               </div>
-              <div style={{ display: 'flex', gap: 8, marginTop: 6 }}>
+              <div className="empty-actions">
                 <Button type="primary" icon={<PlusOutlined />} onClick={() => void handleCreate()}>
                   新建对话
                 </Button>
@@ -952,7 +1080,7 @@ export default function App() {
       ) : view === 'terminal' ? (
         <TerminalPanel />
       ) : view === 'files' ? (
-        <FileSystemPage />
+        <FileSystemPage compact={compact} />
       ) : view === 'providers' ? (
         <ProvidersPage
           onChanged={() => {
@@ -975,30 +1103,12 @@ export default function App() {
         />
       )}
 
-      {/* 第三列：右侧上下文面板（默认收起，展开后额外挂会话配置） */}
-      {CONTEXT_VIEWS.includes(view) ? (
-        <ContextPanel
-          session={activeSession}
-          context={context}
-          workDir={workDir}
-          runtime={runtime}
-          refreshKey={refreshKey}
-          collapsed={!contextOpen}
-          onToggle={() => {
-            const next = !contextOpen
-            setContextOpen(next)
-            saveContextOpen(next)
-          }}
-        >
-          {contextOpen && activeSession ? (
-            <SessionConfigPanel
-              session={activeSession}
-              providers={providers}
-              onChanged={handleSessionChanged}
-            />
-          ) : null}
-        </ContextPanel>
-      ) : null}
+      {compact && contextPanel ? (
+        <Drawer placement="right" aria-label="会话状态" closable={false} width="min(90vw, 360px)"
+          open={drawer === 'context'} styles={{ body: { padding: 0 } }} onClose={closeDrawer}>
+          {contextPanel}
+        </Drawer>
+      ) : contextPanel}
 
       {/* 底部状态条 */}
       <footer className="status-strip">
@@ -1050,7 +1160,7 @@ export default function App() {
           </span>
         }
         placement="right"
-        width={760}
+        width="min(760px, 100vw)"
         open={projectPanel !== null}
         onClose={() => setProjectPanel(null)}
         destroyOnClose

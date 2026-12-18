@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -54,6 +55,57 @@ func TestListPreviewRenameMoveAndDownload(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("zip entries missing moved file")
+	}
+}
+
+func TestFileSystemSaveTextRequiresAnExplicitAbsolutePathAndRevision(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "notes.md")
+	original := []byte("# Original\n")
+	if err := os.WriteFile(path, original, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	preview, err := ReadPreview(path)
+	if err != nil || !preview.Editable || preview.Revision == "" {
+		t.Fatalf("preview = %+v, err = %v", preview, err)
+	}
+	revision, err := SaveText(path, "# Edited\n", preview.Revision)
+	if err != nil {
+		t.Fatal(err)
+	}
+	updated, err := os.ReadFile(path)
+	if err != nil || string(updated) != "# Edited\n" || revision == preview.Revision {
+		t.Fatalf("updated = %q, revision = %q, err = %v", updated, revision, err)
+	}
+	if _, err := SaveText(path, "stale", preview.Revision); err == nil {
+		t.Fatal("stale preview must not overwrite a newer file")
+	}
+	if _, err := SaveText("relative.txt", "content", preview.Revision); err == nil {
+		t.Fatal("relative external path must be rejected")
+	}
+}
+
+func TestFileSystemListMarksOnlySmallRegularTextFilesEditable(t *testing.T) {
+	root := t.TempDir()
+	for name, content := range map[string]string{
+		"values.csv": "a,b\n1,2\n",
+		"image.png":  "not an image",
+		"large.txt":  strings.Repeat("x", 200*1024+1),
+	} {
+		if err := os.WriteFile(filepath.Join(root, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	listing, err := List(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	editable := map[string]bool{}
+	for _, entry := range listing.Entries {
+		editable[entry.Name] = entry.Editable
+	}
+	if !editable["values.csv"] || editable["image.png"] || editable["large.txt"] {
+		t.Fatalf("editable flags = %+v", editable)
 	}
 }
 

@@ -10,6 +10,8 @@ import (
 	"sort"
 	"strings"
 	"unicode/utf8"
+
+	"lathe/internal/textfile"
 )
 
 // 只读浏览的上限，避免把超大文件或超长目录一次塞给界面。
@@ -32,11 +34,12 @@ func NewBrowser(workDir string) *Browser {
 
 // DirEntry 是目录中的一条记录。
 type DirEntry struct {
-	Name    string `json:"name"`
-	Path    string `json:"path"`
-	IsDir   bool   `json:"isDir"`
-	Size    int64  `json:"size"`
-	ModTime int64  `json:"modTime"`
+	Name     string `json:"name"`
+	Path     string `json:"path"`
+	IsDir    bool   `json:"isDir"`
+	Editable bool   `json:"editable"`
+	Size     int64  `json:"size"`
+	ModTime  int64  `json:"modTime"`
 }
 
 // DirListing 是一次目录浏览的结果。
@@ -56,6 +59,8 @@ type FileContent struct {
 	Content  string `json:"content"`
 	Size     int64  `json:"size"`
 	Language string `json:"language"`
+	Revision string `json:"revision"`
+	Editable bool   `json:"editable"`
 	// TotalLines 是内容总行数，供预览侧渲染行号列与校验行蛺。
 	TotalLines int  `json:"totalLines"`
 	Binary     bool `json:"binary"`
@@ -115,6 +120,7 @@ func (b *Browser) List(rawPath string) (DirListing, error) {
 		if info, err := entry.Info(); err == nil {
 			item.Size = info.Size()
 			item.ModTime = info.ModTime().UnixMilli()
+			item.Editable = !item.IsDir && entry.Type()&os.ModeSymlink == 0 && textfile.IsEditableFile(filepath.Join(abs, entry.Name()), info.Mode(), info.Size())
 		}
 		listing.Entries = append(listing.Entries, item)
 	}
@@ -145,11 +151,11 @@ func (b *Browser) Read(rawPath string) (FileContent, error) {
 	}
 	defer handle.Close()
 
-	buf := make([]byte, maxBrowseBytes+1)
-	n, err := handle.Read(buf)
-	if err != nil && n == 0 && info.Size() > 0 {
+	buf, err := io.ReadAll(io.LimitReader(handle, maxBrowseBytes+1))
+	if err != nil {
 		return FileContent{}, err
 	}
+	n := len(buf)
 	if n > maxBrowseBytes {
 		n = maxBrowseBytes
 		out.Truncated = true
@@ -178,6 +184,10 @@ func (b *Browser) Read(rawPath string) (FileContent, error) {
 	}
 	out.Content = string(chunk)
 	out.TotalLines = countLines(out.Content)
+	out.Editable = !out.Truncated && textfile.IsEditableFile(abs, info.Mode(), info.Size())
+	if out.Editable {
+		out.Revision = textfile.Revision(chunk)
+	}
 	return out, nil
 }
 

@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Lathe app E2E</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script>
+      const now = Date.now()
+      const session = {
+        id: 'e2e-session', title: 'E2E 会话', providerId: 'provider-1', modelId: 'model-1',
+        reasoning: 'medium', approval: 'suggest', workDir: '/workspace/e2e', useDefaultDir: false,
+        compactionProviderId: '', compactionModelId: '', compactionSync: false, contextUsed: 4096,
+        pinned: false, archived: false, createdAt: now - 3600000, lastReplyAt: now,
+        running: false, updatedAt: now,
+      }
+      const model = {
+        id: 'model-1', providerId: 'provider-1', name: 'e2e-model', label: 'E2E Model',
+        contextWindow: 64000, maxOutputTokens: 0, reasoning: 'medium', capabilities: 'text,image', createdAt: now,
+      }
+      let providers = [{
+        id: 'provider-1', name: 'E2E Provider', baseURL: 'https://api.example.test/v1',
+        protocol: 'openai-chat', hasAPIKey: true, apiKeyPreview: 'sk-e••••1234', models: [model],
+      }]
+      const sessions = [session]
+      let seq = 0
+      const messages = []
+      for (let turn = 1; turn <= 100; turn += 1) {
+        seq += 1
+        messages.push({
+          id: `message-${seq}`, sessionId: session.id, seq, role: 'user', content: `问题 ${turn}`,
+          reasoning: '', toolName: '', toolCallId: '', toolCalls: [], attachments: [], feedback: '',
+          stopped: false, error: '', promptTokens: 0, completionTokens: 0,
+          createdAt: now - (400 - seq) * 60000,
+        })
+        if (turn === 99) {
+          const calls = Array.from({ length: 12 }, (_, index) => ({
+            id: `tool-${index + 1}`, name: 'bash', arguments: JSON.stringify({ command: `echo ${index + 1}` }),
+          }))
+          seq += 1
+          messages.push({
+            id: `message-${seq}`, sessionId: session.id, seq, role: 'assistant', content: '', reasoning: '',
+            toolName: '', toolCallId: '', toolCalls: calls, attachments: [], feedback: '', stopped: false,
+            error: '', promptTokens: 120, completionTokens: 0, createdAt: now - (400 - seq) * 60000,
+          })
+          for (const call of calls) {
+            seq += 1
+            messages.push({
+              id: `message-${seq}`, sessionId: session.id, seq, role: 'tool', content: `命令 ${call.id} 完成`,
+              reasoning: '', toolName: call.name, toolCallId: call.id, toolCalls: [], attachments: [], feedback: '',
+              stopped: false, error: '', promptTokens: 0, completionTokens: 0,
+              createdAt: now - (400 - seq) * 60000,
+            })
+          }
+          seq += 1
+          messages.push({
+            id: `message-${seq}`, sessionId: session.id, seq, role: 'assistant', content: '第 99 轮工具任务完成。',
+            reasoning: '', toolName: '', toolCallId: '', toolCalls: [], attachments: [], feedback: '',
+            stopped: false, error: '', promptTokens: 0, completionTokens: 80,
+            createdAt: now - (400 - seq) * 60000,
+          })
+        }
+        seq += 1
+        messages.push({
+          id: `message-${seq}`, sessionId: session.id, seq, role: 'assistant',
+          content: `回答 ${turn}。这是用于滚动和轮次位置测试的历史消息。`,
+          reasoning: '', toolName: '', toolCallId: '', toolCalls: [], attachments: [], feedback: '',
+          stopped: false, error: '', promptTokens: 120, completionTokens: 80,
+          createdAt: now - (400 - seq) * 60000,
+        })
+      }
+      let externalContent = '外层文件初始内容'
+      let externalRevision = 1
+      let workspaceContent = '会话文件初始内容'
+      let workspaceRevision = 1
+      window.__e2eExternalModify = (kind) => {
+        if (kind === 'workspace') { workspaceContent += ' 外部修改'; workspaceRevision += 1 }
+        else { externalContent += ' 外部修改'; externalRevision += 1 }
+      }
+      let fileEntries = [
+        { name: 'README.md', path: '/workspace/README.md', isDir: false, isSymlink: false, editable: true, size: 1200, modTime: now },
+        { name: 'Main.java', path: '/workspace/Main.java', isDir: false, isSymlink: false, editable: true, size: 64, modTime: now },
+        { name: 'src', path: '/workspace/src', isDir: true, isSymlink: false, editable: false, size: 0, modTime: now },
+        { name: 'empty', path: '/workspace/empty', isDir: true, isSymlink: false, editable: false, size: 0, modTime: now },
+      ]
+      const settings = {
+        defaultApproval: 'suggest', contextTokens: 64000, workDir: '/workspace/e2e',
+        maxIterations: 100, retryMax: 3, retryDelayMs: 1000, commandShell: 'bash',
+      }
+      window.__e2eCalls = []
+      const runtimeInfo = {
+        dataDir: '/tmp/lathe-e2e', workDir: '/workspace/e2e', workDirSource: 'session',
+        agentsMDInjected: false, agentsMDPath: '', agentsMDRunes: 0,
+        contextTokens: 64000, compactionThreshold: 52000,
+      }
+      const pageOfMessages = (beforeSeq, limit) => {
+        const eligible = beforeSeq > 0 ? messages.filter((item) => item.seq < beforeSeq) : messages
+        const pageMessages = eligible.slice(-limit)
+        const firstSeq = pageMessages[0]?.seq ?? 0
+        const earlierTurns = messages.filter((item) => item.seq < firstSeq && item.role === 'user').length
+        return {
+          messages: pageMessages,
+          hasMore: firstSeq > 1,
+          earlierTurns,
+          nextBeforeSeq: firstSeq,
+          truncated: false,
+        }
+      }
+      const handlers = {
+        ListProviders: async () => providers,
+        ListSessions: async () => sessions,
+        ProtocolReasoningLevels: async () => ({ 'openai-chat': ['none', 'minimal', 'low', 'medium', 'high'] }),
+        RuntimeInfo: async () => runtimeInfo,
+        SessionRunState: async () => ({ running: false, pending: 0, queued: [], retries: [], compacting: null }),
+        SessionUsage: async () => ({ promptTokens: 12000, completionTokens: 8000, cachedTokens: 0, cacheInputTokens: 0 }),
+        UsageTotals: async () => ({ promptTokens: 12000, completionTokens: 8000, cachedTokens: 0, cacheInputTokens: 0 }),
+        UsageBySession: async () => [{ sessionId: session.id, title: session.title, promptTokens: 12000, completionTokens: 8000, cacheInputTokens: 0, cachedTokens: 0, messages: messages.length, updatedAt: now }],
+        GetSession: async () => session,
+        ListMessagePage: async (_sessionId, beforeSeq, limit) => pageOfMessages(beforeSeq, limit),
+        PendingInteractions: async () => ({ sessionId: session.id, approvals: [], asks: [] }),
+        SessionTodos: async () => [],
+        ListApprovals: async () => [],
+        MCPStatus: async (workDir) => ({ workDir, servers: [], tools: [], failures: {}, configErrors: [] }),
+        SkillStatus: async (workDir) => ({ workDir, globalDir: '/tmp/lathe-e2e/skills', projectDir: '', skills: [], errors: [] }),
+        GetSettings: async () => ({ ...settings }),
+        SaveSettings: async (next) => Object.assign(settings, next),
+        ApprovalModes: async () => ['suggest', 'auto-edit', 'full-auto'],
+        ShellCatalog: async () => ({ configuredId: 'bash', fallback: false, choices: [{ id: 'bash', label: 'Bash', dialect: 'bash', available: true, isDefault: true }], effective: { id: 'bash', label: 'Bash', dialect: 'bash', available: true, isDefault: true } }),
+        FileSystemList: async (path) => {
+          const current = path || '/workspace'
+          if (current === '/workspace/unreadable') throw new Error('目录无法访问')
+          return { path: current, parent: current === '/workspace' ? '' : '/workspace', entries: current === '/workspace/empty' ? [] : fileEntries, truncated: false }
+        },
+        FileSystemPreview: async (path) => ({ path, name: path.split('/').pop(), mimeType: 'text/plain', content: externalContent, dataUrl: '', size: new TextEncoder().encode(externalContent).length, totalLines: externalContent ? externalContent.split('\n').length : 0, revision: `external-r${externalRevision}`, editable: true, binary: false, truncated: false }),
+        FileSystemSaveText: async (_path, content, expectedRevision) => {
+          if (expectedRevision !== `external-r${externalRevision}`) throw new Error('文件已被外部修改，请重新载入后再编辑')
+          externalContent = content
+          externalRevision += 1
+          return `external-r${externalRevision}`
+        },
+        FileSystemCreateFile: async (parentPath, name) => { fileEntries = [...fileEntries, { name, path: `${parentPath}/${name}`, isDir: false, isSymlink: false, editable: /\.(csv|txt|md|java|js)$/i.test(name), size: 0, modTime: Date.now() }] },
+        FileSystemCreateDirectory: async (parentPath, name) => { fileEntries = [...fileEntries, { name, path: `${parentPath}/${name}`, isDir: true, isSymlink: false, editable: false, size: 0, modTime: Date.now() }] },
+        SearchMessages: async () => [],
+        CreateDirectory: async (parentPath, name) => { fileEntries = [...fileEntries, { name, path: `${parentPath}/${name}`, isDir: true, isSymlink: false, editable: false, size: 0, modTime: Date.now() }] },
+        StartTerminal: async () => ({ id: 'terminal-e2e', shellId: 'bash', workDir: '/workspace/e2e' }),
+        ResizeTerminal: async () => {},
+        PollTerminal: async (_id, offset) => ({ id: 'terminal-e2e', shellId: 'bash', workDir: '/workspace/e2e', output: '', offset, exited: false, outputTruncated: false }),
+        StopTerminal: async () => {},
+        SetNativeAppearance: async () => {},
+        SessionSubAgents: async () => ({ agents: [], enabled: [] }),
+        BackgroundTasks: async () => [],
+        BrowseDir: async (_sessionId, path) => ({ path: path || '.', parent: path && path !== '.' ? '.' : '', entries: [
+          { name: 'README.md', path: 'README.md', isDir: false, editable: true, size: 64, modTime: now },
+          { name: 'empty.txt', path: 'empty.txt', isDir: false, editable: true, size: 0, modTime: now },
+          { name: 'image.png', path: 'image.png', isDir: false, editable: false, size: 12, modTime: now },
+          { name: 'src', path: 'src', isDir: true, editable: false, size: 0, modTime: now },
+        ], truncated: false }),
+        ReadWorkspaceFile: async (_sessionId, path) => ({ path, content: workspaceContent, size: new TextEncoder().encode(workspaceContent).length, language: 'markdown', revision: `workspace-r${workspaceRevision}`, editable: !path.endsWith('.png'), totalLines: workspaceContent ? workspaceContent.split('\n').length : 0, binary: path.endsWith('.png'), truncated: false }),
+        SaveWorkspaceText: async (_sessionId, _path, content, expectedRevision) => {
+          if (expectedRevision !== `workspace-r${workspaceRevision}`) throw new Error('文件已被外部修改，请重新载入后再编辑')
+          workspaceContent = content
+          workspaceRevision += 1
+          return `workspace-r${workspaceRevision}`
+        },
+        CreateWorkspaceFile: async (_sessionId, _parentPath, _name) => {},
+        CreateWorkspaceDirectory: async (_sessionId, _parentPath, _name) => {},
+        DeleteWorkspace: async () => {},
+        RenameWorkspace: async () => {},
+        MoveWorkspace: async () => {},
+        DownloadWorkspace: async () => ({ name: 'file.txt', mimeType: 'text/plain', data: '' }),
+        WorkspaceFilePaths: async () => ({ paths: [], truncated: false }),
+        ListSubAgents: async () => [],
+        WorkDir: async () => '/workspace/e2e',
+        SaveMCPServer: async () => {},
+        DeleteMCPServer: async () => {},
+        SaveSkill: async () => {},
+        DeleteSkill: async () => {},
+        ImportSkills: async () => [],
+        PickSkillSourceDir: async () => '/tmp/skills',
+        TestProvider: async () => [],
+        SyncModels: async () => [],
+        CreateModel: async (providerId, name, label, contextWindow, maxOutputTokens, capabilities) => {
+          const created = { id: `model-${Date.now()}`, providerId, name, label, contextWindow, maxOutputTokens, reasoning: '', capabilities: capabilities.join(','), createdAt: Date.now() }
+          providers = providers.map((item) => item.id === providerId ? { ...item, models: [...(item.models || []), created] } : item)
+          return created
+        },
+        ListMessages: async () => messages,
+      }
+      window.go = { main: { App: new Proxy(handlers, {
+        get(target, method) {
+          return (...args) => {
+            window.__e2eCalls.push({ method: String(method), args })
+            const handler = target[method]
+            return typeof handler === 'function' ? handler(...args) : Promise.resolve(undefined)
+          }
+        },
+      }) } }
+      window.runtime = { EventsOn: () => () => {}, EventsOff: () => {} }
+    </script>
+    <script type="module" src="/e2e/app.tsx"></script>
+  </body>
+</html>

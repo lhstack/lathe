@@ -11,6 +11,7 @@ export interface FileSystemEntry {
   path: string
   isDir: boolean
   isSymlink: boolean
+  editable: boolean
   size: number
   modTime: number
 }
@@ -28,6 +29,8 @@ export interface FileSystemPreview {
   dataUrl: string
   size: number
   totalLines: number
+  revision: string
+  editable: boolean
   binary: boolean
   truncated: boolean
 }
@@ -152,6 +155,7 @@ export interface DirEntry {
   name: string
   path: string
   isDir: boolean
+  editable: boolean
   size: number
   modTime: number
 }
@@ -176,6 +180,9 @@ export interface FileContent {
   content: string
   size: number
   language: string
+  /** 与磁盘内容对应的 SHA-256 版本，用于保存时检测并发修改。 */
+  revision: string
+  editable: boolean
   /** 内容总行数，供预览侧渲染行号列。 */
   totalLines: number
   binary: boolean
@@ -563,6 +570,7 @@ declare global {
           BrowseDir(sessionId: string, path: string): Promise<DirListing>
           WorkspaceFilePaths(sessionId: string): Promise<{ paths: string[]; truncated: boolean }>
           ReadWorkspaceFile(sessionId: string, path: string): Promise<FileContent>
+          SaveWorkspaceText(sessionId: string, path: string, content: string, expectedRevision: string): Promise<string>
           ReadWorkspaceBinary(sessionId: string, path: string): Promise<BinaryContent>
           DeleteWorkspace(sessionId: string, paths: string[]): Promise<void>
           RenameWorkspace(sessionId: string, path: string, name: string): Promise<void>
@@ -633,6 +641,7 @@ declare global {
           StopTerminal(id: string): Promise<void>
           FileSystemList(path: string): Promise<FileSystemListing>
           FileSystemPreview(path: string): Promise<FileSystemPreview>
+          FileSystemSaveText(path: string, content: string, expectedRevision: string): Promise<string>
           FileSystemDelete(paths: string[]): Promise<void>
           FileSystemMove(paths: string[], destination: string): Promise<void>
           FileSystemRename(path: string, newName: string): Promise<string>
@@ -823,6 +832,8 @@ export const backend = {
   workspaceFilePaths: (sessionId: string) => app().WorkspaceFilePaths(sessionId),
   readWorkspaceFile: (sessionId: string, path: string) =>
     app().ReadWorkspaceFile(sessionId, path),
+  saveWorkspaceText: (sessionId: string, path: string, content: string, expectedRevision: string) =>
+    app().SaveWorkspaceText(sessionId, path, content, expectedRevision),
   readWorkspaceBinary: (sessionId: string, path: string) =>
     app().ReadWorkspaceBinary(sessionId, path),
   browseDirectories: (path: string) => app().BrowseDirectories(path),
@@ -851,6 +862,8 @@ export const backend = {
   stopTerminal: (id: string) => app().StopTerminal(id),
   fileSystemList: (path: string) => app().FileSystemList(path),
   fileSystemPreview: (path: string) => app().FileSystemPreview(path),
+  fileSystemSaveText: (path: string, content: string, expectedRevision: string) =>
+    app().FileSystemSaveText(path, content, expectedRevision),
   fileSystemDelete: (paths: string[]) => app().FileSystemDelete(paths),
   fileSystemMove: (paths: string[], destination: string) => app().FileSystemMove(paths, destination),
   fileSystemRename: (path: string, newName: string) => app().FileSystemRename(path, newName),

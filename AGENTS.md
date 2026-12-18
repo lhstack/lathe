@@ -172,6 +172,23 @@ WebSocket 调 `Emulation.setDeviceMetricsOverride`（默认 headless 视口只�
 注意：驱动应每次新建 page target，复用旧 target 会拿到上一次的页面状态；验收完按自己的
 profile 或 PID 定向清理进程，**不得批量 `Stop-Process msedge`**。
 
+### Playwright E2E（隔离假绑定）
+
+- E2E 位于 `frontend/e2e/*.spec.ts`，运行命令：
+  `cd frontend && npm run test:e2e -- --reporter=line`。Playwright 配置会启动本地 Vite 测试服务器；
+  测试结束后由 Playwright 管理服务器生命周期。
+- 页面 E2E 使用真实 React 页面和组件，但通过 `frontend/e2e/*.html` / `*.tsx` 注入内存假 Wails 绑定与确定性夹具。
+  不连接真实后端、数据库、供应商或用户数据，不使用真实凭据；测试副作用只留在夹具内存中。
+- 每项测试应独立、可并行运行，不依赖执行顺序或其它用例改过的状态。通过页面交互验证用户可见结果；
+  涉及后端调用时，可记录并断言假绑定调用及参数，不能把桩函数成功当作真实后端已验证。
+- 页面布局验收应显式设置视口，并检查文档/应用横向溢出、主区与标题边界；重要页面保存截图供视觉复核。
+  对齐需求应比较实际 DOM 几何边界，不能只断言元素存在或依赖 computed style。响应式改动应覆盖相关断点。
+- 交互用例应覆盖改动涉及的真实入口与结果；页面导航期间监听 `pageerror`。媒体等外部边界使用 route/mock 或假绑定隔离，
+  并断言 URL/路径传递与读取调用；仅验证元素存在或请求发出，不等于已验证媒体解码、播放或真实服务行为。
+- 可通过环境变量 `PLAYWRIGHT_CHROMIUM_EXECUTABLE` 指定现有 Chromium/Chrome 可执行文件；不要把机器专属浏览器绝对路径写入测试配置。
+  测试截图与报告放在 Playwright 输出目录（如 `frontend/test-results`），不作为源文件提交。
+- E2E 只验证前端在假绑定下的行为，不替代 Go 单元/集成测试；涉及后端逻辑仍运行对应 Go 测试，涉及真实端到端链路需使用隔离数据目录和离线 Mock 流程。
+
 ## 事件与前端契约
 
 - 后端 `chat.Service` 依赖 `Emitter` 接口发事件，`main.go` 把 Wails 的 `App` 注入进去，
@@ -1028,6 +1045,13 @@ MIME 白名单也只在 `attachments.extensionOf` 里定义；前端 `lib/images
   否则下次普通打开会带着上一次命令的痕迹。
 - 新增命令必须同时补 `SLASH_COMMANDS` 条目、`handlePickSlash` 分支与 `handlePickSlash` 的依赖数组。
 
+## AGENTS.md 维护流程
+
+- 任务收尾时判断是否产生了稳定、可复用且已有证据支持的项目级规范或结构变化；一次性修复细节、临时调试记录和未经验证的推测不写入。
+- 更新前先向用户说明拟修改的章节、更新摘要、证据来源和影响范围；如当前请求未明确授权更新 `AGENTS.md`，应在必要时征求用户确认后再修改。
+  用户已明确要求更新时，可按已授权范围直接修改；范围、依据或影响仍不明确时再询问。
+- 完成后在总结中说明实际更新内容；若本轮没有产生需要长期保留的信息，明确说明无需更新 `AGENTS.md`。
+
 ## 项目编码约定
 
 - 遵循 Stepdown Rule / Composed Method：公开函数在上，被调用的下层函数在下；单函数只做一层抽象的事。
@@ -1347,6 +1371,8 @@ MIME 白名单也只在 `attachments.extensionOf` 里定义；前端 `lib/images
 
 构建与产物
 
+- 发布包通过 `bash build/package.sh [all|desktop|web]` 生成；脚本当前没有可执行权限，直接运行 `./build/package.sh` 会返回 `Permission denied`。
+  要替换已有版本目录时，显式设置 `OVERWRITE_RELEASE=1`，例如 `OVERWRITE_RELEASE=1 bash build/package.sh all`。
 - 交付产物用 `go build -tags "desktop,production" -ldflags "-H windowsgui" -o lathe.exe .` 生成。
   `-H windowsgui` 决定 PE 头的 subsystem（实测为 `2`）：去掉它启动会带黑框并弹 production 提示。
 - 裸 `go build` 出的 exe 启动即弹 production 提示，不能当交付物。
