@@ -92,7 +92,7 @@
       window.__e2eCalls = []
       const runtimeInfo = {
         dataDir: '/tmp/lathe-e2e', workDir: '/workspace/e2e', workDirSource: 'session',
-        agentsMDInjected: false, agentsMDPath: '', agentsMDRunes: 0,
+        agentsMDInjected: true, agentsMDPath: '/workspace/e2e/AGENTS.md', agentsMDRunes: 1840,
         contextTokens: 64000, compactionThreshold: 52000,
       }
       const pageOfMessages = (beforeSeq, limit) => {
@@ -120,10 +120,28 @@
         GetSession: async () => session,
         ListMessagePage: async (_sessionId, beforeSeq, limit) => pageOfMessages(beforeSeq, limit),
         PendingInteractions: async () => ({ sessionId: session.id, approvals: [], asks: [] }),
-        SessionTodos: async () => [],
-        ListApprovals: async () => [],
-        MCPStatus: async (workDir) => ({ workDir, servers: [], tools: [], failures: {}, configErrors: [] }),
-        SkillStatus: async (workDir) => ({ workDir, globalDir: '/tmp/lathe-e2e/skills', projectDir: '', skills: [], errors: [] }),
+        SessionTodos: async () => [
+          { id: 'todo-1', content: '梳理项目目录和入口', activeForm: '正在梳理项目目录和入口', status: 'completed' },
+          { id: 'todo-2', content: '检查文件浏览与编辑流程', activeForm: '正在检查文件浏览与编辑流程', status: 'in_progress' },
+          { id: 'todo-3', content: '整理实现与验证结果', activeForm: '整理实现与验证结果', status: 'pending' },
+        ],
+        ListApprovals: async (sessionId) => [
+          { id: 'approval-1', sessionId: sessionId || session.id, requestId: 'request-1', toolName: 'write', policy: 'write', arguments: '{"path":"README.md"}', approved: true, alwaysAllow: false, reason: '', createdAt: now - 7200000 },
+          { id: 'approval-2', sessionId: sessionId || session.id, requestId: 'request-2', toolName: 'bash', policy: 'exec', arguments: '{"command":"npm test"}', approved: false, alwaysAllow: false, reason: '先检查命令影响范围', createdAt: now - 3600000 },
+          { id: 'approval-3', sessionId: sessionId || session.id, requestId: 'request-3', toolName: 'edit', policy: 'write', arguments: '{"path":"src/App.tsx"}', approved: true, alwaysAllow: true, reason: '', createdAt: now - 1800000 },
+        ],
+        MCPStatus: async (workDir) => ({ workDir, servers: [
+          { name: 'project-tools', transport: 'stdio', command: 'node', args: ['server.js'], url: '', scope: 'global', source: 'global', envKeys: [], headerKeys: [] },
+          { name: 'docs-search', transport: 'http', command: '', args: [], url: 'https://mcp.example.test', scope: 'global', source: 'global', envKeys: [], headerKeys: ['Authorization'] },
+        ], tools: [
+          { server: 'project-tools', name: 'read_doc', exposedName: 'mcp__project_tools__read_doc', description: '读取项目文档与目录说明' },
+          { server: 'project-tools', name: 'search_code', exposedName: 'mcp__project_tools__search_code', description: '在工作区中搜索代码符号' },
+          { server: 'docs-search', name: 'search', exposedName: 'mcp__docs_search__search', description: '搜索技术文档' },
+        ], failures: {}, configErrors: [] }),
+        SkillStatus: async (workDir) => ({ workDir, globalDir: '/tmp/lathe-e2e/skills', projectDir: '', skills: [
+          { name: 'code-review', description: '按风险优先级审查改动并给出可执行建议', body: '# Code Review\\n\\n检查正确性、安全边界与测试覆盖。', scope: 'global', path: '/tmp/lathe-e2e/skills/code-review/SKILL.md' },
+          { name: 'release-notes', description: '根据提交与变更整理清晰的版本说明', body: '# Release Notes\\n\\n归纳功能、修复与已知限制。', scope: 'global', path: '/tmp/lathe-e2e/skills/release-notes/SKILL.md' },
+        ], errors: [] }),
         GetSettings: async () => ({ ...settings }),
         SaveSettings: async (next) => Object.assign(settings, next),
         ApprovalModes: async () => ['suggest', 'auto-edit', 'full-auto'],
@@ -144,7 +162,7 @@
         FileSystemCreateDirectory: async (parentPath, name) => { fileEntries = [...fileEntries, { name, path: `${parentPath}/${name}`, isDir: true, isSymlink: false, editable: false, size: 0, modTime: Date.now() }] },
         SearchMessages: async () => [],
         CreateDirectory: async (parentPath, name) => { fileEntries = [...fileEntries, { name, path: `${parentPath}/${name}`, isDir: true, isSymlink: false, editable: false, size: 0, modTime: Date.now() }] },
-        StartTerminal: async () => ({ id: 'terminal-e2e', shellId: 'bash', workDir: '/workspace/e2e' }),
+        StartTerminal: async () => ({ id: 'terminal-e2e', shellId: 'bash', workDir: '/workspace/e2e', output: '$ pwd\r\n/workspace/e2e\r\n$ ls\r\nREADME.md  src/  package.json\r\n$ ', offset: 62, exited: false, outputTruncated: false }),
         ResizeTerminal: async () => {},
         PollTerminal: async (_id, offset) => ({ id: 'terminal-e2e', shellId: 'bash', workDir: '/workspace/e2e', output: '', offset, exited: false, outputTruncated: false }),
         StopTerminal: async () => {},
@@ -188,16 +206,36 @@
         },
         ListMessages: async () => messages,
       }
-      window.go = { main: { App: new Proxy(handlers, {
-        get(target, method) {
-          return (...args) => {
-            window.__e2eCalls.push({ method: String(method), args })
-            const handler = target[method]
-            return typeof handler === 'function' ? handler(...args) : Promise.resolve(undefined)
+      const webMode = new URLSearchParams(window.location.search).get('transport') === 'web'
+      if (webMode) {
+        window.__e2eHandlers = handlers
+        window.fetch = async (input, init = {}) => {
+          const pathname = new URL(input, window.location.href).pathname
+          if (pathname === '/api/auth') return new Response(null, { status: 204 })
+          if (pathname === '/api/events') return new Response(new ReadableStream({ start() {} }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } })
+          const prefix = '/api/call/'
+          const method = pathname.startsWith(prefix) ? pathname.slice(prefix.length) : ''
+          if (method) {
+            const args = JSON.parse(init.body || '[]')
+            const handler = handlers[method]
+            const value = typeof handler === 'function' ? await handler(...args) : null
+            return new Response(JSON.stringify(value ?? null), { status: 200, headers: { 'Content-Type': 'application/json' } })
           }
-        },
-      }) } }
-      window.runtime = { EventsOn: () => () => {}, EventsOff: () => {} }
+          return new Response('not found', { status: 404 })
+        }
+      } else {
+        window.go = { main: { App: new Proxy(handlers, {
+          get(target, method) {
+            return (...args) => {
+              window.__e2eCalls.push({ method: String(method), args })
+              const handler = target[method]
+              return typeof handler === 'function' ? handler(...args) : Promise.resolve(undefined)
+            }
+          },
+        }) } }
+        window.runtime = { EventsOn: () => () => {}, EventsOff: () => {} }
+      }
+      window.runtime ??= { EventsOn: () => () => {}, EventsOff: () => {} }
     </script>
     <script type="module" src="/e2e/app.tsx"></script>
   </body>

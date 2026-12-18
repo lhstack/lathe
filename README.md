@@ -4,9 +4,9 @@ Lathe 是一个桌面 AI Agent 应用，面向在本地工作目录里阅读代�
 
 [开始使用](#开始使用) · [桌面版与 Web 版](#桌面版与-web-版) · [界面截图](#界面截图) · [从源码构建](#从源码构建)
 
-[![Lathe 对话页：会话分组、工具调用、待办清单和会话状态](docs/screenshots/chat.webp)](docs/screenshots/chat.webp)
+[![Lathe 对话页：会话、工具调用、待办清单和运行状态](docs/screenshots/desktop-chat-dark.webp)](docs/screenshots/desktop-chat-dark.webp)
 
-*对话：在同一窗口阅读回复、查看工具调用和追踪任务进度。截图均使用离线示例数据。*
+*桌面布局 · 暗色主题。截图使用离线示例数据。*
 
 ## 功能
 
@@ -17,16 +17,53 @@ Lathe 是一个桌面 AI Agent 应用，面向在本地工作目录里阅读代�
 
 ## 界面截图
 
-上方是对话页；下方是其余六个主页面。点击图片可查看原尺寸。
+以下截图覆盖对话、供应商、MCP、技能、任务与审批、用量、终端、文件和设置页面，并展示暗色与亮色主题。点击图片可查看原尺寸。
 
-| 供应商 · 管理协议与模型 | MCP · 管理服务器与工具 |
-| --- | --- |
-| [![供应商和模型配置](docs/screenshots/providers.webp)](docs/screenshots/providers.webp) | [![MCP 服务器和工具列表](docs/screenshots/mcp.webp)](docs/screenshots/mcp.webp) |
-| **技能 · 管理可复用工作流** | **任务与审批 · 查看待办与审计** |
-| [![全局技能列表](docs/screenshots/skills.webp)](docs/screenshots/skills.webp) | [![待办清单和审批记录](docs/screenshots/tasks.webp)](docs/screenshots/tasks.webp) |
-| **用量 · 按会话查看 token 消耗** | **设置 · 配置工作目录、重试与命令 shell** |
-| [![Token 统计与会话用量](docs/screenshots/usage.webp)](docs/screenshots/usage.webp) | [![运行设置与命令 shell 配置](docs/screenshots/settings.webp)](docs/screenshots/settings.webp) |
+### 桌面布局 · 1600 × 1000
 
+| 页面 | 暗色 | 亮色 |
+| --- | --- | --- |
+| 对话 | <a href="docs/screenshots/desktop-chat-dark.webp"><img src="docs/screenshots/desktop-chat-dark.webp" alt="桌面对话页·暗色" width="440"></a> | <a href="docs/screenshots/desktop-chat-light.webp"><img src="docs/screenshots/desktop-chat-light.webp" alt="桌面对话页·亮色" width="440"></a> |
+| 供应商 | <a href="docs/screenshots/desktop-providers-dark.webp"><img src="docs/screenshots/desktop-providers-dark.webp" alt="桌面供应商页·暗色" width="440"></a> | <a href="docs/screenshots/desktop-providers-light.webp"><img src="docs/screenshots/desktop-providers-light.webp" alt="桌面供应商页·亮色" width="440"></a> |
+| MCP（全局） | <a href="docs/screenshots/desktop-mcp-dark.webp"><img src="docs/screenshots/desktop-mcp-dark.webp" alt="桌面 MCP 页·暗色" width="440"></a> | <a href="docs/screenshots/desktop-mcp-light.webp"><img src="docs/screenshots/desktop-mcp-light.webp" alt="桌面 MCP 页·亮色" width="440"></a> |
+| 技能（全局） | <a href="docs/screenshots/desktop-skills-dark.webp"><img src="docs/screenshots/desktop-skills-dark.webp" alt="桌面技能页·暗色" width="440"></a> | <a href="docs/screenshots/desktop-skills-light.webp"><img src="docs/screenshots/desktop-skills-light.webp" alt="桌面技能页·亮色" width="440"></a> |
+| 任务与审批 | <a href="docs/screenshots/desktop-tasks-dark.webp"><img src="docs/screenshots/desktop-tasks-dark.webp" alt="桌面任务与审批页·暗色" width="440"></a> | <a href="docs/screenshots/desktop-tasks-light.webp"><img src="docs/screenshots/desktop-tasks-light.webp" alt="桌面任务与审批页·亮色" width="440"></a> |
+| 用量 | <a href="docs/screenshots/desktop-usage-dark.webp"><img src="docs/screenshots/desktop-usage-dark.webp" alt="桌面用量页·暗色" width="440"></a> | <a href="docs/screenshots/desktop-usage-light.webp"><img src="docs/screenshots/desktop-usage-light.webp" alt="桌面用量页·亮色" width="440"></a> |
+| 终端 | <a href="docs/screenshots/desktop-terminal-dark.webp"><img src="docs/screenshots/desktop-terminal-dark.webp" alt="桌面终端页·暗色" width="440"></a> | <a href="docs/screenshots/desktop-terminal-light.webp"><img src="docs/screenshots/desktop-terminal-light.webp" alt="桌面终端页·亮色" width="440"></a> |
+| 文件 | <a href="docs/screenshots/desktop-files-dark.webp"><img src="docs/screenshots/desktop-files-dark.webp" alt="桌面文件页·暗色" width="440"></a> | <a href="docs/screenshots/desktop-files-light.webp"><img src="docs/screenshots/desktop-files-light.webp" alt="桌面文件页·亮色" width="440"></a> |
+| 设置 | <a href="docs/screenshots/desktop-settings-dark.webp"><img src="docs/screenshots/desktop-settings-dark.webp" alt="桌面设置页·暗色" width="440"></a> | <a href="docs/screenshots/desktop-settings-light.webp"><img src="docs/screenshots/desktop-settings-light.webp" alt="桌面设置页·亮色" width="440"></a> |
+
+### Web 版 · 1440 × 960
+
+| 页面 | 暗色 | 亮色 |
+| --- | --- | --- |
+| 对话 | <a href="docs/screenshots/web-chat-dark.webp"><img src="docs/screenshots/web-chat-dark.webp" alt="Web 对话页·暗色" width="440"></a> | <a href="docs/screenshots/web-chat-light.webp"><img src="docs/screenshots/web-chat-light.webp" alt="Web 对话页·亮色" width="440"></a> |
+| 供应商 | <a href="docs/screenshots/web-providers-dark.webp"><img src="docs/screenshots/web-providers-dark.webp" alt="Web 供应商页·暗色" width="440"></a> | <a href="docs/screenshots/web-providers-light.webp"><img src="docs/screenshots/web-providers-light.webp" alt="Web 供应商页·亮色" width="440"></a> |
+| MCP（全局） | <a href="docs/screenshots/web-mcp-dark.webp"><img src="docs/screenshots/web-mcp-dark.webp" alt="Web MCP 页·暗色" width="440"></a> | <a href="docs/screenshots/web-mcp-light.webp"><img src="docs/screenshots/web-mcp-light.webp" alt="Web MCP 页·亮色" width="440"></a> |
+| 技能（全局） | <a href="docs/screenshots/web-skills-dark.webp"><img src="docs/screenshots/web-skills-dark.webp" alt="Web 技能页·暗色" width="440"></a> | <a href="docs/screenshots/web-skills-light.webp"><img src="docs/screenshots/web-skills-light.webp" alt="Web 技能页·亮色" width="440"></a> |
+| 任务与审批 | <a href="docs/screenshots/web-tasks-dark.webp"><img src="docs/screenshots/web-tasks-dark.webp" alt="Web 任务与审批页·暗色" width="440"></a> | <a href="docs/screenshots/web-tasks-light.webp"><img src="docs/screenshots/web-tasks-light.webp" alt="Web 任务与审批页·亮色" width="440"></a> |
+| 用量 | <a href="docs/screenshots/web-usage-dark.webp"><img src="docs/screenshots/web-usage-dark.webp" alt="Web 用量页·暗色" width="440"></a> | <a href="docs/screenshots/web-usage-light.webp"><img src="docs/screenshots/web-usage-light.webp" alt="Web 用量页·亮色" width="440"></a> |
+| 终端 | <a href="docs/screenshots/web-terminal-dark.webp"><img src="docs/screenshots/web-terminal-dark.webp" alt="Web 终端页·暗色" width="440"></a> | <a href="docs/screenshots/web-terminal-light.webp"><img src="docs/screenshots/web-terminal-light.webp" alt="Web 终端页·亮色" width="440"></a> |
+| 文件 | <a href="docs/screenshots/web-files-dark.webp"><img src="docs/screenshots/web-files-dark.webp" alt="Web 文件页·暗色" width="440"></a> | <a href="docs/screenshots/web-files-light.webp"><img src="docs/screenshots/web-files-light.webp" alt="Web 文件页·亮色" width="440"></a> |
+| 设置 | <a href="docs/screenshots/web-settings-dark.webp"><img src="docs/screenshots/web-settings-dark.webp" alt="Web 设置页·暗色" width="440"></a> | <a href="docs/screenshots/web-settings-light.webp"><img src="docs/screenshots/web-settings-light.webp" alt="Web 设置页·亮色" width="440"></a> |
+
+### 平板布局 · 900 × 1180
+
+| 页面 | 暗色 | 亮色 |
+| --- | --- | --- |
+| 对话 | <a href="docs/screenshots/tablet-chat-dark.webp"><img src="docs/screenshots/tablet-chat-dark.webp" alt="平板对话页·暗色" width="360"></a> | <a href="docs/screenshots/tablet-chat-light.webp"><img src="docs/screenshots/tablet-chat-light.webp" alt="平板对话页·亮色" width="360"></a> |
+| 文件 | <a href="docs/screenshots/tablet-files-dark.webp"><img src="docs/screenshots/tablet-files-dark.webp" alt="平板文件页·暗色" width="360"></a> | <a href="docs/screenshots/tablet-files-light.webp"><img src="docs/screenshots/tablet-files-light.webp" alt="平板文件页·亮色" width="360"></a> |
+| 设置 | <a href="docs/screenshots/tablet-settings-dark.webp"><img src="docs/screenshots/tablet-settings-dark.webp" alt="平板设置页·暗色" width="360"></a> | <a href="docs/screenshots/tablet-settings-light.webp"><img src="docs/screenshots/tablet-settings-light.webp" alt="平板设置页·亮色" width="360"></a> |
+
+### 手机布局 · 390 × 844
+
+| 页面 | 暗色 | 亮色 |
+| --- | --- | --- |
+| 对话 | <a href="docs/screenshots/mobile-chat-dark.webp"><img src="docs/screenshots/mobile-chat-dark.webp" alt="手机对话页·暗色" width="240"></a> | <a href="docs/screenshots/mobile-chat-light.webp"><img src="docs/screenshots/mobile-chat-light.webp" alt="手机对话页·亮色" width="240"></a> |
+| 文件 | <a href="docs/screenshots/mobile-files-dark.webp"><img src="docs/screenshots/mobile-files-dark.webp" alt="手机文件页·暗色" width="240"></a> | <a href="docs/screenshots/mobile-files-light.webp"><img src="docs/screenshots/mobile-files-light.webp" alt="手机文件页·亮色" width="240"></a> |
+| 设置 | <a href="docs/screenshots/mobile-settings-dark.webp"><img src="docs/screenshots/mobile-settings-dark.webp" alt="手机设置页·暗色" width="240"></a> | <a href="docs/screenshots/mobile-settings-light.webp"><img src="docs/screenshots/mobile-settings-light.webp" alt="手机设置页·亮色" width="240"></a> |
+
+所有图片均来自真实 React 页面，数据通过离线内存夹具提供；Web 版截图还会经过前端 Web 令牌认证与 HTTP API 的隔离模拟。不连接真实数据库、供应商或凭据。
 ## 桌面版与 Web 版
 
 桌面发行包包括 macOS arm64 / amd64 `.dmg`（将 `Lathe.app` 拖到镜像中的「Applications」快捷方式完成安装）与 Windows amd64 / arm64 便携 `.zip`。Web 包分为 Windows amd64 / arm64 `.zip`、Linux amd64 / arm64 `.tar.gz` 和 macOS arm64 / amd64 `.tar.gz`。安装桌面包后从应用启动；Web 包解压后，在终端运行其中的 `lathe`（Windows 为 `lathe.exe`），再打开终端打印的本机地址。
