@@ -24,7 +24,7 @@ import (
 // 结构演进只做「加列 / 加表」这类向后兼容的增量变更，
 // 由 ensureColumns 与 schema 里的 CREATE TABLE IF NOT EXISTS 共同保证旧库可用；
 // 需要破坏性重建时才升级版本号并在迁移里显式处理。
-const schemaVersion = 14
+const schemaVersion = 15
 
 // schema 是数据库表结构。
 //
@@ -120,6 +120,7 @@ CREATE TABLE IF NOT EXISTS messages (
 	error             TEXT NOT NULL DEFAULT '',
 	prompt_tokens     INTEGER NOT NULL DEFAULT 0,
 	completion_tokens INTEGER NOT NULL DEFAULT 0,
+	cached_tokens     INTEGER,
 	created_at        INTEGER NOT NULL,
 	UNIQUE (session_id, seq)
 );
@@ -196,7 +197,8 @@ var columnAdditions = []columnAddition{
 	{table: "messages", column: "stopped", def: "INTEGER NOT NULL DEFAULT 0"},
 	// 同理，旧库无法回溯「当时为什么失败」，统一按无错误处理。
 	{table: "messages", column: "error", def: "TEXT NOT NULL DEFAULT ''"},
-	// 旧库的模型没有记录输出预算，0 表示不指定（给供应商默认值）。
+	// NULL 表示旧记录，不将升级前的输入误算为缓存未命中。
+	{table: "messages", column: "cached_tokens", def: "INTEGER"},
 	{table: "models", column: "max_output_tokens", def: "INTEGER NOT NULL DEFAULT 0"},
 }
 
@@ -465,11 +467,14 @@ type Session struct {
 	// 不能让调用方自行猜默认目录。
 	WorkDir string `json:"workDir"`
 	// UseDefaultDir 记录创建入口，用于侧栏分组。实际目录始终取 WorkDir 快照。
-	UseDefaultDir bool  `json:"useDefaultDir"`
-	Pinned        bool  `json:"pinned"`
-	Archived      bool  `json:"archived"`
-	CreatedAt     int64 `json:"createdAt"`
-	UpdatedAt     int64 `json:"updatedAt"`
+	UseDefaultDir bool `json:"useDefaultDir"`
+	Pinned        bool `json:"pinned"`
+	Archived      bool `json:"archived"`
+	// 仅在会话列表里填充，改名、置顶等操作不能触发未读。
+	LastReplyAt int64 `json:"lastReplyAt"`
+	Running     bool  `json:"running"`
+	CreatedAt   int64 `json:"createdAt"`
+	UpdatedAt   int64 `json:"updatedAt"`
 }
 
 // SubAgent 是一个可复用的子代理定义。
@@ -544,6 +549,8 @@ type Message struct {
 	Feedback string `json:"feedback"`
 	// PromptTokens 是模型回报的输入 token 数，0 表示未回报。
 	PromptTokens int64 `json:"promptTokens"`
+	CachedTokens int64 `json:"cachedTokens"`
+	cacheUnknown bool
 	// CompletionTokens 是模型回报的输出 token 数，0 表示未回报。
 	CompletionTokens int64 `json:"completionTokens"`
 	// Attachments 是随消息一起发送的图片附件（不存原始 base64）。
@@ -854,7 +861,8 @@ func (s *Store) createSessionTx(ctx context.Context, tx *sql.Tx, sess Session) (
 func (s *Store) ListSessions(ctx context.Context) ([]Session, error) {
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT id, title, provider_id, model_id, reasoning, approval, work_dir, use_default_dir, pinned, archived,
-		        compaction_provider_id, compaction_model_id, compaction_sync, context_used, created_at, updated_at
+		        compaction_provider_id, compaction_model_id, compaction_sync, context_used, created_at, updated_at,
+		        COALESCE((SELECT created_at FROM messages WHERE session_id = sessions.id AND role = 'assistant' ORDER BY seq DESC LIMIT 1), 0)
 		 FROM sessions ORDER BY pinned DESC, created_at DESC, id DESC`)
 	if err != nil {
 		return nil, fmt.Errorf("store: list sessions: %w", err)
@@ -867,7 +875,7 @@ func (s *Store) ListSessions(ctx context.Context) ([]Session, error) {
 		if err := rows.Scan(&sess.ID, &sess.Title, &sess.ProviderID, &sess.ModelID,
 			&sess.Reasoning, &sess.Approval, &sess.WorkDir, &sess.UseDefaultDir, &sess.Pinned, &sess.Archived,
 			&sess.CompactionProviderID, &sess.CompactionModelID, &sess.CompactionSync, &sess.ContextUsed,
-			&sess.CreatedAt, &sess.UpdatedAt); err != nil {
+			&sess.CreatedAt, &sess.UpdatedAt, &sess.LastReplyAt); err != nil {
 			return nil, fmt.Errorf("store: scan session: %w", err)
 		}
 		out = append(out, sess)
@@ -1125,13 +1133,17 @@ func (s *Store) appendMessageTx(ctx context.Context, tx *sql.Tx, msg Message) (M
 	if msg.CreatedAt == 0 {
 		msg.CreatedAt = now
 	}
+	var cached any = msg.CachedTokens
+	if msg.cacheUnknown {
+		cached = nil
+	}
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO messages (id, session_id, seq, role, content, reasoning, tool_name, tool_call_id,
-		                       tool_calls, attachments, feedback, stopped, error, prompt_tokens, completion_tokens, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		                       tool_calls, attachments, feedback, stopped, error, prompt_tokens, completion_tokens, cached_tokens, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		msg.ID, msg.SessionID, msg.Seq, msg.Role, msg.Content, msg.Reasoning,
 		msg.ToolName, msg.ToolCallID, encodedToolCalls, encodedAttachments, msg.Feedback, msg.Stopped,
-		msg.Error, msg.PromptTokens, msg.CompletionTokens, msg.CreatedAt); err != nil {
+		msg.Error, msg.PromptTokens, msg.CompletionTokens, cached, msg.CreatedAt); err != nil {
 		return Message{}, fmt.Errorf("store: append message: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx,
@@ -1198,17 +1210,179 @@ func decodeAttachments(raw string) ([]Attachment, error) {
 	return items, nil
 }
 
+// MessagePage is a bounded, turn-aligned slice of a session history.
+//
+// NextBeforeSeq is the cursor for the next older page. It can point into a
+// turn when that single turn is larger than the requested limit; Truncated
+// tells the caller that the turn is being returned in bounded chunks.
+type MessagePage struct {
+	Messages      []Message `json:"messages"`
+	HasMore       bool      `json:"hasMore"`
+	EarlierTurns  int       `json:"earlierTurns"`
+	NextBeforeSeq int64     `json:"nextBeforeSeq"`
+	Truncated     bool      `json:"truncated"`
+}
+
 // ListMessages 按序号正序返回会话消息。
 func (s *Store) ListMessages(ctx context.Context, sessionID string) ([]Message, error) {
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT id, session_id, seq, role, content, reasoning, tool_name, tool_call_id, tool_calls,
-		        attachments, feedback, stopped, error, prompt_tokens, completion_tokens, created_at
+		        attachments, feedback, stopped, error, prompt_tokens, completion_tokens, COALESCE(cached_tokens, 0), created_at
 		 FROM messages WHERE session_id = ? ORDER BY seq ASC`, sessionID)
 	if err != nil {
 		return nil, fmt.Errorf("store: list messages: %w", err)
 	}
 	defer rows.Close()
+	return scanMessageRows(rows)
+}
 
+// ListMessagesPage returns the newest bounded page before beforeSeq.
+//
+// Whole turns are preferred: if adding the oldest candidate turn would exceed
+// limit, that turn is left for the next request. The only exception is a
+// single turn that is itself larger than limit; in that case the newest limit
+// rows are returned and NextBeforeSeq points into the turn so the caller can
+// walk it backwards without ever receiving an unbounded result.
+// A zero beforeSeq starts at the end of the conversation.
+func (s *Store) ListMessagesPage(ctx context.Context, sessionID string, beforeSeq int64, limit int) (MessagePage, error) {
+	if limit <= 0 {
+		limit = 80
+	}
+	if limit > 500 {
+		limit = 500
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return MessagePage{}, fmt.Errorf("store: begin message page: %w", err)
+	}
+	defer tx.Rollback()
+	where := `session_id = ?`
+	args := []any{sessionID}
+	if beforeSeq > 0 {
+		where += ` AND seq < ?`
+		args = append(args, beforeSeq)
+	}
+	var cutoff int64
+	queryArgs := append(append([]any(nil), args...), limit)
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COALESCE(MIN(seq), 0) FROM (SELECT seq FROM messages WHERE `+where+` ORDER BY seq DESC LIMIT ?)`, queryArgs...).Scan(&cutoff); err != nil {
+		return MessagePage{}, fmt.Errorf("store: find message page boundary: %w", err)
+	}
+	if cutoff == 0 {
+		return MessagePage{Messages: []Message{}}, nil
+	}
+	var anchor int64
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COALESCE(MAX(seq), 0) FROM messages WHERE session_id = ? AND role = 'user' AND seq <= ?`,
+		sessionID, cutoff).Scan(&anchor); err != nil {
+		return MessagePage{}, fmt.Errorf("store: find user turn boundary: %w", err)
+	}
+	if anchor == 0 {
+		if err := tx.QueryRowContext(ctx,
+			`SELECT MIN(seq) FROM messages WHERE session_id = ?`, sessionID).Scan(&anchor); err != nil {
+			return MessagePage{}, fmt.Errorf("store: find first message: %w", err)
+		}
+	}
+
+	// 把会导致本页超过 limit 的完整旧轮次留给下一页。这样普通页既不拆轮，
+	// 也不会因为「锚点回退」而返回远超 limit 的消息。
+	truncated := false
+	for {
+		rangeWhere := `session_id = ? AND seq >= ?`
+		rangeArgs := []any{sessionID, anchor}
+		if beforeSeq > 0 {
+			rangeWhere += ` AND seq < ?`
+			rangeArgs = append(rangeArgs, beforeSeq)
+		}
+		var count int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM messages WHERE `+rangeWhere, rangeArgs...).Scan(&count); err != nil {
+			return MessagePage{}, fmt.Errorf("store: count message page: %w", err)
+		}
+		if count <= limit {
+			break
+		}
+		// 还有更晚的一轮时，直接把当前（最旧）候选轮次跳过；
+		// 只有「单轮本身就超过 limit」才允许在轮内分块。
+		nextWhere := `session_id = ? AND role = 'user' AND seq > ?`
+		nextArgs := []any{sessionID, anchor}
+		if beforeSeq > 0 {
+			nextWhere += ` AND seq < ?`
+			nextArgs = append(nextArgs, beforeSeq)
+		}
+		var nextAnchor sql.NullInt64
+		if err := tx.QueryRowContext(ctx, `SELECT MIN(seq) FROM messages WHERE `+nextWhere, nextArgs...).Scan(&nextAnchor); err != nil {
+			return MessagePage{}, fmt.Errorf("store: find next user turn: %w", err)
+		}
+		if !nextAnchor.Valid || nextAnchor.Int64 == 0 {
+			truncated = true
+			break
+		}
+		anchor = nextAnchor.Int64
+	}
+
+	pageWhere := `session_id = ? AND seq >= ?`
+	pageArgs := []any{sessionID, anchor}
+	if beforeSeq > 0 {
+		pageWhere += ` AND seq < ?`
+		pageArgs = append(pageArgs, beforeSeq)
+	}
+	const columns = `id, session_id, seq, role, content, reasoning, tool_name, tool_call_id, tool_calls,
+	        attachments, feedback, stopped, error, prompt_tokens, completion_tokens, COALESCE(cached_tokens, 0) AS cached_tokens, created_at`
+	var rows *sql.Rows
+	if truncated {
+		// 取该分段的最新 limit 行，再反转为正序；游标会前移到本段首行。
+		queryArgs := append(append([]any(nil), pageArgs...), limit)
+		rows, err = tx.QueryContext(ctx,
+			`SELECT `+columns+` FROM (SELECT `+columns+` FROM messages WHERE `+pageWhere+` ORDER BY seq DESC LIMIT ?) ORDER BY seq ASC`,
+			queryArgs...)
+	} else {
+		rows, err = tx.QueryContext(ctx,
+			`SELECT `+columns+` FROM messages WHERE `+pageWhere+` ORDER BY seq ASC`, pageArgs...)
+	}
+	if err != nil {
+		return MessagePage{}, fmt.Errorf("store: list message page: %w", err)
+	}
+	messages, err := scanMessageRows(rows)
+	closeErr := rows.Close()
+	if err != nil {
+		return MessagePage{}, err
+	}
+	if closeErr != nil {
+		return MessagePage{}, fmt.Errorf("store: close message page: %w", closeErr)
+	}
+	if len(messages) == 0 {
+		if err := tx.Commit(); err != nil {
+			return MessagePage{}, fmt.Errorf("store: finish message page: %w", err)
+		}
+		return MessagePage{Messages: []Message{}}, nil
+	}
+	nextBeforeSeq := messages[0].Seq
+	var hasMore bool
+	if err := tx.QueryRowContext(ctx,
+		`SELECT EXISTS(SELECT 1 FROM messages WHERE session_id = ? AND seq < ?)`, sessionID, nextBeforeSeq).Scan(&hasMore); err != nil {
+		return MessagePage{}, fmt.Errorf("store: check earlier messages: %w", err)
+	}
+	var earlierTurns int
+	if hasMore {
+		if err := tx.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM messages WHERE session_id = ? AND role = 'user' AND seq < ?`, sessionID, nextBeforeSeq).Scan(&earlierTurns); err != nil {
+			return MessagePage{}, fmt.Errorf("store: count earlier turns: %w", err)
+		}
+		// 首页若截断在最新超大轮次内部，本轮提问不属于「更早轮次」。
+		if truncated && beforeSeq == 0 && earlierTurns > 0 {
+			earlierTurns--
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return MessagePage{}, fmt.Errorf("store: finish message page: %w", err)
+	}
+	return MessagePage{
+		Messages: messages, HasMore: hasMore, EarlierTurns: earlierTurns,
+		NextBeforeSeq: nextBeforeSeq, Truncated: truncated,
+	}, nil
+}
+
+func scanMessageRows(rows *sql.Rows) ([]Message, error) {
 	var out []Message
 	for rows.Next() {
 		var (
@@ -1218,7 +1392,7 @@ func (s *Store) ListMessages(ctx context.Context, sessionID string) ([]Message, 
 		)
 		if err := rows.Scan(&msg.ID, &msg.SessionID, &msg.Seq, &msg.Role, &msg.Content,
 			&msg.Reasoning, &msg.ToolName, &msg.ToolCallID, &toolCall, &attachments, &msg.Feedback,
-			&msg.Stopped, &msg.Error, &msg.PromptTokens, &msg.CompletionTokens, &msg.CreatedAt); err != nil {
+			&msg.Stopped, &msg.Error, &msg.PromptTokens, &msg.CompletionTokens, &msg.CachedTokens, &msg.CreatedAt); err != nil {
 			return nil, fmt.Errorf("store: scan message: %w", err)
 		}
 		calls, err := decodeToolCalls(toolCall)
@@ -1435,7 +1609,7 @@ func (s *Store) BranchSession(ctx context.Context, sourceID, newID, title string
 
 	rows, err := tx.QueryContext(ctx,
 		`SELECT id, seq, role, content, reasoning, tool_name, tool_call_id, tool_calls, feedback,
-		        stopped, error, prompt_tokens, completion_tokens, created_at
+		        stopped, error, prompt_tokens, completion_tokens, cached_tokens, created_at
 		 FROM messages WHERE session_id = ? AND seq <= ? ORDER BY seq ASC`, sourceID, untilSeq)
 	if err != nil {
 		return Session{}, fmt.Errorf("store: list branch source messages: %w", err)
@@ -1448,11 +1622,14 @@ func (s *Store) BranchSession(ctx context.Context, sourceID, newID, title string
 			msg      Message
 			toolCall string
 		)
+		var cached sql.NullInt64
 		if err := rows.Scan(&msg.ID, &msg.Seq, &msg.Role, &msg.Content, &msg.Reasoning,
 			&msg.ToolName, &msg.ToolCallID, &toolCall, &msg.Feedback, &msg.Stopped, &msg.Error,
-			&msg.PromptTokens, &msg.CompletionTokens, &msg.CreatedAt); err != nil {
+			&msg.PromptTokens, &msg.CompletionTokens, &cached, &msg.CreatedAt); err != nil {
 			return Session{}, fmt.Errorf("store: scan branch message: %w", err)
 		}
+		msg.CachedTokens = cached.Int64
+		msg.cacheUnknown = !cached.Valid
 		msg.SessionID = newID
 		msg.ToolCalls = nil
 		// 逐条解码而不是共享 JSON 文本：两者校验路径保持一致。
@@ -1741,15 +1918,18 @@ func (s *Store) UpdateTitle(ctx context.Context, sessionID, title string) error 
 type SessionUsage struct {
 	PromptTokens     int64 `json:"promptTokens"`
 	CompletionTokens int64 `json:"completionTokens"`
+	CachedTokens     int64 `json:"cachedTokens"`
+	CacheInputTokens int64 `json:"cacheInputTokens"`
 }
 
 // UsageTotals 汇总会话累计 token 用量。
 func (s *Store) UsageTotals(ctx context.Context, sessionID string) (SessionUsage, error) {
 	var out SessionUsage
 	if err := s.db.QueryRowContext(ctx,
-		`SELECT COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(completion_tokens), 0)
+		`SELECT COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(completion_tokens), 0), COALESCE(SUM(cached_tokens), 0)
+		 , COALESCE(SUM(prompt_tokens) FILTER (WHERE cached_tokens IS NOT NULL), 0)
 		 FROM messages WHERE session_id = ?`, sessionID).
-		Scan(&out.PromptTokens, &out.CompletionTokens); err != nil {
+		Scan(&out.PromptTokens, &out.CompletionTokens, &out.CachedTokens, &out.CacheInputTokens); err != nil {
 		return SessionUsage{}, fmt.Errorf("store: usage totals: %w", err)
 	}
 	return out, nil
@@ -1759,9 +1939,10 @@ func (s *Store) UsageTotals(ctx context.Context, sessionID string) (SessionUsage
 func (s *Store) UsageTotalsAll(ctx context.Context) (SessionUsage, error) {
 	var out SessionUsage
 	if err := s.db.QueryRowContext(ctx,
-		`SELECT COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(completion_tokens), 0)
+		`SELECT COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(completion_tokens), 0), COALESCE(SUM(cached_tokens), 0)
+		 , COALESCE(SUM(prompt_tokens) FILTER (WHERE cached_tokens IS NOT NULL), 0)
 		 FROM messages`).
-		Scan(&out.PromptTokens, &out.CompletionTokens); err != nil {
+		Scan(&out.PromptTokens, &out.CompletionTokens, &out.CachedTokens, &out.CacheInputTokens); err != nil {
 		return SessionUsage{}, fmt.Errorf("store: usage totals all: %w", err)
 	}
 	return out, nil
@@ -1773,6 +1954,8 @@ type SessionUsageRow struct {
 	Title            string `json:"title"`
 	PromptTokens     int64  `json:"promptTokens"`
 	CompletionTokens int64  `json:"completionTokens"`
+	CachedTokens     int64  `json:"cachedTokens"`
+	CacheInputTokens int64  `json:"cacheInputTokens"`
 	Messages         int64  `json:"messages"`
 	UpdatedAt        int64  `json:"updatedAt"`
 }
@@ -1781,7 +1964,8 @@ type SessionUsageRow struct {
 func (s *Store) UsageBySession(ctx context.Context, limit int) ([]SessionUsageRow, error) {
 	query := `SELECT s.id, s.title,
 	                 COALESCE(SUM(m.prompt_tokens), 0), COALESCE(SUM(m.completion_tokens), 0),
-	                 COUNT(m.id), s.updated_at
+	                 COALESCE(SUM(m.prompt_tokens) FILTER (WHERE m.cached_tokens IS NOT NULL), 0),
+	                 COALESCE(SUM(m.cached_tokens), 0), COUNT(m.id), s.updated_at
 	          FROM sessions s LEFT JOIN messages m ON m.session_id = s.id
 	          GROUP BY s.id ORDER BY (COALESCE(SUM(m.prompt_tokens), 0) +
 	                                  COALESCE(SUM(m.completion_tokens), 0)) DESC, s.updated_at DESC`
@@ -1800,7 +1984,7 @@ func (s *Store) UsageBySession(ctx context.Context, limit int) ([]SessionUsageRo
 	for rows.Next() {
 		var row SessionUsageRow
 		if err := rows.Scan(&row.SessionID, &row.Title, &row.PromptTokens, &row.CompletionTokens,
-			&row.Messages, &row.UpdatedAt); err != nil {
+			&row.CacheInputTokens, &row.CachedTokens, &row.Messages, &row.UpdatedAt); err != nil {
 			return nil, fmt.Errorf("store: scan usage row: %w", err)
 		}
 		out = append(out, row)

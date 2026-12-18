@@ -84,22 +84,22 @@ func TestFlushAssistantPersistsIncrementalTokens(t *testing.T) {
 func TestTurnUsageTakePendingResets(t *testing.T) {
 	usage := &turnUsage{}
 
-	usage.collect(&schema.ResponseMeta{Usage: &schema.TokenUsage{PromptTokens: 100, CompletionTokens: 5}})
-	prompt, completion := usage.takePending()
-	if prompt != 100 || completion != 5 {
-		t.Fatalf("首次应取出 100/5，got=%d/%d", prompt, completion)
+	usage.collect(&schema.ResponseMeta{Usage: &schema.TokenUsage{PromptTokens: 100, CompletionTokens: 5, PromptTokenDetails: schema.PromptTokenDetails{CachedTokens: 40}}})
+	prompt, completion, cached := usage.takePending()
+	if prompt != 100 || completion != 5 || cached != 40 {
+		t.Fatalf("首次应取出 100/5/40，got=%d/%d/%d", prompt, completion, cached)
 	}
 
 	// 没有新用量时不应再吐一遍旧值，否则同一批 token 会被写两次。
-	prompt, completion = usage.takePending()
-	if prompt != 0 || completion != 0 {
-		t.Fatalf("无新增时应取出 0/0，got=%d/%d", prompt, completion)
+	prompt, completion, cached = usage.takePending()
+	if prompt != 0 || completion != 0 || cached != 0 {
+		t.Fatalf("无新增时应取出 0/0/0，got=%d/%d/%d", prompt, completion, cached)
 	}
 
-	usage.collect(&schema.ResponseMeta{Usage: &schema.TokenUsage{PromptTokens: 200, CompletionTokens: 7}})
-	prompt, completion = usage.takePending()
-	if prompt != 200 || completion != 7 {
-		t.Fatalf("第二次应只取出新增的 200/7，got=%d/%d", prompt, completion)
+	usage.collect(&schema.ResponseMeta{Usage: &schema.TokenUsage{PromptTokens: 200, CompletionTokens: 7, PromptTokenDetails: schema.PromptTokenDetails{CachedTokens: 80}}})
+	prompt, completion, cached = usage.takePending()
+	if prompt != 200 || completion != 7 || cached != 80 {
+		t.Fatalf("第二次应只取出新增的 200/7/80，got=%d/%d/%d", prompt, completion, cached)
 	}
 }
 

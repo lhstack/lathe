@@ -6,6 +6,48 @@ import { isWeb, webApp } from './web'
 
 import type { ApprovalPayload, AskPayload, CompactingPayload, QueuedItem, RetryPayload } from './events'
 
+export interface FileSystemEntry {
+  name: string
+  path: string
+  isDir: boolean
+  isSymlink: boolean
+  size: number
+  modTime: number
+}
+export interface FileSystemListing {
+  path: string
+  parent: string
+  entries: FileSystemEntry[]
+  truncated: boolean
+}
+export interface FileSystemPreview {
+  path: string
+  name: string
+  mimeType: string
+  content: string
+  dataUrl: string
+  size: number
+  totalLines: number
+  binary: boolean
+  truncated: boolean
+}
+export interface FileSystemDownload {
+  name: string
+  mimeType: string
+  data: string
+}
+
+export interface TerminalSnapshot {
+  id: string
+  shellId: string
+  workDir: string
+  output: string
+  offset: number
+  exited: boolean
+  outputTruncated: boolean
+  exitText?: string
+}
+
 export interface ProviderModel {
   id: string
   providerId: string
@@ -74,6 +116,8 @@ export interface Session {
   /** 是否归档。归档会话默认收进「已归档」分组。 */
   archived: boolean
   createdAt: number
+  lastReplyAt: number
+  running: boolean
   updatedAt: number
 }
 
@@ -97,6 +141,8 @@ export interface SessionUsageRow {
   title: string
   promptTokens: number
   completionTokens: number
+  cacheInputTokens: number
+  cachedTokens: number
   messages: number
   updatedAt: number
 }
@@ -108,6 +154,12 @@ export interface DirEntry {
   isDir: boolean
   size: number
   modTime: number
+}
+
+/** Markdown 引用路径的存在性与类型，用于显示合适的右键操作。 */
+export interface WorkspacePathInfo {
+  exists: boolean
+  isDir: boolean
 }
 
 /** 一次工作区目录浏览结果。 */
@@ -141,11 +193,24 @@ export interface BinaryContent {
   truncated: boolean
 }
 
+export interface WorkspaceDownload { name: string; mimeType: string; data: string }
+
+export interface MessagePage {
+  messages: Message[]
+  hasMore: boolean
+  earlierTurns: number
+  /** 下一页游标；超大轮次分段时可能落在轮次内部。 */
+  nextBeforeSeq: number
+  /** true 表示单轮超过分页上限，当前页按消息块截断。 */
+  truncated: boolean
+}
+
 export interface SessionUsage {
   promptTokens: number
   completionTokens: number
+  cachedTokens: number
+  cacheInputTokens: number
 }
-
 /** 子代理定义，与 internal/store.SubAgent 一一对应。 */
 export interface SubAgentView {
   id: string
@@ -401,6 +466,7 @@ declare global {
           ListSessions(): Promise<Session[] | null>
           GetSession(sessionId: string): Promise<Session>
           ListMessages(sessionId: string): Promise<Message[] | null>
+          ListMessagePage(sessionId: string, beforeSeq: number, limit: number): Promise<MessagePage>
           RenameSession(sessionId: string, title: string): Promise<void>
           DeleteSession(sessionId: string): Promise<void>
           SetSessionModel(
@@ -498,6 +564,13 @@ declare global {
           WorkspaceFilePaths(sessionId: string): Promise<{ paths: string[]; truncated: boolean }>
           ReadWorkspaceFile(sessionId: string, path: string): Promise<FileContent>
           ReadWorkspaceBinary(sessionId: string, path: string): Promise<BinaryContent>
+          DeleteWorkspace(sessionId: string, paths: string[]): Promise<void>
+          RenameWorkspace(sessionId: string, path: string, name: string): Promise<void>
+          MoveWorkspace(sessionId: string, paths: string[], destination: string): Promise<void>
+          DownloadWorkspace(sessionId: string, path: string): Promise<WorkspaceDownload>
+          WorkspacePathInfo(sessionId: string, path: string): Promise<WorkspacePathInfo>
+          DownloadPreviewWorkspace(sessionId: string, path: string): Promise<WorkspaceDownload>
+          RevealWorkspace(sessionId: string, path: string): Promise<void>
           BrowseDirectories(path: string): Promise<DirTree>
           CreateDirectory(parentPath: string, name: string): Promise<string>
           PickDirectory(): Promise<string>
@@ -551,6 +624,22 @@ declare global {
           // 后台命令
           BackgroundTasks(sessionId: string): Promise<BackgroundTaskView[] | null>
           StopBackgroundTask(sessionId: string, taskId: string): Promise<void>
+
+          // interactive terminal
+          StartTerminal(): Promise<TerminalSnapshot>
+          WriteTerminal(id: string, input: string): Promise<void>
+          ResizeTerminal(id: string, cols: number, rows: number): Promise<void>
+          PollTerminal(id: string, offset: number): Promise<TerminalSnapshot>
+          StopTerminal(id: string): Promise<void>
+          FileSystemList(path: string): Promise<FileSystemListing>
+          FileSystemPreview(path: string): Promise<FileSystemPreview>
+          FileSystemDelete(paths: string[]): Promise<void>
+          FileSystemMove(paths: string[], destination: string): Promise<void>
+          FileSystemRename(path: string, newName: string): Promise<string>
+          FileSystemDownload(paths: string[]): Promise<FileSystemDownload>
+          FileSystemCreateFile(parentPath: string, name: string): Promise<string>
+          CreateWorkspaceFile(sessionId: string, parentPath: string, name: string): Promise<string>
+          CreateWorkspaceDirectory(sessionId: string, parentPath: string, name: string): Promise<string>
 
           // MCP 与 Skills
           MCPStatus(workDir: string, retry: boolean): Promise<MCPStatus>
@@ -730,12 +819,20 @@ export const backend = {
     (await app().ListApprovals(sessionId, limit)) ?? [],
 
   browseDir: (sessionId: string, path: string) => app().BrowseDir(sessionId, path),
+  listMessagePage: (sessionId: string, beforeSeq: number, limit: number) => app().ListMessagePage(sessionId, beforeSeq, limit),
   workspaceFilePaths: (sessionId: string) => app().WorkspaceFilePaths(sessionId),
   readWorkspaceFile: (sessionId: string, path: string) =>
     app().ReadWorkspaceFile(sessionId, path),
   readWorkspaceBinary: (sessionId: string, path: string) =>
     app().ReadWorkspaceBinary(sessionId, path),
   browseDirectories: (path: string) => app().BrowseDirectories(path),
+  deleteWorkspace: (sessionId: string, paths: string[]) => app().DeleteWorkspace(sessionId, paths),
+  renameWorkspace: (sessionId: string, path: string, name: string) => app().RenameWorkspace(sessionId, path, name),
+  moveWorkspace: (sessionId: string, paths: string[], destination: string) => app().MoveWorkspace(sessionId, paths, destination),
+  downloadPreviewWorkspace: (sessionId: string, path: string) => app().DownloadPreviewWorkspace(sessionId, path),
+  downloadWorkspace: (sessionId: string, path: string) => app().DownloadWorkspace(sessionId, path) as Promise<WorkspaceDownload>,
+  workspacePathInfo: (sessionId: string, path: string) => app().WorkspacePathInfo(sessionId, path),
+  revealWorkspace: (sessionId: string, path: string) => app().RevealWorkspace(sessionId, path),
   createDirectory: (parentPath: string, name: string) =>
     app().CreateDirectory(parentPath, name),
   pickDirectory: () => app().PickDirectory(),
@@ -747,6 +844,20 @@ export const backend = {
   getSettings: () => app().GetSettings(),
   saveSettings: (settings: Settings) => app().SaveSettings(settings),
   shellCatalog: () => app().ShellCatalog(),
+  startTerminal: () => app().StartTerminal(),
+  writeTerminal: (id: string, input: string) => app().WriteTerminal(id, input),
+  resizeTerminal: (id: string, cols: number, rows: number) => app().ResizeTerminal(id, cols, rows),
+  pollTerminal: (id: string, offset: number) => app().PollTerminal(id, offset),
+  stopTerminal: (id: string) => app().StopTerminal(id),
+  fileSystemList: (path: string) => app().FileSystemList(path),
+  fileSystemPreview: (path: string) => app().FileSystemPreview(path),
+  fileSystemDelete: (paths: string[]) => app().FileSystemDelete(paths),
+  fileSystemMove: (paths: string[], destination: string) => app().FileSystemMove(paths, destination),
+  fileSystemRename: (path: string, newName: string) => app().FileSystemRename(path, newName),
+  fileSystemDownload: (paths: string[]) => app().FileSystemDownload(paths),
+  fileSystemCreateFile: (parentPath: string, name: string) => app().FileSystemCreateFile(parentPath, name),
+  createWorkspaceFile: (sessionId: string, parentPath: string, name: string) => app().CreateWorkspaceFile(sessionId, parentPath, name),
+  createWorkspaceDirectory: (sessionId: string, parentPath: string, name: string) => app().CreateWorkspaceDirectory(sessionId, parentPath, name),
   runtimeInfo: (sessionId: string) => app().RuntimeInfo(sessionId),
 
   setMessageFeedback: (messageId: string, feedback: string) =>

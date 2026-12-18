@@ -9,7 +9,7 @@
 //   - 大图预览里右键 + 底部工具栏：看图时就想存下来是更自然的动作。
 // 两处共用 AttachmentContextMenu 导出的同一份菜单与动作，避免只改一侧。
 
-import { useEffect, useMemo, useState } from 'react'
+import { Children, cloneElement, useEffect, useMemo, useState } from 'react'
 import { App as AntApp, Dropdown, Image } from 'antd'
 import { FileImageOutlined } from '@ant-design/icons'
 import { backend } from '../api/backend'
@@ -73,28 +73,33 @@ function Thumb({ item, onError }: { item: AttachmentView; onError?: (message: st
   // 预览层复用同一套动作；工具栏按钮与右键菜单点的是同一个函数。
   const previewToolbar = useMemo(
     () => ({
-      /**
-       * 在预览底部那排按钮（放大/缩小/旋转）后面补一个「复制图片」。
-       *
-       * 两个约束缺一不可：
-       *  1. 必须原样透传 originalNode：放大缩小、旋转都靠它，
-       *     直接换成自己的按钮会把整排工具弄丢；
-       *  2. 必须自己包一层横向容器：antd 的 `.ant-image-preview-footer` 是
-       *     `flex-direction: column`，直接多返回一个兄弟节点会被排到下一行，
-       *     表现为「工具栏下方孤零零多了一个图标」。
-       */
-      toolbarRender: (originalNode: React.ReactElement) => (
-        <div className="preview-toolbar-extra">
-          {originalNode}
-          <button
-            type="button"
-            className="preview-toolbar-btn"
+      // 把复制入口追加到 antd 自己的 operations 行内，复用同一组尺寸与悬停样式。
+      toolbarRender: (originalNode: React.ReactElement) => cloneElement(
+        originalNode,
+        {},
+        [
+          ...Children.toArray(originalNode.props.children),
+          <div
+            key="copy-image"
+            className="ant-image-preview-operations-operation preview-copy-operation"
+            role="button"
+            tabIndex={0}
             title="复制图片到剪贴板"
-            onClick={() => runAttachmentAction('copy-image', item, src, reportError)}
+            aria-label="复制图片到剪贴板"
+            onClick={(event) => {
+              event.stopPropagation()
+              runAttachmentAction('copy-image', item, src, reportError)
+            }}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter' || event.key === ' ') {
+                event.preventDefault()
+                runAttachmentAction('copy-image', item, src, reportError)
+              }
+            }}
           >
             <FileImageOutlined />
-          </button>
-        </div>
+          </div>,
+        ],
       ),
     }),
     // src 变化时要重建：动作闭包拿的是当前这张图的 data URL。

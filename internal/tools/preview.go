@@ -88,6 +88,44 @@ func statPreviewFile(abs, rawPath string) (os.FileInfo, error) {
 	return info, nil
 }
 
+// PreviewPathInfo describes whether a referenced path can be offered in the UI menu.
+type PreviewPathInfo struct {
+	Exists bool `json:"exists"`
+	IsDir  bool `json:"isDir"`
+}
+
+// InspectPreviewPath checks a referenced file or directory without reading its contents.
+func (b *Browser) InspectPreviewPath(rawPath string) (PreviewPathInfo, error) {
+	abs, err := b.resolvePreview(rawPath)
+	if err != nil {
+		return PreviewPathInfo{}, err
+	}
+	info, err := os.Stat(abs)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return PreviewPathInfo{}, nil
+		}
+		return PreviewPathInfo{}, fmt.Errorf("检查「%s」失败：%w", rawPath, err)
+	}
+	if !info.IsDir() && !info.Mode().IsRegular() {
+		return PreviewPathInfo{}, nil
+	}
+	return PreviewPathInfo{Exists: true, IsDir: info.IsDir()}, nil
+}
+
+// ResolveAccessiblePreviewPath validates and returns an existing file or directory.
+func (b *Browser) ResolveAccessiblePreviewPath(rawPath string) (string, bool, error) {
+	info, err := b.InspectPreviewPath(rawPath)
+	if err != nil {
+		return "", false, err
+	}
+	if !info.Exists {
+		return "", false, fmt.Errorf("找不到文件或目录「%s」", rawPath)
+	}
+	abs, err := b.resolvePreview(rawPath)
+	return abs, info.IsDir, err
+}
+
 // displayPathOf 给预览结果一个展示用路径。
 //
 // 工作区内的文件用相对路径（短、可读）；工作区外的用绝对路径——

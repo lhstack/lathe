@@ -29,7 +29,8 @@ Lathe 是一个桌面 AI Agent 应用，面向在本地工作目录里阅读代�
 
 ## 桌面版与 Web 版
 
-桌面安装包分为 macOS arm64 / amd64 `.pkg` 与 Windows amd64 / arm64 NSIS `.exe`，Windows 安装器可在安装向导中选择目录。Web 包分为 Windows amd64 / arm64 `.zip`、Linux amd64 / arm64 `.tar.gz` 和 macOS arm64 / amd64 `.tar.gz`。安装桌面包后从应用启动；Web 包解压后，在终端运行其中的 `lathe`（Windows 为 `lathe.exe`），再打开终端打印的本机地址。
+桌面发行包包括 macOS arm64 / amd64 `.dmg`（将 `Lathe.app` 拖到镜像中的「Applications」快捷方式完成安装）与 Windows amd64 / arm64 便携 `.zip`。Web 包分为 Windows amd64 / arm64 `.zip`、Linux amd64 / arm64 `.tar.gz` 和 macOS arm64 / amd64 `.tar.gz`。安装桌面包后从应用启动；Web 包解压后，在终端运行其中的 `lathe`（Windows 为 `lathe.exe`），再打开终端打印的本机地址。
+
 
 桌面版和 Web 版首次启动时自动创建 `~/.lathe`，新文件权限为仅当前用户可访问；默认工作目录为 `~/.lathe/working`，同样仅当前用户可访问，并在首次启动时创建。`AGENT_DATA_DIR` 与 `AGENT_WORK_DIR` 可分别覆盖数据目录和工作目录。新建会话使用设置页指定的默认工作目录；未指定时使用上述默认值。旧版默认数据位于操作系统用户配置目录中的 Lathe；已有数据不会自动迁移。若要继续使用旧会话，启动前设置 `AGENT_DATA_DIR` 指向旧数据目录。迁移时请先退出 Lathe，再完整备份并手动搬移整个数据目录。
 
@@ -37,7 +38,14 @@ Web 版默认监听 `127.0.0.1:3210`，启动日志会输出访问令牌；浏�
 
 桌面与 Web 版均可在「设置 → 外观主题」切换亮色/暗色；偏好保存在该设备/浏览器的本地存储中，默认暗色。
 
-macOS 上的包尚未签名及公证。如果 Gatekeeper 提示“安装包已损坏，无法打开”，请先确认安装包来自 Lathe 官方发布，下载完成后与同版本的 `SHA256SUMS.txt` 对照校验。确认可信后，可在系统设置的「隐私与安全性」里允许该安装包；也可以在终端执行 `xattr -d com.apple.quarantine <安装包路径>` 后重新打开。此操作会移除 macOS 下载隔离标记，**只对已核验可信的包执行**。正式公开分发建议通过 Apple Developer ID 签名并完成公证；本项目当前打包流程不代替该流程。
+当前 macOS DMG 未使用 Apple Developer ID 签名及公证。安装时双击打开 DMG，将 `Lathe.app` 拖到镜像中的「Applications」快捷方式。若首次启动时 Gatekeeper 仍阻止打开，先确认文件来源可信，再对应用程序目录移除下载隔离标记：
+
+```bash
+xattr -dr com.apple.quarantine "/Applications/Lathe.app"
+```
+
+如果你把应用安装在其他位置，请将命令中的路径换成实际的 `Lathe.app` 路径。移除 quarantine 会绕过 macOS 的下载来源检查，不会添加开发者签名或公证；**只对已校验且信任的应用执行**。正式公开分发建议通过 Apple Developer ID 签名并完成公证。
+
 
 ## 开始使用
 

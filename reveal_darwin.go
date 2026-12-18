@@ -14,3 +14,13 @@ func revealInFileManager(abs string) error {
 	}
 	return nil
 }
+// openPathInFileManager opens a directory or reveals the referenced file in Finder.
+func openPathInFileManager(path string, isDir bool) error {
+	if isDir {
+		if err := exec.Command("open", path).Start(); err != nil {
+			return fmt.Errorf("在访达中打开目录失败: %w", err)
+		}
+		return nil
+	}
+	return revealInFileManager(path)
+}

@@ -53,6 +53,7 @@ import FilePreview from '../components/FilePreview'
 import ModelPicker, { type PickerSection } from '../components/ModelPicker'
 import SessionFiles from '../components/SessionFiles'
 import ApprovalDrawer from '../components/ApprovalDrawer'
+import { createRequestEpoch } from '../lib/requestEpoch.js'
 import QueueDrawer from '../components/QueueDrawer'
 import AskDrawer from '../components/AskDrawer'
 import QueuedEditor from '../components/QueuedEditor'
@@ -102,6 +103,7 @@ interface Props {
 /** 会话主区的两个视图：对话与轨迹。 */
 type ChatTab = 'chat' | 'trace'
 
+const INITIAL_MESSAGE_INDEX = 1_000_000_000
 /** 空状态展示的起步建议，覆盖工具链的主要入口。 */
 const SUGGESTIONS = [
   '帮我看看当前工作目录里有什么，并总结项目结构',
@@ -143,7 +145,24 @@ export default function ChatPanel({
   onSuggest,
   onContext,
 }: Props) {
-  const [items, setItems] = useState<ChatItem[]>([])
+  // 消息与虚拟索引一起更新，前插历史时保持视口锚点。
+  const [historyState, setHistoryState] = useState({
+    items: [] as ChatItem[],
+    firstItemIndex: INITIAL_MESSAGE_INDEX,
+    beforeSeq: 0,
+    earlierTurns: 0,
+    hasMore: false,
+    truncated: false,
+  })
+  const { items, firstItemIndex, earlierTurns, hasMore: hasOlderMessages, truncated: historyTruncated } = historyState
+  const historyRef = useRef(historyState)
+  useLayoutEffect(() => { historyRef.current = historyState }, [historyState])
+  const setItems = useCallback((update: ChatItem[] | ((previous: ChatItem[]) => ChatItem[])) => {
+    setHistoryState((current) => ({
+      ...current,
+      items: typeof update === 'function' ? update(current.items) : update,
+    }))
+  }, [])
   const [input, setInput] = useState('')
   const [chatRunning, setRunning] = useState(false)
   const [loading, setLoading] = useState(false)
@@ -159,6 +178,10 @@ export default function ChatPanel({
   const [todos, setTodos] = useState<TodoPayloadItem[]>([])
   // 用户向上滚动后不再自动跟随，改为显示「回到底部」。
   const [pinned, setPinned] = useState(true)
+  const historyRequestRef = useRef(createRequestEpoch())
+  const historyLoadingRef = useRef(false)
+  const [loadingOlderMessages, setLoadingOlderMessages] = useState(false)
+  const loadingOlderRef = useRef(false)
   // 排队中的消息条数：>0 时输入区显示「已排队 N 条」。
   const [pending, setPending] = useState(0)
   // 排队消息的快照：展开的抽屉直接渲染它，顺序即后端执行顺序。
@@ -201,8 +224,7 @@ export default function ChatPanel({
   const { message, modal } = AntApp.useApp()
 
   const sessionId = session.id
-  const threadRef = useRef<HTMLDivElement>(null)
-  const bottomRef = useRef<HTMLDivElement>(null)
+  const messageScrollRef = useRef<((index: number, align?: 'start' | 'end') => void) | null>(null)
   const inputRef = useRef<HTMLTextAreaElement | null>(null)
   // 当前轮的起始时间，用于计算「用时」。
   const turnStartedAtRef = useRef(0)
@@ -265,40 +287,135 @@ export default function ChatPanel({
   }, [])
 
   /**
-   * 回读历史并重建消息流。
-   *
-   * inFlight 表示后端回合仍在跑（卡在审批/工具执行）：
-   * 这时历史里「已声明但没结果」的工具调用必须显示「运行中」而不是「已中断」，
-   * 否则用户看到的就是「工具失败了」，而实际上只是在等审批。
-   *
-   * 返回重建后的完整列表，供挂载流程接回正在累积的气泡。
+   * 回读最新的历史窗口并重建消息流；更早消息由滚动到顶时分页补载。
    */
   const loadHistory = useCallback(async (inFlight = false): Promise<ChatItem[]> => {
+    const request = historyRequestRef.current.begin()
+    // 刷新历史会废弃正在进行的旧页请求；必须同时复位它的门闩，
+    // 否则旧请求的 finally 因 request 过期而不能替新状态清理。
+    loadingOlderRef.current = false
+    setLoadingOlderMessages(false)
+    const oldestSeq = historyRef.current.beforeSeq
+    const knownAtStart = new Set(historyRef.current.items.map((item) => item.id))
+    historyLoadingRef.current = true
+    loadingOlderRef.current = false
+    setLoadingOlderMessages(false)
     setLoading(true)
     try {
-      const history = await backend.listMessages(sessionId)
+      let page = await backend.listMessagePage(sessionId, 0, 80)
+      let history = page.messages
+      // 删除与压缩后刷新已浏览的窗口，所有页都按数据库事实重建。
+      while (historyRequestRef.current.isCurrent(request) && page.hasMore && oldestSeq > 0 && (history[0]?.seq ?? 0) > oldestSeq) {
+        page = await backend.listMessagePage(sessionId, history[0].seq, 80)
+        history = [...page.messages, ...history]
+      }
+      if (!historyRequestRef.current.isCurrent(request)) return []
       const loaded = groupHistory(history, inFlight)
-      setItems((prev) => {
-        // 挂载时后端回合可能还在跑：已累积的流式气泡与流式缓冲不在库里，
-        // 直接覆盖会丢掉在飞文字，随后的 delta 用新 id 重建气泡，
-        // 看起来就是「历史回放后消息乱了」。
-        // 因此只保留本地占位/流式项，其余以库为准。
-        //
-        // 但重挂载后流式气泡可能已经挂在库里的真实消息 id 上（见挂载流程），
-        // 无脑拼接就会出现两个同 id 条目（React 重复 key，界面上同一轮画两次）。
-        // 因此按 id 去重：库里的新快照优先，本地只额外提供库里还没有的条目。
-        const inflight = prev.filter((it) => it.pending || it.id.startsWith('stream-'))
-        if (inflight.length === 0) return loaded
-        const known = new Set(loaded.map((it) => it.id))
-        const extra = inflight.filter((it) => !known.has(it.id))
-        return extra.length === 0 ? loaded : [...loaded, ...extra]
+      const firstSeq = history[0]?.seq ?? 0
+      const lastSeq = history[history.length - 1]?.seq ?? 0
+      setHistoryState((previous) => {
+        let reconciled = loaded
+        if (inFlight) {
+          // 历史请求可能与实时 delta 并发：库里已出现刚 flush 的 assistant，
+          // 但前端 stream-* 气泡还在继续累积。合并成同一项，避免切会话时偶现拆成两条。
+          const live = [...previous.items].reverse().find((item) => item.role === 'assistant' && item.pending)
+          const tailIndex = loaded.length - 1
+          const persisted = loaded[tailIndex]
+          if (live?.id.startsWith('stream-') && persisted?.role === 'assistant') {
+            const content = live.content.startsWith(persisted.content)
+              ? live.content
+              : persisted.content.startsWith(live.content)
+                ? persisted.content
+                : joinParagraphs(persisted.content, live.content)
+            const reasoning = live.reasoning.startsWith(persisted.reasoning)
+              ? live.reasoning
+              : persisted.reasoning.startsWith(live.reasoning)
+                ? persisted.reasoning
+                : joinParagraphs(persisted.reasoning, live.reasoning)
+            const tools = [...persisted.tools]
+            for (const tool of live.tools) {
+              const index = tools.findIndex((item) => tool.callId
+                ? item.callId === tool.callId
+                : item.index === tool.index && item.name === tool.name)
+              if (index < 0) tools.push(tool)
+              else tools[index] = { ...tools[index], ...tool }
+            }
+            reconciled = [...loaded]
+            reconciled[tailIndex] = {
+              ...persisted,
+              ...live,
+              id: live.id,
+              seq: persisted.seq,
+              content,
+              reasoning,
+              tools,
+              promptTokens: Math.max(persisted.promptTokens, live.promptTokens),
+              completionTokens: Math.max(persisted.completionTokens, live.completionTokens),
+              feedback: live.feedback || persisted.feedback,
+              error: live.error || persisted.error,
+              pending: true,
+            }
+          }
+        }
+        const positions = new Map(reconciled.map((item, index) => [item.id, index]))
+        const extra = previous.items.filter((item) => !positions.has(item.id) && (
+          item.pending || item.id.startsWith('stream-') || (!knownAtStart.has(item.id) && item.seq > lastSeq)
+        ))
+        const anchor = previous.items.findIndex((item) => positions.has(item.id))
+        const nextAnchor = positions.get(previous.items[anchor]?.id) ?? 0
+        return {
+          items: [...reconciled, ...extra],
+          firstItemIndex: previous.firstItemIndex + (anchor >= 0 ? anchor - nextAnchor : 0),
+          beforeSeq: page.nextBeforeSeq || firstSeq,
+          earlierTurns: page.earlierTurns,
+          hasMore: page.hasMore,
+          truncated: page.truncated,
+        }
       })
       return loaded
     } catch (err) {
-      message.error(actionError('加载消息失败', err))
+      if (historyRequestRef.current.isCurrent(request)) message.error(actionError('加载消息失败', err))
       return []
     } finally {
-      setLoading(false)
+      if (historyRequestRef.current.isCurrent(request)) {
+        historyLoadingRef.current = false
+        setLoading(false)
+      }
+    }
+  }, [sessionId, message])
+
+  const loadOlderMessages = useCallback(async () => {
+    const { beforeSeq, hasMore } = historyRef.current
+    if (!hasMore || historyLoadingRef.current || loadingOlderRef.current || beforeSeq <= 0) return false
+    const request = historyRequestRef.current.current()
+    setPinned(false)
+    loadingOlderRef.current = true
+    setLoadingOlderMessages(true)
+    try {
+      const page = await backend.listMessagePage(sessionId, beforeSeq, 80)
+      if (!historyRequestRef.current.isCurrent(request)) return false
+      const older = groupHistory(page.messages)
+      setHistoryState((previous) => {
+        const known = new Set(previous.items.map((item) => item.id))
+        const added = older.filter((item) => !known.has(item.id))
+        return {
+          items: [...added, ...previous.items],
+          firstItemIndex: previous.firstItemIndex - added.length,
+          beforeSeq: page.nextBeforeSeq || page.messages[0]?.seq || beforeSeq,
+          earlierTurns: page.earlierTurns,
+          hasMore: page.hasMore && added.length > 0,
+          truncated: page.truncated,
+        }
+      })
+      return older.length > 0
+    } catch (err) {
+      if (historyRequestRef.current.isCurrent(request)) message.error(actionError('加载更早消息失败', err))
+      return false
+    } finally {
+      if (historyRequestRef.current.isCurrent(request)) {
+        loadingOlderRef.current = false
+        setLoadingOlderMessages(false)
+      }
     }
   }, [sessionId, message])
 
@@ -345,6 +462,11 @@ export default function ChatPanel({
     resetTypewriter()
     streamIdRef.current = ''
     pendingUserIdsRef.current = []
+    historyLoadingRef.current = false
+    loadingOlderRef.current = false
+    setLoading(false)
+    setLoadingOlderMessages(false)
+    setHistoryState({ items: [], firstItemIndex: INITIAL_MESSAGE_INDEX, beforeSeq: 0, earlierTurns: 0, hasMore: false, truncated: false })
     setRunning(false)
     setPending(0)
     setQueued([])
@@ -411,7 +533,10 @@ export default function ChatPanel({
         setAsks(value.asks ?? [])
       })
       .catch(() => {})
-    return () => { active = false }
+    return () => {
+      active = false
+      historyRequestRef.current.invalidate()
+    }
   }, [loadHistory, loadUsage, loadTodos, resetTypewriter, sessionId])
 
   // 事件只在当前会话内生效。
@@ -489,33 +614,31 @@ export default function ChatPanel({
       const draft = pendingUserDraftsRef.current.get(localId)
       pendingUserDraftsRef.current.delete(localId)
       setItems((prev) => {
-        // 若已有占位项（例如重生成等路径），仍按 id 原地替换。
-        const replaced = prev.map((it) =>
-          it.id === localId ? { ...it, id: payload.messageId, seq: payload.seq } : it,
-        )
-        if (!draft) return replaced
-        if (replaced.some((it) => it.id === payload.messageId)) return replaced
-        return [
-          ...replaced,
-          {
-            id: payload.messageId,
-            seq: payload.seq,
-            role: 'user',
-            content: draft.content,
-            reasoning: '',
-            tools: [],
-            attachments: draft.attachments,
-            pending: false,
-            error: '',
-            createdAt: Date.now(),
-            promptTokens: 0,
-            completionTokens: 0,
-            feedback: '',
-            durationMs: 0,
-            stopped: false,
-            continued: false,
-          },
-        ]
+        const existing = prev.find((item) => item.id === localId || item.id === payload.messageId)
+        if (!draft && !existing) return prev
+        const confirmed: ChatItem = existing
+          ? { ...existing, id: payload.messageId, seq: payload.seq, role: 'user', pending: false }
+          : {
+              id: payload.messageId,
+              seq: payload.seq,
+              role: 'user',
+              content: draft!.content,
+              reasoning: '',
+              tools: [],
+              attachments: draft!.attachments,
+              pending: false,
+              error: '',
+              createdAt: Date.now(),
+              promptTokens: 0,
+              completionTokens: 0,
+              feedback: '',
+              durationMs: 0,
+              stopped: false,
+              continued: false,
+            }
+        // 回执 seq 是持久顺序；不要简单 append，否则慢回执会落到后续回复之后。
+        const rest = prev.filter((item) => item.id !== localId && item.id !== payload.messageId)
+        return insertBySeq(rest, confirmed)
       })
     })
 
@@ -565,8 +688,8 @@ export default function ChatPanel({
       const elapsed = turnStartedAtRef.current ? Date.now() - turnStartedAtRef.current : 0
       if (id) {
         flushTypewriter(id)
-        setItems((prev) =>
-          prev.map((it) =>
+        setItems((prev) => {
+          const updated = prev.map((it) =>
             it.id === id
               ? {
                   ...it,
@@ -576,21 +699,18 @@ export default function ChatPanel({
                   seq: payload.seq ?? it.seq,
                   pending: false,
                   durationMs: elapsed,
-                  // 停止是后端事实：重启后前端本地标记早已不存在，
-                  // 只靠 stoppedRef 会让真正被停的回合显示成「完成」。
                   stopped: payload.stopped || stoppedRef.current,
-                  // 队列里还有下一条：这不是整段结束，
-                  // 不能用「已停止/完成」收尾，也不要显示尾部结论。
                   continued: payload.more || false,
-                  // 失败信息落到同一个气泡：后端已把错误与内容并进同一条事件，
-                  // 这里再当成独立错误另建气泡就会变成两张。
                   error: payload.error
                     ? humanizeError(payload.error, '这一轮执行失败了')
                     : it.error,
                 }
               : it,
-          ),
-        )
+          )
+          const finalized = updated.find((item) => item.id === (payload.messageId || id))
+          if (!finalized || finalized.seq <= 0) return updated
+          return insertBySeq(updated.filter((item) => item.id !== finalized.id), finalized)
+        })
       } else if (payload.error) {
         // 没拿到流式气泡但又真的报错了：建一条只带错误的气泡，
         // 不能静默（否则用户看不到任何失败反馈）。
@@ -796,37 +916,26 @@ export default function ChatPanel({
     }
   }, [sessionId, message, onFinished, resetTypewriter, startTypewriter, flushTypewriter, loadHistory])
 
-  // 流式输出在浏览器测量底部标记前完成跟随，避免大段新内容把跟随状态关掉。
+  const handleVirtualizerReady = useCallback((scroll: (index: number, align?: 'start' | 'end') => void) => {
+    messageScrollRef.current = scroll
+  }, [])
+
+  // 仅在消息数量、运行状态或视图切换时定位；流式内容每次增量更新都强制滚动，
+  // 会与 Virtuoso 的尺寸测量/滚动锚点抢位置，造成列表上下抖动。
   useLayoutEffect(() => {
-    const node = threadRef.current
-    if (node && pinned) node.scrollTop = node.scrollHeight
-  }, [items, running, pinned, tab, loading])
+    if (pinned && items.length > 0) messageScrollRef.current?.(items.length - 1, 'end')
+  }, [items.length, running, tab, loading])
+
+  const handleAtBottomChange = useCallback((atBottom: boolean) => setPinned(atBottom), [])
 
   useEffect(() => {
-    return () => {
-      resetTypewriter()
-    }
+    return () => { resetTypewriter() }
   }, [resetTypewriter])
-
-  // 折叠工具列表时 scrollTop 可能一直是 0，浏览器不会触发 scroll。
-  // 直接观察消息末尾，滚动、内容伸缩和窗口缩放都沿用 60px 的跟随范围。
-  useEffect(() => {
-    const root = threadRef.current
-    const bottom = bottomRef.current
-    if (!root || !bottom) return
-    const observer = new IntersectionObserver(
-      ([entry]) => setPinned(entry.isIntersecting),
-      { root, rootMargin: '0px 0px 60px 0px' },
-    )
-    observer.observe(bottom)
-    return () => observer.disconnect()
-  }, [tab])
 
   const scrollToBottom = useCallback(() => {
     setPinned(true)
-    const node = threadRef.current
-    if (node) node.scrollTop = node.scrollHeight
-  }, [])
+    if (items.length > 0) messageScrollRef.current?.(items.length - 1, 'end')
+  }, [items.length])
 
   /** 回传审批裁决；裁决一个少一个，失败则把它放回列表。 */
   const handleDecide = useCallback(
@@ -1032,7 +1141,6 @@ export default function ChatPanel({
       )
     }
     resetTypewriter()
-    streamIdRef.current = ''
     setRunning(false)
     // 后端停止会一并释放挂起的审批与提问，但它们的卡片只活在前端 state 里。
     // 不在这里清掉，界面会留着一张永远无法推进的卡：点下去只会拿到
@@ -1098,10 +1206,13 @@ export default function ChatPanel({
         try {
           await backend.clearSessionMessages(sessionId)
           setRetries([])
-          setItems([])
+          historyRequestRef.current.invalidate()
+          historyLoadingRef.current = false
+          loadingOlderRef.current = false
+          setLoading(false)
+          setLoadingOlderMessages(false)
+          setHistoryState({ items: [], firstItemIndex: INITIAL_MESSAGE_INDEX, beforeSeq: 0, earlierTurns: 0, hasMore: false, truncated: false })
           // 待办清单随历史一起清掉（后端已删，这里同步本地）：
-          // 只清 items 不补这一行，面板会继续挂着上一份清单，
-          // 而那正是用户报的「清空会话了，待办还有」。
           setTodos([])
           setTurnCursor(0)
           message.success('聊天记录已清空')
@@ -1350,7 +1461,8 @@ export default function ChatPanel({
 
   const canSend = (input.trim().length > 0 || drafts.length > 0) && !running
   const showEmpty = !loading && items.length === 0
-  const currentTurn = turnCursor > 0 ? turnCursor : turns.length
+  const totalTurns = earlierTurns + turns.length
+  const currentTurn = turnCursor > 0 ? Math.min(turnCursor, totalTurns) : totalTurns
 
   // 把实时状态上报给外层：待办、运行中、会话累计用量。
   useEffect(() => {
@@ -1365,22 +1477,17 @@ export default function ChatPanel({
   }, [onContext, todos, running, usage, streamContext, session.contextUsed])
 
   /** 跳到指定轮：滚到该轮用户消息的位置，切换回对话视图。 */
-  const jumpToTurn = useCallback(
-    (turn: number) => {
-      const index = turns[turn - 1]
-      if (index === undefined) return
-      setTurnCursor(turn)
-      setTab('chat')
-      // 等目录切换与渲染完成后再定位，否则量到的是切换前的高度。
-      window.setTimeout(() => {
-        const node = threadRef.current
-        const target = node?.querySelector<HTMLElement>(`[data-index="${index}"]`)
-        if (!node || !target) return
-        node.scrollTop = target.offsetTop - node.offsetTop - 12
-      }, 0)
-    },
-    [turns],
-  )
+  const jumpToTurn = useCallback(async (turn: number) => {
+    setTurnCursor(turn)
+    setPinned(false)
+    setTab('chat')
+    if (turn <= historyRef.current.earlierTurns && !await loadOlderMessages()) return
+    window.setTimeout(() => {
+      const current = historyRef.current
+      const index = turnStarts(current.items)[turn - current.earlierTurns - 1]
+      if (index !== undefined) messageScrollRef.current?.(index, 'start')
+    }, 0)
+  }, [loadOlderMessages])
 
   /**
    * 待办跳转：找到正文提到这一项的最后一轮并滚过去。
@@ -1400,17 +1507,8 @@ export default function ChatPanel({
         }
       })
       window.setTimeout(() => {
-        const node = threadRef.current
-        if (!node) return
         const index = target >= 0 ? target : items.length - 1
-        const el = node.querySelector<HTMLElement>(`[data-index="${index}"]`)
-        if (el) {
-          node.scrollTop = el.offsetTop - node.offsetTop - 12
-          return
-        }
-        // 找不到锚点时至少滚到底部（最新进度所在处）。
-        node.scrollTop = node.scrollHeight
-        setPinned(true)
+        if (index >= 0) messageScrollRef.current?.(index, target >= 0 ? 'start' : 'end')
       }, 0)
     },
     [items],
@@ -1437,21 +1535,21 @@ export default function ChatPanel({
             <button
               type="button"
               className="icon-btn"
-              disabled={currentTurn <= 1}
+              disabled={currentTurn <= 1 || loading || loadingOlderMessages}
               title="上一轮"
-              onClick={() => jumpToTurn(Math.max(currentTurn - 1, 1))}
+              onClick={() => void jumpToTurn(Math.max(currentTurn - 1, 1))}
             >
               ‹
             </button>
             <span className="chat-turn-label">
-              第 {currentTurn} / {turns.length} 轮
+              第 {currentTurn} / {totalTurns} 轮
             </span>
             <button
               type="button"
               className="icon-btn"
-              disabled={currentTurn >= turns.length}
+              disabled={currentTurn >= totalTurns || loading || loadingOlderMessages}
               title="下一轮"
-              onClick={() => jumpToTurn(Math.min(currentTurn + 1, turns.length))}
+              onClick={() => void jumpToTurn(Math.min(currentTurn + 1, totalTurns))}
             >
               ›
             </button>
@@ -1497,12 +1595,13 @@ export default function ChatPanel({
       </div>
 
       {tab === 'trace' ? (
-        <TracePanel items={items} />
+        <TracePanel items={items} earlierTurns={earlierTurns} hasOlderMessages={hasOlderMessages}
+          loadingOlderMessages={loadingOlderMessages} onLoadOlder={loadOlderMessages} />
       ) : (
         <>
           {/* 消息流 */}
-          <div className="thread" ref={threadRef}>
-            {loading ? (
+          <div className="thread">
+            {loading && items.length === 0 ? (
               <div style={{ textAlign: 'center', marginTop: 60, color: 'var(--text-muted)' }}>
                 正在加载…
               </div>
@@ -1529,6 +1628,11 @@ export default function ChatPanel({
             ) : (
               <MessageList
                 items={items}
+                firstItemIndex={firstItemIndex}
+                hasOlderMessages={hasOlderMessages}
+                historyTruncated={historyTruncated}
+                loadingOlderMessages={loadingOlderMessages}
+                onLoadOlder={loadOlderMessages}
                 onRegenerate={handleRegenerate}
                 onFeedback={handleFeedback}
                 onBranch={handleBranchRow}
@@ -1536,6 +1640,8 @@ export default function ChatPanel({
                 onCancelTool={handleCancelTool}
                 onOpenPath={handleOpenPath}
                 sessionId={sessionId}
+                onVirtualizerReady={handleVirtualizerReady}
+                onAtBottomChange={handleAtBottomChange}
               />
             )}
             {running && !compacting ? (
@@ -1546,7 +1652,6 @@ export default function ChatPanel({
                 <span>正在生成…</span>
               </div>
             ) : null}
-            <div ref={bottomRef} style={{ flex: '0 0 1px' }} />
           </div>
 
           {!pinned ? (
@@ -1956,6 +2061,14 @@ function joinParagraphs(prev: string, next: string): string {
   if (!next) return prev
   if (!prev) return next
   return `${prev}\n\n${next}`
+}
+
+/** 按数据库 seq 插入已确认消息，保留尚未落库的流式项相对位置。 */
+function insertBySeq(items: ChatItem[], item: ChatItem): ChatItem[] {
+  const index = items.findIndex((current) => current.seq <= 0 || current.seq > item.seq)
+  return index < 0
+    ? [...items, item]
+    : [...items.slice(0, index), item, ...items.slice(index)]
 }
 
 /** 后端返回的待办状态是字符串，归一化成界面联合类型；未知值按 pending 处理。 */

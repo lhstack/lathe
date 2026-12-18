@@ -1,9 +1,11 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useState, type ReactElement } from 'react'
 import { App as AntApp, Image } from 'antd'
 import { SoundOutlined, VideoCameraOutlined } from '@ant-design/icons'
 import { backend } from '../api/backend'
 import { isExternalURL } from '../lib/markdownTarget'
 import { previewKind } from '../lib/previewKind'
+import WorkspaceResourceContextMenu from './WorkspaceResourceContextMenu'
+
 
 /** 正文里出现的内联媒体类型。 */
 type MediaKind = 'image' | 'video' | 'audio' | 'other'
@@ -89,6 +91,10 @@ export default function MarkdownImage({ src, alt, sessionId, onOpen }: Props) {
   const label = alt?.trim() || baseName(src)
   const { message } = AntApp.useApp()
 
+  const withResourceMenu = (node: ReactElement) => /^(https?:|data:|blob:)/i.test(src.trim())
+    ? node
+        : <WorkspaceResourceContextMenu sessionId={sessionId} path={src} imageDataUrl={kind === 'image' ? resolved : undefined}>{node}</WorkspaceResourceContextMenu>
+
   const [resolved, setResolved] = useState(() => {
     if (isExternalURL(src)) return src
     return dataURLCache.get(key) ?? ''
@@ -143,10 +149,10 @@ export default function MarkdownImage({ src, alt, sessionId, onOpen }: Props) {
   const previewItems = useMemo(() => [resolved], [resolved])
 
   if (kind === 'image' && failed) {
-    return (
+    return withResourceMenu(
       <span className="md-media md-media-fallback" title={failed}>
         图片无法显示：{src}
-      </span>
+      </span>,
     )
   }
 
@@ -154,14 +160,11 @@ export default function MarkdownImage({ src, alt, sessionId, onOpen }: Props) {
     // 视频/音频/未知类型：固定尺寸占位块，点击交给预览弹窗。
     const text = kind === 'video' ? '视频' : kind === 'audio' ? '音频' : '文件'
     const icon = kind === 'video' ? <VideoCameraOutlined /> : kind === 'audio' ? <SoundOutlined /> : null
-    return (
+    const chip = (
       <button
         type="button"
         className="md-media md-media-chip"
         onClick={() => {
-          // 网络地址不交给本地预览：它会作为路径去读磁盘，必然失败
-          // （用户实测看到的就是「打开预览失败：CreateFile D:\...\https:\...」）。
-          // 这类地址没法在本地弹窗里播放，就地说明比静默无反应有用。
           if (isExternalURL(src)) {
             void message.info('网络地址的媒体无法在本地预览，可在浏览器中打开')
             return
@@ -176,18 +179,18 @@ export default function MarkdownImage({ src, alt, sessionId, onOpen }: Props) {
         <span className="md-media-meta">{text}</span>
       </button>
     )
+    return withResourceMenu(chip)
   }
 
   if (!resolved) {
-    return (
+    return withResourceMenu(
       <span className="md-media md-media-fallback">
         <span className="md-media-name">{label}</span>
         <span className="md-media-meta">载入中…</span>
-      </span>
+      </span>,
     )
   }
-
-  return (
+  const image = (
     <Image
       className="md-media md-media-image"
       src={previewItems[0]}
@@ -195,8 +198,13 @@ export default function MarkdownImage({ src, alt, sessionId, onOpen }: Props) {
       width={THUMB_WIDTH}
       height={THUMB_HEIGHT}
       style={{ objectFit: 'contain' }}
-      // mask 文案与附件缩略图一致，让两处交互看起来是同一个东西。
-      preview={{ mask: '预览', src: previewItems[0] }}
+      // 缩略图与大图预览层分别包裹，预览层渲染在 Portal 内。
+      preview={{
+        mask: '预览',
+        src: previewItems[0],
+        imageRender: (previewImage) => withResourceMenu(previewImage as ReactElement),
+      }}
     />
   )
+  return withResourceMenu(image)
 }

@@ -21,7 +21,8 @@ const source = readFileSync(path.join(here, 'markdownTarget.ts'), 'utf8')
 // 注意：外链判定（isExternalURL）就定义在本文件里，它是解析器的一部分。
 const contract = [
   ['外链判定 https/http/data/blob', /https\?:\|data:\|blob:/i],
-  ['剥 file:/// 前缀', /file:\\\/\\\/\\\//],
+  ['剥 file:/// 前缀', /file:\/\/\//],
+  ['百分号编码路径解码', /decodeURIComponent/],
   ['行号锚点 L<行>-L<行>', /L\(\\d\+\)\(\?:-L\(\\d\+\)\)\?/],
 ]
 for (const [label, pattern] of contract) {
@@ -42,7 +43,17 @@ function isExternalURL(value) {
   return /^(https?:|data:|blob:)/i.test(value.trim())
 }
 function stripFileProtocol(value) {
-  return value.replace(/^file:\/\/\//i, '').replace(/^file:\/\//i, '')
+  let path = value.replace(/^file:/i, '')
+  if (/^\/\/localhost\//i.test(path)) path = path.slice('//localhost'.length)
+  if (path.startsWith('///')) {
+    path = path.slice(3)
+    return /^[a-z]:[\\/]/i.test(path) ? path : `/${path}`
+  }
+  if (/^\/[a-z]:[\\/]/i.test(path)) return path.slice(1)
+  return path
+}
+function decodePath(value) {
+  try { return decodeURIComponent(value) } catch { return value }
 }
 function splitLineAnchor(value) {
   const hashIndex = value.indexOf('#')
@@ -59,8 +70,8 @@ function parseMarkdownTarget(raw) {
   if (isExternalURL(value)) return { kind: 'external', value, line: 0 }
   const local = /^file:/i.test(value) ? stripFileProtocol(value) : value
   const { path: p, line, anchor } = splitLineAnchor(local)
-  if (anchor) return { kind: 'anchor', value: p, line: 0 }
-  return { kind: 'path', value: p.trim(), line }
+  if (anchor) return { kind: 'anchor', value: decodePath(p), line: 0 }
+  return { kind: 'path', value: decodePath(p.trim()), line }
 }
 
 const cases = [
@@ -68,6 +79,12 @@ const cases = [
   ['preview.png', 'path', 'preview.png', 0],
   ['D:/Projects/Go/brain/preview.png', 'path', 'D:/Projects/Go/brain/preview.png', 0],
   ['file:///D:/Projects/Go/brain/preview.png', 'path', 'D:/Projects/Go/brain/preview.png', 0],
+  // file:// URI 与普通相对路径中的 URL 编码都先解码，再按扩展名选 PDF/XLSX/DOCX 预览。
+  ['file:///D:/Projects/Go/My%20Docs/report%20final.pdf', 'path', 'D:/Projects/Go/My Docs/report final.pdf', 0],
+  ['D:/Projects/Go/My%20Docs/sales%20report.xlsx', 'path', 'D:/Projects/Go/My Docs/sales report.xlsx', 0],
+  ['file:///D:/Projects/Go/My%20Docs/contract%20draft.docx', 'path', 'D:/Projects/Go/My Docs/contract draft.docx', 0],
+  ['file:///home/user/My%20Docs/report.pdf', 'path', '/home/user/My Docs/report.pdf', 0],
+  ['file:///D:/Projects/Go/a%23b.pdf#L2', 'path', 'D:/Projects/Go/a#b.pdf', 2],
   ['https://picsum.photos/seed/brain/600/400', 'external', 'https://picsum.photos/seed/brain/600/400', 0],
   ['http://example.com/a.png', 'external', 'http://example.com/a.png', 0],
   // 行号锚点

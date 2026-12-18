@@ -100,6 +100,156 @@ func TestAppendMessageAssignsMonotonicSeq(t *testing.T) {
 	}
 }
 
+func TestListMessagesPageKeepsTurnsTogether(t *testing.T) {
+	ctx := context.Background()
+	st := newTestStore(t)
+	providerID, modelID := seedProvider(t, st)
+	for _, id := range []string{"paged", "empty", "other"} {
+		if _, err := st.CreateSession(ctx, Session{ID: id, Title: id, ProviderID: providerID, ModelID: modelID}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	page, err := st.ListMessagesPage(ctx, "empty", 0, 3)
+	if err != nil || len(page.Messages) != 0 || page.Messages == nil || page.HasMore || page.EarlierTurns != 0 {
+		t.Fatalf("empty page = %+v, err = %v", page, err)
+	}
+	rows := []Message{
+		{ID: "u1", Role: "user", Content: "first"},
+		{ID: "a1", Role: "assistant", Content: "answer"},
+		{ID: "u2", Role: "user", Content: "second"},
+		{ID: "a2-call", Role: "assistant", ToolCalls: []ToolCall{{ID: "call", Name: "read", Arguments: `{}`}}},
+		{ID: "tool", Role: "tool", ToolCallID: "call", ToolName: "read", Content: "result"},
+		{ID: "a2", Role: "assistant", Content: "tool answer"},
+		{ID: "u3", Role: "user", Content: "third"},
+		{ID: "a3", Role: "assistant", Content: "latest"},
+	}
+	for _, row := range rows {
+		row.SessionID = "paged"
+		if _, err := st.AppendMessage(ctx, row); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := st.AppendMessage(ctx, Message{ID: "other-user", SessionID: "other", Role: "user"}); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name         string
+		before       int64
+		limit        int
+		first, last  int64
+		earlierTurns int
+		hasMore      bool
+		truncated    bool
+	}{
+		{name: "newest oversized turn", limit: 1, first: 8, last: 8, earlierTurns: 2, hasMore: true, truncated: true},
+		{name: "newest complete turn", limit: 3, first: 7, last: 8, earlierTurns: 2, hasMore: true},
+		{name: "oversized previous turn chunk", before: 7, limit: 2, first: 5, last: 6, earlierTurns: 2, hasMore: true, truncated: true},
+		{name: "oldest page", before: 3, limit: 3, first: 1, last: 2},
+		{name: "default limit", first: 1, last: 8},
+		{name: "before first", before: 1, limit: 3},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			page, err := st.ListMessagesPage(ctx, "paged", tc.before, tc.limit)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantLen := int(tc.last - tc.first + 1)
+			if tc.first == 0 {
+				wantLen = 0
+			}
+			if len(page.Messages) != wantLen || page.HasMore != tc.hasMore || page.EarlierTurns != tc.earlierTurns || page.Truncated != tc.truncated {
+				t.Fatalf("page has %d rows, hasMore=%v, earlierTurns=%d, truncated=%v, want %d, %v, %d, %v", len(page.Messages), page.HasMore, page.EarlierTurns, page.Truncated, wantLen, tc.hasMore, tc.earlierTurns, tc.truncated)
+			}
+			if len(page.Messages) > tc.limit && tc.limit > 0 {
+				t.Fatalf("page exceeded limit: got %d, limit %d", len(page.Messages), tc.limit)
+			}
+			if len(page.Messages) > 0 && page.NextBeforeSeq != page.Messages[0].Seq {
+				t.Fatalf("next cursor = %d, first seq = %d", page.NextBeforeSeq, page.Messages[0].Seq)
+			}
+			for i, row := range page.Messages {
+				if row.SessionID != "paged" || row.Seq != tc.first+int64(i) {
+					t.Fatalf("unexpected row %d: %+v", i, row)
+				}
+				if row.ID == "a2-call" && (len(row.ToolCalls) != 1 || row.ToolCalls[0].ID != "call") {
+					t.Fatalf("tool calls lost: %+v", row)
+				}
+			}
+		})
+	}
+	// A deletion leaves sequence gaps. An append after the cursor must stay in the newest page.
+	if _, err := st.DeleteMessage(ctx, "paged", "u1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AppendMessage(ctx, Message{ID: "u4", SessionID: "paged", Role: "user"}); err != nil {
+		t.Fatal(err)
+	}
+	page, err = st.ListMessagesPage(ctx, "paged", 7, 2)
+	if err != nil || len(page.Messages) != 2 || page.Messages[0].Seq != 5 || !page.HasMore || page.EarlierTurns != 1 || !page.Truncated {
+		t.Fatalf("page after deletion and append = %+v, err = %v", page, err)
+	}
+
+	// Walk every page through the intra-turn chunk and sequence gap. Cursors
+	// must strictly decrease, and the reconstructed history must contain each
+	// surviving row exactly once.
+	var collected []Message
+	seen := make(map[int64]bool)
+	cursor := int64(0)
+	for pages := 0; pages < 10; pages++ {
+		page, err := st.ListMessagesPage(ctx, "paged", cursor, 2)
+		if err != nil {
+			t.Fatalf("page cursor %d: %v", cursor, err)
+		}
+		if len(page.Messages) > 2 {
+			t.Fatalf("page cursor %d exceeded limit: %d", cursor, len(page.Messages))
+		}
+		for _, row := range page.Messages {
+			if seen[row.Seq] {
+				t.Fatalf("duplicate sequence %d", row.Seq)
+			}
+			seen[row.Seq] = true
+		}
+		collected = append(append([]Message(nil), page.Messages...), collected...)
+		if !page.HasMore {
+			break
+		}
+		if page.NextBeforeSeq <= 0 || (cursor > 0 && page.NextBeforeSeq >= cursor) {
+			t.Fatalf("cursor did not move backwards: old=%d next=%d", cursor, page.NextBeforeSeq)
+		}
+		cursor = page.NextBeforeSeq
+		if pages == 9 {
+			t.Fatal("pagination did not terminate")
+		}
+	}
+	wantIDs := []string{"u2", "a2-call", "tool", "a2", "u3", "a3", "u4"}
+	if len(collected) != len(wantIDs) {
+		t.Fatalf("collected %d rows, want %d: %+v", len(collected), len(wantIDs), collected)
+	}
+	for index, wantID := range wantIDs {
+		if collected[index].ID != wantID {
+			t.Fatalf("row %d = %q, want %q", index, collected[index].ID, wantID)
+		}
+	}
+}
+
+func TestListMessagesPageSupportsHistoryWithoutUser(t *testing.T) {
+	ctx := context.Background()
+	st := newTestStore(t)
+	providerID, modelID := seedProvider(t, st)
+	if _, err := st.CreateSession(ctx, Session{ID: "s", Title: "legacy", ProviderID: providerID, ModelID: modelID}); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		if _, err := st.AppendMessage(ctx, Message{ID: fmt.Sprintf("a%d", i), SessionID: "s", Role: "assistant"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	page, err := st.ListMessagesPage(ctx, "s", 0, 1)
+	if err != nil || len(page.Messages) != 1 || page.Messages[0].Seq != 3 || !page.HasMore || page.EarlierTurns != 0 || !page.Truncated {
+		t.Fatalf("legacy page = %+v, err = %v", page, err)
+	}
+}
+
 func TestMarkSummarizedAdvancesBoundary(t *testing.T) {
 	ctx := context.Background()
 	st := newTestStore(t)
@@ -816,9 +966,10 @@ func TestUsageAggregatesAcrossSessions(t *testing.T) {
 		}
 	}
 	messages := []Message{
-		{ID: "m1", SessionID: "s1", Role: "assistant", PromptTokens: 100, CompletionTokens: 20},
-		{ID: "m2", SessionID: "s1", Role: "assistant", PromptTokens: 200, CompletionTokens: 30},
-		{ID: "m3", SessionID: "s2", Role: "assistant", PromptTokens: 50, CompletionTokens: 5},
+		{ID: "m1", SessionID: "s1", Role: "assistant", PromptTokens: 100, CompletionTokens: 20, CachedTokens: 25},
+		{ID: "m2", SessionID: "s1", Role: "assistant", PromptTokens: 200, CompletionTokens: 30, CachedTokens: 80},
+		{ID: "m3", SessionID: "s2", Role: "assistant", PromptTokens: 50, CompletionTokens: 5, CachedTokens: 10},
+		{ID: "m4", SessionID: "s2", Role: "assistant", PromptTokens: 40, cacheUnknown: true},
 	}
 	for _, msg := range messages {
 		if _, err := st.AppendMessage(ctx, msg); err != nil {
@@ -830,8 +981,8 @@ func TestUsageAggregatesAcrossSessions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("usage totals all: %v", err)
 	}
-	if total.PromptTokens != 350 || total.CompletionTokens != 55 {
-		t.Fatalf("totals = %+v, want 350/55", total)
+	if total.PromptTokens != 390 || total.CompletionTokens != 55 || total.CachedTokens != 115 || total.CacheInputTokens != 350 {
+		t.Fatalf("totals = %+v, want 390/55/115 with 350 cache-known input", total)
 	}
 
 	rows, err := st.UsageBySession(ctx, 0)
@@ -841,11 +992,11 @@ func TestUsageAggregatesAcrossSessions(t *testing.T) {
 	if len(rows) != 2 {
 		t.Fatalf("rows = %d, want 2", len(rows))
 	}
-	if rows[0].SessionID != "s1" || rows[0].PromptTokens != 300 || rows[0].Messages != 2 {
-		t.Fatalf("top row = %+v, want s1 300 over 2 messages", rows[0])
+	if rows[0].SessionID != "s1" || rows[0].PromptTokens != 300 || rows[0].CachedTokens != 105 || rows[0].CacheInputTokens != 300 || rows[0].Messages != 2 {
+		t.Fatalf("top row = %+v, want s1 300 prompt / 105 cached over 2 messages", rows[0])
 	}
-	if rows[1].SessionID != "s2" || rows[1].PromptTokens != 50 {
-		t.Fatalf("second row = %+v, want s2 50", rows[1])
+	if rows[1].SessionID != "s2" || rows[1].PromptTokens != 90 || rows[1].CachedTokens != 10 || rows[1].CacheInputTokens != 50 {
+		t.Fatalf("second row = %+v, want s2 90 prompt / 10 cached / 50 cache-known input", rows[1])
 	}
 }
 

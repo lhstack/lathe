@@ -22,10 +22,27 @@ export function isExternalURL(value: string): boolean {
   return /^(https?:|data:|blob:)/i.test(value.trim())
 }
 
-/** 去掉 `file:///D:/x` 这类前缀，得到本地路径。 */
+/** 将 file URI 还原为工作区路径，并保留 POSIX 绝对路径的开头斜杠。 */
 function stripFileProtocol(value: string): string {
-  // file:///D:/a/b → D:/a/b；file:///home/a/b → /home/a/b
-  return value.replace(/^file:\/\/\//i, '').replace(/^file:\/\//i, '')
+  let path = value.replace(/^file:/i, '')
+  if (/^\/\/localhost\//i.test(path)) path = path.slice('//localhost'.length)
+  if (path.startsWith('///')) {
+    path = path.slice(3)
+    return /^[a-z]:[\\/]/i.test(path) ? path : `/${path}`
+  }
+  // URL.pathname 对 Windows 盘符会多一个前导斜杠：/D:/x → D:/x。
+  if (/^\/[a-z]:[\\/]/i.test(path)) return path.slice(1)
+  return path
+}
+
+/** URL 中的中文、空格等路径片段需要还原后再交给后端文件预览。 */
+function decodePath(value: string): string {
+  try {
+    return decodeURIComponent(value)
+  } catch {
+    // 模型偶尔会输出不完整的 `%` 转义；保留原文，让后端给出明确的文件错误。
+    return value
+  }
 }
 
 /**
@@ -65,7 +82,7 @@ export function parseMarkdownTarget(raw: string): MarkdownTarget {
   const local = /^file:/i.test(value) ? stripFileProtocol(value) : value
   const { path, line, anchor } = splitLineAnchor(local)
   if (anchor) {
-    return { kind: 'anchor', value: path, line: 0 }
+    return { kind: 'anchor', value: decodePath(path), line: 0 }
   }
-  return { kind: 'path', value: path.trim(), line }
+  return { kind: 'path', value: decodePath(path.trim()), line }
 }

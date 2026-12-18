@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"strings"
+	"sync"
 
 	"github.com/google/uuid"
 	"github.com/wailsapp/wails/v2/pkg/runtime"
@@ -14,21 +15,25 @@ import (
 	"lathe/internal/clipboard"
 	"lathe/internal/config"
 	"lathe/internal/events"
+	"lathe/internal/filesystem"
 	"lathe/internal/mcps"
 	"lathe/internal/mockmodel"
 	"lathe/internal/provider"
 	"lathe/internal/shell"
 	"lathe/internal/store"
+	"lathe/internal/terminal"
 	"lathe/internal/tools"
 )
 
 // App 是 Wails 绑定层：这里导出的方法即前端可调用的 API。
 type App struct {
-	ctx       context.Context
-	cfg       *config.Config
-	store     *store.Store
-	service   *chat.Service
-	webEvents chat.Emitter
+	ctx        context.Context
+	cfg        *config.Config
+	store      *store.Store
+	service    *chat.Service
+	webEvents  chat.Emitter
+	terminalMu sync.Mutex
+	terminals  *terminal.Manager
 	// quit 是宿主注册的「真正退出」入口。
 	//
 	// 不能让这里直接调 runtime.Quit：那样会绕过托盘把 quitting 置位，
@@ -65,12 +70,50 @@ func (a *App) Quit() {
 	a.quit()
 }
 
+// FileSystemCreateFile creates an empty file in an arbitrary host directory.
+func (a *App) FileSystemCreateFile(parentPath, name string) (string, error) {
+	return filesystem.CreateFile(parentPath, name)
+}
+
+// FileSystemList lists an arbitrary host directory for the file manager.
+func (a *App) FileSystemList(path string) (filesystem.Listing, error) {
+	if strings.TrimSpace(path) == "" {
+		path = a.WorkDir()
+	}
+	return filesystem.List(path)
+}
+
+// FileSystemPreview reads a host file for in-app preview.
+func (a *App) FileSystemPreview(path string) (filesystem.Preview, error) {
+	return filesystem.ReadPreview(path)
+}
+
+// FileSystemDelete removes selected host files/directories after explicit UI confirmation.
+func (a *App) FileSystemDelete(paths []string) error {
+	return filesystem.Delete(paths)
+}
+
+// FileSystemMove moves selected host files/directories into a destination directory.
+func (a *App) FileSystemMove(paths []string, destination string) error {
+	return filesystem.Move(paths, destination)
+}
+
+// FileSystemRename renames one host file/directory and returns its new absolute path.
+func (a *App) FileSystemRename(path, newName string) (string, error) {
+	return filesystem.Rename(path, newName)
+}
+
+// FileSystemDownload downloads one file or creates a ZIP archive for directories/multiple selections.
+func (a *App) FileSystemDownload(paths []string) (filesystem.Download, error) {
+	return filesystem.CreateDownload(paths)
+}
+
 // SetNativeAppearance 设置桌面窗口的原生外观。Web 版本不调用此方法。
 func (a *App) SetNativeAppearance(mode string) error {
 	if mode != "light" && mode != "dark" {
 		return fmt.Errorf("app: unsupported appearance %q", mode)
 	}
-	setNativeAppearance(mode)
+	setNativeAppearance(a.ctx, mode)
 	return nil
 }
 
@@ -81,6 +124,13 @@ func (a *App) startup(ctx context.Context) {
 
 // shutdown 关闭数据库与日志。
 func (a *App) shutdown(_ context.Context) {
+	// 终端是宿主级交互进程，退出时必须先结束，不能遗留 shell。
+	a.terminalMu.Lock()
+	if a.terminals != nil {
+		a.terminals.Close()
+		a.terminals = nil
+	}
+	a.terminalMu.Unlock()
 	// 日志先关：它只影响排查，不能因为它的错误影响数据库收尾。
 	if a.service != nil {
 		a.service.Close()
@@ -467,6 +517,15 @@ func (a *App) ListMessages(sessionID string) ([]store.Message, error) {
 		return nil, err
 	}
 	return service.ListMessages(a.ctx, sessionID)
+}
+
+// ListMessagePage returns the latest bounded history window, aligned to a user turn.
+func (a *App) ListMessagePage(sessionID string, beforeSeq int64, limit int) (store.MessagePage, error) {
+	service, err := a.chatService()
+	if err != nil {
+		return store.MessagePage{}, err
+	}
+	return service.ListMessagesPage(a.ctx, sessionID, beforeSeq, limit)
 }
 
 // RenameSession 重命名会话。
@@ -986,6 +1045,66 @@ func (a *App) WorkDir() string {
 	return info.WorkDir
 }
 
+// StartTerminal starts an interactive shell from the global default work directory.
+func (a *App) StartTerminal() (terminal.Snapshot, error) {
+	settings, err := a.store.LoadSettings(a.ctx)
+	if err != nil {
+		return terminal.Snapshot{}, err
+	}
+	a.terminalMu.Lock()
+	if a.terminals == nil {
+		a.terminals = terminal.NewManager()
+	}
+	manager := a.terminals
+	a.terminalMu.Unlock()
+	return manager.Start(settings.CommandShell, a.WorkDir())
+}
+
+// WriteTerminal sends input to an interactive shell.
+func (a *App) WriteTerminal(id, input string) error {
+	manager, err := a.terminalManager()
+	if err != nil {
+		return err
+	}
+	return manager.Write(id, input)
+}
+
+// ResizeTerminal updates the interactive terminal dimensions.
+func (a *App) ResizeTerminal(id string, cols, rows int) error {
+	manager, err := a.terminalManager()
+	if err != nil {
+		return err
+	}
+	return manager.Resize(id, cols, rows)
+}
+
+// PollTerminal reads newly emitted PTY output after a byte offset.
+func (a *App) PollTerminal(id string, offset int64) (terminal.Snapshot, error) {
+	manager, err := a.terminalManager()
+	if err != nil {
+		return terminal.Snapshot{}, err
+	}
+	return manager.Poll(id, offset)
+}
+
+// StopTerminal closes one interactive shell.
+func (a *App) StopTerminal(id string) error {
+	manager, err := a.terminalManager()
+	if err != nil {
+		return err
+	}
+	return manager.Stop(id)
+}
+
+func (a *App) terminalManager() (*terminal.Manager, error) {
+	a.terminalMu.Lock()
+	defer a.terminalMu.Unlock()
+	if a.terminals == nil {
+		return nil, errors.New("没有运行中的终端")
+	}
+	return a.terminals, nil
+}
+
 // GetSettings 返回全局偏好。
 func (a *App) GetSettings() (store.Settings, error) {
 	service, err := a.chatService()
@@ -1037,6 +1156,88 @@ func (a *App) BrowseDir(sessionID, path string) (tools.DirListing, error) {
 		return tools.DirListing{}, err
 	}
 	return browser.List(path)
+}
+
+// CreateWorkspaceFile creates an empty file inside a session's workspace.
+func (a *App) CreateWorkspaceFile(sessionID, parentPath, name string) (string, error) {
+	browser, err := a.browserFor(sessionID)
+	if err != nil {
+		return "", err
+	}
+	return browser.CreateFile(parentPath, name)
+}
+
+// CreateWorkspaceDirectory creates a directory inside a session's workspace.
+func (a *App) CreateWorkspaceDirectory(sessionID, parentPath, name string) (string, error) {
+	browser, err := a.browserFor(sessionID)
+	if err != nil {
+		return "", err
+	}
+	return browser.CreateDirectory(parentPath, name)
+}
+
+// DeleteWorkspace removes workspace entries after explicit UI confirmation.
+func (a *App) DeleteWorkspace(sessionID string, paths []string) error {
+	browser, err := a.browserFor(sessionID)
+	if err != nil {
+		return err
+	}
+	return browser.Delete(paths)
+}
+
+func (a *App) RenameWorkspace(sessionID, path, name string) error {
+	browser, err := a.browserFor(sessionID)
+	if err != nil {
+		return err
+	}
+	return browser.Rename(path, name)
+}
+
+func (a *App) MoveWorkspace(sessionID string, paths []string, destination string) error {
+	browser, err := a.browserFor(sessionID)
+	if err != nil {
+		return err
+	}
+	return browser.Move(paths, destination)
+}
+
+func (a *App) DownloadWorkspace(sessionID, path string) (tools.DownloadContent, error) {
+	browser, err := a.browserFor(sessionID)
+	if err != nil {
+		return tools.DownloadContent{}, err
+	}
+	return browser.Download(path)
+}
+
+// DownloadPreviewWorkspace downloads a file referenced by a read-only preview, even outside the workspace.
+func (a *App) DownloadPreviewWorkspace(sessionID, path string) (tools.DownloadContent, error) {
+	browser, err := a.browserFor(sessionID)
+	if err != nil {
+		return tools.DownloadContent{}, err
+	}
+	return browser.DownloadPreview(path)
+}
+
+// WorkspacePathInfo checks whether a Markdown reference resolves to an existing file or directory.
+func (a *App) WorkspacePathInfo(sessionID, path string) (tools.PreviewPathInfo, error) {
+	browser, err := a.browserFor(sessionID)
+	if err != nil {
+		return tools.PreviewPathInfo{}, err
+	}
+	return browser.InspectPreviewPath(path)
+}
+
+// RevealWorkspace opens a referenced file's containing directory, or opens a referenced directory itself.
+func (a *App) RevealWorkspace(sessionID, path string) error {
+	browser, err := a.browserFor(sessionID)
+	if err != nil {
+		return err
+	}
+	abs, isDir, err := browser.ResolveAccessiblePreviewPath(path)
+	if err != nil {
+		return err
+	}
+	return openPathInFileManager(abs, isDir)
 }
 
 // WorkspaceFilePaths 为 @ 补全提供会话工作区的相对文件路径，不读取文件正文。

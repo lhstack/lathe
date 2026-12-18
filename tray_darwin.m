@@ -61,9 +61,28 @@ void latheSetWindowAppearance(int dark) {
     dispatch_async(dispatch_get_main_queue(), ^{
         NSAppearanceName name = dark ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua;
         NSAppearance *appearance = [NSAppearance appearanceNamed:name];
-        NSWindow *window = NSApp.mainWindow;
+        NSApp.appearance = appearance;
+
+        // mainWindow may be temporarily nil while Wails is activating or showing
+        // the webview; fall back to the active/visible app window instead.
+        NSWindow *window = NSApp.mainWindow ?: NSApp.keyWindow;
+        if (!window) {
+            for (NSWindow *candidate in NSApp.windows) {
+                if (!window) window = candidate;
+                if (candidate.isVisible) {
+                    window = candidate;
+                    break;
+                }
+            }
+        }
         if (window) {
             window.appearance = appearance;
+            NSView *contentView = window.contentView;
+            if (contentView) {
+                contentView.appearance = appearance;
+                [contentView setNeedsDisplay:YES];
+            }
+            [window displayIfNeeded];
         }
     });
 }

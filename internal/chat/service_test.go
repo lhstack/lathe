@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -22,11 +23,13 @@ import (
 
 // recordingEmitter 记录被推送的事件，测试中不触碰前端。
 type recordingEmitter struct {
-	names []string
+	names    []string
+	payloads []any
 }
 
-func (r *recordingEmitter) Emit(name string, _ any) {
+func (r *recordingEmitter) Emit(name string, payload any) {
 	r.names = append(r.names, name)
+	r.payloads = append(r.payloads, payload)
 }
 
 // newTestService 构造指向临时数据库的服务，并预置一个供应商与模型。
@@ -73,6 +76,38 @@ func newSession(t *testing.T, st *store.Store, modelID string) store.Session {
 		t.Fatalf("create session: %v", err)
 	}
 	return session
+}
+
+func TestRunEmitsDoneWhenTranscriptFails(t *testing.T) {
+	ctx := context.Background()
+	service, st, emitter, modelID := newTestService(t)
+	session := newSession(t, st, modelID)
+	service.sessions[session.ID] = &runningSession{}
+	badDataPath := filepath.Join(t.TempDir(), "not-a-directory")
+	if err := os.WriteFile(badDataPath, []byte("file"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	service.cfg.DataDir = badDataPath
+
+	service.run(ctx, session, "", session.Title, nil)
+
+	var doneEvents []events.Done
+	for index, name := range emitter.names {
+		if name != events.NameAgentDone {
+			continue
+		}
+		done, ok := emitter.payloads[index].(events.Done)
+		if !ok {
+			t.Fatalf("agent:done payload type = %T", emitter.payloads[index])
+		}
+		doneEvents = append(doneEvents, done)
+	}
+	if len(doneEvents) != 1 || doneEvents[0].Error == "" {
+		t.Fatalf("agent:done events = %+v, want exactly one failed completion", doneEvents)
+	}
+	if !service.sessions[session.ID].ended {
+		t.Fatal("run state was not marked ended after early failure")
+	}
 }
 
 func TestSaveSettingsMaxIterationsRange(t *testing.T) {
@@ -399,6 +434,21 @@ func TestToSchemaMessageKeepsToolCallPairing(t *testing.T) {
 	}
 	if tool.Role != schema.Tool {
 		t.Fatalf("tool role = %v, want tool", tool.Role)
+	}
+}
+
+// 被停止的最新回复仍然是有效用量锚点；丢掉它会退回到压缩前的旧大上下文。
+func TestToSchemaMessageKeepsStoppedContextUsage(t *testing.T) {
+	service := NewService(nil, &recordingEmitter{}, &config.Config{DataDir: t.TempDir()})
+	msg, err := service.toSchemaMessage(store.Message{
+		Role: "assistant", Content: "已生成的部分回复", Stopped: true,
+		PromptTokens: 27055, CompletionTokens: 149,
+	})
+	if err != nil {
+		t.Fatalf("to schema message: %v", err)
+	}
+	if got := agent.ContextTokens(msg); got != 27204 {
+		t.Fatalf("stopped context usage = %d, want 27204", got)
 	}
 }
 

@@ -1,4 +1,4 @@
-import { memo, useState } from 'react'
+import { forwardRef, memo, useCallback, useEffect, useRef, useState } from 'react'
 import { App as AntApp, Tooltip } from 'antd'
 import {
   CaretDownOutlined,
@@ -15,6 +15,7 @@ import {
   RedoOutlined,
 } from '@ant-design/icons'
 import Markdown from './Markdown'
+import { Virtuoso, type ListProps, type VirtuosoHandle } from 'react-virtuoso'
 import MessageAttachments from './MessageAttachments'
 import ToolCard from './ToolCard'
 import { copyImage } from './AttachmentContextMenu'
@@ -36,6 +37,13 @@ import {
 
 interface Props {
   items: ChatItem[]
+  firstItemIndex?: number
+  earlierTurns?: number
+  hasOlderMessages?: boolean
+  /** 当前页是否因超大轮次按消息块分段，提示用户继续向上加载。 */
+  historyTruncated?: boolean
+  loadingOlderMessages?: boolean
+  onLoadOlder?: () => void
   onRegenerate?: (item: ChatItem) => void
   onFeedback?: (item: ChatItem, feedback: MessageFeedback) => void
   /** 分支：回调带上这一轮最后一条已落库消息的序号。 */
@@ -60,6 +68,9 @@ interface Props {
    * 不传时引用只是普通行内代码，不做成可点击但打不开的假链接。
    */
   onOpenPath?: (path: string, line?: number) => void
+  /** 暴露虚拟列表定位入口，使轨迹/待办仍可跳到原消息索引。 */
+  onVirtualizerReady?: (scroll: (index: number, align?: 'start' | 'end') => void) => void
+  onAtBottomChange?: (atBottom: boolean) => void
 }
 
 /** 思考内容：默认折叠，与 Codex 一致，避免占据过多版面。 */
@@ -412,107 +423,120 @@ const AssistantMessage = memo(function AssistantMessage(props: {
   )
 })
 
-/** 消息列表：用户气泡右对齐，助手为无边框正文，工具调用穿插其中。 */
-function MessageList({
-  items,
-  onRegenerate,
-  onFeedback,
-  onBranch,
-  onDelete,
-  onCancelTool,
-  onOpenPath,
-  sessionId,
-}: Props) {
-  if (items.length === 0) return null
+/** 每个会话只渲染视口附近的消息节点，Virtuoso 按实测高度维护锚点。 */
+const VirtualList = forwardRef<HTMLDivElement, ListProps>(function VirtualList({ children, style, ...props }, ref) {
+  return <div ref={ref} style={style} data-testid={props['data-testid']} className="thread-inner">{children}</div>
+})
 
-  const { branchSeq, lastTurnIndex } = indexTurns(items)
-  let turn = 0
+type HistoryContext = Pick<Props, 'hasOlderMessages' | 'historyTruncated' | 'loadingOlderMessages' | 'onLoadOlder'>
 
+function HistoryHeader({ context }: { context: HistoryContext }) {
+  if (!context.hasOlderMessages) return null
   return (
-    <div className="thread-inner">
-      {items.map((item, index) => {
-        if (item.role === 'system') {
-          return (
-            <div key={item.id} className="msg-system">
-              {item.content}
-            </div>
-          )
-        }
-
-        if (item.role === 'user') {
-          turn += 1
-          return (
-            <div key={item.id} className="msg-user" data-index={index}>
-              <div className="msg-user-stack">
-                <MessageAttachments items={item.attachments} />
-                {item.content ? <div className="msg-user-bubble">{item.content}</div> : null}
-                <div className="msg-user-actions">
-                  {item.createdAt ? (
-                    <span className="msg-actions-time">{formatRelativeTime(item.createdAt)}</span>
-                  ) : null}
-                  <CopyButton text={item.content} />
-                  {/* 每张图片各给一个按钮：一次带多图时，按钮必须能指名是哪一张。 */}
-                  {item.attachments
-                    .filter((att) => kindOf(att.mimeType) === 'image')
-                    .map((att) => (
-                      <CopyImageButton key={`${item.id}-copy-${att.id}`} item={att} />
-                    ))}
-                  {onDelete ? (
-                    <Tooltip title={item.seq > 0 ? '删除这一轮（提问与全部回复）' : '这条消息还没落库，暂时不能删除'}>
-                      <button
-                        type="button"
-                        className="msg-action danger"
-                        disabled={item.seq <= 0}
-                        onClick={() => onDelete(item)}
-                      >
-                        <DeleteOutlined />
-                      </button>
-                    </Tooltip>
-                  ) : null}
-                </div>
-              </div>
-            </div>
-          )
-        }
-
-        return (
-          <AssistantMessage
-            key={item.id}
-            item={item}
-            index={index}
-            turn={turn}
-            branchSeq={branchSeq[index]}
-            isLastTurn={lastTurnIndex >= 0 && index > lastTurnIndex}
-            onRegenerate={onRegenerate}
-            onFeedback={onFeedback}
-            onOpenPath={onOpenPath}
-            sessionId={sessionId}
-            onBranch={onBranch}
-            onDelete={onDelete}
-            onCancelTool={onCancelTool}
-          />
-        )
-      })}
+    <div className="history-load-more" aria-live="polite">
+      <button type="button" disabled={context.loadingOlderMessages} onClick={context.onLoadOlder}>
+        {context.loadingOlderMessages ? '正在加载更早消息…' : context.historyTruncated ? '加载更早消息（当前轮次较长）' : '加载更早消息'}
+      </button>
     </div>
   )
 }
 
-export default memo(MessageList)
+const virtualComponents = { List: VirtualList, Header: HistoryHeader }
 
+function MessageList({
+  items, onRegenerate, onFeedback, onBranch, onDelete, onCancelTool, onOpenPath, sessionId,
+  onVirtualizerReady, onAtBottomChange, firstItemIndex = 0, earlierTurns = 0,
+  hasOlderMessages = false, historyTruncated = false, loadingOlderMessages = false, onLoadOlder,
+}: Props) {
+  const listRef = useRef<VirtuosoHandle>(null)
+  const loadOlder = useCallback(() => {
+    if (hasOlderMessages && !loadingOlderMessages) onLoadOlder?.()
+  }, [hasOlderMessages, loadingOlderMessages, onLoadOlder])
+  const scrollTo = useCallback((index: number, align: 'start' | 'end' = 'start') => {
+    // Virtuoso 的定位 API 使用数组下标，itemContent 回调才带 firstItemIndex 偏移。
+    if (index >= 0) listRef.current?.scrollToIndex({ index, align, behavior: 'auto' })
+  }, [])
+  useEffect(() => { onVirtualizerReady?.(scrollTo) }, [onVirtualizerReady, scrollTo])
+  const { branchSeq, lastTurnIndex, turnByIndex } = indexTurns(items, earlierTurns)
+  if (items.length === 0) return null
+
+  return (
+    <Virtuoso<ChatItem, HistoryContext>
+      ref={listRef}
+      className="thread-virtual"
+      data={items}
+      firstItemIndex={firstItemIndex}
+      context={{ hasOlderMessages, historyTruncated, loadingOlderMessages, onLoadOlder: loadOlder }}
+      initialTopMostItemIndex={{ index: items.length - 1, align: 'end' }}
+      computeItemKey={(_index, item) => item.id}
+      itemContent={(index, item) => {
+        const relativeIndex = index - firstItemIndex
+        if (item.role === 'system') return <div className="msg-system" data-index={relativeIndex}>{item.content}</div>
+        if (item.role === 'user') return (
+          <div className="msg-user" data-index={relativeIndex}>
+            <div className="msg-user-stack">
+              <MessageAttachments items={item.attachments} />
+              {item.content ? <div className="msg-user-bubble">{item.content}</div> : null}
+              <div className="msg-user-actions">
+                {item.createdAt ? <span className="msg-actions-time">{formatRelativeTime(item.createdAt)}</span> : null}
+                <CopyButton text={item.content} />
+                {item.attachments.filter((att) => kindOf(att.mimeType) === 'image').map((att) => (
+                  <CopyImageButton key={`${item.id}-copy-${att.id}`} item={att} />
+                ))}
+                {onDelete ? (
+                  <Tooltip title={item.seq > 0 ? '删除这一轮（提问与全部回复）' : '这条消息还没落库'}>
+                    <button type="button" className="msg-action danger" disabled={item.seq <= 0} onClick={() => onDelete(item)}><DeleteOutlined /></button>
+                  </Tooltip>
+                ) : null}
+              </div>
+            </div>
+          </div>
+        )
+        return <AssistantMessage
+          item={item}
+          index={relativeIndex}
+          turn={turnByIndex[relativeIndex]}
+          branchSeq={branchSeq[relativeIndex]}
+          isLastTurn={lastTurnIndex >= 0 && relativeIndex > lastTurnIndex}
+          onRegenerate={onRegenerate}
+          onFeedback={onFeedback}
+          onOpenPath={onOpenPath}
+          sessionId={sessionId}
+          onBranch={onBranch}
+          onDelete={onDelete}
+          onCancelTool={onCancelTool}
+        />
+      }}
+      components={virtualComponents}
+      atBottomStateChange={onAtBottomChange}
+      followOutput="auto"
+      increaseViewportBy={{ top: 700, bottom: 900 }}
+      style={{ height: '100%' }}
+    />
+  )
+}
+
+export default memo(MessageList)
 /** 从后往前记录本轮最后一条已落库消息，避免每个气泡重复扫描历史。 */
-function indexTurns(items: ChatItem[]) {
-  const branchSeq: number[] = new Array(items.length)
-  let lastTurnIndex = -1
-  let seq = 0
-  for (let i = items.length - 1; i >= 0; i -= 1) {
-    const item = items[i]
-    if (item.role === 'user') {
-      if (lastTurnIndex < 0) lastTurnIndex = i
-      seq = 0
-      continue
-    }
-    if (seq === 0 && item.seq > 0) seq = item.seq
-    branchSeq[i] = seq
-  }
-  return { branchSeq, lastTurnIndex }
+function indexTurns(items: ChatItem[], earlierTurns: number) {
+	const branchSeq: number[] = new Array(items.length)
+	const turnByIndex: number[] = new Array(items.length)
+	let turn = earlierTurns
+	for (let i = 0; i < items.length; i += 1) {
+		if (items[i].role === 'user') turn += 1
+		turnByIndex[i] = turn
+	}
+	let lastTurnIndex = -1
+	let seq = 0
+	for (let i = items.length - 1; i >= 0; i -= 1) {
+		const item = items[i]
+		if (item.role === 'user') {
+			if (lastTurnIndex < 0) lastTurnIndex = i
+			seq = 0
+			continue
+		}
+		if (seq === 0 && item.seq > 0) seq = item.seq
+		branchSeq[i] = seq
+	}
+	return { branchSeq, lastTurnIndex, turnByIndex }
 }

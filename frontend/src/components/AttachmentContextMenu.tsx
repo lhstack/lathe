@@ -26,7 +26,7 @@ async function dataUrlToBlob(dataUrl: string): Promise<Blob> {
  * 只支持 clipboard API 可写的类型：PNG 是各平台都认的格式。
  * 非 PNG 先画到 canvas 再导出成 PNG，避免 Safari/Edge 拒绝写入。
  */
-export async function copyImage(item: AttachmentView, dataUrl: string): Promise<void> {
+export async function copyImageDataUrl(dataUrl: string): Promise<void> {
   if (typeof navigator === 'undefined' || !navigator.clipboard?.write) {
     throw new Error('当前环境不支持写入剪贴板')
   }
@@ -44,7 +44,11 @@ export async function copyImage(item: AttachmentView, dataUrl: string): Promise<
     })
   }
   await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })])
+}
+
+export async function copyImage(item: AttachmentView, dataUrl: string): Promise<void> {
   void item
+  await copyImageDataUrl(dataUrl)
 }
 
 /** 复制附件的绝对路径（后端给出真实磁盘路径）。 */

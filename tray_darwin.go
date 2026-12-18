@@ -20,7 +20,7 @@ import (
 
 // macOS 的红色关闭按钮由 Wails 的 HideWindowOnClose 处理。
 // 标题栏外观需要通过 AppKit 同步到原生窗口，单靠前端 CSS 不会改变它。
-func setNativeAppearance(mode string) {
+func setNativeAppearance(_ context.Context, mode string) {
 	C.latheSetWindowAppearance(boolToCInt(mode == "dark"))
 }
 

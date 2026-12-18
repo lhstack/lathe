@@ -564,6 +564,10 @@ body {
   flex-shrink: 0;
 }
 
+.session-state { flex: 0 0 auto; font-size: 9px; line-height: 16px; padding: 0 4px; border-radius: 4px; color: var(--text-muted); background: var(--bg-input); }
+.session-state.running { color: var(--accent); background: var(--accent-soft); }
+.session-state.unread { color: var(--warning, #d9a441); background: rgba(217,164,65,.12); }
+
 /* 就地重命名输入框：与行高一致，避免布局跳动。 */
 .session-rename {
   flex: 1;
@@ -730,12 +734,27 @@ body {
 
 .thread {
   flex: 1;
-  overflow-y: auto;
-  scroll-behavior: auto;
+  overflow: hidden;
+  min-height: 0;
   display: flex;
   flex-direction: column;
-  min-height: 0;
 }
+
+.thread-virtual { flex: 1; min-height: 0; width: 100%; }
+
+.history-load-more { padding: 10px 24px 0; text-align: center; }
+.history-load-more button {
+  min-height: 28px;
+  padding: 4px 10px;
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.history-load-more button:hover { color: var(--text); }
+.history-load-more button:disabled { cursor: default; }
 
 .thread-inner {
   /* 必须显式 width: 100%：flex 列的自动外边距会让它退化成 fit-content，
@@ -1007,12 +1026,14 @@ body {
   align-items: center;
   gap: 6px;
   width: 100%;
+  min-height: 28px;
   padding: 4px 8px;
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-sm);
   background: var(--bg-panel);
   color: var(--text-muted);
   font-size: 11px;
+  line-height: 16px;
   text-align: left;
   cursor: pointer;
 }
@@ -1023,19 +1044,29 @@ body {
 }
 
 .tool-group-title {
-  flex: none;
+  display: inline-flex;
+  align-items: center;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  line-height: 16px;
   color: var(--text-primary);
 }
 
-/* 摘要里的最后一个工具名：省略而不换行，避免把折叠行挫成两行。 */
+/* 摘要与调用数量同一条居中轴，长工具名只在可用宽度内省略。 */
 .tool-group-preview {
   display: inline-flex;
   align-items: center;
+  flex: 0 1 auto;
   gap: 6px;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  height: 16px;
+  line-height: 16px;
   color: var(--text-muted);
   font-family: var(--mono);
   font-size: 10.5px;
@@ -1043,6 +1074,7 @@ body {
 
 .tool-group-preview-status {
   flex: none;
+  line-height: 16px;
   font-family: inherit;
   color: var(--text-muted);
 }
@@ -1054,7 +1086,9 @@ body {
   flex-wrap: wrap;
   gap: 8px;
   min-width: 0;
+  min-height: 18px;
   font-size: 11px;
+  line-height: 16px;
   color: var(--text-muted);
 }
 
@@ -1062,17 +1096,19 @@ body {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  height: 16px;
   font-size: 11.5px;
   font-weight: 600;
+  line-height: 16px;
   letter-spacing: 0.02em;
   color: var(--text-secondary);
 }
 
-/* 角色标记：一条竖色块，比头像图标更克制。 */
+/* 角色标记与文字共用 16px 行盒，由 flex 居中，不按字形基线偏移。 */
 .msg-role::before {
   content: '';
   width: 3px;
-  height: 11px;
+  height: 10px;
   border-radius: 2px;
   background: var(--accent);
 }
@@ -1081,10 +1117,18 @@ body {
   display: inline-flex;
   align-items: center;
   gap: 8px;
+  height: 16px;
   font-size: 11px;
+  line-height: 16px;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
   color: var(--text-muted);
+}
+
+/* 分隔点作为子元素参与 gap 计算，左右间距才会对称。 */
+.msg-turn + .msg-turn::before {
+  content: '·';
+  color: var(--border-strong);
 }
 
 /* 分隔点作为子元素参与 gap 计算，左右间距才会对称。 */
@@ -1101,11 +1145,13 @@ body {
   justify-content: space-between;
   gap: 12px;
   min-height: 22px;
+  line-height: 20px;
   font-size: 11px;
   color: var(--text-muted);
 }
 
 .msg-user-actions {
+  width: 100%;
   justify-content: flex-end;
   gap: 6px;
   flex-wrap: nowrap;
@@ -1135,6 +1181,10 @@ body {
 
 .msg-actions-duration,
 .msg-actions-time {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  line-height: 20px;
   font-family: var(--mono);
   font-size: 10.5px;
   white-space: nowrap;
@@ -1188,6 +1238,8 @@ body {
 .msg-action {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
+  height: 22px;
   gap: 4px;
   flex-shrink: 0;
   background: transparent;
@@ -1195,6 +1247,7 @@ body {
   color: var(--text-muted);
   cursor: pointer;
   font-size: 11px;
+  line-height: 18px;
   white-space: nowrap;
   padding: 2px 6px;
   border-radius: var(--radius-xs);
@@ -1722,39 +1775,8 @@ body {
   margin: 0;
 }
 
-/*
- * 预览工具栏里由我们补的那一行。
- *
- * 必须包一层横向容器：antd 的 `.ant-image-preview-footer` 是
- * `flex-direction: column`，直接多返回一个兄弟节点会被排到下一行，
- * 看起来像「工具栏下方孤零零多了一个图标」。
- */
-.preview-toolbar-extra {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-/* 与 antd 自带的圆形工具栏按钮同尺寸、同色系，不自己另造一套外观。 */
-.preview-toolbar-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 44px;
-  height: 44px;
-  border: none;
-  border-radius: 100px;
-  background: rgba(0, 0, 0, 0.45);
-  color: rgba(255, 255, 255, 0.75);
-  font-size: 24px;
-  cursor: pointer;
-  transition: background 0.3s;
-}
-
-.preview-toolbar-btn:hover {
-  background: rgba(0, 0, 0, 0.55);
-  color: rgba(255, 255, 255, 0.85);
-}
+/* antd 图片预览的复制动作复用原生操作按钮行与命中区域。 */
+.preview-copy-operation { cursor: pointer; }
 
 /* ---------- 排队消息编辑器 ---------- */
 
@@ -1821,13 +1843,16 @@ body {
 
 .todo-row {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   gap: 8px;
   padding: 2px 0;
   font-size: 12px;
-  line-height: 1.5;
+  line-height: 18px;
 }
 
+/* 图标在整个文字块的高度中垂直居中，文字换行时也保持居中。 */
+.todo-row-icon { flex: 0 0 14px; width: 14px; height: 18px; display: inline-flex; align-items: center; justify-content: center; line-height: 18px; }
+.todo-row-label { min-width: 0; flex: 1; text-align: left; line-height: 18px; }
 .todo-row.completed {
   color: var(--text-muted);
   text-decoration: line-through;
@@ -3559,6 +3584,67 @@ button.dir-picker-crumb:hover {
   white-space: nowrap;
 }
 
+/* ---------- 文件管理器 ---------- */
+
+.filesystem-pane { background: var(--bg-root); color: var(--text-primary); }
+.filesystem-head { align-items: center; padding: 16px 24px 12px; background: var(--bg-panel); border-bottom-color: var(--border-subtle); }
+.filesystem-head .page-title { font-size: 17px; color: var(--text-primary); }
+.filesystem-head .page-sub { color: var(--text-muted); }
+.filesystem-pathbar { flex: none; display: flex; align-items: center; gap: 8px; padding: 12px 22px 10px; background: var(--bg-panel); }
+.filesystem-pathbar .ant-input { flex: 0 1 380px; height: 30px; border-radius: 7px; border-color: var(--border-default); background: var(--bg-input); color: var(--text-primary); font-family: var(--font-mono, monospace); font-size: 11px; }
+.filesystem-pathbar .ant-input::placeholder { color: var(--text-muted); }
+.filesystem-pathbar .ant-btn { height: 30px; border-radius: 7px; }
+.fs-path-current { min-width: 0; margin-left: 8px; overflow: hidden; color: var(--text-muted); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
+.filesystem-toolbar { flex: none; display: flex; align-items: center; gap: 7px; min-height: 48px; padding: 7px 22px; border-bottom: 1px solid var(--border-subtle); background: var(--bg-panel); }
+.filesystem-toolbar .ant-btn { height: 30px; border: 0; border-radius: 7px; color: var(--text-secondary); background: transparent; font-size: 11.5px; box-shadow: none; }
+.filesystem-toolbar .ant-btn:not(:disabled):hover { background: var(--bg-hover); color: var(--text-primary); }
+.fs-selection-count { color: var(--text-muted); font-size: 11px; }
+.fs-toolbar-spacer { flex: 1; }
+.filesystem-list-region { position: relative; flex: 1; min-height: 0; overflow: auto; padding: 8px 14px 18px; background: var(--bg-root); }
+.filesystem-table { min-height: 100%; }
+.filesystem-table .ant-table { color: var(--text-primary); background: transparent; }
+.filesystem-table .ant-table-container { border: 0 !important; }
+.filesystem-table .ant-table-thead > tr > th { height: 32px; padding: 5px 10px; border-bottom: 1px solid var(--border-default); color: var(--text-muted); background: transparent; font-size: 10.5px; font-weight: 600; }
+.filesystem-table .ant-table-thead > tr > th::before { display: none !important; }
+.filesystem-table .ant-table-tbody > tr > td { height: 34px; padding: 4px 10px; border-bottom: 1px solid var(--border-subtle); background: transparent; color: var(--text-primary); font-size: 11.5px; }
+.filesystem-table .ant-table-tbody > tr.ant-table-placeholder > td { background: var(--bg-root) !important; color: var(--text-muted); }
+.filesystem-table .ant-table-tbody > tr:hover > td { background: var(--bg-hover) !important; }
+.filesystem-table .ant-table-tbody > tr.ant-table-row-selected > td { background: var(--accent-soft) !important; }
+.filesystem-table .ant-table-selection-column { padding-left: 8px !important; padding-right: 6px !important; }
+.filesystem-table .ant-checkbox-inner { width: 14px; height: 14px; border-color: var(--border-strong); border-radius: 4px; background: var(--bg-input); }
+.fs-name-cell { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.fs-name-cell > .anticon { flex: none; color: var(--file-icon-muted); font-size: 15px; }
+.fs-name-cell.is-dir > .anticon { color: var(--file-icon-folder); }
+.fs-entry-name { overflow: hidden; color: var(--text-primary); text-overflow: ellipsis; white-space: nowrap; }
+.fs-link-badge { margin-left: 5px; font-size: 10px; }
+.fs-more { width: 26px; height: 24px; color: var(--text-muted); opacity: 0; }
+.filesystem-table tr:hover .fs-more,
+.filesystem-table tr.ant-table-row-selected .fs-more { opacity: 1; }
+.filesystem-empty { position: absolute; inset: 50px 0 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 9px; color: var(--text-muted); font-size: 12px; pointer-events: auto; }
+.filesystem-empty .anticon { font-size: 34px; color: var(--file-icon-folder); }
+.filesystem-notice { flex: none; padding: 7px 22px; color: var(--text-muted); font-size: 11px; }
+.filesystem-context-menu { position: fixed; z-index: 3000; min-width: 218px; padding: 5px; border: 1px solid var(--border-subtle); border-radius: 10px; background: var(--bg-elevated); color: var(--text-primary); box-shadow: var(--shadow-panel); backdrop-filter: blur(18px); }
+.filesystem-context-menu button { display: flex; align-items: center; gap: 10px; width: 100%; height: 32px; padding: 0 10px; border: 0; border-radius: 6px; color: var(--text-primary); background: transparent; text-align: left; font: inherit; font-size: 11.5px; cursor: pointer; }
+.filesystem-context-menu button:hover { color: #fff; background: var(--accent); }
+.filesystem-context-menu button .anticon { width: 15px; color: var(--text-muted); }
+.filesystem-context-menu button:hover .anticon { color: #fff; }
+.filesystem-preview-modal .ant-modal-content { overflow: hidden; border-radius: 12px; }
+.filesystem-preview-modal .ant-modal-body { max-height: 76vh; padding: 0; overflow: hidden; }
+.filesystem-preview { height: min(72vh, 820px); min-height: 200px; overflow: hidden; }
+.filesystem-preview .docx-preview { height: 100%; max-height: none; margin: 0; overflow: auto; }
+.filesystem-preview .pdf-preview { max-height: min(72vh, 820px); }
+.filesystem-preview .preview-text { height: 100%; }
+.filesystem-preview .preview-code { max-height: 72vh; }
+
+/* ---------- 交互终端 ---------- */
+
+.terminal-pane { background: var(--bg-root); }
+.terminal-pane .page-head { background: var(--bg-panel); }
+.terminal-subtitle { display: block; max-width: min(70vw, 900px); }
+.terminal-host { flex: 1; min-width: 0; min-height: 0; padding: 10px 12px; overflow: hidden; background: var(--bg-root); }
+.terminal-host .xterm { height: 100%; }
+.terminal-status { position: absolute; right: 20px; bottom: 38px; color: var(--text-muted); font-size: 11px; }
+
 /* ---------- 本会话文件浏览 ---------- */
 
 .files-pane {
@@ -4009,7 +4095,7 @@ button.dir-picker-crumb:hover {
 
 .usage-row {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 60px 72px 72px minmax(120px, 160px);
+  grid-template-columns: minmax(0, 1fr) 60px 72px 72px 94px minmax(120px, 160px);
   align-items: center;
   gap: 8px;
   padding: 7px 12px;
@@ -4040,6 +4126,9 @@ button.dir-picker-crumb:hover {
   white-space: nowrap;
   color: var(--text-primary);
 }
+
+.usage-cache { display: flex; flex-direction: column; font-weight: 600; color: var(--text-primary); }
+.usage-cache small { font-size: 9px; font-weight: 400; color: var(--text-muted); }
 
 .usage-time {
   font-size: 10px;
@@ -5173,8 +5262,9 @@ code.detail-value {
   background: var(--bg-panel);
 }
 
-.preview-actions > span { flex: 1; }
+.preview-actions > span { flex: 1; min-width: 0; line-height: 20px; }
 .preview-actions .ant-btn { font-size: 12px; color: var(--text-secondary); }
+.preview-actions .preview-copy-btn { flex: 0 0 24px; width: 24px; height: 24px; padding: 0; }
 .preview-markdown { padding: 14px 20px; max-height: 60vh; overflow: auto; }
 .preview-markdown pre { overflow: auto; background: var(--bg-sidebar); padding: 10px; }
 
@@ -5319,14 +5409,20 @@ code.detail-value {
 
 /* 文本预览：等宽字体 + 只读滚动，不抢主界面主题。 */
 .preview-text {
-  /* 滚动交给内层 .preview-code：行号列必须与正文同滚，
-     否则行号会固定在顶部而正文滑走。 */
+  /* 文本预览必须在弹窗内容宽度内收缩，长行交给代码区处理。 */
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
   max-height: 66vh;
+  overflow: hidden;
 }
 
 /* 代码正文：左侧固定行号列 + 右侧可横向滑动的内容。 */
 .preview-code {
   position: relative;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
   max-height: 60vh;
   overflow: auto;
   overscroll-behavior: contain;
@@ -5335,12 +5431,15 @@ code.detail-value {
   font-family: var(--mono);
   font-size: 12.5px;
   line-height: 1.55;
+  box-sizing: border-box;
 }
 
 .preview-code-line {
   display: flex;
   align-items: flex-start;
-  min-width: 100%;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
 }
 
 .preview-code-line.focused {
@@ -5360,13 +5459,16 @@ code.detail-value {
 }
 
 .preview-code-text {
-  flex: 1;
+  flex: 1 1 auto;
   min-width: 0;
+  max-width: 100%;
   padding: 0 12px 0 10px;
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
   word-break: break-word;
   /* 行内容是 highlight.js 产出的 HTML 片段，字体与配色由外层继承。 */
   font-family: inherit;
+  box-sizing: border-box;
 }
 
 .preview-note {
@@ -5374,3 +5476,17 @@ code.detail-value {
   color: var(--text-muted);
   font-size: 12px;
 }
+
+.preview-modal-title { display: flex; flex-wrap: nowrap; align-items: center; justify-content: space-between; gap: 10px; width: 100%; min-width: 0; min-height: 32px; padding-right: 52px; box-sizing: border-box; }
+.preview-modal-path { min-width: 0; flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.preview-modal-title .ant-btn { flex: 0 0 auto; white-space: nowrap; }
+.spreadsheet-preview { width: 100%; max-width: 100%; min-width: 0; max-height: 70vh; overflow: auto; color: var(--text-primary); }
+.spreadsheet-preview section { margin-bottom: 18px; }
+.spreadsheet-preview h3 { position: sticky; top: 0; z-index: 1; margin: 0; padding: 8px; background: var(--panel); }
+.spreadsheet-scroll { overflow: auto; }
+.spreadsheet-preview table { border-collapse: collapse; min-width: 100%; }
+.spreadsheet-preview td { border: 1px solid var(--border); padding: 5px 9px; white-space: pre-wrap; min-width: 70px; }
+.pdf-preview { overflow: auto; max-height: 72vh; padding: 8px; display: flex; flex-direction: column; align-items: center; gap: 12px; }
+.pdf-page { max-width: 100%; height: auto; background: #fff; box-shadow: 0 2px 12px rgba(0,0,0,.35); }
+.docx-preview { max-height: 70vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; padding: 20px; color: var(--text-primary); background: var(--bg-panel); font: 13px/1.7 sans-serif; }
+.files-row.multi-selected { background: var(--accent-soft); outline: 1px solid color-mix(in srgb, var(--accent) 42%, transparent); }

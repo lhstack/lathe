@@ -13,6 +13,10 @@ import {
 
 interface Props {
   items: ChatItem[]
+  earlierTurns?: number
+  hasOlderMessages?: boolean
+  loadingOlderMessages?: boolean
+  onLoadOlder?: () => void
 }
 
 /** 轨迹中的一行：一轮里的一条请求 / 一次工具调用。 */
@@ -46,11 +50,11 @@ const STATUS_TEXT: Record<string, string> = {
  * 与对话视图的关系：同一个数据源（ListMessages 组装出的 ChatItem），
  * 只换一种排布——对话视图看结论，轨迹视图看过程。
  */
-function TracePanel({ items }: Props) {
+function TracePanel({ items, earlierTurns = 0, hasOlderMessages = false, loadingOlderMessages = false, onLoadOlder }: Props) {
   const [keyword, setKeyword] = useState('')
   const [expanded, setExpanded] = useState<Record<string, boolean>>({})
 
-  const rows = useMemo(() => buildRows(items), [items])
+  const rows = useMemo(() => buildRows(items, earlierTurns), [items, earlierTurns])
 
   const filtered = useMemo(() => {
     const needle = keyword.trim().toLowerCase()
@@ -87,6 +91,11 @@ function TracePanel({ items }: Props) {
         <span className="trace-count">
           {rows.length} 条记录{keyword ? ` · 命中 ${filtered.length}` : ''}
         </span>
+        {hasOlderMessages ? (
+          <button className="msg-action" type="button" disabled={loadingOlderMessages} onClick={onLoadOlder}>
+            {loadingOlderMessages ? '正在加载更早消息…' : '加载更早消息'}
+          </button>
+        ) : null}
         <Input
           allowClear
           size="small"
@@ -152,10 +161,10 @@ function TracePanel({ items }: Props) {
 export default memo(TracePanel)
 
 /** 把对话项摊平成轨迹行：每次工具调用单独一行，与 dsh 的 Trajectory 一致。 */
-function buildRows(items: ChatItem[]): TraceRow[] {
+function buildRows(items: ChatItem[], earlierTurns: number): TraceRow[] {
   const rows: TraceRow[] = []
 
-  let turn = 0
+  let turn = earlierTurns
   items.forEach((item) => {
     if (item.role === 'user') {
       turn += 1

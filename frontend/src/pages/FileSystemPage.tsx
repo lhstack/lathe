@@ -1,0 +1,266 @@
+import { App as AntApp, Button, Input, Modal, Space, Table, Typography } from 'antd'
+import { ArrowLeftOutlined, DeleteOutlined, DownloadOutlined, FolderOutlined, ReloadOutlined, EditOutlined, ScissorOutlined, EyeOutlined, FileAddOutlined, FolderAddOutlined, FileOutlined, MoreOutlined } from '@ant-design/icons'
+import { useCallback, useEffect, useMemo, useState, type MouseEvent as ReactMouseEvent } from 'react'
+import type { ColumnsType } from 'antd/es/table'
+import { backend, type FileSystemEntry, type FileSystemListing, type FileSystemPreview } from '../api/backend'
+import { FileSystemPreviewView } from '../components/FilePreview'
+import DirectoryPicker from '../components/DirectoryPicker'
+import { actionError } from '../lib/errors'
+import { formatBytes, formatRelativeTime } from '../types/chat'
+
+const { Text } = Typography
+interface ContextMenuState { x: number; y: number; paths: string[]; entry: FileSystemEntry | null }
+
+function saveDownload(name: string, mimeType: string, base64: string) {
+  const raw = atob(base64)
+  const bytes = new Uint8Array(raw.length)
+  for (let i = 0; i < raw.length; i += 1) bytes[i] = raw.charCodeAt(i)
+  const url = URL.createObjectURL(new Blob([bytes], { type: mimeType }))
+  const anchor = document.createElement('a')
+  anchor.href = url
+  anchor.download = name
+  anchor.click()
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
+export default function FileSystemPage() {
+  const { message, modal } = AntApp.useApp()
+  const [listing, setListing] = useState<FileSystemListing | null>(null)
+  const [pathInput, setPathInput] = useState('')
+  const [selected, setSelected] = useState<string[]>([])
+  const [loading, setLoading] = useState(false)
+  const [preview, setPreview] = useState<FileSystemPreview | null>(null)
+  const [moveOpen, setMoveOpen] = useState(false)
+  const [moveTargets, setMoveTargets] = useState<string[]>([])
+  const [renameTarget, setRenameTarget] = useState<FileSystemEntry | null>(null)
+  const [newName, setNewName] = useState('')
+  const [createKind, setCreateKind] = useState<'file' | 'directory' | null>(null)
+  const [createName, setCreateName] = useState('')
+  const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null)
+
+  const load = useCallback(async (path = '') => {
+    setLoading(true)
+    setContextMenu(null)
+    try {
+      const next = await backend.fileSystemList(path)
+      setListing(next)
+      setPathInput(next.path)
+      setSelected([])
+    } catch (err) {
+      message.error(actionError('读取目录失败', err))
+    } finally {
+      setLoading(false)
+    }
+  }, [message])
+
+  useEffect(() => { void load() }, [load])
+  useEffect(() => {
+    if (!contextMenu) return
+    const close = () => setContextMenu(null)
+    window.addEventListener('click', close)
+    window.addEventListener('resize', close)
+    return () => {
+      window.removeEventListener('click', close)
+      window.removeEventListener('resize', close)
+    }
+  }, [contextMenu])
+
+  const openPreview = async (entry: FileSystemEntry) => {
+    try { setPreview(await backend.fileSystemPreview(entry.path)) }
+    catch (err) { message.error(actionError('打开预览失败', err)) }
+  }
+
+  const download = async (paths: string[]) => {
+    try {
+      const result = await backend.fileSystemDownload(paths)
+      saveDownload(result.name, result.mimeType, result.data)
+    } catch (err) { message.error(actionError('下载失败', err)) }
+  }
+
+  const startMove = (paths: string[]) => {
+    if (!paths.length) return
+    setMoveTargets(paths)
+    setMoveOpen(true)
+    setContextMenu(null)
+  }
+
+  const move = async (destination: string) => {
+    if (!moveTargets.length) return
+    try {
+      await backend.fileSystemMove(moveTargets, destination)
+      message.success('移动完成')
+      setMoveOpen(false)
+      setMoveTargets([])
+      await load(listing?.path ?? '')
+    } catch (err) { message.error(actionError('移动失败', err)) }
+  }
+
+  const rename = async () => {
+    if (!renameTarget || !newName.trim()) return
+    try {
+      await backend.fileSystemRename(renameTarget.path, newName)
+      message.success('重命名完成')
+      setRenameTarget(null)
+      setNewName('')
+      await load(listing?.path ?? '')
+    } catch (err) { message.error(actionError('重命名失败', err)) }
+  }
+
+  const createEntry = async () => {
+    if (!createKind || !listing || !createName.trim()) return
+    try {
+      if (createKind === 'directory') await backend.createDirectory(listing.path, createName)
+      else await backend.fileSystemCreateFile(listing.path, createName)
+      message.success(createKind === 'directory' ? '文件夹已创建' : '文件已创建')
+      setCreateKind(null)
+      setCreateName('')
+      await load(listing.path)
+    } catch (err) { message.error(actionError(createKind === 'directory' ? '新建文件夹失败' : '新建文件失败', err)) }
+  }
+
+  const deleteEntries = (paths: string[]) => {
+    if (!paths.length) return
+    setContextMenu(null)
+    const names = paths.map((path) => path.split(/[\\/]/).pop() || path)
+    modal.confirm({
+      title: paths.length === 1 ? `删除“${names[0]}”？` : `删除所选 ${paths.length} 项？`,
+      content: '删除文件夹会同时永久删除其中的全部内容，此操作无法撤销。',
+      okText: '删除',
+      okButtonProps: { danger: true },
+      cancelText: '取消',
+      onOk: async () => {
+        try {
+          await backend.fileSystemDelete(paths)
+          message.success(paths.length === 1 ? '已删除' : `已删除 ${paths.length} 项`)
+          await load(listing?.path ?? '')
+        } catch (err) {
+          message.error(actionError('删除失败', err))
+          throw err
+        }
+      },
+    })
+  }
+
+  const showContextMenu = (event: ReactMouseEvent, entry: FileSystemEntry | null) => {
+    event.preventDefault()
+    event.stopPropagation()
+    const paths = entry
+      ? selected.includes(entry.path) && selected.length > 1 ? selected : [entry.path]
+      : selected
+    if (entry && !paths.includes(entry.path)) setSelected([entry.path])
+    setContextMenu({ x: Math.min(event.clientX, window.innerWidth - 230), y: Math.min(event.clientY, window.innerHeight - 300), paths, entry })
+  }
+
+  const columns: ColumnsType<FileSystemEntry> = useMemo(() => [
+    { title: '名称', dataIndex: 'name', render: (_, item) => <span className={`fs-name-cell${item.isDir ? ' is-dir' : ''}`}>
+      {item.isDir ? <FolderOutlined /> : <FileOutlined />}
+      <span className="fs-entry-name">{item.name}</span>
+      {item.isSymlink ? <Text type="secondary" className="fs-link-badge">链接</Text> : null}
+    </span> },
+    { title: '大小', dataIndex: 'size', width: 125, render: (size, item) => item.isDir ? '—' : formatBytes(size) },
+    { title: '种类', width: 150, render: (_, item) => item.isDir ? '文件夹' : `${item.name.split('.').pop()?.toUpperCase() || '文件'} 文件` },
+    { title: '修改日期', dataIndex: 'modTime', width: 180, render: (time) => formatRelativeTime(time) },
+    { title: '', key: 'more', width: 44, align: 'center', render: (_, item) => <Button className="fs-more" type="text" icon={<MoreOutlined />} aria-label={`${item.name} 的操作`} onClick={(event) => showContextMenu(event, item)} /> },
+  ], [selected])
+
+  const rowSelection = {
+    selectedRowKeys: selected,
+    onChange: (keys: React.Key[]) => setSelected(keys.map(String)),
+    columnWidth: 42,
+  }
+
+  const contextActions = contextMenu?.entry ? (() => {
+    const item = contextMenu.entry!
+    const paths = contextMenu.paths
+    return [
+      ...(!item.isDir && paths.length === 1 ? [{ label: '快速预览', icon: <EyeOutlined />, run: () => void openPreview(item) }] : []),
+      { label: paths.length > 1 ? `移动所选项目（${paths.length}）…` : '移动到…', icon: <ScissorOutlined />, run: () => startMove(paths) },
+      { label: paths.length > 1 ? '压缩并下载所选项目' : item.isDir ? '压缩并下载' : '下载', icon: <DownloadOutlined />, run: () => void download(paths) },
+      ...(paths.length === 1 ? [{ label: '重命名…', icon: <EditOutlined />, run: () => { setRenameTarget(item); setNewName(item.name); setContextMenu(null) } }] : []),
+      { label: paths.length > 1 ? `删除所选项目（${paths.length}）…` : item.isDir ? '删除文件夹…' : '删除文件…', icon: <DeleteOutlined />, run: () => deleteEntries(paths) },
+    ]
+  })() : [
+    { label: '新建文件', icon: <FileAddOutlined />, run: () => { setCreateKind('file'); setCreateName(''); setContextMenu(null) } },
+    { label: '新建文件夹', icon: <FolderAddOutlined />, run: () => { setCreateKind('directory'); setCreateName(''); setContextMenu(null) } },
+    ...(selected.length ? [
+      { label: `移动所选项目（${selected.length}）…`, icon: <ScissorOutlined />, run: () => startMove(selected) },
+      { label: '压缩并下载所选项目', icon: <DownloadOutlined />, run: () => void download(selected) },
+      { label: `删除所选项目（${selected.length}）…`, icon: <DeleteOutlined />, run: () => deleteEntries(selected) },
+    ] : []),
+  ]
+
+  return <main className="page-pane filesystem-pane">
+    <header className="page-head filesystem-head">
+      <div className="filesystem-title">
+        <div className="page-title">文件</div>
+        <Text type="secondary" className="page-sub">在此设备上浏览和管理文件</Text>
+      </div>
+      <Space>
+        <Button icon={<ArrowLeftOutlined />} disabled={!listing?.parent} onClick={() => listing?.parent && void load(listing.parent)}>上级</Button>
+        <Button icon={<ReloadOutlined />} onClick={() => void load(listing?.path ?? '')}>刷新</Button>
+      </Space>
+    </header>
+    <div className="filesystem-pathbar">
+      <Input value={pathInput} onChange={(event) => setPathInput(event.target.value)} onPressEnter={() => void load(pathInput)} placeholder="输入任意绝对目录路径" />
+      <Button onClick={() => void load(pathInput)}>前往</Button>
+      <span className="fs-path-current" title={listing?.path}>{listing?.path ?? ''}</span>
+    </div>
+    <div className="filesystem-toolbar">
+      <span className="fs-selection-count">{selected.length ? `已选择 ${selected.length} 项` : '项目'}</span>
+      <span className="fs-toolbar-spacer" />
+      <Button icon={<ScissorOutlined />} disabled={!selected.length} onClick={() => startMove(selected)}>移动</Button>
+      <Button icon={<DownloadOutlined />} disabled={!selected.length} onClick={() => void download(selected)}>压缩下载</Button>
+      <Button icon={<FileAddOutlined />} onClick={() => { setCreateKind('file'); setCreateName('') }}>新建</Button>
+    </div>
+    {listing?.truncated ? <div className="filesystem-notice">目录项目超过 1000 个，仅显示前 1000 项。</div> : null}
+    <div className="filesystem-list-region" onContextMenu={(event) => {
+      if ((event.target as HTMLElement).closest('tr[data-row-key]')) return
+      showContextMenu(event, null)
+    }}>
+      <Table<FileSystemEntry>
+        className="filesystem-table"
+        rowKey="path"
+        size="middle"
+        loading={loading}
+        columns={columns}
+        dataSource={listing?.entries ?? []}
+        pagination={false}
+        rowSelection={rowSelection}
+        onRow={(item) => ({
+          onContextMenu: (event) => showContextMenu(event, item),
+          onClick: (event) => {
+            if ((event.target as HTMLElement).closest('.ant-table-selection-column, .fs-more')) return
+            setSelected((current) => {
+              if (event.metaKey || event.ctrlKey) return current.includes(item.path) ? current.filter((path) => path !== item.path) : [...current, item.path]
+              return current.length === 1 && current[0] === item.path ? current : [item.path]
+            })
+          },
+          onDoubleClick: () => item.isDir ? void load(item.path) : void openPreview(item),
+        })}
+      />
+      {!loading && listing?.entries.length === 0 ? <div className="filesystem-empty" onContextMenu={(event) => showContextMenu(event, null)}>
+        <FolderOutlined /><span>此文件夹为空</span><span>右键可新建文件或文件夹</span>
+      </div> : null}
+    </div>
+    {contextMenu ? <div className="filesystem-context-menu" style={{ left: contextMenu.x, top: contextMenu.y }} onContextMenu={(event) => event.preventDefault()}>
+      {contextActions.map((action) => <button type="button" key={action.label} onClick={action.run}>{action.icon}<span>{action.label}</span></button>)}
+    </div> : null}
+    <DirectoryPicker
+      open={moveOpen}
+      initialPath={listing?.path ?? ''}
+      title={`移动 ${moveTargets.length} 项到…`}
+      confirmText="移动到此目录"
+      onCancel={() => setMoveOpen(false)}
+      onConfirm={(path) => void move(path)}
+    />
+    <Modal title="重命名" open={renameTarget !== null} onCancel={() => setRenameTarget(null)} onOk={() => void rename()} okText="重命名" cancelText="取消">
+      <Input autoFocus value={newName} onChange={(event) => setNewName(event.target.value)} onPressEnter={() => void rename()} />
+    </Modal>
+    <Modal title={createKind === 'directory' ? '新建文件夹' : '新建文件'} open={createKind !== null} onCancel={() => setCreateKind(null)} onOk={() => void createEntry()} okText="创建" cancelText="取消">
+      <Input autoFocus value={createName} onChange={(event) => setCreateName(event.target.value)} onPressEnter={() => void createEntry()} placeholder={createKind === 'directory' ? '文件夹名称' : '文件名（可包含扩展名）'} />
+    </Modal>
+    <Modal className="filesystem-preview-modal" title={preview?.name} open={preview !== null} footer={null} width={900} onCancel={() => setPreview(null)} destroyOnClose>
+      {preview ? <div className="filesystem-preview"><FileSystemPreviewView item={preview} /></div> : null}
+    </Modal>
+  </main>
+}

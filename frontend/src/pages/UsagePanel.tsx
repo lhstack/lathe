@@ -6,7 +6,7 @@ import { formatRelativeTime, formatTokens } from '../types/chat'
 
 /** 用量页：跨会话聚合 token 消耗，按总量倒序。 */
 export default function UsagePanel() {
-  const [totals, setTotals] = useState<SessionUsage>({ promptTokens: 0, completionTokens: 0 })
+  const [totals, setTotals] = useState<SessionUsage>({ promptTokens: 0, completionTokens: 0, cachedTokens: 0, cacheInputTokens: 0 })
   const [rows, setRows] = useState<SessionUsageRow[]>([])
   const [loading, setLoading] = useState(true)
   const { message } = AntApp.useApp()
@@ -82,6 +82,13 @@ export default function UsagePanel() {
             <div className="usage-card-note">模型生成内容</div>
           </div>
           <div className="usage-card">
+            <div className="usage-card-label">缓存命中率</div>
+            <div className="usage-card-value">
+              {totals.cacheInputTokens ? `${Math.min(100, totals.cachedTokens / totals.cacheInputTokens * 100).toFixed(1)}%` : '—'}
+            </div>
+            <div className="usage-card-note">{formatTokens(totals.cachedTokens)} 缓存 / {formatTokens(totals.cacheInputTokens)} 已知输入 token</div>
+          </div>
+          <div className="usage-card">
             <div className="usage-card-label">会话数</div>
             <div className="usage-card-value">{rows.length || '—'}</div>
             <div className="usage-card-note">
@@ -103,11 +110,13 @@ export default function UsagePanel() {
               <span>消息</span>
               <span>输入</span>
               <span>输出</span>
+              <span title="缓存命中输入 token ÷ 输入 token。— 表示供应商没有回报缓存 token。">缓存命中率</span>
               <span>合计</span>
             </div>
             {rows.map((row) => {
               const used = row.promptTokens + row.completionTokens
               const ratio = peak > 0 ? Math.max(used / peak, 0.02) : 0
+              const cacheRate = row.cacheInputTokens > 0 ? Math.min(100, row.cachedTokens / row.cacheInputTokens * 100) : null
               return (
                 <div key={row.sessionId} className="usage-row">
                   <span className="usage-name" title={row.title}>
@@ -117,6 +126,10 @@ export default function UsagePanel() {
                   <span>{row.messages}</span>
                   <span>{row.promptTokens ? formatTokens(row.promptTokens) : '—'}</span>
                   <span>{row.completionTokens ? formatTokens(row.completionTokens) : '—'}</span>
+                  <span className="usage-cache" title={`${formatTokens(row.cachedTokens)} 缓存输入 / ${formatTokens(row.cacheInputTokens)} 已知输入`}>
+                    {cacheRate === null ? '—' : `${cacheRate.toFixed(1)}%`}
+                    <small>{row.cachedTokens ? `${formatTokens(row.cachedTokens)} 缓存` : ''}</small>
+                  </span>
                   <span className="usage-total">
                     <span className="usage-bar" style={{ width: `${ratio * 100}%` }} />
                     <span className="usage-bar-text">{used ? formatTokens(used) : '—'}</span>

@@ -245,6 +245,8 @@ export type ViewKey =
   | 'skills'
   | 'tasks'
   | 'usage'
+  | 'terminal'
+  | 'files'
   | 'settings'
 
 /** 导航项文案。 */
@@ -255,6 +257,8 @@ export const VIEW_LABELS: Record<ViewKey, string> = {
   skills: '技能（全局）',
   tasks: '任务与审批',
   usage: '用量',
+  terminal: '终端',
+  files: '文件',
   settings: '设置',
 }
 

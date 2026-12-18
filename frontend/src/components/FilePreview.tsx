@@ -1,13 +1,17 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import { App as AntApp, Button, Image, Modal, Spin } from 'antd'
-import { CopyOutlined, ReloadOutlined, ZoomInOutlined } from '@ant-design/icons'
+import { CopyOutlined, DownloadOutlined, ReloadOutlined, ZoomInOutlined } from '@ant-design/icons'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { previewKind } from '../lib/previewKind'
 import { formatBytes } from '../types/chat'
 import { backend, type BinaryContent, type FileContent } from '../api/backend'
 import { actionError } from '../lib/errors'
+import * as XLSX from '@e965/xlsx'
+import * as mammoth from 'mammoth/mammoth.browser'
+import * as pdfjs from 'pdfjs-dist'
 import { highlightLines, languageForPath } from '../lib/highlight'
+import WorkspaceResourceContextMenu from './WorkspaceResourceContextMenu'
 
 interface Props {
   /** 要预览的工作区相对路径；为空表示关闭。 */
@@ -72,7 +76,9 @@ function PreviewRequest({ sessionId, path, line, size, retry }: ViewProps & { re
   )
   if (!result) return <div className="preview-loading"><Spin /></div>
   if (!result.size) return <div className="preview-unsupported">空文件</div>
-  return 'dataUrl' in result ? <PreviewBody item={result} /> : <TextBody file={result} line={line} />
+  return 'dataUrl' in result
+    ? <WorkspaceResourceContextMenu sessionId={sessionId} path={path}><PreviewBody item={result} /></WorkspaceResourceContextMenu>
+    : <WorkspaceResourceContextMenu sessionId={sessionId} path={path}><TextBody file={result} line={line} /></WorkspaceResourceContextMenu>
 }
 
 /** 按 MIME 选择预览元素：图片、视频、音频、PDF，其余一律给说明。 */
@@ -109,26 +115,92 @@ function PreviewBody({ item }: { item: BinaryContent }) {
   if (item.mimeType === 'application/pdf') {
     return <PDFView item={item} />
   }
+  if (previewKind(item.path) === 'spreadsheet') return <SpreadsheetView item={item} />
   // 不做 MIME 白名单，但无法渲染的类型必须说清楚，而不是给一块空白。
+  if (previewKind(item.path) === 'document') return <DocxView item={item} />
   return (
     <div className="preview-unsupported">
       这个类型（{item.mimeType}）无法在窗口内预览。文件大小 {formatBytes(item.size)}。
     </div>
+
   )
 }
+export function FileSystemPreviewView({ item }: { item: import('../api/backend').FileSystemPreview }) {
+  if (item.dataUrl) {
+    return <PreviewBody item={{ path: item.path, dataUrl: item.dataUrl, mimeType: item.mimeType, size: item.size, truncated: item.truncated }} />
+  }
+  if (item.binary) return <div className="preview-unsupported">该二进制文件暂不支持预览。</div>
+  return <TextBody file={{ path: item.path, content: item.content, size: item.size, language: '', totalLines: item.totalLines, binary: false, truncated: item.truncated }} />
+}
 
-// WebView 的 PDF 查看器需要可导航的 URL。换文件时及时释放 blob。
-function PDFView({ item }: { item: BinaryContent }) {
-  const [url, setURL] = useState('')
-  useEffect(() => {
-    const raw = atob(item.dataUrl.slice(item.dataUrl.indexOf(',') + 1))
-    const bytes = new Uint8Array(raw.length)
-    for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i)
-    const src = URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' }))
-    setURL(src)
-    return () => URL.revokeObjectURL(src)
+function SpreadsheetView({ item }: { item: BinaryContent }) {
+  const sheets = useMemo(() => {
+    try {
+      const base64 = item.dataUrl.slice(item.dataUrl.indexOf(',') + 1)
+      const bytes = Uint8Array.from(atob(base64), (char) => char.charCodeAt(0))
+      const workbook = XLSX.read(bytes, { type: 'array' })
+      return workbook.SheetNames.map((name) => ({
+        name,
+        rows: XLSX.utils.sheet_to_json<unknown[]>(workbook.Sheets[name], { header: 1, defval: '' }),
+      }))
+    } catch {
+      return []
+    }
   }, [item])
-  return url ? <iframe className="preview-frame" src={url} title={item.path} /> : null
+  if (!sheets.length) return <div className="preview-unsupported">无法解析此表格文件。</div>
+  return <div className="spreadsheet-preview">{sheets.map((sheet) => (
+    <section key={sheet.name}>
+      <h3>{sheet.name}</h3>
+      <div className="spreadsheet-scroll"><table><tbody>{sheet.rows.map((row, index) => (
+        <tr key={index}>{row.map((cell, column) => <td key={column}>{String(cell ?? '')}</td>)}</tr>
+      ))}</tbody></table></div>
+    </section>
+  ))}</div>
+}
+
+// PDF.js 绘制到 canvas，避免 Windows WebView 的内嵌 PDF iframe 显示空白。
+function PDFView({ item }: { item: BinaryContent }) {
+  const host = useRef<HTMLDivElement>(null)
+  const [error, setError] = useState('')
+  useEffect(() => {
+    let active = true
+    const raw = atob(item.dataUrl.slice(item.dataUrl.indexOf(',') + 1))
+    const bytes = Uint8Array.from(raw, (char) => char.charCodeAt(0))
+    pdfjs.GlobalWorkerOptions.workerSrc = new URL('pdfjs-dist/build/pdf.worker.min.mjs', import.meta.url).toString()
+    void pdfjs.getDocument({ data: bytes }).promise.then(async (doc) => {
+      const target = host.current
+      if (!active || !target) return
+      target.replaceChildren()
+      for (let pageNo = 1; pageNo <= doc.numPages; pageNo += 1) {
+        const page = await doc.getPage(pageNo)
+        if (!active) return
+        const viewport = page.getViewport({ scale: Math.min(1.4, (target.clientWidth || 800) / page.getViewport({ scale: 1 }).width) })
+        const canvas = document.createElement('canvas')
+        canvas.className = 'pdf-page'
+        canvas.width = viewport.width
+        canvas.height = viewport.height
+        target.append(canvas)
+        await page.render({ canvas, canvasContext: canvas.getContext('2d')!, viewport }).promise
+      }
+    }).catch((err: unknown) => { if (active) setError(err instanceof Error ? err.message : String(err)) })
+    return () => { active = false }
+  }, [item])
+  return error ? <div className="preview-unsupported">PDF 解析失败：{error}</div> : <div className="pdf-preview" ref={host} />
+}
+
+function DocxView({ item }: { item: BinaryContent }) {
+  const [text, setText] = useState('')
+  const [error, setError] = useState('')
+  useEffect(() => {
+    let active = true
+    const raw = atob(item.dataUrl.slice(item.dataUrl.indexOf(',') + 1))
+    const arrayBuffer = Uint8Array.from(raw, (char) => char.charCodeAt(0)).buffer
+    void mammoth.extractRawText({ arrayBuffer }).then((result) => { if (active) setText(result.value) })
+      .catch((err: unknown) => { if (active) setError(err instanceof Error ? err.message : String(err)) })
+    return () => { active = false }
+  }, [item])
+  if (error) return <div className="preview-unsupported">文档解析失败：{error}</div>
+  return text ? <pre className="docx-preview">{text}</pre> : <div className="preview-loading"><Spin /></div>
 }
 
 /** 文本预览：左侧固定行号列 + 高亮正文，目标行高亮。 */
@@ -192,14 +264,22 @@ function TextBody({ file, line }: { file: FileContent; line?: number }) {
         <span>{file.truncated ? '已加载' : '共'} {file.totalLines} 行{language ? ` · ${language}` : ''}
           {!reading && line && line > 0 ? ` · 第 ${line} 行` : ''}</span>
         {markdown && <Button size="small" type="text" onClick={() => setReading(!reading)}>{reading ? '源码' : '阅读'}</Button>}
-        <Button size="small" type="text" icon={<CopyOutlined />} onClick={async () => {
-          try {
-            await navigator.clipboard.writeText(file.content)
-            message.success(file.truncated ? '已复制已加载的部分' : '已复制文本')
-          } catch (err) {
-            message.error(actionError('复制失败', err))
-          }
-        }}>{file.truncated ? '复制片段' : '复制'}</Button>
+        <Button
+          className="preview-copy-btn"
+          size="small"
+          type="text"
+          icon={<CopyOutlined />}
+          title={file.truncated ? '复制已加载的片段' : '复制文本'}
+          aria-label={file.truncated ? '复制已加载的片段' : '复制文本'}
+          onClick={async () => {
+            try {
+              await navigator.clipboard.writeText(file.content)
+              message.success(file.truncated ? '已复制已加载的部分' : '已复制文本')
+            } catch (err) {
+              message.error(actionError('复制失败', err))
+            }
+          }}
+        />
       </div>
       {reading ? (
         <div className="md-body preview-markdown">
@@ -248,14 +328,36 @@ function TextBody({ file, line }: { file: FileContent; line?: number }) {
  * 放在里面会让「点击正文路径」永远打不开（真实报障）。
  */
 export default function FilePreview({ path, line, sessionId, onClose }: Props) {
+  const { message } = AntApp.useApp()
+  const download = async () => {
+    if (!path) return
+    try {
+      const binary = previewKind(path) !== 'text'
+      const item = binary ? await backend.readWorkspaceBinary(sessionId, path) : await backend.readWorkspaceFile(sessionId, path)
+      const blob = binary && 'dataUrl' in item
+        ? await (await fetch(item.dataUrl)).blob()
+        : new Blob([('content' in item ? item.content : '')], { type: 'application/octet-stream' })
+      const url = URL.createObjectURL(blob)
+      const anchor = document.createElement('a')
+      anchor.href = url
+      anchor.download = path.split(/[\\/]/).pop() || 'download'
+      anchor.click()
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+    } catch (err) { message.error(actionError('下载失败', err)) }
+  }
   return (
     <Modal
       open={Boolean(path)}
-      title={path ?? ''}
       width={860}
+      title={
+        <div className="preview-modal-title">
+          <span className="preview-modal-path" title={path ?? ''}>{path ?? ''}</span>
+          <Button size="small" icon={<DownloadOutlined />} onClick={() => void download()}>下载</Button>
+        </div>
+      }
       footer={null}
       onCancel={onClose}
-      destroyOnClose
+      styles={{ body: { minWidth: 0, maxWidth: '100%', overflow: 'hidden' } }}
     >
       {path && <FileContentView path={path} line={line} sessionId={sessionId} />}
     </Modal>

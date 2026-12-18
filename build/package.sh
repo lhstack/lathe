@@ -3,9 +3,8 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MODE="${1:-all}"
-VERSION="${VERSION:-0.0.1}"
+VERSION="${VERSION:-0.0.3}"
 export GOPROXY="${GOPROXY:-off}"
-NSIS="${MAKENSIS:-makensis}"
 case "$MODE" in all|desktop|web) ;; *) echo "usage: $0 [all|desktop|web]" >&2; exit 2 ;; esac
 [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "VERSION must be numeric major.minor.patch" >&2; exit 2; }
 OUT_FINAL="$ROOT/build/packages/$VERSION"
@@ -14,8 +13,7 @@ OVERWRITE_RELEASE="${OVERWRITE_RELEASE:-0}"
 if [[ -e "$OUT_FINAL" && "$OVERWRITE_RELEASE" != 1 ]]; then echo "refusing to overwrite existing release directory: $OUT_FINAL (set OVERWRITE_RELEASE=1 to replace after a successful build)" >&2; exit 1; fi
 for command in go npm rsync; do command -v "$command" >/dev/null || { echo "missing required tool: $command" >&2; exit 1; }; done
 if [[ "$MODE" != web ]]; then
- command -v pkgbuild >/dev/null || { echo "desktop installers require macOS pkgbuild" >&2; exit 1; }
- command -v "$NSIS" >/dev/null || { echo "desktop Windows installers require NSIS (override with MAKENSIS)" >&2; exit 1; }
+ command -v hdiutil >/dev/null || { echo "desktop macOS disk images require macOS hdiutil" >&2; exit 1; }
  for command in sips iconutil codesign; do command -v "$command" >/dev/null || { echo "missing required macOS tool: $command" >&2; exit 1; }; done
 fi
 command -v zip >/dev/null || { echo "missing required tool: zip" >&2; exit 1; }
@@ -30,7 +28,7 @@ rsync -a --delete \
  --exclude='.git' --exclude='.DS_Store' --exclude='build/bin' --exclude='build/packages' --exclude='frontend/node_modules' \
  --exclude='frontend/dist' --exclude='*.exe' "$ROOT/" "$SRC/"
 
-# Generate both Windows resource objects and the macOS installer icon only in temporary trees.
+# Generate Windows resource objects and the macOS disk-image icon only in temporary trees.
 ICON_ICNS="$WORK/Lathe.icns"
 if [[ "$MODE" != web ]]; then
  (cd "$SRC" && LATHE_VERSION="$VERSION" go run build/winres/main.go)
@@ -75,42 +73,22 @@ build_desktop(){
  if [[ "$goos" == darwin ]]; then cgo=1; fi
  (cd "$SRC" && CGO_ENABLED="$cgo" GOOS="$goos" GOARCH="$goarch" go build -tags 'desktop,production' -trimpath -ldflags "-s -w$( [[ "$goos" == windows ]] && printf ' -H windowsgui' )" -o "$bin" .)
  if [[ "$goos" == windows ]]; then
-  local inst="$WORK/lathe-installer.nsi"
-  cat >"$inst" <<EOF
-Unicode true
-Name "Lathe $VERSION"
-OutFile "$OUT/$stem-setup.exe"
-InstallDir "\$LOCALAPPDATA\\Programs\\Lathe"
-RequestExecutionLevel user
-!include "MUI2.nsh"
-!define MUI_ABORTWARNING
-!insertmacro MUI_PAGE_WELCOME
-!insertmacro MUI_PAGE_DIRECTORY
-!insertmacro MUI_PAGE_INSTFILES
-!insertmacro MUI_UNPAGE_CONFIRM
-!insertmacro MUI_UNPAGE_INSTFILES
-!insertmacro MUI_LANGUAGE "SimpChinese"
-Section "Lathe" SEC_MAIN
- SetOutPath "\$INSTDIR"
- File "$bin"
- WriteUninstaller "\$INSTDIR\\Uninstall.exe"
- CreateDirectory "\$SMPROGRAMS\\Lathe"
- CreateShortcut "\$SMPROGRAMS\\Lathe\\Lathe.lnk" "\$INSTDIR\\lathe.exe"
- CreateShortcut "\$SMPROGRAMS\\Lathe\\卸载 Lathe.lnk" "\$INSTDIR\\Uninstall.exe"
-SectionEnd
-Section "Uninstall"
- Delete "\$SMPROGRAMS\\Lathe\\Lathe.lnk"
- Delete "\$SMPROGRAMS\\Lathe\\卸载 Lathe.lnk"
- RMDir "\$SMPROGRAMS\\Lathe"
- Delete "\$INSTDIR\\lathe.exe"
- Delete "\$INSTDIR\\Uninstall.exe"
- RMDir "\$INSTDIR"
-SectionEnd
+  local stage="$WORK/$stem"
+  mkdir -p "$stage"
+  cp "$bin" "$stage/lathe.exe"
+  cat >"$stage/README.txt" <<'EOF'
+Windows 便携版
+
+使用方法：解压整个压缩包到任意目录，双击 lathe.exe 即可运行，无需安装。
+请勿只复制 lathe.exe；程序文件应保留在解压后的目录中。
+
+应用数据保存在当前 Windows 用户的 %APPDATA%\Lathe 目录。
+如启动失败，请确认系统已安装 Microsoft Edge WebView2 Runtime。
 EOF
-  "$NSIS" "$inst"
+  (cd "$WORK" && zip -X -qr "$OUT/$stem.zip" "$stem")
  else
-  local app="$WORK/Lathe-$goos-$goarch.app" root="$WORK/component-$goos-$goarch"
-  mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$root/Applications"
+  local app="$WORK/Lathe-$goos-$goarch.app" dmgroot="$WORK/dmg-$goos-$goarch" stem="lathe-$goos-$goarch-$VERSION"
+  mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$dmgroot"
   COPYFILE_DISABLE=1 cp "$bin" "$app/Contents/MacOS/lathe"
   COPYFILE_DISABLE=1 cp "$ICON_ICNS" "$app/Contents/Resources/icon.icns"
   COPYFILE_DISABLE=1 cp "$ROOT/LICENSE" "$app/Contents/Resources/LICENSE"
@@ -134,8 +112,20 @@ EOF
   find "$app" -name '._*' -delete
   find "$app" -name '.__*' -delete
   codesign --force --deep --sign - "$app" >/dev/null
-  mv "$app" "$root/Applications/Lathe.app"
-  pkgbuild --root "$root" --identifier com.lhstack.lathe --version "$VERSION" --install-location / "$OUT/$stem.pkg" >/dev/null
+  mv "$app" "$dmgroot/Lathe.app"
+  ln -s /Applications "$dmgroot/Applications"
+  cat >"$dmgroot/安装说明.txt" <<'EOF'
+安装方法：将 Lathe.app 拖到 Applications（应用程序）快捷方式。
+
+如果 macOS 阻止打开从网络下载的磁盘映像，可先在终端对下载的 DMG 移除 quarantine 属性：
+xattr -d com.apple.quarantine "/你的/下载路径/lathe-darwin-架构-版本.dmg"
+
+若应用本身仍被阻止，可在复制到应用程序后执行：
+xattr -dr com.apple.quarantine "/Applications/Lathe.app"
+
+注意：移除 quarantine 会绕过 macOS 的下载来源检查，不会给应用添加 Apple Developer ID 签名或公证。请仅对可信来源的文件操作。
+EOF
+  hdiutil create -quiet -volname "Lathe" -srcfolder "$dmgroot" -ov -format UDZO "$OUT/$stem.dmg"
  fi
 }
 

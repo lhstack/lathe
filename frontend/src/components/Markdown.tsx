@@ -1,10 +1,14 @@
-import { useState, type ReactNode } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
+import { CheckOutlined, CopyOutlined } from '@ant-design/icons'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
-import { CheckOutlined, CopyOutlined } from '@ant-design/icons'
+import rehypeRaw from 'rehype-raw'
+import rehypeSanitize, { defaultSchema } from 'rehype-sanitize'
 import MarkdownImage from './MarkdownImage'
+import WorkspaceResourceContextMenu from './WorkspaceResourceContextMenu'
 import { parseMarkdownTarget } from '../lib/markdownTarget'
 import { highlightToHtml } from '../lib/highlight'
+import { backend } from '../api/backend'
 
 interface CodeBlockProps {
   language: string
@@ -81,15 +85,67 @@ function urlTransform(url: string): string {
   // 后续由 parseMarkdownTarget 决定是交给浏览器还是预览弹层。
   return value
 }
+function LocalHTMLMedia({ src, kind, sessionId }: { src: string; kind: 'audio' | 'video'; sessionId: string }) {
+  const [dataUrl, setDataUrl] = useState('')
+  const [failed, setFailed] = useState(false)
+  // HTML <audio>/<video> 不经过 Markdown 链接组件，必须在这里也走同一套
+  // file:// 与百分号编码解析，否则媒体路径会把 %20 原样交给后端。
+  const target = parseMarkdownTarget(src)
+  const localPath = target.kind === 'path' ? target.value : src
+  useEffect(() => {
+    let active = true
+    void backend.readWorkspaceBinary(sessionId, localPath).then((item) => { if (active) setDataUrl(item.dataUrl) })
+      .catch(() => { if (active) setFailed(true) })
+    return () => { active = false }
+  }, [sessionId, localPath])
+  if (failed) return <span className="md-media md-media-fallback">无法加载媒体：{localPath}</span>
+  if (!dataUrl) return <span className="md-media md-media-fallback">媒体加载中：{localPath}</span>
+  return kind === 'audio'
+    ? <audio className="preview-audio" src={dataUrl} controls />
+    : <video className="preview-video" src={dataUrl} controls />
+}
 
-/** Markdown 正文渲染器，支持表格、代码高亮与路径引用打开。 */
+/** Markdown 正文渲染器，支持安全 HTML、表格、代码高亮与路径引用打开。 */
 export default function Markdown({ content, sessionId, onOpenPath }: Props) {
+  const htmlSchema = {
+    ...defaultSchema,
+    tagNames: [...(defaultSchema.tagNames ?? []), 'audio', 'video', 'source', 'track'],
+    attributes: {
+      ...defaultSchema.attributes,
+      audio: ['controls', 'preload'],
+      video: ['controls', 'preload', 'width', 'height', 'poster'],
+      source: ['src', 'type'],
+      track: ['src', 'kind', 'srclang', 'label', 'default'],
+    },
+    protocols: {
+      ...defaultSchema.protocols,
+      // rehype-sanitize 默认会清掉 file:/// 链接的 href，结果是文本看起来像链接，
+      // 但组件拿不到地址，点击自然不会触发预览。file 只作为只读预览入口，
+      // 最终路径仍由后端的 resolvePreview 校验并限制为普通文件。
+      href: [...(defaultSchema.protocols?.href ?? []), 'file'],
+      src: [...(defaultSchema.protocols?.src ?? []), 'file'],
+    }
+  }
   return (
     <div className="md-body">
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
+        rehypePlugins={[rehypeRaw, [rehypeSanitize, htmlSchema]]}
         urlTransform={urlTransform}
         components={{
+          audio({ src, children, ...props }) {
+            const address = typeof src === 'string' ? src : ''
+            if (!address) return <audio controls {...props}>{children}</audio>
+            if (/^https?:/i.test(address)) return <audio controls src={address} {...props}>{children}</audio>
+            return <LocalHTMLMedia src={address} kind="audio" sessionId={sessionId ?? ''} />
+          },
+          video({ src, children, ...props }) {
+            const address = typeof src === 'string' ? src : ''
+            if (!address) return <video controls {...props}>{children}</video>
+            if (/^https?:/i.test(address)) return <video controls src={address} {...props}>{children}</video>
+            return <LocalHTMLMedia src={address} kind="video" sessionId={sessionId ?? ''} />
+          },
+
           // 行内代码**永远**保持原样：正文里的 `internal/wire/wire.go:22:2` 这类
           // 引用靠反引号包起来，把它们变成蓝色链接会同时破坏可复制性与语义。
           // 只有真正的 `[]()` / `![]()` 语法才参与路径解析。
@@ -163,7 +219,7 @@ export default function Markdown({ content, sessionId, onOpenPath }: Props) {
             // 本地路径：绝不能让 WebView 自己导航（那会把整个应用页面换掉，
             // 用户看到的就是「点了没反应 / 或者白屏」）。
             const openable = Boolean(onOpenPath) && Boolean(target.value)
-            return (
+            const link = (
               <a
                 href={raw}
                 className={openable ? 'md-path-link' : undefined}
@@ -175,6 +231,9 @@ export default function Markdown({ content, sessionId, onOpenPath }: Props) {
                 {label}
               </a>
             )
+            return sessionId
+              ? <WorkspaceResourceContextMenu sessionId={sessionId} path={target.value}>{link}</WorkspaceResourceContextMenu>
+              : link
           },
         }}
       >

@@ -15,3 +15,13 @@ func revealInFileManager(abs string) error {
 	}
 	return nil
 }
+// openPathInFileManager opens a directory itself or selects a referenced file.
+func openPathInFileManager(path string, isDir bool) error {
+	if isDir {
+		if err := exec.Command("explorer", path).Start(); err != nil {
+			return fmt.Errorf("在资源管理器中打开目录失败: %w", err)
+		}
+		return nil
+	}
+	return revealInFileManager(path)
+}

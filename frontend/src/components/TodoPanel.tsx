@@ -88,14 +88,16 @@ export default function TodoPanel({ items, onJump }: Props) {
 function TodoRow({ item, onJump }: { item: TodoItem; onJump?: (item: TodoItem) => void }) {
   const content = (
     <>
-      {item.status === 'completed' ? (
-        <CheckCircleFilled style={{ color: 'var(--success)', fontSize: 12 }} />
-      ) : item.status === 'in_progress' ? (
-        <LoadingOutlined className="spin" style={{ color: 'var(--accent)', fontSize: 12 }} />
-      ) : (
-        <MinusCircleOutlined style={{ color: 'var(--text-muted)', fontSize: 12 }} />
-      )}
-      <span>{item.status === 'in_progress' ? item.activeForm || item.content : item.content}</span>
+      <span className="todo-row-icon">
+        {item.status === 'completed' ? (
+          <CheckCircleFilled style={{ color: 'var(--success)', fontSize: 12 }} />
+        ) : item.status === 'in_progress' ? (
+          <LoadingOutlined className="spin" style={{ color: 'var(--accent)', fontSize: 12 }} />
+        ) : (
+          <MinusCircleOutlined style={{ color: 'var(--text-muted)', fontSize: 12 }} />
+        )}
+      </span>
+      <span className="todo-row-label">{item.status === 'in_progress' ? item.activeForm || item.content : item.content}</span>
     </>
   )
   // 可跳转时用真正的按钮：div 加 onClick 键盘不可达，也无法被读屏识别为可操作。

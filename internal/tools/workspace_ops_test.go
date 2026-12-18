@@ -1,0 +1,124 @@
+package tools
+
+import (
+	"archive/zip"
+	"bytes"
+	"encoding/base64"
+	"io"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestWorkspaceRenameMoveDeleteAndZipDownload(t *testing.T) {
+	root := t.TempDir()
+	browser := NewBrowser(root)
+	if err := os.Mkdir(filepath.Join(root, "box"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(root, "dest"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "box", "old.txt"), []byte("hello"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := browser.Rename("box/old.txt", "new.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if err := browser.Move([]string{"box/new.txt"}, "dest"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(filepath.Join(root, "dest", "new.txt")); err != nil || string(got) != "hello" {
+		t.Fatalf("moved file = %q, %v", got, err)
+	}
+	archive, err := browser.Download("dest")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if archive.Name != "dest.zip" || archive.MimeType != "application/zip" {
+		t.Fatalf("archive metadata = %+v", archive)
+	}
+	data, err := base64.StdEncoding.DecodeString(archive.Data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(zr.File) != 1 || zr.File[0].Name != "new.txt" {
+		t.Fatalf("zip entries = %+v", zr.File)
+	}
+	reader, err := zr.File[0].Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(reader)
+	_ = reader.Close()
+	if err != nil || string(got) != "hello" {
+		t.Fatalf("zip content = %q, %v", got, err)
+	}
+	if err := browser.Delete([]string{"dest/new.txt"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "dest", "new.txt")); !os.IsNotExist(err) {
+		t.Fatalf("file still exists, err=%v", err)
+	}
+	if err := browser.Delete([]string{"."}); err == nil {
+		t.Fatal("deleting workspace root should fail")
+	}
+}
+
+func TestWorkspaceCreateFileAndDirectoryStayInsideWorkspace(t *testing.T) {
+	root := t.TempDir()
+	browser := NewBrowser(root)
+	createdDir, err := browser.CreateDirectory(".", "new-dir")
+	if err != nil || createdDir != "new-dir" {
+		t.Fatalf("created directory=%q err=%v", createdDir, err)
+	}
+	createdFile, err := browser.CreateFile(createdDir, "note.txt")
+	if err != nil || createdFile != "new-dir/note.txt" {
+		t.Fatalf("created file=%q err=%v", createdFile, err)
+	}
+	if info, err := os.Stat(filepath.Join(root, createdFile)); err != nil || !info.Mode().IsRegular() || info.Size() != 0 {
+		t.Fatalf("created file info=%v err=%v", info, err)
+	}
+	if _, err := browser.CreateFile(".", "../outside.txt"); err == nil {
+		t.Fatal("expected path traversal name rejection")
+	}
+	if _, err := browser.CreateDirectory(".", "new-dir"); err == nil {
+		t.Fatal("expected existing directory collision")
+	}
+}
+
+func TestWorkspaceMoveRejectsMovingDirectoryInsideItself(t *testing.T) {
+	root := t.TempDir()
+	browser := NewBrowser(root)
+	if err := os.MkdirAll(filepath.Join(root, "a", "child"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := browser.Move([]string{"a"}, "a/child"); err == nil {
+		t.Fatal("move into itself should fail")
+	}
+}
+
+func TestDownloadPreviewSupportsOutsideFileAndRejectsDirectory(t *testing.T) {
+	root := t.TempDir()
+	browser := NewBrowser(root)
+	outsideDir := t.TempDir()
+	filePath := filepath.Join(outsideDir, "referenced.txt")
+	if err := os.WriteFile(filePath, []byte("preview download"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	item, err := browser.DownloadPreview(filePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := base64.StdEncoding.DecodeString(item.Data)
+	if err != nil || string(data) != "preview download" || item.Name != "referenced.txt" {
+		t.Fatalf("download = %+v, decoded %q, err=%v", item, data, err)
+	}
+	if _, err := browser.DownloadPreview(outsideDir); err == nil {
+		t.Fatal("preview directory must not be offered as a file download")
+	}
+}

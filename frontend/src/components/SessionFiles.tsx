@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
-import { App as AntApp, Button, Dropdown, Input, Spin, type InputRef } from 'antd'
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent } from 'react'
+import { App as AntApp, Button, Dropdown, Input, Modal, Spin, type InputRef } from 'antd'
 import {
   ArrowLeftOutlined, ArrowRightOutlined, ArrowUpOutlined, RightOutlined,
-  CodeOutlined, CopyOutlined, FileImageOutlined, FileOutlined, FilePdfOutlined,
+  CodeOutlined, CopyOutlined, DeleteOutlined, DownloadOutlined, EditOutlined, FileAddOutlined, FileExcelOutlined, FileImageOutlined, FileOutlined, FilePdfOutlined, FileWordOutlined, FolderAddOutlined,
   FolderOpenOutlined, FolderOutlined, FullscreenExitOutlined, FullscreenOutlined,
   HomeOutlined, LinkOutlined, ReloadOutlined, SearchOutlined, SortAscendingOutlined,
   SoundOutlined, VideoCameraOutlined,
@@ -35,10 +35,14 @@ export default function SessionFiles({ sessionId, open, onReference }: Props) {
 }
 
 function Browser({ sessionId, onReference }: Omit<Props, 'open'>) {
-  const { message } = AntApp.useApp()
+  const { message, modal } = AntApp.useApp()
   const [listing, setListing] = useState<DirListing | null>(null)
   const [{ history, cursor }, setHistory] = useState({ history: ['.'], cursor: 0 })
   const [selected, setSelected] = useState('')
+  const [selectedPaths, setSelectedPaths] = useState<string[]>([])
+  const [operation, setOperation] = useState<'move' | 'rename' | 'create-file' | 'create-directory' | null>(null)
+  const [operationValue, setOperationValue] = useState('')
+  const [working, setWorking] = useState(false)
   const [expanded, setExpanded] = useState(false)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
@@ -62,6 +66,7 @@ function Browser({ sessionId, onReference }: Omit<Props, 'open'>) {
       if (refresh) {
         setRevision((value) => value + 1)
         setSelected((path) => next.entries?.some((entry) => entry.path === path && !entry.isDir) ? path : '')
+        setSelectedPaths((paths) => paths.filter((selectedPath) => next.entries?.some((entry) => entry.path === selectedPath)))
         return
       }
       setHistory((prev) => position < 0
@@ -73,6 +78,7 @@ function Browser({ sessionId, onReference }: Omit<Props, 'open'>) {
         requestAnimationFrame(() => tree.current?.querySelector<HTMLButtonElement>('.files-row')?.focus())
       }
       setSelected('')
+      setSelectedPaths([])
       setExpanded(false)
     } catch (err) {
       if (id === request.current) setError(actionError('读取目录失败', err))
@@ -165,6 +171,83 @@ function Browser({ sessionId, onReference }: Omit<Props, 'open'>) {
     }
   }
 
+  function selectEntry(entry: DirEntry, event: MouseEvent<HTMLButtonElement>) {
+    if (event.ctrlKey || event.metaKey || event.shiftKey) {
+      event.preventDefault()
+      setSelectedPaths((prev) => {
+        if (event.shiftKey && selectedPaths.length && listing) {
+          const anchor = entries.findIndex((row) => row.path === selectedPaths[selectedPaths.length - 1])
+          const end = entries.findIndex((row) => row.path === entry.path)
+          if (anchor >= 0 && end >= 0) return entries.slice(Math.min(anchor, end), Math.max(anchor, end) + 1).map((row) => row.path)
+        }
+        return prev.includes(entry.path) ? prev.filter((path) => path !== entry.path) : [...prev, entry.path]
+      })
+      if (!entry.isDir) setSelected(entry.path)
+      return
+    }
+    setSelectedPaths([entry.path])
+    openEntry(entry)
+  }
+
+  function beginOperation(kind: 'move' | 'rename') {
+    if (!selectedPaths.length) return
+    setOperation(kind)
+    setOperationValue(kind === 'move' ? '.' : selectedPaths[0].split('/').pop() ?? '')
+  }
+
+  async function applyOperation() {
+    if (!operation || (operation !== 'create-file' && operation !== 'create-directory' && !selectedPaths.length)) return
+    setWorking(true)
+    try {
+      if (operation === 'move') await backend.moveWorkspace(sessionId, selectedPaths, operationValue.trim() || '.')
+      else if (operation === 'rename') await backend.renameWorkspace(sessionId, selectedPaths[0], operationValue)
+      else if (operation === 'create-file') await backend.createWorkspaceFile(sessionId, current, operationValue)
+      else await backend.createWorkspaceDirectory(sessionId, current, operationValue)
+      const successText = operation === 'move' ? '已移动' : operation === 'rename' ? '已重命名' : operation === 'create-file' ? '已创建文件' : '已创建文件夹'
+      message.success(successText)
+      setOperation(null)
+      setSelectedPaths([])
+      await load(current, cursor, true)
+    } catch (err) { message.error(actionError(operation === 'move' ? '移动失败' : operation === 'rename' ? '重命名失败' : operation === 'create-file' ? '新建文件失败' : '新建文件夹失败', err)) }
+    finally { setWorking(false) }
+  }
+
+  function deleteSelection() {
+    if (!selectedPaths.length) return
+    modal.confirm({
+      title: `删除所选 ${selectedPaths.length} 项？`,
+      content: '文件或目录及其内容将被永久删除，无法恢复。',
+      okText: '删除', okButtonProps: { danger: true }, cancelText: '取消',
+      onOk: async () => {
+        try {
+          await backend.deleteWorkspace(sessionId, selectedPaths)
+          setSelectedPaths([])
+          setSelected('')
+          setExpanded(false)
+          await load(current, cursor, true)
+          message.success('已删除')
+        } catch (err) { message.error(actionError('删除失败', err)) }
+      },
+    })
+  }
+
+  async function downloadSelection() {
+    if (!selectedPaths.length) return
+    setWorking(true)
+    try {
+      for (const path of selectedPaths) {
+        const file = await backend.downloadWorkspace(sessionId, path)
+        const anchor = document.createElement('a')
+        anchor.href = `data:${file.mimeType};base64,${file.data}`
+        anchor.download = file.name
+        anchor.click()
+        await new Promise((resolve) => window.setTimeout(resolve, 120))
+      }
+      message.success(selectedPaths.length > 1 ? `已开始下载 ${selectedPaths.length} 项` : '已开始下载')
+    } catch (err) { message.error(actionError('下载失败', err)) }
+    finally { setWorking(false) }
+  }
+
   return (
     <div className="files-pane" onKeyDown={handleKeys}>
       <div className="files-head">
@@ -191,23 +274,54 @@ function Browser({ sessionId, onReference }: Omit<Props, 'open'>) {
               <button className="icon-btn" title={sorts.find((item) => item.key === sort)?.label}><SortAscendingOutlined /></button>
             </Dropdown>
           </div>
-          <div className="files-tree" ref={tree} aria-busy={loading}>
+          <Dropdown trigger={['contextMenu']} menu={{ items: [
+            { key: 'create-file', icon: <FileAddOutlined />, label: '新建文件' },
+            { key: 'create-directory', icon: <FolderAddOutlined />, label: '新建文件夹' },
+          ], onClick: ({ key }) => {
+            setOperation(key as 'create-file' | 'create-directory')
+            setOperationValue('')
+          } }}>
+          <div className="files-tree" ref={tree} aria-busy={loading} onContextMenu={(event) => {
+            if ((event.target as HTMLElement).closest('.files-row')) return
+            event.preventDefault()
+          }}>
+
             {!listing && loading ? <div className="files-loading"><Spin size="small" /></div> : null}
             {listing && !entries.length && <div className="files-hint">{query ? '没有匹配的文件或目录' : '目录为空'}</div>}
             {entries.map((entry, index) => (
-              <button key={entry.path} className={`files-row${selected === entry.path ? ' active' : ''}`}
-                data-index={index} aria-current={selected === entry.path ? 'true' : undefined}
-                title={entry.path} onClick={() => openEntry(entry)}>
-                <EntryIcon entry={entry} />
-                <span className="files-name">
-                  <span>{entry.name}</span>
-                  {!entry.isDir && <small>{formatBytes(entry.size)} · {formatRelativeTime(entry.modTime)}</small>}
-                </span>
-                {entry.isDir && <RightOutlined />}
-              </button>
+              <Dropdown key={entry.path} trigger={['contextMenu']} menu={{
+                items: [
+                  { key: 'move', icon: <FolderOutlined />, label: `移动${selectedPaths.length > 1 ? ` ${selectedPaths.length} 项` : ''}` },
+                  { key: 'rename', icon: <EditOutlined />, label: '重命名', disabled: selectedPaths.length > 1 },
+                  { key: 'download', icon: <DownloadOutlined />, label: `下载${selectedPaths.length > 1 ? ` ${selectedPaths.length} 项` : ''}` },
+                  { key: 'delete', icon: <DeleteOutlined />, label: `删除${selectedPaths.length > 1 ? ` ${selectedPaths.length} 项` : ''}`, danger: true },
+                ],
+                onClick: ({ key }) => {
+                  if (key === 'move') beginOperation('move')
+                  if (key === 'rename') beginOperation('rename')
+                  if (key === 'download') void downloadSelection()
+                  if (key === 'delete') deleteSelection()
+                },
+              }}>
+                <button key={entry.path} className={`files-row${selected === entry.path ? ' active' : ''}${selectedPaths.includes(entry.path) ? ' multi-selected' : ''}`}
+                  data-index={index} aria-current={selected === entry.path ? 'true' : undefined}
+                  title={`${entry.path} · 右键打开操作菜单`} onContextMenu={(event) => {
+                    if (!selectedPaths.includes(entry.path)) setSelectedPaths([entry.path])
+                    event.preventDefault()
+                    event.stopPropagation()
+                  }} onClick={(event) => selectEntry(entry, event)}>
+                  <EntryIcon entry={entry} />
+                  <span className="files-name">
+                    <span>{entry.name}</span>
+                    {!entry.isDir && <small>{formatBytes(entry.size)} · {formatRelativeTime(entry.modTime)}</small>}
+                  </span>
+                  {entry.isDir && <RightOutlined />}
+                </button>
+              </Dropdown>
             ))}
           </div>
-          <div className="files-hint">{entries.length} 项{listing?.truncated ? ' · 仅列出前 500 项' : ' · ↑ ↓ 切换 · Enter 打开'}</div>
+          </Dropdown>
+          <div className="files-hint">{selectedPaths.length ? `已选 ${selectedPaths.length} 项 · Ctrl/Shift+单击多选 · ` : ''}{entries.length} 项{listing?.truncated ? ' · 仅列出前 500 项' : ' · ↑ ↓ 切换 · Enter 打开 · 右键操作'}</div>
         </div>
         <div className="files-view">
           {!file ? (
@@ -234,6 +348,18 @@ function Browser({ sessionId, onReference }: Omit<Props, 'open'>) {
           )}
         </div>
       </div>
+      <Modal
+        open={Boolean(operation)}
+        title={operation === 'move' ? `移动 ${selectedPaths.length} 项` : operation === 'rename' ? '重命名' : operation === 'create-file' ? '新建文件' : operation === 'create-directory' ? '新建文件夹' : ''}
+        okText={operation === 'move' ? '移动' : operation === 'rename' ? '重命名' : '创建'}
+        cancelText="取消"
+        confirmLoading={working}
+        onCancel={() => setOperation(null)}
+        onOk={() => void applyOperation()}
+      >
+        <p>{operation === 'move' ? '输入工作区内目标目录的相对路径（根目录填 .）：' : operation === 'rename' ? '输入新的文件名或目录名：' : operation === 'create-file' ? '在当前目录创建一个空文件：' : '在当前目录创建文件夹：'}</p>
+        <Input autoFocus value={operationValue} onChange={(event) => setOperationValue(event.target.value)} onPressEnter={() => void applyOperation()} />
+      </Modal>
     </div>
   )
 }
@@ -242,7 +368,7 @@ function EntryIcon({ entry }: { entry: DirEntry }) {
   if (entry.isDir) return <FolderOutlined className="files-icon folder" />
   const kind = previewKind(entry.name)
   const Icon = {
-    image: FileImageOutlined, video: VideoCameraOutlined, audio: SoundOutlined, pdf: FilePdfOutlined,
+    image: FileImageOutlined, video: VideoCameraOutlined, audio: SoundOutlined, pdf: FilePdfOutlined, spreadsheet: FileExcelOutlined, document: FileWordOutlined,
     text: languageForPath(entry.name) ? CodeOutlined : FileOutlined,
   }[kind]
   return <Icon className={`files-icon ${kind}`} />

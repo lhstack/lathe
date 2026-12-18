@@ -20,9 +20,12 @@ import {
   SearchOutlined,
   SettingOutlined,
   ToolOutlined,
+  CodeOutlined,
+  FolderOpenOutlined,
 } from '@ant-design/icons'
 import { backend, type MessageHit, type ProviderView, type RuntimeInfo, type Session } from './api/backend'
 import ChatPanel from './pages/ChatPanel'
+import TerminalPanel from './components/TerminalPanel'
 import TasksPanel from './pages/TasksPanel'
 import ProvidersPage from './pages/ProvidersPage'
 import MCPServersPage from './pages/MCPServersPage'
@@ -31,6 +34,7 @@ import MCPServersPanel from './pages/MCPServersPanel'
 import SkillsPanel from './pages/SkillsPanel'
 import UsagePanel from './pages/UsagePanel'
 import SettingsPage from './pages/SettingsPage'
+import FileSystemPage from './pages/FileSystemPage'
 import ContextPanel from './components/ContextPanel'
 import SessionConfigPanel from './components/SessionConfigPanel'
 import DirectoryPicker from './components/DirectoryPicker'
@@ -45,6 +49,7 @@ import {
   type ChatContextState,
   type ViewKey,
 } from './types/chat'
+import { EVENT_DONE, onEvent, type DonePayload } from './api/events'
 
 /** 左侧图标轨道的入口，顺序即视觉顺序。 */
 const NAV_ITEMS: { key: ViewKey; icon: React.ReactNode }[] = [
@@ -54,6 +59,8 @@ const NAV_ITEMS: { key: ViewKey; icon: React.ReactNode }[] = [
   { key: 'skills', icon: <ReadOutlined /> },
   { key: 'tasks', icon: <CheckSquareOutlined /> },
   { key: 'usage', icon: <BarChartOutlined /> },
+  { key: 'terminal', icon: <CodeOutlined /> },
+  { key: 'files', icon: <FolderOpenOutlined /> },
   { key: 'settings', icon: <SettingOutlined /> },
 ]
 
@@ -140,6 +147,11 @@ export default function App() {
   const [providers, setProviders] = useState<ProviderView[]>([])
   const [protocolLevels, setProtocolLevels] = useState<Record<string, string[]>>({})
   const [activeId, setActiveId] = useState('')
+  const [runningBySession, setRunningBySession] = useState<Record<string, boolean>>({})
+  const [lastRead, setLastRead] = useState<Record<string, number>>(() => {
+    try { return JSON.parse(localStorage.getItem('lathe.session-read') || '{}') as Record<string, number> }
+    catch { return {} }
+  })
   const [bootstrapping, setBootstrapping] = useState(true)
   const [query, setQuery] = useState('')
   const [renamingId, setRenamingId] = useState('')
@@ -184,6 +196,12 @@ export default function App() {
       if (request !== listRequest.current) return null
       setProjects((prev) => mergeSessions(prev, list))
       setSessions(list)
+      void Promise.all(list.map(async (session) => {
+        try { return [session.id, (await backend.sessionRunState(session.id)).running] as const }
+        catch { return [session.id, false] as const }
+      })).then((states) => {
+        if (request === listRequest.current) setRunningBySession(Object.fromEntries(states))
+      })
       setActiveId((current) =>
         list.some((s) => s.id === current) ? current : (list[0]?.id ?? ''),
       )
@@ -194,6 +212,16 @@ export default function App() {
       return null
     }
   }, [message])
+
+  // ChatPanel 只在当前会话挂载。切换到别的会话后，后台会话的 agent:done
+  // 仍然必须由 App 层接收，否则侧栏只能等用户再次点击会话时才刷新。
+  useEffect(() => {
+    const offDone = onEvent<DonePayload>(EVENT_DONE, (payload) => {
+      if (!payload?.sessionId) return
+      void refreshSessions()
+    })
+    return offDone
+  }, [refreshSessions])
 
   const refreshProviders = useCallback(async () => {
     try {
@@ -454,6 +482,21 @@ export default function App() {
   // 只改 activeId 而不刷新列表的话，侧栏要到下一次别的操作（例如删会话）才把它带出来。
   // 先刷新再切：直连一个列表里不存在的 id 会让主区落到空状态，
   // 因此刷新后找不到目标时明确报错，不假裝切换成功。
+  const markSessionRead = useCallback((sessionId: string) => {
+    if (!sessionId) return
+    const readAt = Date.now()
+    setLastRead((prev) => {
+      const next = { ...prev, [sessionId]: readAt }
+      try { localStorage.setItem('lathe.session-read', JSON.stringify(next)) } catch { /* 可忽略的本地状态 */ }
+      return next
+    })
+  }, [])
+
+  const handleChatContext = useCallback((state: ChatContextState) => {
+    setContext(state)
+    if (!state.running && activeId) markSessionRead(activeId)
+  }, [activeId, markSessionRead])
+
   const handleSelectSession = useCallback(
     async (sessionId: string) => {
       const intent = ++selection.current
@@ -465,9 +508,10 @@ export default function App() {
         message.warning('会话列表里没有这个会话，请刷新后重试')
         return
       }
+      markSessionRead(sessionId)
       setActiveId(sessionId)
     },
-    [refreshSessions, message],
+    [refreshSessions, message, markSessionRead],
   )
 
   const handleFinished = useCallback(() => {
@@ -580,6 +624,10 @@ export default function App() {
         onClick={() => handleSelectSession(session.id)}
         onDoubleClick={() => startRename(session)}
       >
+        {(() => {
+          const status = runningBySession[session.id] || session.running || (active && context.running) ? 'running' : session.lastReplyAt > 0 && session.lastReplyAt > (lastRead[session.id] ?? 0) ? 'unread' : 'idle'
+          return <span className={`session-state ${status}`} title={status === 'running' ? '进行中' : status === 'unread' ? '已完成（未读）' : '空闲中（已读或无消息）'}>{status === 'running' ? '进行中' : status === 'unread' ? '未读' : '空闲'}</span>
+        })()}
         <span className="session-row-title" title={session.title || '未命名'}>
           {session.pinned ? (
             <PushpinFilled style={{ fontSize: 10, marginRight: 5, color: 'var(--accent)' }} />
@@ -868,7 +916,7 @@ export default function App() {
             onCreateSession={() => void handleCreate()}
             onOpenPalette={() => setPaletteOpen(true)}
             onOpenSettings={() => setView('settings')}
-            onContext={setContext}
+            onContext={handleChatContext}
           />
         ) : (
           <div className="main-pane empty-center">
@@ -901,6 +949,10 @@ export default function App() {
         />
       ) : view === 'usage' ? (
         <UsagePanel />
+      ) : view === 'terminal' ? (
+        <TerminalPanel />
+      ) : view === 'files' ? (
+        <FileSystemPage />
       ) : view === 'providers' ? (
         <ProvidersPage
           onChanged={() => {

@@ -42,9 +42,9 @@ var (
 
 // appVersion 是写进 exe 资源段的版本号（FileVersion 与 ProductVersion 同值）。
 //
-// 必须与仓库版本标签（v0.0.1）、frontend/package.json 的 version 一致：
+// 必须与当前发布版本和 frontend/package.json 的 version 一致：
 // 两处飘开后，右键属性里看到的版本与发布标签会各说各话。
-var appVersion = [4]uint16{0, 0, 1, 0}
+var appVersion = [4]uint16{0, 0, 3, 0}
 
 // appVersionString 是 appVersion 的字符串形式，由它派生而不是另写一份字面量。
 //
