@@ -1,8 +1,11 @@
 // 事件订阅：与 internal/events 的事件名和载荷保持一致。
 
+import type { MessageAttachment } from './backend'
+
 export const EVENT_DELTA = 'agent:delta'
 export const EVENT_USER = 'agent:user'
 export const EVENT_TOOL = 'agent:tool'
+export const EVENT_SEARCH = 'agent:search'
 export const EVENT_DONE = 'agent:done'
 export const EVENT_ERROR = 'agent:error'
 export const EVENT_SUMMARIZE = 'agent:summarize'
@@ -11,14 +14,36 @@ export const EVENT_USAGE = 'agent:usage'
 export const EVENT_TODOS = 'agent:todos'
 export const EVENT_ASK = 'agent:ask'
 export const EVENT_COMPACTING = 'agent:compacting'
-export const EVENT_COMPACTION_WARNING = 'agent:compaction-warning'
 export const EVENT_QUEUED = 'agent:queued'
 /** 一次模型请求失败、即将重试；界面据此展示重试抽屉。 */
 export const EVENT_RETRY = 'agent:retry'
 /** 重试后的请求已成功，界面据此销毁重试抽屉。 */
 export const EVENT_RETRY_OK = 'agent:retry-ok'
 
+export interface SearchLink {
+  title: string
+  url: string
+}
+
+export interface SearchRecord {
+  id: string
+  revision: number
+  status: 'running' | 'ok' | 'error' | 'interrupted' | 'retried'
+  steps?: { kind: 'search' | 'open_page' | 'find_in_page'; query?: string; url?: string }[]
+  pages?: SearchLink[]
+  citations?: SearchLink[]
+  error?: string
+}
+
+export interface SearchPayload {
+  sessionId: string
+  userSeq: number
+  search: SearchRecord
+}
+
 export interface DeltaPayload {
+  /** 断流重试时用已确认的正文和思考替换预览。 */
+  replace?: boolean
   sessionId: string
   /** 持久化用户消息序号，用于将增量关联到所属回合。 */
   userSeq?: number
@@ -29,7 +54,11 @@ export interface DeltaPayload {
 }
 
 export interface UserPayload {
+  continuedSeq?: number
   sessionId: string
+  /** 新版回执携带落库正文（仅附件时为空串）与附件元数据。 */
+  content?: string
+  attachments?: MessageAttachment[]
   /** 用户消息落库后的真实 id；前端用它替换本地占位 id。 */
   messageId: string
   /** 该消息的持久序号，0 表示后端未给出（不应发生）。 */
@@ -69,6 +98,9 @@ export interface ToolPayload {
 }
 
 export interface DonePayload {
+  searches?: SearchRecord[]
+  queueRevision: number
+  reasoning?: string
   compactionError?: string
   sessionId: string
   /** 持久化用户消息序号，用于精确结算对应的助手气泡。 */
@@ -102,6 +134,7 @@ export interface DonePayload {
 }
 
 export interface ErrorPayload {
+  localId?: string
   sessionId: string
   message: string
 }
@@ -143,6 +176,10 @@ export interface AskPayload {
 
 /** 压缩进度快照，startedAt 为开始时的毫秒时间戳。 */
 export interface CompactingPayload {
+  attempt?: number
+  attemptStartedAt?: number
+  waitingRetry?: boolean
+  reasoningRunes?: number
   sessionId: string
   manual: boolean
   sync: boolean
@@ -154,6 +191,8 @@ export interface CompactingPayload {
 
 /** 消息已进入排队、开始执行或队列变化，等当前回合结束后执行。 */
 export interface QueuedPayload {
+  queueRevision: number
+  running: boolean
   sessionId: string
   /** 当前会话排队中的消息总数。 */
   pending: number
@@ -165,6 +204,7 @@ export interface QueuedPayload {
 
 /** 队列中的一条消息：尚未落库，只能用前端生成的占位 id 识别。 */
 export interface QueuedItem {
+  webSearch?: boolean
   localId?: string
   content: string
   /** 附件元数据；列表快照不带 dataUrl，取详情时才有。 */
@@ -224,6 +264,7 @@ export interface TodosPayload {
 declare global {
   interface Window {
     runtime?: {
+      BrowserOpenURL?(url: string): void
       EventsOn(name: string, callback: (payload: unknown) => void): () => void
       EventsOff(name: string, ...additionalNames: string[]): void
     }

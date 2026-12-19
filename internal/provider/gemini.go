@@ -19,13 +19,14 @@ import (
 )
 
 func newGeminiModel(ctx context.Context, creds Credentials) (model.ToolCallingChatModel, error) {
-	client, err := geminiClient(ctx, creds.BaseURL, creds.APIKey)
+	client, err := geminiClient(ctx, creds)
 	if err != nil {
 		return nil, err
 	}
-	cfg := &gemini.Config{Client: client, Model: strings.TrimPrefix(creds.ModelName, "models/")}
-	if creds.MaxOutputTokens > 0 {
-		cfg.MaxTokens = &creds.MaxOutputTokens
+	limit := creds.OutputBudget()
+	cfg := &gemini.Config{Client: client, Model: strings.TrimPrefix(creds.ModelName, "models/"), MaxTokens: &limit}
+	if creds.WebSearch {
+		cfg.EnableGoogleSearch = &genai.GoogleSearch{}
 	}
 	if creds.Reasoning != "" {
 		cfg.ThinkingConfig = geminiThinking(cfg.Model, creds.Reasoning)
@@ -178,12 +179,16 @@ func geminiEndpoint(base string) (string, string) {
 	return base, version
 }
 
-func geminiClient(ctx context.Context, base, key string) (*genai.Client, error) {
-	base, version := geminiEndpoint(base)
-	client, err := genai.NewClient(ctx, &genai.ClientConfig{
-		APIKey: key, Backend: genai.BackendGeminiAPI,
+func geminiClient(ctx context.Context, creds Credentials) (*genai.Client, error) {
+	base, version := geminiEndpoint(creds.BaseURL)
+	cfg := &genai.ClientConfig{
+		APIKey: creds.APIKey, Backend: genai.BackendGeminiAPI,
 		HTTPOptions: genai.HTTPOptions{BaseURL: base + "/", APIVersion: version},
-	})
+	}
+	if creds.WebSearch {
+		cfg.HTTPClient = searchClient(config.ProtocolGemini, http.DefaultTransport)
+	}
+	client, err := genai.NewClient(ctx, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("provider: create Gemini client: %w", err)
 	}

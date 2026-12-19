@@ -8,6 +8,7 @@ const (
 	NameAgentDelta     = "agent:delta"
 	NameAgentUser      = "agent:user"
 	NameAgentTool      = "agent:tool"
+	NameAgentSearch    = "agent:search"
 	NameAgentDone      = "agent:done"
 	NameAgentError     = "agent:error"
 	NameAgentSummarize = "agent:summarize"
@@ -17,8 +18,7 @@ const (
 	// NameAgentAsk 是一次带选项的提问，等待用户选择后才继续。
 	NameAgentAsk = "agent:ask"
 	// NameAgentCompacting 表示压缩已开始（自动或手动），供界面展示进度。
-	NameAgentCompacting   = "agent:compacting"
-	NameCompactionWarning = "agent:compaction-warning"
+	NameAgentCompacting = "agent:compacting"
 	// NameAgentQueued 表示消息已进入排队或作为引导插队，等当前回合结束后执行。
 	NameAgentQueued = "agent:queued"
 	// NameAgentRetry 表示一次模型请求失败，即将在 delayMs 后重试。
@@ -54,8 +54,39 @@ const (
 	ToolStatusCancelled = "cancelled"
 )
 
+// Search 是一次模型请求内原生搜索的累计快照，同一 ID 的新版本替换上一份。
+type Search struct {
+	SessionID string       `json:"sessionId"`
+	UserSeq   int64        `json:"userSeq"`
+	Search    SearchRecord `json:"search"`
+}
+
+// SearchRecord 随消息保存，不含会话标识和供应商原始对象。
+type SearchRecord struct {
+	ID        string       `json:"id"`
+	Revision  int          `json:"revision"`
+	Status    string       `json:"status"` // running / ok / error / interrupted / retried
+	Steps     []SearchStep `json:"steps,omitempty"`
+	Pages     []SearchLink `json:"pages,omitempty"`
+	Citations []SearchLink `json:"citations,omitempty"`
+	Error     string       `json:"error,omitempty"`
+}
+
+type SearchStep struct {
+	Kind  string `json:"kind"` // search / open_page / find_in_page
+	Query string `json:"query,omitempty"`
+	URL   string `json:"url,omitempty"`
+}
+
+type SearchLink struct {
+	Title string `json:"title"`
+	URL   string `json:"url"`
+}
+
 // Delta 是模型输出的增量文本。
 type Delta struct {
+	// Replace 用已完成请求的前缀替换当前回合的临时正文和思考，保留工具卡片。
+	Replace   bool   `json:"replace,omitempty"`
 	SessionID string `json:"sessionId"`
 	// UserSeq 标识发起本轮生成的用户消息，用于前端跨回合关联实时事件。
 	UserSeq int64  `json:"userSeq,omitempty"`
@@ -71,7 +102,9 @@ type Delta struct {
 // 前端发出消息时只能先放一个本地占位项（无真实 id/seq），
 // 没有这个回执就无法写库操作（评价、删除、分支）并为「还没落库」误拒。
 type User struct {
-	SessionID string `json:"sessionId"`
+	// ContinuedSeq 非零表示前一轮已与本条提问一起成功提交接续标记。
+	ContinuedSeq int64  `json:"continuedSeq,omitempty"`
+	SessionID    string `json:"sessionId"`
 	// MessageID 是用户消息落库后的真实 id。
 	MessageID string `json:"messageId"`
 	// Seq 是该消息的持久序号。
@@ -81,6 +114,17 @@ type User struct {
 	// 引导插队会改变落库顺序，因此前端不能只按到达顺序认领回执。
 	// 空值表示调用方没有提供占位 id（例如重新生成）。
 	LocalID string `json:"localId,omitempty"`
+	// 队列可编辑，切换会话后也可能不再有本地草稿。回执以落库正文和附件元数据为准。
+	Content     string           `json:"content"`
+	Attachments []UserAttachment `json:"attachments,omitempty"`
+}
+
+type UserAttachment struct {
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	MimeType string `json:"mimeType"`
+	Path     string `json:"path"`
+	Bytes    int64  `json:"bytes"`
 }
 
 // Tool 是一次工具调用的状态快照。
@@ -118,6 +162,9 @@ type Tool struct {
 
 // Done 标记一轮对话正常结束。
 type Done struct {
+	Searches      []SearchRecord `json:"searches,omitempty"`
+	QueueRevision uint64         `json:"queueRevision"`
+	Reasoning     string         `json:"reasoning"`
 	// 回答已成功落库后，独立报告回合末自动摘要的失败。
 	CompactionError string `json:"compactionError,omitempty"`
 	SessionID       string `json:"sessionId"`
@@ -155,12 +202,14 @@ type Done struct {
 
 // Queued 报告排队状态变化（含消息入队、开始执行、清空）。
 type Queued struct {
-	SessionID string `json:"sessionId"`
-	// Pending 是当前会话排队中的消息总数（含正在执行的那条）。
+	QueueRevision uint64 `json:"queueRevision"`
+	Running       bool   `json:"running"`
+	SessionID     string `json:"sessionId"`
+	// Pending 是当前会话等待执行的消息总数。
 	Pending int `json:"pending"`
 	// Steer 为真表示本条是「引导」：它会先停掉正在执行的回合再执行。
 	Steer bool `json:"steer"`
-	// Items 是队列的快照（按排队顺序，含正在执行的一条）。
+	// Items 是队列的快照（按排队顺序，不含执行中的消息）。
 	//
 	// 前端要在输入区上方展示可展开的排队列表，就需要看到每条的内容，
 	// 只给一个数字无法渲染。队列是内存态，跨挂载会丢，因此每次变化都推全量快照。
@@ -169,6 +218,7 @@ type Queued struct {
 
 // QueuedItem 是队列中的一条消息快照。
 type QueuedItem struct {
+	WebSearch bool `json:"webSearch,omitempty"`
 	// LocalID 是前端发送时生成的占位 id，用于把列表项与气泡对应起来。
 	// 队列里存的都是尚未落库的消息，因此这里就是它的唯一身份。
 	LocalID string `json:"localId,omitempty"`
@@ -211,6 +261,7 @@ type Interaction struct {
 
 // Error 报告一次失败。
 type Error struct {
+	LocalID   string `json:"localId,omitempty"`
 	SessionID string `json:"sessionId"`
 	Message   string `json:"message"`
 }
@@ -223,10 +274,14 @@ type Summarize struct {
 	SummarizedUntil int64 `json:"summarizedUntil"`
 }
 
-// Compacting 是压缩进度快照，只推送正文字符数，不包含摘要或思考内容。
+// Compacting 只推送状态和字符数，不包含摘要或推理原文。
 type Compacting struct {
-	Sync      bool   `json:"sync"`
-	SessionID string `json:"sessionId"`
+	Attempt          int    `json:"attempt"` // 实际发出的请求序号，首次为 1
+	AttemptStartedAt int64  `json:"attemptStartedAt"`
+	WaitingRetry     bool   `json:"waitingRetry"`
+	ReasoningRunes   int    `json:"reasoningRunes"`
+	Sync             bool   `json:"sync"`
+	SessionID        string `json:"sessionId"`
 	// Manual 为真表示用户主动 /compact 触发。
 	Manual    bool   `json:"manual"`
 	Model     string `json:"model"`
@@ -310,10 +365,4 @@ type TodoItem struct {
 type Todos struct {
 	SessionID string     `json:"sessionId"`
 	Items     []TodoItem `json:"items"`
-}
-
-// CompactionWarning 是仍可使用原文继续对话的自动压缩故障，不终止当前回合。
-type CompactionWarning struct {
-	SessionID string `json:"sessionId"`
-	Message   string `json:"message"`
 }

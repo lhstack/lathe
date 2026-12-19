@@ -2,6 +2,7 @@ import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import { App as AntApp, Button, Image, Modal, Spin } from 'antd'
 import { CopyOutlined, DownloadOutlined, EditOutlined, ReloadOutlined, ZoomInOutlined } from '@ant-design/icons'
 import ReactMarkdown from 'react-markdown'
+import WebLink from './WebLink'
 import remarkGfm from 'remark-gfm'
 import { previewKind } from '../lib/previewKind'
 import { formatBytes } from '../types/chat'
@@ -14,7 +15,36 @@ import { highlightLines, languageForPath } from '../lib/highlight'
 import WorkspaceResourceContextMenu from './WorkspaceResourceContextMenu'
 import TextFileEditor, { type EditableTextFile } from './TextFileEditor'
 
+export type WorkspacePreview = FileContent | BinaryContent
+const maxMediaBytes = 24 * 1024 * 1024
+
+function readPreview(sessionId: string, path: string) {
+  return previewKind(path) === 'text'
+    ? backend.readWorkspaceFile(sessionId, path)
+    : backend.readWorkspaceBinary(sessionId, path)
+}
+
+function binaryViewKind(item: BinaryContent) {
+  if (item.mimeType.startsWith('image/')) return 'image'
+  if (item.mimeType.startsWith('video/')) return 'video'
+  if (item.mimeType.startsWith('audio/')) return 'audio'
+  if (item.mimeType === 'application/pdf') return 'pdf'
+  const kind = previewKind(item.path)
+  return kind === 'spreadsheet' || kind === 'document' ? kind : null
+}
+
+/** 仅用于桌面正文链接。返回 null 表示应定位文件；可预览时直接复用本次读取。 */
+export async function desktopLinkPreview(sessionId: string, path: string, size: number): Promise<WorkspacePreview | null> {
+  // 安装包、压缩包无需试读；未知后缀和无后缀文件仍按实际内容判断。
+  if (/\.(?:dmg|pkg|exe|msi|msix|deb|rpm|apk|appimage|iso|zip|rar|7z|tar|gz|tgz|xz|bz2|zst|jar)$/i.test(path)) return null
+  if (previewKind(path) !== 'text' && (size === 0 || size > maxMediaBytes)) return null
+  const item = await readPreview(sessionId, path)
+  if ('binary' in item) return item.binary ? null : item
+  return item.size && !item.truncated && binaryViewKind(item) ? item : null
+}
+
 interface Props {
+  initial?: WorkspacePreview
   /** 要预览的工作区相对路径；为空表示关闭。 */
   path: string | null
   /** 起始行号（来自 `[x](a.go#L22)`）；0 表示从头显示。 */
@@ -24,6 +54,7 @@ interface Props {
 }
 
 interface ViewProps {
+  initial?: WorkspacePreview
   sessionId: string
   path: string
   line?: number
@@ -44,20 +75,19 @@ export const FileContentView = memo(function FileContentView(props: ViewProps) {
   )
 })
 
-function PreviewRequest({ sessionId, path, line, size, allowEdit, onSaveText, retry }: ViewProps & { retry: () => void }) {
-  const [result, setResult] = useState<BinaryContent | FileContent>()
+function PreviewRequest({ sessionId, path, line, size, initial, allowEdit, onSaveText, retry }: ViewProps & { retry: () => void }) {
+  const [loaded, setLoaded] = useState<WorkspacePreview>()
+  const result = initial ?? loaded
   const [error, setError] = useState('')
-  const media = previewKind(path) !== 'text'
-  const tooLarge = media && size !== undefined && size > 24 * 1024 * 1024
+  const tooLarge = previewKind(path) !== 'text' && size !== undefined && size > maxMediaBytes
   useEffect(() => {
-    if (tooLarge) return
+    if (initial || tooLarge) return
     let active = true
     // 连按方向键时跳过中间文件，尤其避免传输多份大图的 base64。
     const timer = window.setTimeout(async () => {
       try {
-        const item = media ? await backend.readWorkspaceBinary(sessionId, path)
-          : await backend.readWorkspaceFile(sessionId, path)
-        if (active) setResult(item)
+        const item = await readPreview(sessionId, path)
+        if (active) setLoaded(item)
       } catch (err) {
         if (active) setError(actionError('打开预览失败', err))
       }
@@ -66,7 +96,7 @@ function PreviewRequest({ sessionId, path, line, size, allowEdit, onSaveText, re
       active = false
       window.clearTimeout(timer)
     }
-  }, [sessionId, path, media, tooLarge])
+  }, [sessionId, path, initial, tooLarge])
 
   if (tooLarge || (result && 'dataUrl' in result && result.truncated)) {
     return <div className="preview-unsupported">文件超过 24 MB 预览上限，无法完整显示。</div>
@@ -85,13 +115,16 @@ function PreviewRequest({ sessionId, path, line, size, allowEdit, onSaveText, re
 }
 
 /** 按 MIME 选择预览元素：图片、视频、音频、PDF，其余一律给说明。 */
-function PreviewBody({ item }: { item: BinaryContent }) {
+export function PreviewBody({ item, kind = binaryViewKind(item) }: {
+  item: BinaryContent
+  kind?: ReturnType<typeof binaryViewKind>
+}) {
   const [failed, setFailed] = useState(false)
   const [dimensions, setDimensions] = useState('')
   const [zoomed, setZoomed] = useState(false)
   const fail = () => setFailed(true)
   if (failed) return <div className="preview-unsupported">无法解码此文件，文件可能已损坏或当前系统不支持该格式。</div>
-  if (item.mimeType.startsWith('image/')) {
+  if (kind === 'image') {
     return (
       <div className="preview-picture">
         <div className="preview-canvas">
@@ -109,18 +142,18 @@ function PreviewBody({ item }: { item: BinaryContent }) {
       </div>
     )
   }
-  if (item.mimeType.startsWith('video/')) {
+  if (kind === 'video') {
     return <video className="preview-video" src={item.dataUrl} controls onError={fail} />
   }
-  if (item.mimeType.startsWith('audio/')) {
+  if (kind === 'audio') {
     return <audio className="preview-audio" src={item.dataUrl} controls onError={fail} />
   }
-  if (item.mimeType === 'application/pdf') {
+  if (kind === 'pdf') {
     return <PDFView item={item} />
   }
-  if (previewKind(item.path) === 'spreadsheet') return <SpreadsheetView item={item} />
+  if (kind === 'spreadsheet') return <SpreadsheetView item={item} />
   // 不做 MIME 白名单，但无法渲染的类型必须说清楚，而不是给一块空白。
-  if (previewKind(item.path) === 'document') return <DocxView item={item} />
+  if (kind === 'document') return <DocxView item={item} />
   return (
     <div className="preview-unsupported">
       这个类型（{item.mimeType}）无法在窗口内预览。文件大小 {formatBytes(item.size)}。
@@ -213,7 +246,7 @@ function DocxView({ item }: { item: BinaryContent }) {
 }
 
 /** 文本预览：左侧固定行号列 + 高亮正文，并为可安全写入的文本提供编辑入口。 */
-function TextBody({
+export function TextBody({
   file,
   line,
   allowEdit = false,
@@ -302,7 +335,7 @@ function TextBody({
         <div className="md-body preview-markdown">
           <ReactMarkdown remarkPlugins={[remarkGfm]} components={{
             img: ({ alt, src }) => <span>[图片：{alt || src}]</span>,
-            a: ({ children, href }) => <span title={href}>{children || href}</span>,
+            a: WebLink,
           }}>{currentFile.content}</ReactMarkdown>
         </div>
       ) : (
@@ -340,6 +373,33 @@ function TextBody({
   )
 }
 
+/** 只共享弹窗布局，附件与工作区各自负责读取和下载。 */
+export function PreviewModal({ path, onClose, onDownload, children, width = 860 }: {
+  path: string | null
+  onClose: () => void
+  onDownload?: () => void
+  children: React.ReactNode
+  width?: number
+}) {
+  return (
+    <Modal
+      open={Boolean(path)}
+      width={width}
+      title={
+        <div className="preview-modal-title">
+          <span className="preview-modal-path" title={path ?? ''}>{path ?? ''}</span>
+          <Button size="small" icon={<DownloadOutlined />} disabled={!onDownload} onClick={onDownload}>下载</Button>
+        </div>
+      }
+      footer={null}
+      onCancel={onClose}
+      styles={{ body: { minWidth: 0, maxWidth: '100%', overflow: 'hidden' } }}
+    >
+      {children}
+    </Modal>
+  )
+}
+
 /**
  * 工作区文件预览弹层。
  *
@@ -353,7 +413,7 @@ function TextBody({
  * 必须挂在 Drawer 之外：Drawer 关闭时不会挂载子节点，
  * 放在里面会让「点击正文路径」永远打不开（真实报障）。
  */
-export default function FilePreview({ path, line, sessionId, onClose }: Props) {
+export default function FilePreview({ path, line, sessionId, initial, onClose }: Props) {
   const { message } = AntApp.useApp()
   const download = async () => {
     if (!path) return
@@ -372,26 +432,15 @@ export default function FilePreview({ path, line, sessionId, onClose }: Props) {
     } catch (err) { message.error(actionError('下载失败', err)) }
   }
   return (
-    <Modal
-      open={Boolean(path)}
-      width={860}
-      title={
-        <div className="preview-modal-title">
-          <span className="preview-modal-path" title={path ?? ''}>{path ?? ''}</span>
-          <Button size="small" icon={<DownloadOutlined />} onClick={() => void download()}>下载</Button>
-        </div>
-      }
-      footer={null}
-      onCancel={onClose}
-      styles={{ body: { minWidth: 0, maxWidth: '100%', overflow: 'hidden' } }}
-    >
+    <PreviewModal path={path} onClose={onClose} onDownload={download}>
       {path && <FileContentView
+        initial={initial}
         path={path}
         line={line}
         sessionId={sessionId}
         allowEdit={!/^(?:[a-z]:[\\/]|[\\/]{1,2})/i.test(path)}
         onSaveText={(filePath, content, revision) => backend.saveWorkspaceText(sessionId, filePath, content, revision)}
       />}
-    </Modal>
+    </PreviewModal>
   )
 }

@@ -35,7 +35,6 @@ const PATTERNS: Array<{ match: RegExp; text: string }> = [
     match: /no such host|name resolution|dns/i,
     text: '无法解析这个域名，请检查网络或 Base URL 拼写',
   },
-  { match: /压缩摘要超时（5 分钟）/, text: '压缩摘要超时（5 分钟），已保留原始历史' },
   {
     match: /timeout|timed out|deadline exceeded|超时/i,
     text: '请求超时，服务没有在预期时间内响应',
@@ -88,6 +87,10 @@ export function humanizeError(err: unknown, fallback = '操作失败'): string {
 
   const text = flatten(stripPrefix(raw))
   if (!text) return fallback
+
+  // 优先保留后端给出的实际压缩时限，避免被通用超时提示覆盖。
+  const summaryTimeout = text.match(/压缩摘要超时（\d+ 分钟），已保留原始历史/)
+  if (summaryTimeout) return summaryTimeout[0]
 
   for (const { match, text: replacement } of PATTERNS) {
     if (match.test(text)) {

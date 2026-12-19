@@ -73,8 +73,9 @@ type task struct {
 	done    chan struct{}
 	cancel  context.CancelFunc
 	// 任务发布后，tree 的使用、关闭和置空都必须持有 mu。
-	tree      *winproc.Tree
-	treeError error
+	tree          *winproc.Tree
+	treeError     error
+	stopRequested bool
 }
 
 // snapshot 返回任务的可序列化快照。
@@ -206,7 +207,9 @@ func (m *Manager) Start(ctx context.Context, workDir, shellID, command string) (
 		// 与 stop 互斥：关闭句柄和发布终态必须是同一个临界区。
 		t.mu.Lock()
 		if t.tree != nil {
-			_ = t.tree.Kill()
+			if !t.stopRequested {
+				_ = t.tree.Kill()
+			}
 			t.tree.Close()
 			t.tree = nil
 		}
@@ -340,13 +343,18 @@ func (t *task) stop() (bool, error) {
 	if t.status != StatusRunning {
 		return false, nil
 	}
-	t.cancel()
+	if t.stopRequested {
+		return false, nil
+	}
+	// 先终止整组，再通知 CommandContext，防止它提前结束组长。
+	defer t.cancel()
 	if t.treeError != nil {
 		return false, fmt.Errorf("process: 终止命令时拿不到进程树句柄，可能留下子进程：%w", t.treeError)
 	}
 	if err := t.tree.Kill(); err != nil {
 		return false, err
 	}
+	t.stopRequested = true
 	return true, nil
 }
 

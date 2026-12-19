@@ -198,3 +198,38 @@ func TestMarkLastAssistantStoppedStopsAtTurnBoundary(t *testing.T) {
 		}
 	}
 }
+
+// 即使首个 delta 前就结束，也不能改到上一轮或伪造空助手消息。
+func TestEmptyTurnOutcomeSurvivesReload(t *testing.T) {
+	ctx := context.Background()
+	service, st, _, modelID := newTestService(t)
+	session := newSession(t, st, modelID)
+	appendMessage(t, st, session.ID, "u1", "user", "第一问")
+	appendMessage(t, st, session.ID, "a1", "assistant", "第一答")
+	user := appendMessage(t, st, session.ID, "u2", "user", "第二问")
+	// 在读取历史之前被取消，停止必须是正常结局而非 context canceled。
+	runCtx, err := service.claimRun(ctx, session.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	service.Stop(session.ID)
+	service.run(runCtx, session, "", "", nil, user.Seq, TurnOptions{})
+	service.releaseRun(session.ID)
+	page, err := st.ListMessagesPage(ctx, session.ID, 0, 80)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Messages) != 3 || page.Messages[1].Stopped || !page.Messages[2].Stopped || page.Messages[2].Error != "" {
+		t.Fatalf("unexpected stopped turn: %+v", page.Messages)
+	}
+	if err := st.SetEmptyTurnOutcome(ctx, session.ID, user.Seq, false, false, "请求失败"); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := st.ListMessages(ctx, session.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 3 || rows[2].Stopped || rows[2].Error != "请求失败" || rows[1].Error != "" {
+		t.Fatalf("unexpected failed turn: %+v", rows)
+	}
+}

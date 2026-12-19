@@ -1,4 +1,4 @@
-// 图片附件的展示：缩略图、右键菜单、大图预览。
+// 消息附件的展示：图片缩略图与右键菜单，其他附件点击后按需预览。
 //
 // 二进制不随消息列表返回：列表只给文件名、MIME、大小与路径，
 // 图片按需向后端读 data URL 做缩略图；视频/音频只显示文件信息，
@@ -11,10 +11,11 @@
 
 import { Children, cloneElement, useEffect, useMemo, useState } from 'react'
 import { App as AntApp, Dropdown, Image } from 'antd'
-import { FileImageOutlined } from '@ant-design/icons'
+import { FileImageOutlined, FileSearchOutlined, PlayCircleOutlined } from '@ant-design/icons'
 import { backend } from '../api/backend'
 import { actionError } from '../lib/errors'
-import { formatBytes, kindOf } from '../lib/images'
+import { formatBytes } from '../lib/images'
+import { AttachmentPreviewButton, attachmentKind } from './AttachmentPreview'
 import type { AttachmentView } from '../types/chat'
 import AttachmentContextMenu, {
   attachmentMenuItems,
@@ -166,7 +167,7 @@ function Item({
   item: AttachmentView
   onError?: (message: string) => void
 }) {
-  const kind = kindOf(item.mimeType)
+  const kind = attachmentKind(item)
   const label = item.name || item.mimeType
   if (kind === 'image') {
     return (
@@ -179,12 +180,15 @@ function Item({
     )
   }
   return (
-    <div className="msg-attachment-item" title={label}>
-      <div className="msg-attachment file">{kind === 'video' ? '视频' : kind === 'audio' ? '音频' : '文件'}</div>
+    <AttachmentPreviewButton className="msg-attachment-item" item={item}>
+      <span className="msg-attachment file">
+        {kind === 'video' || kind === 'audio' ? <PlayCircleOutlined /> : <FileSearchOutlined />}
+        {kind === 'video' ? '视频' : kind === 'audio' ? '音频' : '文件'}
+      </span>
       <span className="msg-attachment-caption">
         {label} · {formatBytes(item.bytes)}
       </span>
-    </div>
+    </AttachmentPreviewButton>
   )
 }
 

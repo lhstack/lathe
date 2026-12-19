@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"lathe/internal/config"
+	"lathe/internal/events"
 
 	"github.com/google/uuid"
 	_ "modernc.org/sqlite"
@@ -24,7 +26,7 @@ import (
 // 结构演进只做「加列 / 加表」这类向后兼容的增量变更，
 // 由 ensureColumns 与 schema 里的 CREATE TABLE IF NOT EXISTS 共同保证旧库可用；
 // 需要破坏性重建时才升级版本号并在迁移里显式处理。
-const schemaVersion = 15
+const schemaVersion = 17
 
 // schema 是数据库表结构。
 //
@@ -84,6 +86,7 @@ CREATE TABLE IF NOT EXISTS sessions (
 	model_id         TEXT NOT NULL DEFAULT '',
 	reasoning        TEXT NOT NULL DEFAULT '',
 	approval         TEXT NOT NULL DEFAULT 'suggest',
+	web_search       INTEGER NOT NULL DEFAULT 0,
 	work_dir         TEXT NOT NULL DEFAULT '',
 	use_default_dir  INTEGER NOT NULL DEFAULT 0,
 	pinned           INTEGER NOT NULL DEFAULT 0,
@@ -109,11 +112,14 @@ CREATE TABLE IF NOT EXISTS messages (
 	tool_call_id      TEXT NOT NULL DEFAULT '',
 	tool_calls        TEXT NOT NULL DEFAULT '[]',
 	attachments       TEXT NOT NULL DEFAULT '[]',
+	searches          TEXT NOT NULL DEFAULT '[]',
 	feedback          TEXT NOT NULL DEFAULT '',
 	-- stopped 标记这条助手消息所属的回合是被用户主动停止的。
 	-- 它是数据库事实而不是界面状态：切会话后回合登记已消失，
 	-- 只靠 done 事件回传的 Stopped 无法跨挂载存活。
 	stopped           INTEGER NOT NULL DEFAULT 0,
+	-- 本轮结束时队列仍有下一轮，与 done.more 同源。
+	continued         INTEGER NOT NULL DEFAULT 0,
 	-- error 存这一轮失败的文案（空串表示没失败）。
 	-- 与 stopped 同理：失败是数据库事实，不能只活在前端内存气泡里，
 	-- 否则切会话再回来，失败的回合会被当成「完成」。
@@ -126,6 +132,7 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 
 CREATE INDEX IF NOT EXISTS idx_messages_session_seq ON messages (session_id, seq);
+CREATE INDEX IF NOT EXISTS idx_messages_user_seq ON messages (session_id, seq) WHERE role = 'user';
 
 CREATE TABLE IF NOT EXISTS approvals (
 	id          TEXT PRIMARY KEY,
@@ -182,6 +189,7 @@ type columnAddition struct {
 // 新库由 schema 直接建出这些列，旧库靠这里补齐，两边结果一致。
 var columnAdditions = []columnAddition{
 	{table: "models", column: "capabilities", def: "TEXT NOT NULL DEFAULT ''"},
+	{table: "messages", column: "searches", def: "TEXT NOT NULL DEFAULT '[]'"},
 	{table: "messages", column: "attachments", def: "TEXT NOT NULL DEFAULT '[]'"},
 	// 旧库的供应商全部是 OpenAI 兼容协议，补列默认空串正好表示这一点。
 	{table: "providers", column: "protocol", def: "TEXT NOT NULL DEFAULT ''"},
@@ -189,12 +197,14 @@ var columnAdditions = []columnAddition{
 	{table: "sessions", column: "compaction_provider_id", def: "TEXT NOT NULL DEFAULT ''"},
 	{table: "sessions", column: "compaction_model_id", def: "TEXT NOT NULL DEFAULT ''"},
 	{table: "sessions", column: "compaction_sync", def: "INTEGER NOT NULL DEFAULT 0"},
+	{table: "sessions", column: "web_search", def: "INTEGER NOT NULL DEFAULT 0"},
 	{table: "sessions", column: "use_default_dir", def: "INTEGER NOT NULL DEFAULT 0"},
 	// 上下文占用需要单独存：累计 prompt_tokens 是历史总和，压缩后不会回落，
 	// 用它当占用水位会让用户看到压完不变。
 	{table: "sessions", column: "context_used", def: "INTEGER NOT NULL DEFAULT 0"},
 	// 旧库的历史消息无法回溯「当时是否被停止」，统一按未停止处理。
 	{table: "messages", column: "stopped", def: "INTEGER NOT NULL DEFAULT 0"},
+	{table: "messages", column: "continued", def: "INTEGER NOT NULL DEFAULT 0"},
 	// 同理，旧库无法回溯「当时为什么失败」，统一按无错误处理。
 	{table: "messages", column: "error", def: "TEXT NOT NULL DEFAULT ''"},
 	// NULL 表示旧记录，不将升级前的输入误算为缓存未命中。
@@ -434,7 +444,7 @@ type Model struct {
 	// 在正文开始前耗尽预算，客户端只看到一条几乎为空的回复。
 	MaxOutputTokens int    `json:"maxOutputTokens"`
 	Reasoning       string `json:"reasoning"`
-	// Capabilities 记录该模型支持的输入模态，逗号分隔（text,image,audio）。
+	// Capabilities 记录模型输入模态和可选能力，逗号分隔（如 text,image,web_search）。
 	//
 	// 它直接决定请求怎么组装：勾了 image 才会把附件编成 base64 的
 	// image_url 部分发给模型；没勾就只发文本，避免给不支持的模型
@@ -451,6 +461,7 @@ type Session struct {
 	ModelID    string `json:"modelId"`
 	Reasoning  string `json:"reasoning"`
 	Approval   string `json:"approval"`
+	WebSearch  bool   `json:"webSearch"`
 	// CompactionProviderID / CompactionModelID 是压缩摘要专用的模型。
 	// 同时为空表示跟随会话当前模型（而不是“没有模型”）。
 	CompactionProviderID string `json:"compactionProviderId"`
@@ -557,11 +568,15 @@ type Message struct {
 	//
 	// 只存 MIME 类型与尺寸，二进制放在会话文件里，回放时按需读回来。
 	Attachments []Attachment `json:"attachments"`
+	// Searches 只供界面查看，不参与模型历史回放。
+	Searches []events.SearchRecord `json:"searches,omitempty"`
 	// Stopped 标记这条助手消息所属的回合是被用户主动停止的。
 	//
 	// 它随消息落库，回放时用户能看到「已停止」而不是「完成」；
 	// 只靠内存里的运行登记或 done 事件都无法跨挂载/跨重启存活。
 	Stopped bool `json:"stopped"`
+	// Continued 记录引导打断或排队接力，后续是否又有用户消息不能作为推断依据。
+	Continued bool `json:"continued"`
 	// Error 是这一轮失败的文案，空串表示没失败。
 	//
 	// 必须落库：失败只活在内存气泡里的话，用户切走再回来（或重启）
@@ -759,6 +774,43 @@ func (s *Store) DeleteModel(ctx context.Context, modelID string) error {
 	return nil
 }
 
+// DeleteModels 在同一事务内删除指定供应商的模型并解除会话引用。
+// 用 json_each 传递整批 ID，不按模型反复扫描 sessions，也不受 SQL 占位符数量限制。
+func (s *Store) DeleteModels(ctx context.Context, providerID string, modelIDs []string) error {
+	ids, err := json.Marshal(modelIDs)
+	if err != nil {
+		return fmt.Errorf("store: encode model IDs: %w", err)
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("store: begin delete models: %w", err)
+	}
+	defer tx.Rollback()
+
+	res, err := tx.ExecContext(ctx,
+		`DELETE FROM models WHERE provider_id = ? AND id IN (SELECT value FROM json_each(?))`,
+		providerID, string(ids))
+	if err != nil {
+		return fmt.Errorf("store: delete models: %w", err)
+	}
+	deleted, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("store: count deleted models: %w", err)
+	}
+	// 选择过期或混入其他供应商的模型时，整批回滚，不能按未核实的 ID 解除会话引用。
+	if deleted != int64(len(modelIDs)) {
+		return fmt.Errorf("store: selected models for provider %q: %w", providerID, ErrNotFound)
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE sessions SET model_id = '' WHERE model_id IN (SELECT value FROM json_each(?))`, string(ids)); err != nil {
+		return fmt.Errorf("store: detach sessions from models: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("store: commit delete models: %w", err)
+	}
+	return nil
+}
+
 // GetModel 读取单个模型。
 func (s *Store) GetModel(ctx context.Context, modelID string) (Model, error) {
 	var m Model
@@ -840,11 +892,11 @@ func (s *Store) createSessionTx(ctx context.Context, tx *sql.Tx, sess Session) (
 	sess.CreatedAt = now
 	sess.UpdatedAt = now
 	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO sessions (id, title, provider_id, model_id, reasoning, approval, work_dir, use_default_dir,
+		`INSERT INTO sessions (id, title, provider_id, model_id, reasoning, approval, web_search, work_dir, use_default_dir,
 		                      compaction_provider_id, compaction_model_id, compaction_sync, context_used,
 		                      created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		sess.ID, sess.Title, sess.ProviderID, sess.ModelID, sess.Reasoning, sess.Approval,
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		sess.ID, sess.Title, sess.ProviderID, sess.ModelID, sess.Reasoning, sess.Approval, sess.WebSearch,
 		sess.WorkDir, sess.UseDefaultDir, sess.CompactionProviderID, sess.CompactionModelID, sess.CompactionSync, sess.ContextUsed,
 		sess.CreatedAt, sess.UpdatedAt); err != nil {
 		return Session{}, fmt.Errorf("store: create session: %w", err)
@@ -860,7 +912,7 @@ func (s *Store) createSessionTx(ctx context.Context, tx *sql.Tx, sess Session) (
 // 同一毫秒创建（批量导入）时用 id 兜底，保证顺序稳定可重复。
 func (s *Store) ListSessions(ctx context.Context) ([]Session, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, title, provider_id, model_id, reasoning, approval, work_dir, use_default_dir, pinned, archived,
+		`SELECT id, title, provider_id, model_id, reasoning, approval, web_search, work_dir, use_default_dir, pinned, archived,
 		        compaction_provider_id, compaction_model_id, compaction_sync, context_used, created_at, updated_at,
 		        COALESCE((SELECT created_at FROM messages WHERE session_id = sessions.id AND role = 'assistant' ORDER BY seq DESC LIMIT 1), 0)
 		 FROM sessions ORDER BY pinned DESC, created_at DESC, id DESC`)
@@ -873,7 +925,7 @@ func (s *Store) ListSessions(ctx context.Context) ([]Session, error) {
 	for rows.Next() {
 		var sess Session
 		if err := rows.Scan(&sess.ID, &sess.Title, &sess.ProviderID, &sess.ModelID,
-			&sess.Reasoning, &sess.Approval, &sess.WorkDir, &sess.UseDefaultDir, &sess.Pinned, &sess.Archived,
+			&sess.Reasoning, &sess.Approval, &sess.WebSearch, &sess.WorkDir, &sess.UseDefaultDir, &sess.Pinned, &sess.Archived,
 			&sess.CompactionProviderID, &sess.CompactionModelID, &sess.CompactionSync, &sess.ContextUsed,
 			&sess.CreatedAt, &sess.UpdatedAt, &sess.LastReplyAt); err != nil {
 			return nil, fmt.Errorf("store: scan session: %w", err)
@@ -890,10 +942,10 @@ func (s *Store) ListSessions(ctx context.Context) ([]Session, error) {
 func (s *Store) GetSession(ctx context.Context, sessionID string) (Session, error) {
 	var sess Session
 	err := s.db.QueryRowContext(ctx,
-		`SELECT id, title, provider_id, model_id, reasoning, approval, work_dir, use_default_dir, pinned, archived,
+		`SELECT id, title, provider_id, model_id, reasoning, approval, web_search, work_dir, use_default_dir, pinned, archived,
 		        compaction_provider_id, compaction_model_id, compaction_sync, context_used, created_at, updated_at
 		 FROM sessions WHERE id = ?`, sessionID).Scan(&sess.ID, &sess.Title, &sess.ProviderID,
-		&sess.ModelID, &sess.Reasoning, &sess.Approval, &sess.WorkDir, &sess.UseDefaultDir, &sess.Pinned, &sess.Archived,
+		&sess.ModelID, &sess.Reasoning, &sess.Approval, &sess.WebSearch, &sess.WorkDir, &sess.UseDefaultDir, &sess.Pinned, &sess.Archived,
 		&sess.CompactionProviderID, &sess.CompactionModelID, &sess.CompactionSync, &sess.ContextUsed,
 		&sess.CreatedAt, &sess.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -934,6 +986,22 @@ func (s *Store) SetSessionApproval(ctx context.Context, sessionID, approval stri
 		`UPDATE sessions SET approval = ? WHERE id = ?`,
 		approval, sessionID); err != nil {
 		return fmt.Errorf("store: set session approval: %w", err)
+	}
+	return nil
+}
+
+// SetSessionWebSearch 只保存当前会话的搜索偏好，不改变会话排序。
+func (s *Store) SetSessionWebSearch(ctx context.Context, sessionID string, enabled bool) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE sessions SET web_search = ? WHERE id = ?`, enabled, sessionID)
+	if err != nil {
+		return fmt.Errorf("store: set session web search: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("store: check session web search: %w", err)
+	}
+	if n == 0 {
+		return fmt.Errorf("store: session %q: %w", sessionID, ErrNotFound)
 	}
 	return nil
 }
@@ -1092,12 +1160,22 @@ func (s *Store) ListApprovals(ctx context.Context, sessionID string, limit int) 
 
 // AppendMessage 追加一条消息并返回带序号的记录。
 func (s *Store) AppendMessage(ctx context.Context, msg Message) (Message, error) {
+	return s.AppendAfterTurn(ctx, msg, 0)
+}
+
+// AppendAfterTurn 只在下一条提问确实落库时标记接续，避免撤单或准备失败留下假状态。
+func (s *Store) AppendAfterTurn(ctx context.Context, msg Message, continuedSeq int64) (Message, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return Message{}, fmt.Errorf("store: begin append message: %w", err)
 	}
 	defer tx.Rollback()
 
+	if continuedSeq > 0 {
+		if _, err := tx.ExecContext(ctx, `UPDATE messages SET continued = 1 WHERE session_id = ? AND seq = ?`, msg.SessionID, continuedSeq); err != nil {
+			return Message{}, fmt.Errorf("store: mark preceding turn continued: %w", err)
+		}
+	}
 	stored, err := s.appendMessageTx(ctx, tx, msg)
 	if err != nil {
 		return Message{}, err
@@ -1110,17 +1188,23 @@ func (s *Store) AppendMessage(ctx context.Context, msg Message) (Message, error)
 
 // appendMessageTx 在事务内写入一条消息并更新会话时间戳。
 //
-// seq 由调用方决定：新建消息取会话内最大值 +1，分支复制则按紧凑序号递增。
+// 新消息必须超过摘要边界，即使已删除被摘要覆盖的末轮。分支仍可指定紧凑序号。
 func (s *Store) appendMessageTx(ctx context.Context, tx *sql.Tx, msg Message) (Message, error) {
 	if msg.Seq <= 0 {
 		if err := tx.QueryRowContext(ctx,
-			`SELECT COALESCE(MAX(seq), 0) + 1 FROM messages WHERE session_id = ?`,
+			`SELECT MAX(summarized_until, COALESCE(
+			    (SELECT MAX(seq) FROM messages WHERE session_id = sessions.id), 0)) + 1
+			 FROM sessions WHERE id = ?`,
 			msg.SessionID).Scan(&msg.Seq); err != nil {
 			return Message{}, fmt.Errorf("store: next message seq: %w", err)
 		}
 	}
 
 	encodedToolCalls, err := encodeToolCalls(msg.ToolCalls)
+	if err != nil {
+		return Message{}, err
+	}
+	searches, err := encodeSearches(msg.Searches)
 	if err != nil {
 		return Message{}, err
 	}
@@ -1139,10 +1223,10 @@ func (s *Store) appendMessageTx(ctx context.Context, tx *sql.Tx, msg Message) (M
 	}
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO messages (id, session_id, seq, role, content, reasoning, tool_name, tool_call_id,
-		                       tool_calls, attachments, feedback, stopped, error, prompt_tokens, completion_tokens, cached_tokens, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		                       tool_calls, attachments, searches, feedback, stopped, continued, error, prompt_tokens, completion_tokens, cached_tokens, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		msg.ID, msg.SessionID, msg.Seq, msg.Role, msg.Content, msg.Reasoning,
-		msg.ToolName, msg.ToolCallID, encodedToolCalls, encodedAttachments, msg.Feedback, msg.Stopped,
+		msg.ToolName, msg.ToolCallID, encodedToolCalls, encodedAttachments, searches, msg.Feedback, msg.Stopped, msg.Continued,
 		msg.Error, msg.PromptTokens, msg.CompletionTokens, cached, msg.CreatedAt); err != nil {
 		return Message{}, fmt.Errorf("store: append message: %w", err)
 	}
@@ -1151,6 +1235,47 @@ func (s *Store) appendMessageTx(ctx context.Context, tx *sql.Tx, msg Message) (M
 		return Message{}, fmt.Errorf("store: touch session: %w", err)
 	}
 	return msg, nil
+}
+
+func encodeSearches(records []events.SearchRecord) (string, error) {
+	if len(records) == 0 {
+		return "[]", nil
+	}
+	data, err := json.Marshal(records)
+	if err != nil {
+		return "", fmt.Errorf("store: encode searches: %w", err)
+	}
+	return string(data), nil
+}
+
+func decodeSearches(raw string, msg *Message) error {
+	if raw == "[]" {
+		return nil
+	}
+	if err := json.Unmarshal([]byte(raw), &msg.Searches); err != nil {
+		return fmt.Errorf("store: decode searches: %w", err)
+	}
+	return nil
+}
+
+// SetMessageSearches 在回合结束时一次写入，流式更新期间不反复写库。
+func (s *Store) SetMessageSearches(ctx context.Context, sessionID string, seq int64, records []events.SearchRecord) error {
+	data, err := encodeSearches(records)
+	if err != nil {
+		return err
+	}
+	res, err := s.db.ExecContext(ctx, `UPDATE messages SET searches = ? WHERE session_id = ? AND seq = ?`, data, sessionID, seq)
+	if err != nil {
+		return fmt.Errorf("store: set message searches: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("store: set message searches: %w", err)
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 // encodeToolCalls 把工具调用序列化为 JSON，nil 视为空数组。
@@ -1210,25 +1335,26 @@ func decodeAttachments(raw string) ([]Attachment, error) {
 	return items, nil
 }
 
-// MessagePage is a bounded, turn-aligned slice of a session history.
-//
-// NextBeforeSeq is the cursor for the next older page. It can point into a
-// turn when that single turn is larger than the requested limit; Truncated
-// tells the caller that the turn is being returned in bounded chunks.
+// MessagePage 按用户提问分页，包含每轮截至读取时已落库的所有消息。
+// NextBeforeSeq 为本页首条消息的序号，下一页不含该消息。
 type MessagePage struct {
 	Messages      []Message `json:"messages"`
 	HasMore       bool      `json:"hasMore"`
 	EarlierTurns  int       `json:"earlierTurns"`
 	NextBeforeSeq int64     `json:"nextBeforeSeq"`
-	Truncated     bool      `json:"truncated"`
 }
 
 // ListMessages 按序号正序返回会话消息。
 func (s *Store) ListMessages(ctx context.Context, sessionID string) ([]Message, error) {
+	return s.ListMessagesAfter(ctx, sessionID, 0)
+}
+
+// ListMessagesAfter 只解码摘要边界之后需要回放的原文。
+func (s *Store) ListMessagesAfter(ctx context.Context, sessionID string, after int64) ([]Message, error) {
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT id, session_id, seq, role, content, reasoning, tool_name, tool_call_id, tool_calls,
-		        attachments, feedback, stopped, error, prompt_tokens, completion_tokens, COALESCE(cached_tokens, 0), created_at
-		 FROM messages WHERE session_id = ? ORDER BY seq ASC`, sessionID)
+		        attachments, searches, feedback, stopped, continued, error, prompt_tokens, completion_tokens, COALESCE(cached_tokens, 0), created_at
+		 FROM messages WHERE session_id = ? AND seq > ? ORDER BY seq ASC`, sessionID, after)
 	if err != nil {
 		return nil, fmt.Errorf("store: list messages: %w", err)
 	}
@@ -1236,109 +1362,54 @@ func (s *Store) ListMessages(ctx context.Context, sessionID string) ([]Message, 
 	return scanMessageRows(rows)
 }
 
-// ListMessagesPage returns the newest bounded page before beforeSeq.
-//
-// Whole turns are preferred: if adding the oldest candidate turn would exceed
-// limit, that turn is left for the next request. The only exception is a
-// single turn that is itself larger than limit; in that case the newest limit
-// rows are returned and NextBeforeSeq points into the turn so the caller can
-// walk it backwards without ever receiving an unbounded result.
-// A zero beforeSeq starts at the end of the conversation.
-func (s *Store) ListMessagesPage(ctx context.Context, sessionID string, beforeSeq int64, limit int) (MessagePage, error) {
-	if limit <= 0 {
-		limit = 80
+// ListMessagesPage 读取游标之前最近的 turnLimit 轮，首次读取传 0。
+// 轮次边界、消息和更早轮数来自同一个快照，运行中追加的消息不会改变翻页位置。
+func (s *Store) ListMessagesPage(ctx context.Context, sessionID string, beforeSeq int64, turnLimit int) (MessagePage, error) {
+	if turnLimit <= 0 {
+		turnLimit = 10
 	}
-	if limit > 500 {
-		limit = 500
-	}
+	turnLimit = min(turnLimit, 50)
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return MessagePage{}, fmt.Errorf("store: begin message page: %w", err)
 	}
 	defer tx.Rollback()
-	where := `session_id = ?`
-	args := []any{sessionID}
+	end := int64(math.MaxInt64)
 	if beforeSeq > 0 {
-		where += ` AND seq < ?`
-		args = append(args, beforeSeq)
-	}
-	var cutoff int64
-	queryArgs := append(append([]any(nil), args...), limit)
-	if err := tx.QueryRowContext(ctx,
-		`SELECT COALESCE(MIN(seq), 0) FROM (SELECT seq FROM messages WHERE `+where+` ORDER BY seq DESC LIMIT ?)`, queryArgs...).Scan(&cutoff); err != nil {
-		return MessagePage{}, fmt.Errorf("store: find message page boundary: %w", err)
-	}
-	if cutoff == 0 {
-		return MessagePage{Messages: []Message{}}, nil
-	}
-	var anchor int64
-	if err := tx.QueryRowContext(ctx,
-		`SELECT COALESCE(MAX(seq), 0) FROM messages WHERE session_id = ? AND role = 'user' AND seq <= ?`,
-		sessionID, cutoff).Scan(&anchor); err != nil {
-		return MessagePage{}, fmt.Errorf("store: find user turn boundary: %w", err)
-	}
-	if anchor == 0 {
-		if err := tx.QueryRowContext(ctx,
-			`SELECT MIN(seq) FROM messages WHERE session_id = ?`, sessionID).Scan(&anchor); err != nil {
-			return MessagePage{}, fmt.Errorf("store: find first message: %w", err)
+		end = beforeSeq - 1
+		// 旧版的游标可能指向工具结果或助手行。将它所在的一轮整体排除。
+		// 已被删除的游标仍按原序号翻页，不能再跳过它前面的一轮。
+		var start int64
+		err := tx.QueryRowContext(ctx, `SELECT COALESCE((
+			SELECT MAX(seq) FROM messages WHERE session_id = ? AND role = 'user' AND seq < ?
+		), 0) FROM messages WHERE session_id = ? AND seq = ? AND role <> 'user'`,
+			sessionID, beforeSeq, sessionID, beforeSeq).Scan(&start)
+		if err == nil {
+			end = start - 1
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return MessagePage{}, fmt.Errorf("store: align message cursor: %w", err)
 		}
 	}
 
-	// 把会导致本页超过 limit 的完整旧轮次留给下一页。这样普通页既不拆轮，
-	// 也不会因为「锚点回退」而返回远超 limit 的消息。
-	truncated := false
-	for {
-		rangeWhere := `session_id = ? AND seq >= ?`
-		rangeArgs := []any{sessionID, anchor}
-		if beforeSeq > 0 {
-			rangeWhere += ` AND seq < ?`
-			rangeArgs = append(rangeArgs, beforeSeq)
-		}
-		var count int
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM messages WHERE `+rangeWhere, rangeArgs...).Scan(&count); err != nil {
-			return MessagePage{}, fmt.Errorf("store: count message page: %w", err)
-		}
-		if count <= limit {
-			break
-		}
-		// 还有更晚的一轮时，直接把当前（最旧）候选轮次跳过；
-		// 只有「单轮本身就超过 limit」才允许在轮内分块。
-		nextWhere := `session_id = ? AND role = 'user' AND seq > ?`
-		nextArgs := []any{sessionID, anchor}
-		if beforeSeq > 0 {
-			nextWhere += ` AND seq < ?`
-			nextArgs = append(nextArgs, beforeSeq)
-		}
-		var nextAnchor sql.NullInt64
-		if err := tx.QueryRowContext(ctx, `SELECT MIN(seq) FROM messages WHERE `+nextWhere, nextArgs...).Scan(&nextAnchor); err != nil {
-			return MessagePage{}, fmt.Errorf("store: find next user turn: %w", err)
-		}
-		if !nextAnchor.Valid || nextAnchor.Int64 == 0 {
-			truncated = true
-			break
-		}
-		anchor = nextAnchor.Int64
+	var turns int
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM messages WHERE session_id = ? AND role = 'user' AND seq <= ?`,
+		sessionID, end).Scan(&turns); err != nil {
+		return MessagePage{}, fmt.Errorf("store: count turns: %w", err)
 	}
-
-	pageWhere := `session_id = ? AND seq >= ?`
-	pageArgs := []any{sessionID, anchor}
-	if beforeSeq > 0 {
-		pageWhere += ` AND seq < ?`
-		pageArgs = append(pageArgs, beforeSeq)
+	// 最早一页从头读取，兼容没有提问或第一条提问之前就有消息的旧会话。
+	var start int64
+	if turns > turnLimit {
+		if err := tx.QueryRowContext(ctx, `SELECT seq FROM messages
+			WHERE session_id = ? AND role = 'user' AND seq <= ? ORDER BY seq DESC LIMIT 1 OFFSET ?`,
+			sessionID, end, turnLimit-1).Scan(&start); err != nil {
+			return MessagePage{}, fmt.Errorf("store: find turn boundary: %w", err)
+		}
 	}
 	const columns = `id, session_id, seq, role, content, reasoning, tool_name, tool_call_id, tool_calls,
-	        attachments, feedback, stopped, error, prompt_tokens, completion_tokens, COALESCE(cached_tokens, 0) AS cached_tokens, created_at`
-	var rows *sql.Rows
-	if truncated {
-		// 取该分段的最新 limit 行，再反转为正序；游标会前移到本段首行。
-		queryArgs := append(append([]any(nil), pageArgs...), limit)
-		rows, err = tx.QueryContext(ctx,
-			`SELECT `+columns+` FROM (SELECT `+columns+` FROM messages WHERE `+pageWhere+` ORDER BY seq DESC LIMIT ?) ORDER BY seq ASC`,
-			queryArgs...)
-	} else {
-		rows, err = tx.QueryContext(ctx,
-			`SELECT `+columns+` FROM messages WHERE `+pageWhere+` ORDER BY seq ASC`, pageArgs...)
-	}
+	        attachments, searches, feedback, stopped, continued, error, prompt_tokens, completion_tokens, COALESCE(cached_tokens, 0) AS cached_tokens, created_at`
+	rows, err := tx.QueryContext(ctx, `SELECT `+columns+` FROM messages
+		WHERE session_id = ? AND seq BETWEEN ? AND ? ORDER BY seq ASC`, sessionID, start, end)
 	if err != nil {
 		return MessagePage{}, fmt.Errorf("store: list message page: %w", err)
 	}
@@ -1350,35 +1421,15 @@ func (s *Store) ListMessagesPage(ctx context.Context, sessionID string, beforeSe
 	if closeErr != nil {
 		return MessagePage{}, fmt.Errorf("store: close message page: %w", closeErr)
 	}
-	if len(messages) == 0 {
-		if err := tx.Commit(); err != nil {
-			return MessagePage{}, fmt.Errorf("store: finish message page: %w", err)
-		}
-		return MessagePage{Messages: []Message{}}, nil
-	}
-	nextBeforeSeq := messages[0].Seq
-	var hasMore bool
-	if err := tx.QueryRowContext(ctx,
-		`SELECT EXISTS(SELECT 1 FROM messages WHERE session_id = ? AND seq < ?)`, sessionID, nextBeforeSeq).Scan(&hasMore); err != nil {
-		return MessagePage{}, fmt.Errorf("store: check earlier messages: %w", err)
-	}
-	var earlierTurns int
-	if hasMore {
-		if err := tx.QueryRowContext(ctx,
-			`SELECT COUNT(*) FROM messages WHERE session_id = ? AND role = 'user' AND seq < ?`, sessionID, nextBeforeSeq).Scan(&earlierTurns); err != nil {
-			return MessagePage{}, fmt.Errorf("store: count earlier turns: %w", err)
-		}
-		// 首页若截断在最新超大轮次内部，本轮提问不属于「更早轮次」。
-		if truncated && beforeSeq == 0 && earlierTurns > 0 {
-			earlierTurns--
-		}
-	}
 	if err := tx.Commit(); err != nil {
 		return MessagePage{}, fmt.Errorf("store: finish message page: %w", err)
 	}
+	if len(messages) == 0 {
+		return MessagePage{Messages: []Message{}}, nil
+	}
 	return MessagePage{
-		Messages: messages, HasMore: hasMore, EarlierTurns: earlierTurns,
-		NextBeforeSeq: nextBeforeSeq, Truncated: truncated,
+		Messages: messages, HasMore: turns > turnLimit, EarlierTurns: max(0, turns-turnLimit),
+		NextBeforeSeq: messages[0].Seq,
 	}, nil
 }
 
@@ -1386,13 +1437,13 @@ func scanMessageRows(rows *sql.Rows) ([]Message, error) {
 	var out []Message
 	for rows.Next() {
 		var (
-			msg         Message
-			toolCall    string
-			attachments string
+			msg                   Message
+			toolCall              string
+			attachments, searches string
 		)
 		if err := rows.Scan(&msg.ID, &msg.SessionID, &msg.Seq, &msg.Role, &msg.Content,
-			&msg.Reasoning, &msg.ToolName, &msg.ToolCallID, &toolCall, &attachments, &msg.Feedback,
-			&msg.Stopped, &msg.Error, &msg.PromptTokens, &msg.CompletionTokens, &msg.CachedTokens, &msg.CreatedAt); err != nil {
+			&msg.Reasoning, &msg.ToolName, &msg.ToolCallID, &toolCall, &attachments, &searches, &msg.Feedback,
+			&msg.Stopped, &msg.Continued, &msg.Error, &msg.PromptTokens, &msg.CompletionTokens, &msg.CachedTokens, &msg.CreatedAt); err != nil {
 			return nil, fmt.Errorf("store: scan message: %w", err)
 		}
 		calls, err := decodeToolCalls(toolCall)
@@ -1400,6 +1451,9 @@ func scanMessageRows(rows *sql.Rows) ([]Message, error) {
 			return nil, err
 		}
 		if msg.Attachments, err = decodeAttachments(attachments); err != nil {
+			return nil, err
+		}
+		if err := decodeSearches(searches, &msg); err != nil {
 			return nil, err
 		}
 		msg.ToolCalls = calls
@@ -1453,7 +1507,7 @@ func (s *Store) SetMessageFeedback(ctx context.Context, messageID, feedback stri
 //
 // 因此无论是点提问还是点回复，被删的都是同一条完整轮次。
 //
-// 调用方负责拒绝运行中的会话与已被摘要覆盖的消息。
+// 调用方负责拒绝运行中的会话。删除已压缩的原文不改变摘要边界。
 func (s *Store) DeleteMessage(ctx context.Context, sessionID, messageID string) (int, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -1608,8 +1662,8 @@ func (s *Store) BranchSession(ctx context.Context, sourceID, newID, title string
 	}
 
 	rows, err := tx.QueryContext(ctx,
-		`SELECT id, seq, role, content, reasoning, tool_name, tool_call_id, tool_calls, feedback,
-		        stopped, error, prompt_tokens, completion_tokens, cached_tokens, created_at
+		`SELECT id, seq, role, content, reasoning, tool_name, tool_call_id, tool_calls, searches, feedback,
+		        stopped, continued, error, prompt_tokens, completion_tokens, cached_tokens, created_at
 		 FROM messages WHERE session_id = ? AND seq <= ? ORDER BY seq ASC`, sourceID, untilSeq)
 	if err != nil {
 		return Session{}, fmt.Errorf("store: list branch source messages: %w", err)
@@ -1619,14 +1673,17 @@ func (s *Store) BranchSession(ctx context.Context, sourceID, newID, title string
 	var copies []Message
 	for rows.Next() {
 		var (
-			msg      Message
-			toolCall string
+			msg                Message
+			toolCall, searches string
 		)
 		var cached sql.NullInt64
 		if err := rows.Scan(&msg.ID, &msg.Seq, &msg.Role, &msg.Content, &msg.Reasoning,
-			&msg.ToolName, &msg.ToolCallID, &toolCall, &msg.Feedback, &msg.Stopped, &msg.Error,
+			&msg.ToolName, &msg.ToolCallID, &toolCall, &searches, &msg.Feedback, &msg.Stopped, &msg.Continued, &msg.Error,
 			&msg.PromptTokens, &msg.CompletionTokens, &cached, &msg.CreatedAt); err != nil {
 			return Session{}, fmt.Errorf("store: scan branch message: %w", err)
+		}
+		if err := decodeSearches(searches, &msg); err != nil {
+			return Session{}, err
 		}
 		msg.CachedTokens = cached.Int64
 		msg.cacheUnknown = !cached.Valid
@@ -1771,7 +1828,7 @@ func (s *Store) LoadSummary(ctx context.Context, sessionID string) (SessionSumma
 
 // MarkSummarized 把已落库的消息标记为被摘要覆盖，并保存摘要文本。
 //
-// 边界与摘要在同一事务内写入；边界的具体取值见 summaryBoundaryTx。
+// 边界与摘要在同一事务内写入；在 summaryBoundaryTx 的保守边界上识别已结束的工具轮。
 // 返回本次覆盖到的最大消息序号。
 //
 // 找不到安全边界（只有 0）时**不写库**并返回 0，而不是报错也不要写 0：
@@ -1796,6 +1853,20 @@ func (s *Store) MarkSummarized(ctx context.Context, sessionID, summary string) (
 	boundary, err := summaryBoundaryTx(ctx, tx, sessionID, lastSeq)
 	if err != nil {
 		return 0, err
+	}
+	// 停止或失败可能发生在工具返回后，结局记在最后一条助手消息上。
+	// 该轮已经结束，整批工具结果也已参与摘要，回放时不能再带回旧请求的用量。
+	// 仅在写新摘要时检查当前末尾；修复旧边界时不能用后来的结局推断旧摘要范围。
+	if boundary < lastSeq {
+		var ended bool
+		err := tx.QueryRowContext(ctx, `SELECT role = 'assistant' AND (stopped <> 0 OR error <> '' OR continued <> 0)
+			FROM messages WHERE session_id = ? AND role <> 'tool' ORDER BY seq DESC LIMIT 1`, sessionID).Scan(&ended)
+		if err != nil && err != sql.ErrNoRows {
+			return 0, fmt.Errorf("store: read last turn outcome: %w", err)
+		}
+		if ended {
+			boundary = lastSeq
+		}
 	}
 	if boundary == 0 {
 		return 0, nil
@@ -2358,6 +2429,40 @@ func (s *Store) SetMessageStopped(ctx context.Context, messageID string, stopped
 		return fmt.Errorf("store: set message stopped: %w", err)
 	}
 	if affected == 0 {
+		return fmt.Errorf("store: message %q: %w", messageID, ErrNotFound)
+	}
+	return nil
+}
+
+// SetEmptyTurnOutcome 在首个助手片段之前就结束时，状态归属本轮提问。
+// 不额外插入 assistant 消息，避免空内容进入下次请求的模型上下文。
+func (s *Store) SetEmptyTurnOutcome(ctx context.Context, sessionID string, userSeq int64, stopped, continued bool, failure string) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE messages SET stopped = ?, continued = ?, error = ?, searches = '[]'
+		WHERE session_id = ? AND seq = ? AND role = 'user'`, stopped, continued, failure, sessionID, userSeq)
+	if err != nil {
+		return fmt.Errorf("store: set empty turn outcome: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("store: set empty turn outcome: %w", err)
+	}
+	if n == 0 {
+		return fmt.Errorf("store: missing user message %d: %w", userSeq, ErrNotFound)
+	}
+	return nil
+}
+
+// MarkMessageContinued 在队列确定接续时补记状态，保留原有的停止和失败标记。
+func (s *Store) MarkMessageContinued(ctx context.Context, messageID string) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE messages SET continued = 1 WHERE id = ? AND role = 'assistant'`, messageID)
+	if err != nil {
+		return fmt.Errorf("store: mark message continued: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("store: mark message continued: %w", err)
+	}
+	if n == 0 {
 		return fmt.Errorf("store: message %q: %w", messageID, ErrNotFound)
 	}
 	return nil

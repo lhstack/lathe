@@ -1,10 +1,11 @@
-import { forwardRef, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { App as AntApp, Tooltip } from 'antd'
+import { memo, useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { App as AntApp, Modal, Tooltip } from 'antd'
 import {
   CaretDownOutlined,
   CaretRightOutlined,
   CheckOutlined,
   CopyOutlined,
+  CodeOutlined,
   DislikeFilled,
   DislikeOutlined,
   FileImageOutlined,
@@ -15,7 +16,7 @@ import {
   RedoOutlined,
 } from '@ant-design/icons'
 import Markdown from './Markdown'
-import { Virtuoso, type ListProps, type VirtuosoHandle } from 'react-virtuoso'
+import SearchCard from './SearchCard'
 import MessageAttachments from './MessageAttachments'
 import ToolCard from './ToolCard'
 import { copyImage } from './AttachmentContextMenu'
@@ -37,11 +38,8 @@ import {
 
 interface Props {
   items: ChatItem[]
-  firstItemIndex?: number
   earlierTurns?: number
   hasOlderMessages?: boolean
-  /** 当前页是否因超大轮次按消息块分段，提示用户继续向上加载。 */
-  historyTruncated?: boolean
   loadingOlderMessages?: boolean
   onLoadOlder?: () => void
   onRegenerate?: (item: ChatItem) => void
@@ -68,10 +66,11 @@ interface Props {
    * 不传时引用只是普通行内代码，不做成可点击但打不开的假链接。
    */
   onOpenPath?: (path: string, line?: number) => void
-  /** 暴露虚拟列表定位入口，使轨迹/待办仍可跳到原消息索引。 */
-  onVirtualizerReady?: (scroll: (index: number, align?: 'start' | 'end') => void) => void
+  /** 暴露对话容器的定位入口，供轮次和待办跳转。 */
+  onScrollReady?: (scroll: (index: number, align?: 'start' | 'end') => void) => void
   /** 当前视口首个可见消息所属轮次。 */
   onCurrentTurnChange?: (turn: number) => void
+  pinned?: boolean
   onAtBottomChange?: (atBottom: boolean) => void
 }
 
@@ -94,6 +93,57 @@ function Reasoning({ text }: { text: string }) {
   )
 }
 
+function MessageSource({ text, onClose }: { text: string; onClose: () => void }) {
+  const source = useRef<HTMLPreElement>(null)
+  useLayoutEffect(() => {
+    // Ant 在入场动画结束时才接管焦点，之前 Esc 仍可能发给打开弹窗的按钮。
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing || event.defaultPrevented) return
+      if (event.key === 'Escape') {
+        onClose()
+        return
+      }
+      if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey || event.key.toLowerCase() !== 'a') return
+      // 原文是普通文本，浏览器默认会全选整页。即使焦点在弹窗按钮上，也只选取正文。
+      const body = source.current
+      const selection = window.getSelection()
+      if (!body || !selection) return
+      event.preventDefault()
+      body.focus({ preventScroll: true })
+      selection.selectAllChildren(body)
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [onClose])
+  return (
+    <Modal
+      open
+      title="消息原文"
+      width={800}
+      onCancel={onClose}
+      afterOpenChange={(visible) => { if (visible) source.current?.focus({ preventScroll: true }) }}
+      footer={<CopyButton text={text} />}
+    >
+      <pre ref={source} tabIndex={0} className="message-source">{text}</pre>
+    </Modal>
+  )
+}
+
+/** 与复制使用同一份消息正文；纯文本节点保留 Markdown 和 HTML 字面量。 */
+function MessageTextActions({ text }: { text: string }) {
+  const [open, setOpen] = useState(false)
+  if (!text) return null
+  return (
+    <>
+      <CopyButton text={text} />
+      <button type="button" className="msg-action" aria-label="原文" onClick={() => setOpen(true)}>
+        <CodeOutlined /> 原文
+      </button>
+      {open ? <MessageSource text={text} onClose={() => setOpen(false)} /> : null}
+    </>
+  )
+}
+
 /** 复制按钮：成功后短暂反馈，失败不伪造成功。 */
 function CopyButton({ text }: { text: string }) {
   const [copied, setCopied] = useState(false)
@@ -110,7 +160,7 @@ function CopyButton({ text }: { text: string }) {
   }
 
   return (
-    <button type="button" className="msg-action" onClick={() => void handleCopy()}>
+    <button type="button" className="msg-action" aria-label={copied ? '已复制' : '复制'} onClick={() => void handleCopy()}>
       {copied ? <CheckOutlined /> : <CopyOutlined />} {copied ? '已复制' : '复制'}
     </button>
   )
@@ -211,8 +261,8 @@ function AssistantActions({
       </span>
 
       <span className="msg-actions-buttons">
-        {item.content ? <CopyButton text={item.content} /> : null}
-        {onFeedback ? (
+        <MessageTextActions text={item.content} />
+        {onFeedback && item.seq > 0 && !item.id.startsWith('stream-') ? (
           <>
             <Tooltip title="回答不错">
               <button
@@ -234,7 +284,7 @@ function AssistantActions({
             </Tooltip>
           </>
         ) : null}
-        {onRegenerate ? (
+        {onRegenerate && isLastTurn ? (
           <Tooltip title="重新生成这一轮">
             <button type="button" className="msg-action" onClick={() => onRegenerate(item)}>
               <RedoOutlined />
@@ -340,7 +390,7 @@ function ToolGroup({
         </span>
         {open ? null : (
           <span className="tool-group-preview">
-            {last.name}
+            <span className="tool-group-preview-name">{last.name}</span>
             <span className="tool-group-preview-status">
               {TOOL_STATUS_TEXT[last.status]}
             </span>
@@ -398,6 +448,7 @@ const AssistantMessage = memo(function AssistantMessage(props: {
       </div>
 
       {item.reasoning ? <Reasoning text={item.reasoning} /> : null}
+      {item.searches?.map((record) => <SearchCard key={record.id} record={record} />)}
 
       {item.tools.length > 0 ? <ToolGroup item={item} onCancelTool={onCancelTool} /> : null}
 
@@ -425,42 +476,32 @@ const AssistantMessage = memo(function AssistantMessage(props: {
   )
 })
 
-/** 每个会话只渲染视口附近的消息节点，Virtuoso 按实测高度维护锚点。 */
-const VirtualList = forwardRef<HTMLDivElement, ListProps>(function VirtualList({ children, style, ...props }, ref) {
-  return <div ref={ref} style={style} data-testid={props['data-testid']} className="thread-inner">{children}</div>
-})
-
-type HistoryContext = Pick<Props, 'hasOlderMessages' | 'historyTruncated' | 'loadingOlderMessages' | 'onLoadOlder'>
-
-function HistoryHeader({ context }: { context: HistoryContext }) {
-  if (!context.hasOlderMessages) return null
-  return (
-    <div className="history-load-more" aria-live="polite">
-      <button type="button" disabled={context.loadingOlderMessages} onClick={context.onLoadOlder}>
-        {context.loadingOlderMessages ? '正在加载更早消息…' : context.historyTruncated ? '加载更早消息（当前轮次较长）' : '加载更早消息'}
-      </button>
-    </div>
-  )
-}
-
-const virtualComponents = { List: VirtualList, Header: HistoryHeader }
-
+// 历史按轮分页。已加载的消息始终按实际高度排版，滚动途中不替换占位或补偿行高。
 function MessageList({
   items, onRegenerate, onFeedback, onBranch, onDelete, onCancelTool, onOpenPath, sessionId,
-  onVirtualizerReady, onCurrentTurnChange, onAtBottomChange, firstItemIndex = 0, earlierTurns = 0,
-  hasOlderMessages = false, historyTruncated = false, loadingOlderMessages = false, onLoadOlder,
+  onScrollReady, onCurrentTurnChange, onAtBottomChange, pinned = true, earlierTurns = 0,
+  hasOlderMessages = false, loadingOlderMessages = false, onLoadOlder,
 }: Props) {
-  const listRef = useRef<VirtuosoHandle>(null)
+  const rowsRef = useRef<HTMLDivElement>(null)
+  const firstRow = useRef<{ node: HTMLElement; offset: number } | null>(null)
   const visibleScrollerRef = useRef<HTMLElement | null>(null)
   const visibleTurnFrameRef = useRef<number | null>(null)
-  const loadOlder = useCallback(() => {
-    if (hasOlderMessages && !loadingOlderMessages) onLoadOlder?.()
-  }, [hasOlderMessages, loadingOlderMessages, onLoadOlder])
-  const scrollTo = useCallback((index: number, align: 'start' | 'end' = 'start') => {
-    // Virtuoso 的定位 API 使用数组下标，itemContent 回调才带 firstItemIndex 偏移。
-    if (index >= 0) listRef.current?.scrollToIndex({ index, align, behavior: 'auto' })
-  }, [])
-  useEffect(() => { onVirtualizerReady?.(scrollTo) }, [onVirtualizerReady, scrollTo])
+  // 内容变高时旧 scrollTop 暂时不在底部，并不表示用户上翻了。
+  const following = useRef(pinned)
+  const lastTop = useRef(0)
+  const lastBottom = useRef(0)
+  // 下滚时记录这一手势要到达的底部；派发 scroll 前，下一段正文可能已经提交。
+  const downTarget = useRef<number | null>(null)
+  const dragging = useRef(false)
+  const touchY = useRef<number | null>(null)
+  // 靠近末尾时多轮可能共用同一个最大 scrollTop，点击的轮次应优先于上一轮露出的尾部。
+  const selectedIndex = useRef<number | null>(null)
+  const setFollowing = useCallback((next: boolean) => {
+    downTarget.current = null
+    if (following.current === next) return
+    following.current = next
+    onAtBottomChange?.(next)
+  }, [onAtBottomChange])
   const { branchSeq, lastTurnIndex, turnByIndex } = useMemo(() => indexTurns(items, earlierTurns), [items, earlierTurns])
   const turnByIndexRef = useRef(turnByIndex)
   turnByIndexRef.current = turnByIndex
@@ -472,62 +513,227 @@ function MessageList({
     const scrollerBounds = scroller.getBoundingClientRect()
     const viewportTop = scrollerBounds.top + scroller.clientTop
     const viewportBottom = viewportTop + scroller.clientHeight
-    let firstVisible: { index: number; top: number } | null = null
-    for (const element of scroller.querySelectorAll<HTMLElement>('[data-index]')) {
-      const bounds = element.getBoundingClientRect()
-      if (bounds.bottom <= viewportTop || bounds.top >= viewportBottom) continue
-      const index = Number(element.dataset.index)
-      if (!Number.isInteger(index) || index < 0) continue
-      if (!firstVisible || bounds.top < firstVisible.top) firstVisible = { index, top: bounds.top }
+    const selected = selectedIndex.current
+    if (selected !== null && scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 4) {
+      const target = scroller.querySelector<HTMLElement>(`.msg-user[data-index="${selected}"]`)
+      if (target && target.getBoundingClientRect().bottom > viewportTop) {
+        onCurrentTurnChangeRef.current?.(turnByIndexRef.current[selected])
+        return
+      }
     }
-    if (!firstVisible) return
-    const turn = turnByIndexRef.current[firstVisible.index]
+    selectedIndex.current = null
+    // 行按 DOM 顺序纵向排列。滚动时只需二分查找首个底边进入视口的气泡。
+    const rows = rowsRef.current?.children
+    if (!rows) return
+    let low = 0, high = rows.length
+    while (low < high) {
+      const mid = (low + high) >>> 1
+      if (rows[mid].getBoundingClientRect().bottom <= viewportTop) low = mid + 1
+      else high = mid
+    }
+    if (low === rows.length || rows[low].getBoundingClientRect().top >= viewportBottom) return
+    const turn = turnByIndexRef.current[low]
     if (turn > 0) onCurrentTurnChangeRef.current?.(turn)
   }, [])
+  // 跟随是读者的选择；只有主动上翻或导航能暂停，不能从程序滚动推断用户意图。
+  const alignBottom = useCallback(() => {
+    const el = visibleScrollerRef.current
+    if (!following.current || !el?.clientHeight) return
+    const max = el.scrollHeight - el.clientHeight
+    if (max - el.scrollTop > 1) el.scrollTop = max
+    lastTop.current = el.scrollTop
+  }, [])
   const scheduleVisibleTurnRefresh = useCallback(() => {
-    if (visibleTurnFrameRef.current !== null) window.cancelAnimationFrame(visibleTurnFrameRef.current)
+    if (visibleTurnFrameRef.current !== null) return
     visibleTurnFrameRef.current = window.requestAnimationFrame(() => {
       visibleTurnFrameRef.current = null
+      alignBottom()
       refreshVisibleTurn()
     })
-  }, [refreshVisibleTurn])
-  const handleScrollerRef = useCallback((element: HTMLElement | Window | null) => {
-    const next = element instanceof HTMLElement ? element : null
-    if (visibleScrollerRef.current === next) return
-    visibleScrollerRef.current?.removeEventListener('scroll', scheduleVisibleTurnRefresh)
-    visibleScrollerRef.current = next
-    next?.addEventListener('scroll', scheduleVisibleTurnRefresh, { passive: true })
-    scheduleVisibleTurnRefresh()
-  }, [scheduleVisibleTurnRefresh])
-  useEffect(() => {
-    scheduleVisibleTurnRefresh()
-    return () => {
-      visibleScrollerRef.current?.removeEventListener('scroll', scheduleVisibleTurnRefresh)
-      if (visibleTurnFrameRef.current !== null) window.cancelAnimationFrame(visibleTurnFrameRef.current)
+  }, [alignBottom, refreshVisibleTurn])
+  const handleScroll = useCallback(() => {
+    const el = visibleScrollerRef.current
+    if (!el) return
+    const top = el.scrollTop
+    const max = el.scrollHeight - el.clientHeight
+    if (dragging.current && top < Math.min(lastTop.current, max) - 1) setFollowing(false)
+    else if (top > lastTop.current && (downTarget.current !== null || dragging.current)) {
+      const target = Math.min(downTarget.current ?? max, max)
+      if (top >= target - 2) setFollowing(true)
     }
-  }, [scheduleVisibleTurnRefresh])
+    lastTop.current = top
+    lastBottom.current = max
+    scheduleVisibleTurnRefresh()
+  }, [scheduleVisibleTurnRefresh, setFollowing])
+  const scrollTo = useCallback((index: number, align: 'start' | 'end' = 'start') => {
+    const el = visibleScrollerRef.current
+    if (!el || index < 0) return
+    selectedIndex.current = align === 'start' ? index : null
+    setFollowing(align === 'end')
+    if (align === 'end') {
+      alignBottom()
+      return
+    }
+    const target = rowsRef.current?.children[index]
+    if (!target) return
+    el.scrollTop = Math.floor(el.scrollTop + target.getBoundingClientRect().top - el.getBoundingClientRect().top - el.clientTop)
+    lastTop.current = el.scrollTop
+    scheduleVisibleTurnRefresh()
+  }, [alignBottom, scheduleVisibleTurnRefresh, setFollowing])
+  useLayoutEffect(() => { onScrollReady?.(scrollTo) }, [onScrollReady, scrollTo])
+  const observerRef = useRef<ResizeObserver | null>(null)
+  const handleScrollEnd = useCallback(() => { downTarget.current = null }, [])
+  const handleScrollerRef = useCallback((next: HTMLDivElement | null) => {
+    if (visibleScrollerRef.current === next) return
+    visibleScrollerRef.current?.removeEventListener('scroll', handleScroll)
+    visibleScrollerRef.current?.removeEventListener('scrollend', handleScrollEnd)
+    observerRef.current?.disconnect()
+    if (visibleTurnFrameRef.current !== null) window.cancelAnimationFrame(visibleTurnFrameRef.current)
+    visibleTurnFrameRef.current = null
+    visibleScrollerRef.current = next
+    dragging.current = false
+    downTarget.current = null
+    if (!next) return
+    lastTop.current = next.scrollTop
+    lastBottom.current = next.scrollHeight - next.clientHeight
+    next.addEventListener('scrollend', handleScrollEnd)
+    next.addEventListener('scroll', handleScroll, { passive: true })
+    const observer = new ResizeObserver(() => {
+      // 正文增长时更新阅读位置对应的底部。若浏览器已先滚动，保留滚动前的值直到 scroll 派发。
+      if (next.scrollTop === lastTop.current) lastBottom.current = next.scrollHeight - next.clientHeight
+      alignBottom()
+      scheduleVisibleTurnRefresh()
+    })
+    observerRef.current = observer
+    observer.observe(next)
+    if (rowsRef.current) observer.observe(rowsRef.current, { box: 'border-box' })
+    scheduleVisibleTurnRefresh()
+  }, [alignBottom, handleScroll, handleScrollEnd, scheduleVisibleTurnRefresh])
+  useLayoutEffect(() => {
+    following.current = pinned
+  }, [pinned])
+  const firstId = items[0]?.id
+  useLayoutEffect(() => {
+    const el = visibleScrollerRef.current
+    const node = rowsRef.current?.firstElementChild
+    const previous = firstRow.current
+    if (!el || !(node instanceof HTMLElement)) {
+      firstRow.current = null
+      return
+    }
+    // 只在前插时按原首行的位移补偿一次。offsetTop 不含用户在请求期间的滚动，
+    // 也不含尾部同时新增的文字；最后一页移除「加载更早消息」的高度一并计入。
+    if (!following.current && previous && previous.node !== node && el.contains(previous.node)) {
+      el.scrollTop += previous.node.offsetTop - previous.offset
+      lastTop.current = el.scrollTop
+      downTarget.current = null
+      selectedIndex.current = null
+    }
+    firstRow.current = { node, offset: node.offsetTop }
+    scheduleVisibleTurnRefresh()
+  }, [firstId, hasOlderMessages, scheduleVisibleTurnRefresh])
+  useLayoutEffect(alignBottom, [items, pinned, alignBottom])
+  const handleScrollInput = (target: EventTarget, down: boolean) => {
+    const el = visibleScrollerRef.current
+    // 弹窗的事件也会沿 React 树冒泡；工具区和代码块内的滚动优先交给内层。
+    if (!el || !(target instanceof Element) || !el.contains(target)) return
+    const inner = target.closest('.msg-tools, .search-detail, pre')
+    if (inner && (down ? inner.scrollTop + inner.clientHeight < inner.scrollHeight - 1 : inner.scrollTop > 0)) return
+    if (!down) {
+      if (el.scrollHeight > el.clientHeight) setFollowing(false)
+    } else if (!following.current) {
+      // 合成线程可能已滚到上一帧的底部，主线程在收到 wheel 前又提交了一段回复。
+      const bottom = el.scrollHeight - el.clientHeight
+      const reachedPrevious = el.scrollTop > lastTop.current && lastBottom.current > lastTop.current
+        && Math.abs(lastBottom.current - el.scrollTop) <= 2
+      if (bottom - el.scrollTop <= 2 || reachedPrevious) setFollowing(true)
+      else downTarget.current = bottom
+    }
+  }
   if (items.length === 0) return null
 
+  const assistant = (item: ChatItem, relativeIndex: number) => (
+    <AssistantMessage
+      key={item.id}
+      item={item}
+      index={relativeIndex}
+      turn={turnByIndex[relativeIndex]}
+      branchSeq={branchSeq[relativeIndex]}
+      isLastTurn={lastTurnIndex >= 0 && relativeIndex > lastTurnIndex}
+      onRegenerate={onRegenerate}
+      onFeedback={onFeedback}
+      onOpenPath={onOpenPath}
+      sessionId={sessionId}
+      onBranch={onBranch}
+      onDelete={onDelete}
+      onCancelTool={onCancelTool}
+    />
+  )
   return (
-    <Virtuoso<ChatItem, HistoryContext>
-      ref={listRef}
+    <div
+      ref={handleScrollerRef}
+      tabIndex={0}
       className="thread-virtual"
-      data={items}
-      firstItemIndex={firstItemIndex}
-      context={{ hasOlderMessages, historyTruncated, loadingOlderMessages, onLoadOlder: loadOlder }}
-      initialTopMostItemIndex={{ index: items.length - 1, align: 'end' }}
-      computeItemKey={(_index, item) => item.id}
-      itemContent={(index, item) => {
-        const relativeIndex = index - firstItemIndex
-        if (item.role === 'system') return <div className="msg-system" data-index={relativeIndex}>{item.content}</div>
+      onClickCapture={(event) => {
+        // 手动展开工具或思考过程时保留阅读位置，让新增内容从点击处往下展开。
+        const head = event.target instanceof Element && event.target.closest('.tool-group-head, .tool-head, .reasoning-toggle')
+        const el = visibleScrollerRef.current
+        if (!head || !el) return
+        setFollowing(false)
+        window.requestAnimationFrame(() => {
+          if (visibleScrollerRef.current !== el || !el.contains(head) || following.current) return
+          if (el.scrollHeight - el.clientHeight - el.scrollTop <= 1) setFollowing(true)
+        })
+      }}
+      onPointerDownCapture={(event) => { dragging.current = event.pointerType === 'mouse' }}
+      onPointerUpCapture={() => { dragging.current = false }}
+      onPointerCancelCapture={() => { dragging.current = false }}
+      onPointerLeave={() => { dragging.current = false }}
+      onTouchStartCapture={(event) => { touchY.current = event.touches[0]?.clientY ?? null }}
+      onTouchMoveCapture={(event) => {
+        if (event.touches.length !== 1) return
+        const y = event.touches[0].clientY
+        if (touchY.current !== null && y !== touchY.current) handleScrollInput(event.target, y < touchY.current)
+        touchY.current = y
+      }}
+      onKeyDownCapture={(event) => {
+        // End 是明确的回底命令。上一次翻页动画的 scrollend 可能晚于这次按键到达。
+        if (event.key === 'End' && !event.shiftKey && event.target === visibleScrollerRef.current) {
+          event.preventDefault()
+          scrollTo(items.length - 1, 'end')
+        } else if (['Home', 'PageUp', 'ArrowUp'].includes(event.key) || (event.shiftKey && event.key === ' ')) {
+          handleScrollInput(event.target, false)
+        } else if (['End', 'PageDown', 'ArrowDown', ' '].includes(event.key)) {
+          handleScrollInput(event.target, true)
+        }
+      }}
+      onWheelCapture={(event) => {
+        if (event.deltaY && !event.ctrlKey) handleScrollInput(event.target, event.deltaY > 0)
+      }}
+    >
+      {hasOlderMessages && (
+        <div className="history-load-more" aria-live="polite">
+          <button type="button" disabled={loadingOlderMessages} onClick={onLoadOlder}>
+            {loadingOlderMessages ? '正在加载更早消息…' : '加载更早消息'}
+          </button>
+        </div>
+      )}
+      <div className="thread-inner" ref={rowsRef}>
+      {items.map((item, relativeIndex) => {
+        if (item.role === 'system') return <div key={item.id} className="msg-system" data-index={relativeIndex}>{item.content}</div>
         if (item.role === 'user') return (
-          <div className="msg-user" data-index={relativeIndex}>
+          <div key={item.id} className="msg-user" data-index={relativeIndex}>
             <div className="msg-user-stack">
               <MessageAttachments items={item.attachments} />
               {item.content ? <div className="msg-user-bubble">{item.content}</div> : null}
+              {item.searches?.map((record) => <SearchCard key={record.id} record={record} />)}
+              {item.error ? <div className="msg-error">{item.error}</div> : null}
+              {item.error || item.stopped || item.continued ? (
+                <span className={`turn-status ${turnStatus(item)}`}>{TURN_STATUS_LABELS[turnStatus(item)]}</span>
+              ) : null}
               <div className="msg-user-actions">
                 {item.createdAt ? <span className="msg-actions-time">{formatRelativeTime(item.createdAt)}</span> : null}
-                <CopyButton text={item.content} />
+                <MessageTextActions text={item.content} />
                 {item.attachments.filter((att) => kindOf(att.mimeType) === 'image').map((att) => (
                   <CopyImageButton key={`${item.id}-copy-${att.id}`} item={att} />
                 ))}
@@ -540,29 +746,10 @@ function MessageList({
             </div>
           </div>
         )
-        return <AssistantMessage
-          item={item}
-          index={relativeIndex}
-          turn={turnByIndex[relativeIndex]}
-          branchSeq={branchSeq[relativeIndex]}
-          isLastTurn={lastTurnIndex >= 0 && relativeIndex > lastTurnIndex}
-          onRegenerate={onRegenerate}
-          onFeedback={onFeedback}
-          onOpenPath={onOpenPath}
-          sessionId={sessionId}
-          onBranch={onBranch}
-          onDelete={onDelete}
-          onCancelTool={onCancelTool}
-        />
-      }}
-      components={virtualComponents}
-      atBottomStateChange={onAtBottomChange}
-      scrollerRef={handleScrollerRef}
-      rangeChanged={scheduleVisibleTurnRefresh}
-      followOutput="auto"
-      increaseViewportBy={{ top: 700, bottom: 900 }}
-      style={{ height: '100%' }}
-    />
+        return assistant(item, relativeIndex)
+      })}
+      </div>
+    </div>
   )
 }
 

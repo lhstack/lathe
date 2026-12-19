@@ -67,11 +67,18 @@ type Entry struct {
 	TotalTokens int64 `json:"totalTokens,omitempty"`
 
 	// ---- KindSummarize / KindRun ----
-	// Phase 是阶段描述：before / after / failed / start / finish。
+	// 只记录请求配置和失败分类，不能把 SDK 错误原文（含地址和响应体）写到日志。
+	Protocol            string `json:"protocol,omitempty"`
+	Model               string `json:"model,omitempty"`
+	Stream              *bool  `json:"stream,omitempty"`
+	MaxTokens           int    `json:"maxTokens,omitempty"`
+	ConfiguredMaxTokens int    `json:"configuredMaxTokens,omitempty"`
+	Attempt             int    `json:"attempt,omitempty"`
+	// Phase 是阶段描述：before / request / retry / after / failed / canceled / start / finish。
 	Phase string `json:"phase,omitempty"`
 	// Detail 是给排查者的补充说明，只放短文本与数值，不放正文。
 	Detail string `json:"detail,omitempty"`
-	// Err 是失败原因（已脱敏：只放错误文本，不含请求体）。
+	// Err 只允许固定分类及数字状态码。
 	Err string `json:"err,omitempty"`
 }
 

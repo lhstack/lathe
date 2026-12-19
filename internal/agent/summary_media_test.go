@@ -113,7 +113,8 @@ func TestSummaryDeadlineIncludesSetupAndPartialStream(t *testing.T) {
 			}}, false, nil
 		}}
 		msg, err := cm.Generate(t.Context(), nil)
-		if msg != nil || !errors.Is(err, context.DeadlineExceeded) || time.Since(start) != 5*time.Minute || t.Context().Err() != nil {
+		if msg != nil || !errors.Is(err, context.DeadlineExceeded) || time.Since(start) != 20*time.Minute || t.Context().Err() != nil ||
+			!strings.Contains(err.Error(), "压缩摘要超时（20 分钟），已保留原始历史") {
 			t.Fatalf("msg=%v err=%v elapsed=%v", msg, err, time.Since(start))
 		}
 	})
@@ -126,8 +127,7 @@ func TestAutoSummaryGuardsAndPreservesPrompt(t *testing.T) {
 	anchor.ResponseMeta = &schema.ResponseMeta{Usage: &schema.TokenUsage{TotalTokens: 9498}}
 	question := schema.UserMessage("继续")
 	state := &adk.ChatModelAgentState{Messages: []*schema.Message{schema.SystemMessage("内部规则"), previous, schema.UserMessage("上次问题"), anchor, question}}
-	var warned bool
-	opts := Options{ContextTokens: 10000, OnSummaryWarning: func(context.Context, error) { warned = true }}
+	opts := Options{ContextTokens: 10000}
 	base := newFake("新摘要", nil)
 	h, err := automaticSummary(base, opts)
 	if err != nil {
@@ -141,10 +141,10 @@ func TestAutoSummaryGuardsAndPreservesPrompt(t *testing.T) {
 	if input[0].Role != schema.System || input[1].Role != schema.User || input[1].Content != "旧摘要" || previous.Role != schema.System {
 		t.Fatal("previous summary not included correctly")
 	}
-	base.err = &summaryRequestError{cause: errors.New("unavailable")}
+	base.err = errors.New("unavailable")
 	_, after, err = h.BeforeModelRewriteState(ctx, state, nil)
-	if err != nil || !warned || after != state {
-		t.Fatal("must keep original context at soft limit")
+	if !errors.Is(err, base.err) || after != nil || state.Messages[4] != question {
+		t.Fatal("must stop at soft limit without altering the pending question")
 	}
 	anchor.ResponseMeta.Usage.TotalTokens = 9998
 	if _, _, err = h.BeforeModelRewriteState(ctx, state, nil); err == nil {

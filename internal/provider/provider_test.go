@@ -62,37 +62,33 @@ func TestAnthropicThinkingConfigAdaptive(t *testing.T) {
 	}
 }
 
-// TestAnthropicMaxTokensClampsToContextWindow 验证 max_tokens 的取值顺序：
-// 模型登记的预算优先，未登记时回落保守默认值，两者都要用窗口封顶。
-func TestAnthropicMaxTokensClampsToContextWindow(t *testing.T) {
+// 两种调用模式都优先用模型登记的预算；只有 Anthropic 还受上下文窗口保护。
+func TestOutputBudgetByProtocol(t *testing.T) {
 	cases := []struct {
-		window int
-		maxOut int
-		// nonStream 开启保守的输出预算上限。
-		nonStream bool
-		want      int
+		protocol string
+		window   int
+		maxOut   int
+		want     int
 	}{
-		{window: 0, want: anthropicMaxOutputTokens},
-		{window: -1, want: anthropicMaxOutputTokens},
-		{window: 2000, want: 2000},
-		{window: anthropicMaxOutputTokens, want: anthropicMaxOutputTokens},
-		{window: 200000, want: anthropicMaxOutputTokens},
-		// 登记了更大的预算就真的用上去：长思考的模型需要它。
-		{window: 200000, maxOut: 32000, want: 32000},
-		{window: 200000, maxOut: 65536, want: 65536},
-		// 预算超过窗口时用窗口封顶，否则服务端 400。
-		{window: 4000, maxOut: 32000, want: 4000},
-		// 预算为 0 与负数同义：不指定。
-		{window: 200000, maxOut: -5, want: anthropicMaxOutputTokens},
-		// 非流式请求必须夹回保守上限：Anthropic SDK 会对非流式请求
-		// 按 max_tokens 估算耗时，超了直接拒绝发送。
-		{window: 200000, maxOut: 65536, nonStream: true, want: anthropicMaxOutputTokens},
-		{window: 200000, maxOut: 2000, nonStream: true, want: 2000},
+		{config.ProtocolAnthropic, 0, 0, 32768},
+		{config.ProtocolAnthropic, -1, 0, 32768},
+		{config.ProtocolAnthropic, 2000, 0, 2000},
+		{config.ProtocolAnthropic, 32768, 0, 32768},
+		{config.ProtocolAnthropic, 200000, -5, 32768},
+		{config.ProtocolAnthropic, 200000, 65536, 65536},
+		{config.ProtocolAnthropic, 4000, 32000, 4000},
+		{config.ProtocolAnthropic, 200000, 2000, 2000},
+		{config.ProtocolGemini, 16000, 0, 32768},
+		{config.ProtocolGemini, 200000, 65536, 65536},
+		{config.ProtocolOpenAIChat, 200000, 0, 0},
+		{config.ProtocolOpenAIResponses, 200000, 0, 0},
 	}
 	for _, item := range cases {
-		if got := anthropicMaxTokensFor(item.window, item.maxOut, item.nonStream); got != item.want {
-			t.Fatalf("anthropicMaxTokensFor(%d, %d, %t) = %d, want %d",
-				item.window, item.maxOut, item.nonStream, got, item.want)
+		for _, sync := range []bool{false, true} {
+			c := Credentials{Protocol: item.protocol, ContextWindow: item.window, MaxOutputTokens: item.maxOut, NonStreaming: sync}
+			if got := c.OutputBudget(); got != item.want {
+				t.Errorf("%s window=%d configured=%d sync=%t: got %d, want %d", item.protocol, item.window, item.maxOut, sync, got, item.want)
+			}
 		}
 	}
 }

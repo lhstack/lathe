@@ -732,6 +732,14 @@ body {
 
 /* ---------- 消息流 ---------- */
 
+.chat-views {
+  display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  flex: 1;
+  min-height: 0;
+}
+.chat-views > .thread, .chat-views > .trace-pane { grid-area: 1 / 1; }
+
 .thread {
   flex: 1;
   overflow: hidden;
@@ -740,7 +748,15 @@ body {
   flex-direction: column;
 }
 
-.thread-virtual { flex: 1; min-height: 0; width: 100%; }
+.thread-virtual {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  overflow-y: auto;
+  overflow-anchor: none;
+  overscroll-behavior-y: contain;
+}
 
 .history-load-more { padding: 10px 24px 0; text-align: center; }
 .history-load-more button {
@@ -835,6 +851,21 @@ body {
   justify-content: flex-end;
 }
 
+.attachment-trigger {
+  padding: 0;
+  border: none;
+  background: transparent;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.attachment-trigger:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
 /* 一个附件 = 缩略图/占位 + 文件名与大小。
    限宽避免长文件名把消息列撑开，超长用省略号。 */
 .msg-attachment-item {
@@ -872,6 +903,23 @@ body {
   color: var(--text-muted);
 }
 
+.msg-attachment.file {
+  flex-direction: column;
+  gap: 6px;
+}
+
+.msg-attachment.file .anticon {
+  font-size: 24px;
+  color: var(--accent);
+}
+
+.attachment-trigger:is(:hover, :focus-visible) .msg-attachment.file,
+.queue-attachment:is(:hover, :focus-visible),
+.composer-draft:is(:hover, :focus-within) {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
 .msg-attachment.broken {
   border-style: dashed;
 }
@@ -891,6 +939,12 @@ body {
   border-radius: var(--radius-xs);
   overflow: hidden;
   border: 1px solid var(--border-subtle);
+}
+
+.composer-draft-preview {
+  display: block;
+  width: 100%;
+  height: 100%;
 }
 
 .composer-draft img {
@@ -1015,6 +1069,63 @@ body {
 
 /* 工具调用组：默认折叠为一行摘要，展开才铺开工具卡。
  * 一次复杂任务可能几十个调用，全铺开会把回复正文挤出视野。 */
+.search-card {
+  min-width: 0;
+  width: 100%;
+}
+
+.search-card .tool-group-title,
+.search-card .tool-badge {
+  flex: none;
+}
+
+.search-summary {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.search-detail {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  max-height: min(340px, 50vh);
+  overflow: auto;
+  padding: 10px 12px;
+  background: var(--bg-root);
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.6;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+
+.search-detail ol {
+  margin: 0;
+  padding-left: 21px;
+}
+
+.search-detail strong {
+  color: var(--text-primary);
+  margin-right: 8px;
+}
+
+.search-detail a {
+  color: var(--accent);
+}
+
+.search-steps a,
+.search-address {
+  display: block;
+}
+
+.search-address {
+  color: var(--text-muted);
+  font-size: 11px;
+  margin-bottom: 4px;
+}
+
 .tool-group {
   display: flex;
   flex-direction: column;
@@ -1068,6 +1179,12 @@ body {
   height: 16px;
   line-height: 16px;
   color: var(--text-muted);
+}
+
+.tool-group-preview-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   font-family: var(--mono);
   font-size: 10.5px;
 }
@@ -1075,7 +1192,6 @@ body {
 .tool-group-preview-status {
   flex: none;
   line-height: 16px;
-  font-family: inherit;
   color: var(--text-muted);
 }
 
@@ -1179,22 +1295,23 @@ body {
   min-width: 0;
 }
 
+/* 状态和时间使用相同的界面字体，等宽数字不改变中文的基线。 */
+.turn-status,
 .msg-actions-duration,
 .msg-actions-time {
   display: inline-flex;
   align-items: center;
-  height: 20px;
-  line-height: 20px;
-  font-family: var(--mono);
-  font-size: 10.5px;
+  min-height: 20px;
+  line-height: 16px;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
   color: var(--text-muted);
 }
 
 /* 轮次状态：完成 / 已停止 / 失败三色区分，不靠图标也能分辨。 */
 .turn-status {
-  font-size: 10.5px;
-  padding: 1px 7px;
+  padding: 0 7px;
   border-radius: 999px;
   border: 1px solid var(--border-subtle);
   color: var(--text-secondary);
@@ -1233,6 +1350,24 @@ body {
   align-items: center;
   gap: 2px;
   flex-shrink: 0;
+}
+
+.message-source {
+  max-height: 60vh;
+  overflow: auto;
+  overscroll-behavior: contain;
+  margin: 0;
+  padding: 12px 14px;
+  background: var(--bg-panel);
+  color: var(--text-primary);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  font: 13px/1.65 var(--mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  tab-size: 4;
+  user-select: text;
+  -webkit-user-select: text;
 }
 
 .msg-action {
@@ -1343,12 +1478,24 @@ body {
   white-space: nowrap;
 }
 
+/* 工具卡、执行轨迹和后台任务共用状态样式，命令和参数仍用等宽字体。 */
+.tool-duration,
+.trace-duration,
+.trace-turn,
 .tool-badge {
   flex-shrink: 0;
-  font-size: 10.5px;
+  font-size: 11px;
+  line-height: 16px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.tool-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   padding: 1px 6px;
   border-radius: 999px;
-  font-family: var(--mono);
 }
 
 .tool-badge.running {
@@ -1522,6 +1669,7 @@ body {
 }
 
 .queue-list {
+  container-type: inline-size;
   border: 1px solid var(--border-subtle);
   border-top: none;
   border-radius: 0 0 var(--radius-sm) var(--radius-sm);
@@ -1539,6 +1687,16 @@ body {
   border-radius: var(--radius-xs);
   font-size: 11.5px;
   color: var(--text-secondary);
+}
+
+.queue-order { display: inline-flex; flex: none; gap: 2px; }
+.queue-order .msg-action { width: 26px; height: 26px; font-size: 13px; }
+
+@container (max-width: 500px) {
+  .queue-row { flex-wrap: wrap; gap: 4px; }
+  .queue-row .queue-body { flex: 1 0 calc(100% - 24px); }
+  .queue-order { margin-right: auto; }
+  .queue-row .queue-steer, .queue-row .queue-edit, .queue-row .queue-cancel { padding: 3px 5px; }
 }
 
 .queue-row:hover {
@@ -1989,6 +2147,12 @@ body {
   transition: background 0.12s ease, color 0.12s ease;
 }
 
+.composer-icon-btn[aria-pressed="true"],
+.composer-icon-btn[aria-pressed="true"]:hover {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
 .composer-icon-btn:hover {
   background: var(--bg-hover);
   color: var(--text-primary);
@@ -2070,6 +2234,7 @@ body {
   overflow: hidden;
 }
 
+.trace-row[data-kind="search"],
 .trace-row[data-kind="tool"] {
   background: var(--bg-root);
 }
@@ -2101,9 +2266,6 @@ body {
 }
 
 .trace-turn {
-  flex-shrink: 0;
-  font-size: 10.5px;
-  font-family: var(--mono);
   color: var(--text-muted);
 }
 
@@ -2114,6 +2276,7 @@ body {
   color: var(--text-primary);
 }
 
+.trace-row[data-kind="search"] .trace-kind,
 .trace-row[data-kind="tool"] .trace-kind,
 .trace-row[data-kind="answer"] .trace-kind {
   color: var(--accent);
@@ -2137,10 +2300,8 @@ body {
   color: var(--text-muted);
 }
 
+.tool-duration,
 .trace-duration {
-  flex-shrink: 0;
-  font-family: var(--mono);
-  font-size: 10.5px;
   color: var(--text-muted);
 }
 
@@ -3434,6 +3595,10 @@ button.dir-picker-crumb:hover {
   margin-top: 2px;
   font-size: 10.5px;
   color: var(--text-muted);
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  line-height: 16px;
 }
 
 /* ---------- 会话配置：子代理 / 后台任务 ---------- */
@@ -4002,6 +4167,10 @@ button.dir-picker-crumb:hover {
   margin-left: auto;
   font-size: 10.5px;
   color: var(--text-muted);
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  line-height: 16px;
 }
 
 .task-record-session {
@@ -4337,7 +4506,8 @@ button.dir-picker-crumb:hover {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 12px 20px 24px;
+  /* 顶部留白由摘要承担，吸顶工具栏上方不能露出滚动中的模型行。 */
+  padding: 0 20px 24px;
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -4357,7 +4527,7 @@ button.dir-picker-crumb:hover {
 }
 
 .providers-summary {
-  padding: 0 2px 6px;
+  padding: 12px 2px 6px;
   font-size: 11px;
   color: var(--text-muted);
 }
@@ -4370,7 +4540,8 @@ button.dir-picker-crumb:hover {
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius);
   background: var(--bg-panel);
-  overflow: hidden;
+  /* 裁剪圆角但不截断长列表工具栏相对 .providers-body 的 sticky 定位。 */
+  overflow: clip;
 }
 
 .provider-row.open {
@@ -4530,7 +4701,46 @@ button.dir-picker-crumb:hover {
   color: var(--text-muted);
 }
 
-/* 模型表格：列为「名称 / 显示名 / 上下文 / 推理 / 模态 / 操作」，便于横向对比。 */
+.model-selection-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px 8px;
+  padding: 5px 0 8px;
+}
+
+.model-table > .model-selection-bar {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--bg-root);
+}
+
+/* 给「全选结果」预留宽度，输入首个字符时搜索框不会横向跳动。 */
+.model-selection-bar > .ant-checkbox-wrapper {
+  min-width: calc(4em + 32px);
+}
+
+.model-selection-bar .model-search {
+  width: 220px;
+  max-width: 100%;
+}
+
+.remote-model-summary,
+.model-selection-count {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.model-delete-list {
+  max-height: min(32vh, 240px);
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  margin-bottom: 10px;
+  font-size: 12px;
+}
+
+/* 勾选框和模型 ID 共用名称列，窄屏下也保留原有的字段顺序。 */
 .model-table {
   display: flex;
   flex-direction: column;
@@ -4544,8 +4754,8 @@ button.dir-picker-crumb:hover {
    * 空档列会在表中间留下一条大空白，看起来像列错位。
    */
   grid-template-columns:
-    minmax(120px, 1.15fr)
-    minmax(100px, 0.85fr)
+    minmax(0, 1.15fr)
+    minmax(0, 0.85fr)
     84px
     84px
     76px
@@ -4556,6 +4766,10 @@ button.dir-picker-crumb:hover {
   /* 左右不留内边距：操作列右边界才能与供应商行右边界对齐。 */
   padding: 3px 0;
   border-radius: var(--radius-xs);
+}
+
+.model-row.selected {
+  background: var(--accent-soft);
 }
 
 .model-row:not(.model-head):hover {
@@ -4569,7 +4783,17 @@ button.dir-picker-crumb:hover {
   color: var(--text-muted);
 }
 
+.model-head > :first-child {
+  padding-left: 24px;
+}
+
+.model-choice,
+.model-choice > :last-child {
+  min-width: 0;
+}
+
 .model-name {
+  display: block;
   font-family: var(--mono);
   font-size: 11.5px;
   color: var(--text-primary);
@@ -4661,6 +4885,11 @@ code.detail-value {
 }
 
 /* 远端模型导入清单：条目多时在弹窗内独立滚动。 */
+.remote-model-modal .model-search {
+  order: -1;
+  width: 100%;
+}
+
 .remote-model-list {
   display: flex;
   flex-direction: column;
@@ -4671,6 +4900,11 @@ code.detail-value {
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-sm);
   background: var(--bg-root);
+}
+
+.remote-model-list .ant-checkbox-wrapper {
+  flex: none;
+  overflow-wrap: anywhere;
 }
 
 .remote-model-name {
@@ -5481,7 +5715,7 @@ code.detail-value {
     overflow-wrap: anywhere;
   }
 
-  .providers-body,
+  .providers-body { padding: 0 12px 18px; }
   .mcp-body,
   .skills-body,
   .settings-body,
@@ -5503,6 +5737,7 @@ code.detail-value {
   .provider-row-actions { margin-left: auto; }
   .provider-row-body { padding: 8px 9px 10px; }
   .model-table { min-width: 0; }
+  .model-selection-bar .model-search { order: -1; width: 100%; }
   .model-row.model-head { display: none; }
   .model-row:not(.model-head) {
     grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);

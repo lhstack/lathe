@@ -34,9 +34,6 @@ const (
 )
 
 // 单次读取的体积上限，统一取 config 里的定义。
-//
-// 不在这里另写一份：落盘上限与读取上限必须一致，
-// 否则用户会存下一个模型永远读不到的文件。
 const (
 	maxImageBytes = config.MaxImageBytes
 	maxVideoBytes = config.MaxVideoBytes
@@ -258,7 +255,7 @@ func readMedia(
 	}
 
 	encoded := base64.StdEncoding.EncodeToString(data)
-	part, err := inputPart(kind, source.mimeType, encoded)
+	part, err := DirectInput(kind, source.mimeType, encoded)
 	if err != nil {
 		return "", err
 	}

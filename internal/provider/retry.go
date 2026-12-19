@@ -18,11 +18,22 @@ import (
 type RetryPolicy struct {
 	Max   int
 	Delay time.Duration
+	// OnAttempt 在实际调用模型前触发，含首次请求，序号从 1 开始。
+	OnAttempt func(attempt int)
 	// OnRetry 在等待前调用，用于上报「即将第 attempt 次重试」。
 	OnRetry func(attempt, max int, err error, wait time.Duration)
+	// RetryInput 可在等待结束后为下一次尝试调整输入。默认原样重发，不能修改原消息。
+	RetryInput func(input []*schema.Message, cause error) []*schema.Message
 	// OnRecovered 在「曾失败过、这次成功了」时调用，用于销毁重试抽屉。
 	// 没有失败过就不调用：无重试的请求不应该产生任何事件。
 	OnRecovered func()
+	// OnPreview 在重试窗口内同步预览文字。nil 表示撤回本次尝试。
+	// 真实流仍由调用方消费，不能把预览写入模型历史或执行其中的工具。
+	OnPreview func(context.Context, *schema.Message)
+	// CheckOutput 可在重试窗口内拒绝不合格的生成结果。同步传完整消息，流式逐块传入。
+	CheckOutput func(*schema.Message) error
+	// 摘要需要区分「未产生正文就耗尽预算」和空流断开，前者由摘要层校验完成标记。
+	PreserveOutputLimit bool
 }
 
 // retryableModel 给任意 ToolCallingChatModel 加上请求级重试。
@@ -55,7 +66,13 @@ func (m *retryableModel) Generate(
 	opts ...model.Option,
 ) (*schema.Message, error) {
 	for attempt := 0; ; attempt++ {
+		if m.policy.OnAttempt != nil {
+			m.policy.OnAttempt(attempt + 1)
+		}
 		out, err := m.inner.Generate(ctx, input, opts...)
+		if err == nil && out != nil && m.policy.CheckOutput != nil && replayableText(out) {
+			err = m.policy.CheckOutput(out)
+		}
 		if err == nil {
 			m.recovered(attempt)
 			return out, nil
@@ -69,35 +86,52 @@ func (m *retryableModel) Generate(
 		if waitErr := m.wait(ctx, attempt+1, err); waitErr != nil {
 			return nil, waitErr
 		}
+		if m.policy.RetryInput != nil {
+			input = m.policy.RetryInput(input, err)
+		}
 	}
 }
 
-// Stream 重试建立流及首段有效输出之前的错误；流交给上游后不再重放。
-func (m *retryableModel) Stream(
-	ctx context.Context,
-	input []*schema.Message,
-	opts ...model.Option,
-) (*schema.StreamReader[*schema.Message], error) {
+// Stream 建连、首包和中途断流共享同一个请求预算。ADK 会复制、拼接流，
+// 因此只把最终尝试交给它；中间尝试的文字通过独立回调实时展示。
+func (m *retryableModel) Stream(ctx context.Context, input []*schema.Message, opts ...model.Option) (*schema.StreamReader[*schema.Message], error) {
 	for attempt := 0; ; attempt++ {
+		if m.policy.OnAttempt != nil {
+			m.policy.OnAttempt(attempt + 1)
+		}
 		reader, err := m.openStream(ctx, input, opts...)
 		if err == nil {
 			m.recovered(attempt)
 			return reader, nil
 		}
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, ctxErr
-		}
-		if attempt >= m.policy.Max || errors.Is(err, context.Canceled) {
+		if ctx.Err() != nil || errors.Is(err, context.Canceled) || attempt >= m.policy.Max {
+			// 有部分输出时原流仍包含末尾的错误，保留最后一次片段供停止/失败收尾。
+			if reader != nil {
+				return reader, nil
+			}
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			return nil, err
 		}
-		if waitErr := m.wait(ctx, attempt+1, err); waitErr != nil {
-			return nil, waitErr
+		if reader != nil {
+			reader.Close()
+			if m.policy.OnPreview != nil {
+				m.policy.OnPreview(ctx, nil)
+			}
+		}
+		if err := m.wait(ctx, attempt+1, err); err != nil {
+			return nil, err
+		}
+		if m.policy.RetryInput != nil {
+			input = m.policy.RetryInput(input, err)
 		}
 	}
 }
 
 var errEmptyModelStream = errors.New("provider: 模型返回的流没有正文、思考或工具调用")
 
+// 重试窗口只保留合并后的文本批次。工具调用开始即移交剩余流，禁止重放。
 func (m *retryableModel) openStream(ctx context.Context, input []*schema.Message, opts ...model.Option) (*schema.StreamReader[*schema.Message], error) {
 	reader, err := m.inner.Stream(ctx, input, opts...)
 	if err != nil {
@@ -106,25 +140,116 @@ func (m *retryableModel) openStream(ctx context.Context, input []*schema.Message
 	if reader == nil {
 		return nil, errEmptyModelStream
 	}
-
-	// 探读用一个副本。成功后交付另一个副本，保留首段和前置元数据的原始顺序，
-	// 不额外起转发协程，也不改变上游的流关闭契约。
-	readers := reader.Copy(2)
-	probe, output := readers[0], readers[1]
-	defer probe.Close()
+	var prefix []*schema.Message
+	// 避免 Copy 的慢读端在整个尝试期间持有每个 token 及其链表节点。
+	batch := make([]*schema.Message, 0, 64)
+	flush := func() {
+		if len(batch) == 0 {
+			return
+		}
+		if merged, err := schema.ConcatMessages(batch); err == nil {
+			prefix = append(prefix, merged)
+		} else {
+			prefix = append(prefix, batch...)
+		}
+		clear(batch)
+		batch = batch[:0]
+	}
+	seen := false
 	for {
-		chunk, err := probe.Recv()
+		chunk, err := reader.Recv()
 		if err != nil {
-			output.Close()
-			if errors.Is(err, io.EOF) {
-				return nil, errEmptyModelStream
+			reader.Close()
+			if !seen {
+				if errors.Is(err, io.EOF) {
+					return nil, errEmptyModelStream
+				}
+				return nil, err
 			}
-			return nil, err
+			flush()
+			if errors.Is(err, io.EOF) {
+				return schema.StreamReaderFromArray(prefix), nil
+			}
+			// 最后一次尝试仍需把部分正文和原始错误一起交给调用方。
+			output, writer := schema.Pipe[*schema.Message](len(prefix) + 1)
+			for _, msg := range prefix {
+				writer.Send(msg, nil)
+			}
+			writer.Send(nil, err)
+			writer.Close()
+			return output, err
+		}
+		if chunk == nil {
+			continue
+		}
+		if m.policy.CheckOutput != nil && replayableText(chunk) {
+			if err := m.policy.CheckOutput(chunk); err != nil {
+				reader.Close()
+				return nil, err
+			}
+		}
+		if !seen && m.policy.PreserveOutputLimit && chunk.ResponseMeta != nil && chunk.ResponseMeta.FinishReason == "max_tokens" {
+			seen = true
 		}
 		if hasModelStreamOutput(chunk) {
-			return output, nil
+			if m.policy.Max <= 0 || !replayableText(chunk) {
+				flush()
+				return prependStream(append(prefix, chunk), reader), nil
+			}
+			seen = true
+			if m.policy.OnPreview != nil {
+				m.policy.OnPreview(ctx, chunk)
+			}
+		}
+		// 元数据和扩展字段沿用 Eino 的合并规则，无法合并时保留原批次。
+		if len(chunk.AssistantGenMultiContent)+len(chunk.MultiContent) > 0 {
+			flush()
+			prefix = append(prefix, chunk)
+			continue
+		}
+		batch = append(batch, chunk)
+		if len(batch) == cap(batch) {
+			flush()
 		}
 	}
+}
+
+// 工具参数等后续片段仍按到达顺序实时消费，读端退出时关闭上游。
+func prependStream(prefix []*schema.Message, reader *schema.StreamReader[*schema.Message]) *schema.StreamReader[*schema.Message] {
+	output, writer := schema.Pipe[*schema.Message](0)
+	go func() {
+		defer writer.Close()
+		defer reader.Close()
+		for _, msg := range prefix {
+			if writer.Send(msg, nil) {
+				return
+			}
+		}
+		for {
+			msg, err := reader.Recv()
+			if errors.Is(err, io.EOF) || writer.Send(msg, err) || err != nil {
+				return
+			}
+		}
+	}()
+	return output
+}
+
+func replayableText(chunk *schema.Message) bool {
+	if len(chunk.ToolCalls) > 0 {
+		return false
+	}
+	for _, part := range chunk.AssistantGenMultiContent {
+		if part.Type != schema.ChatMessagePartTypeText {
+			return false
+		}
+	}
+	for _, part := range chunk.MultiContent {
+		if part.Type != schema.ChatMessagePartTypeText {
+			return false
+		}
+	}
+	return true
 }
 
 func hasModelStreamOutput(chunk *schema.Message) bool {

@@ -286,6 +286,7 @@ func TestMockFailureKeepsTurnAlive(t *testing.T) {
 		t.Fatalf("send: %v", err)
 	}
 	bus.wait(t)
+	waitIdleSession(t, service, session.ID)
 
 	// 关键：本轮不能以 agent:error 收场。
 	if payload, ok := bus.find(events.NameAgentError); ok {
@@ -630,6 +631,8 @@ func TestCancelToolKeepsTurnRunning(t *testing.T) {
 		t.Fatalf("CancelTool: %v", err)
 	}
 	bus.wait(t)
+	// done 之后还有摘要检查和队列收尾，等后台退出再清理临时数据库。
+	waitIdleSession(t, service, session.ID)
 	if pending := service.PendingInteractions(session.ID); len(pending.Approvals) != 0 {
 		t.Fatalf("取消后仍有挂起的审批: %+v", pending.Approvals)
 	}
@@ -654,7 +657,10 @@ func TestCancelToolKeepsTurnRunning(t *testing.T) {
 	}
 
 	var sawCancelled bool
-	for _, e := range bus.events {
+	bus.mu.Lock()
+	recorded := append([]recordedEvent(nil), bus.events...)
+	bus.mu.Unlock()
+	for _, e := range recorded {
 		tool, ok := e.payload.(events.Tool)
 		if !ok {
 			continue
@@ -697,42 +703,7 @@ func TestCancelToolKeepsTurnRunning(t *testing.T) {
 // 这里让工具卡在审批上，此时助手正文已经流完，再停止整轮。
 func TestStopPersistsStreamedAssistant(t *testing.T) {
 	ctx := context.Background()
-
-	st, err := store.Open(t.TempDir())
-	if err != nil {
-		t.Fatalf("open store: %v", err)
-	}
-	t.Cleanup(func() {
-		if err := st.Close(); err != nil {
-			t.Errorf("close store: %v", err)
-		}
-	})
-
-	p, err := st.CreateProvider(ctx, store.Provider{
-		ID: "p-mock", Name: provider.MockProviderName,
-		BaseURL: config.DefaultBaseURL, APIKey: "",
-	})
-	if err != nil {
-		t.Fatalf("create provider: %v", err)
-	}
-	model, err := st.CreateModel(ctx, store.Model{
-		ID: "m-approve", ProviderID: p.ID, Name: mockmodel.ApprovalName,
-		ContextWindow: config.DefaultContextTokens,
-	})
-	if err != nil {
-		t.Fatalf("create model: %v", err)
-	}
-
-	bus := newEventBus()
-	service := NewService(st, bus, &config.Config{DataDir: t.TempDir(), WorkDir: t.TempDir()})
-	session, err := service.CreateSession(ctx, "", "")
-	if err != nil {
-		t.Fatalf("create session: %v", err)
-	}
-	if err := service.SetSessionModel(ctx, session.ID, p.ID, model.ID, ""); err != nil {
-		t.Fatalf("set session model: %v", err)
-	}
-
+	service, st, bus, session := newApprovalTurn(t, ctx)
 	if err := service.Send(ctx, session.ID, "跑一条命令", "", nil); err != nil {
 		t.Fatalf("send: %v", err)
 	}
@@ -753,6 +724,9 @@ func TestStopPersistsStreamedAssistant(t *testing.T) {
 			userCount++
 		case "assistant":
 			assistantCount++
+			if m.Continued {
+				t.Fatal("手动停止不应变成接续")
+			}
 			if m.Stopped {
 				stoppedAssistant = true
 			}
@@ -967,5 +941,145 @@ func TestApprovalThenOutputArrives(t *testing.T) {
 	last := msgs[len(msgs)-1]
 	if last.Role != "assistant" || strings.TrimSpace(last.Content) == "" {
 		t.Fatalf("最后一条 = %+v，审批通过后应当有最终回答", last)
+	}
+}
+
+func newApprovalTurn(t *testing.T, ctx context.Context) (*Service, *store.Store, *eventBus, store.Session) {
+	t.Helper()
+
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := st.Close(); err != nil {
+			t.Errorf("close store: %v", err)
+		}
+	})
+
+	p, err := st.CreateProvider(ctx, store.Provider{
+		ID: "p-mock", Name: provider.MockProviderName,
+		BaseURL: config.DefaultBaseURL, APIKey: "",
+	})
+	if err != nil {
+		t.Fatalf("create provider: %v", err)
+	}
+	model, err := st.CreateModel(ctx, store.Model{
+		ID: "m-approve", ProviderID: p.ID, Name: mockmodel.ApprovalName,
+		ContextWindow: config.DefaultContextTokens,
+	})
+	if err != nil {
+		t.Fatalf("create model: %v", err)
+	}
+
+	bus := newEventBus()
+	service := NewService(st, bus, &config.Config{DataDir: t.TempDir(), WorkDir: t.TempDir()})
+	session, err := service.CreateSession(ctx, "", "")
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	if err := service.SetSessionModel(ctx, session.ID, p.ID, model.ID, ""); err != nil {
+		t.Fatalf("set session model: %v", err)
+	}
+
+	return service, st, bus, session
+}
+
+func TestRegenerateAfterEmptyFailure(t *testing.T) {
+	ctx := context.Background()
+	service, st, bus, session := newApprovalTurn(t, ctx)
+	user := appendMessage(t, st, session.ID, "u1", "user", "重试之前失败的提问")
+	if err := st.SetEmptyTurnOutcome(ctx, session.ID, user.Seq, false, false, "首字前失败"); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.Regenerate(ctx, session.ID); err != nil {
+		t.Fatal(err)
+	}
+	request := bus.waitFor(t, events.NameAgentApproval).(events.Approval)
+	if err := service.ResolveApproval(ctx, request.RequestID, false, false, "不用执行"); err != nil {
+		t.Fatal(err)
+	}
+	done := bus.waitFor(t, events.NameAgentDone).(events.Done)
+	waitIdleSession(t, service, session.ID)
+	rows, err := st.ListMessages(ctx, session.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) < 2 || rows[0].ID != user.ID || rows[0].Error != "" || rows[0].Continued || rows[0].Stopped || done.Error != "" || done.UserSeq != user.Seq || done.MessageID != rows[len(rows)-1].ID {
+		t.Fatalf("unexpected regenerated turn: %+v / %+v", rows, done)
+	}
+}
+
+// 通过真实队列引导和正常排队两条路径，比较实时 done 与分页历史、分支里的状态。
+func TestQueuedTurnStatusSurvivesReload(t *testing.T) {
+	for _, steer := range []bool{true, false} {
+		name := "queue"
+		if steer {
+			name = "steer"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			service, st, bus, session := newApprovalTurn(t, ctx)
+			if err := service.Send(ctx, session.ID, "第一轮", "", nil); err != nil {
+				t.Fatal(err)
+			}
+			approval := bus.waitFor(t, events.NameAgentApproval).(events.Approval)
+			if err := service.SendTracked(ctx, session.ID, "接续", "", "queued", nil, false); err != nil {
+				t.Fatal(err)
+			}
+			if steer {
+				if err := service.SteerQueued(ctx, session.ID, "queued"); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := service.ResolveApproval(ctx, approval.RequestID, false, false, "不用执行"); err != nil {
+				t.Fatal(err)
+			}
+			done := bus.waitFor(t, events.NameAgentDone).(events.Done)
+			// 下一轮可能停在审批；等它取走队列项再结束，避免后台 goroutine 持有测试库。
+			deadline := time.Now().Add(5 * time.Second)
+			for time.Now().Before(deadline) {
+				if last, ok := bus.last(events.NameAgentUser); ok && last.(events.User).Seq > done.UserSeq {
+					break
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			service.Stop(session.ID)
+			waitIdleSession(t, service, session.ID)
+			if last, ok := bus.last(events.NameAgentUser); !ok || last.(events.User).Seq <= done.UserSeq {
+				t.Fatal("下一轮没有真正启动")
+			}
+			if !done.More || done.Stopped != steer || done.Error != "" || done.MessageID == "" || done.Seq <= done.UserSeq {
+				t.Fatalf("done: %+v", done)
+			}
+			page, err := st.ListMessagesPage(ctx, session.ID, 0, 80)
+			if err != nil {
+				t.Fatal(err)
+			}
+			found := false
+			for _, row := range page.Messages {
+				if row.ID == done.MessageID {
+					found = true
+					if row.Seq != done.Seq || row.Stopped != done.Stopped || row.Continued != done.More || row.Error != done.Error {
+						t.Fatalf("history=%+v, done=%+v", row, done)
+					}
+				} else if row.Continued {
+					t.Fatalf("unrelated message marked continued: %+v", row)
+				}
+			}
+			if !found {
+				t.Fatal("missing final assistant row")
+			}
+			branch, err := st.BranchSession(ctx, session.ID, "branch", "分支", done.Seq)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rows, err := st.ListMessages(ctx, branch.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(rows) == 0 || !rows[len(rows)-1].Continued || rows[len(rows)-1].Stopped != steer {
+				t.Fatalf("branch: %+v", rows)
+			}
+		})
 	}
 }

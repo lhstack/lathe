@@ -25,37 +25,8 @@ import (
 // requestTimeout 是模型探测请求的超时时间。
 const requestTimeout = 20 * time.Second
 
-// anthropicMaxOutputTokens 是 Anthropic 请求 max_tokens 的保守兜底上限。
-//
-// Anthropic 要求 max_tokens 必填；模型没登记输出预算时用它作为默认值。
-// 8192 是仍被当前 Claude 全系接受的保守值，但它只是**默认**而不是硬上限：
-// 长思考（xhigh）会把这份共享预算在正文开始前吃光，所以模型可以显式登记更大的值。
-const anthropicMaxOutputTokens = 8192
-
-// anthropicMaxTokensFor 算出 Anthropic 请求应下发的 max_tokens。
-//
-// 优先用模型登记的 maxOutputTokens（用户给每个模型单独设的预算）；未登记时才回落到
-// 保守默认值。两种情况都要用 contextWindow 兜底：max_tokens 超过上下文会被直接 400。
-//
-// nonStreaming 为真时必须再夹回保守上限：Anthropic SDK 会对非流式请求按
-// max_tokens 估算耗时，超了直接报 "streaming is required for operations that may
-// take longer than 10 minutes"，请求根本发不出去。摘要实例也沿用这份保守预算。
-func anthropicMaxTokensFor(contextWindow, maxOutputTokens int, nonStreaming bool) int {
-	limit := maxOutputTokens
-	if limit <= 0 {
-		limit = anthropicMaxOutputTokens
-	}
-	if nonStreaming && limit > anthropicMaxOutputTokens {
-		limit = anthropicMaxOutputTokens
-	}
-	if contextWindow <= 0 {
-		return limit
-	}
-	if limit > contextWindow {
-		return contextWindow
-	}
-	return limit
-}
+// Anthropic 和 Gemini 共用未配置时的输出预算，同步和流式不做区分。
+const defaultOutputBudget = 32768
 
 // anthropicAPIVersion 是探测模型清单时必须声明的 API 版本。
 // 对话请求由 SDK 自己带上，这里只有裸 HTTP 探测需要显式设置。
@@ -74,11 +45,34 @@ type Credentials struct {
 	//
 	// 它覆盖思考、正文与工具参数之和：长思考的模型给得太小会只产出思考。
 	MaxOutputTokens int
-	// NonStreaming 启用 Anthropic 的保守输出预算（非流式调用及专用摘要实例）。
-	// 只影响 max_tokens，请求是否流式由 Generate / Stream 决定。
+	// NonStreaming 供请求日志记录调用模式；实际发送由 Generate / Stream 决定。
 	NonStreaming bool
+	// Compaction 标识摘要请求，允许在压缩期间统计网关返回的推理文字。
+	Compaction bool
 	// Protocol 是 config.Protocols 中的请求协议。
 	Protocol string
+	// WebSearch 仅在本轮主模型请求中启用，不从模型能力自动推导。
+	WebSearch bool
+}
+
+// OutputBudget 返回实际请求采用的输出上限，0 表示未指定。
+func (c Credentials) OutputBudget() int {
+	protocol := config.Protocol(c.Protocol)
+	limit := max(0, c.MaxOutputTokens)
+	if limit == 0 && (protocol == config.ProtocolAnthropic || protocol == config.ProtocolGemini) {
+		limit = defaultOutputBudget
+	}
+	if protocol == config.ProtocolAnthropic && c.ContextWindow > 0 {
+		return min(limit, c.ContextWindow)
+	}
+	return limit
+}
+
+// SearchOnly 表示原生搜索与本地函数不能混用的请求。
+func (c Credentials) SearchOnly() bool {
+	protocol := config.Protocol(c.Protocol)
+	return c.WebSearch && (protocol == config.ProtocolOpenAIChat ||
+		(protocol == config.ProtocolGemini && strings.HasPrefix(strings.TrimPrefix(c.ModelName, "models/"), "gemini-2")))
 }
 
 // FromStore 把持久化的供应商与模型组合成构造参数。
@@ -157,6 +151,13 @@ func newOpenAIChatModel(ctx context.Context, creds Credentials) (model.ToolCalli
 		Model:           creds.ModelName,
 		ReasoningEffort: effort,
 	}
+	if creds.WebSearch {
+		cfg.ExtraFields = map[string]any{"web_search_options": map[string]any{}}
+		cfg.HTTPClient = searchClient(config.ProtocolOpenAIChat, http.DefaultTransport)
+		if creds.Reasoning == config.ReasoningNone {
+			cfg.ReasoningEffort = ""
+		}
+	}
 	if creds.MaxOutputTokens > 0 {
 		limit := creds.MaxOutputTokens
 		cfg.MaxCompletionTokens = &limit
@@ -187,10 +188,10 @@ func newAnthropicModel(ctx context.Context, creds Credentials) (model.ToolCallin
 	cfg := &claudemodel.Config{
 		APIKey:         creds.APIKey,
 		Model:          creds.ModelName,
-		MaxTokens:      anthropicMaxTokensFor(creds.ContextWindow, creds.MaxOutputTokens, creds.NonStreaming),
+		MaxTokens:      creds.OutputBudget(),
 		ThinkingConfig: anthropicThinkingConfig(level),
 	}
-	if baseURL := strings.TrimSpace(creds.BaseURL); baseURL != "" {
+	if baseURL := anthropicBaseURL(creds.BaseURL); baseURL != "" {
 		cfg.BaseURL = &baseURL
 	}
 	cfg.HTTPClient = &http.Client{Transport: anthropicModelTransport{}}
@@ -200,11 +201,14 @@ func newAnthropicModel(ctx context.Context, creds Credentials) (model.ToolCallin
 		}
 	}
 
+	if creds.WebSearch {
+		cfg.HTTPClient = searchClient(config.ProtocolAnthropic, anthropicModelTransport{})
+	}
 	cm, err := claudemodel.NewChatModel(ctx, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("provider: create claude model for %s: %w", creds.ProviderName, err)
 	}
-	return cm, nil
+	return &anthropicModel{cm}, nil
 }
 
 // anthropicModelTransport 把对话与摘要的 HTTP 错误直接交给宿主的重试策略。
@@ -274,7 +278,7 @@ func ProbeModels(ctx context.Context, protocol, baseURL, apiKey string) ([]strin
 	case config.ProtocolGemini:
 		return probeGeminiModels(reqCtx, base, strings.TrimSpace(apiKey))
 	case config.ProtocolAnthropic:
-		endpoint = base + "/v1/models"
+		endpoint = anthropicBaseURL(base) + "/v1/models"
 	case config.ProtocolOpenAIChat, config.ProtocolOpenAIResponses:
 		endpoint = base + "/models"
 	default:

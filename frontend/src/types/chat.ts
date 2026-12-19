@@ -1,6 +1,7 @@
 // 工具调用与消息的数据形状：与 internal/events 一一对应。
 //
 // 这里只做类型与纯函数，不依赖 React，方便在组件之间共享。
+import type { SearchRecord } from '../api/events'
 
 /** 工具调用状态，与后端 events.ToolStatus* 一致。 */
 export type ToolStatus = 'running' | 'ok' | 'denied' | 'error' | 'interrupted' | 'cancelled'
@@ -75,6 +76,9 @@ export const INTERRUPTED_TOOL_RESULT = '本轮已停止，正在进行中的工�
  */
 export const CANCELLED_TOOL_RESULT = '用户手动取消'
 
+/** 审批拒绝时 internal/agent 写入工具结果的前缀。 */
+export const DENIED_TOOL_RESULT = '用户拒绝执行工具 "'
+
 /**
  * 工具自身失败时，后端回传给模型的固定文本前缀。
  *
@@ -94,6 +98,7 @@ export interface ChatItem {
   reasoning: string
   /** 已发生的工具调用，按发生顺序排列。 */
   tools: ToolCallView[]
+  searches?: SearchRecord[]
   /** 随这条消息发送的图片附件。 */
   attachments: AttachmentView[]
   /** 流式进行中。 */
@@ -208,6 +213,7 @@ const TOOL_LABELS: Record<string, string> = {
   read_img: '读取图片',
   read_video: '读取视频',
   read_audio: '读取音频',
+  read_attachment: '读取附件',
   run_command_background: '后台执行',
   check_background_task: '查看后台任务',
   list_background_tasks: '列出后台任务',

@@ -43,6 +43,13 @@ export default function CapabilityPicker({ value, onChange }: Props) {
           </Typography.Text>
         </Checkbox>
       ))}
+      <Typography.Text style={{ fontSize: 12.5 }}>内置工具</Typography.Text>
+      <Checkbox checked={value.includes('web_search')} onChange={(event) => toggle('web_search', event.target.checked)}>
+        {CAPABILITY_LABELS.web_search}
+        <Typography.Text type="secondary" style={{ fontSize: 11.5, marginLeft: 6 }}>
+          {CAPABILITY_HINTS.web_search}
+        </Typography.Text>
+      </Checkbox>
     </Space>
   )
 }

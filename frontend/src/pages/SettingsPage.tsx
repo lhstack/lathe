@@ -279,7 +279,7 @@ export default function SettingsPage({ onChanged }: Props) {
           <section className="settings-card">
             <div className="settings-card-head">请求重试</div>
             <div className="settings-card-desc">
-              对话和历史压缩的模型请求失败后，都会按这里的设置重试。重试次数为 0 表示不重试，首次失败即报错；
+              对话和历史压缩共用此重试设置。思考或正文输出中断时，撤回当前请求的片段后重试。已交付工具调用的请求不重试。次数为 0 时关闭重试；
               重试间隔是两次请求之间的等待时间。重试过程会在对话区展开一个抽屉，
               逐条记录本轮每次失败的原始错误。
             </div>

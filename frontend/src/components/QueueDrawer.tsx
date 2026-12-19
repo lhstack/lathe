@@ -1,5 +1,7 @@
 import { useState } from 'react'
 import {
+  ArrowDownOutlined,
+  ArrowUpOutlined,
   CaretDownOutlined,
   CaretRightOutlined,
   CloseOutlined,
@@ -8,11 +10,15 @@ import {
   PaperClipOutlined,
   ThunderboltOutlined,
 } from '@ant-design/icons'
+import { backend } from '../api/backend'
+import { AttachmentPreviewButton } from './AttachmentPreview'
 import type { QueuedItem } from '../api/events'
-import { formatBytes, kindOf } from '../lib/images'
+import { kindOf } from '../lib/images'
 
 interface Props {
+  sessionId: string
   items: QueuedItem[]
+  onMove: (item: QueuedItem, direction: -1 | 1) => Promise<void>
   /** 点某一项的「引导」：把它提到队头并打断当前回合。 */
   onSteer: (item: QueuedItem) => void
   /** 点某一项的「编辑」：打开编辑器原地改正文与附件。 */
@@ -25,16 +31,22 @@ interface Props {
  * 排队消息抽屉。
  *
  * 默认收起，只显示一行「排队 N 条」；展开后铺平列出每一条，
- * 右侧带「引导 / 编辑 / 取消」。
- *
- * 这是发送的唯一去处：发送永远只是入队，空闲时后端立即开始，忙时排到队尾。
- * 「引导」是对已排队消息的独立动作，而不是发送时的一个开关——
- * 否则用户会以为「发送」有两条互斥的路径，而实际上只是想改一下顺序。
+ * 上移/下移只改变执行顺序；引导还会中断当前回合。
  *
  * 队列里的**每一条都是等待态**，包括队头：正在执行的那条不在这个列表里
  * （后端 finishRun 已经把它取走了）。因此每条都可以取消、编辑。
  */
-export default function QueueDrawer({ items, onSteer, onEdit, onCancel }: Props) {
+export default function QueueDrawer({ sessionId, items, onSteer, onEdit, onCancel, onMove }: Props) {
+  const [moving, setMoving] = useState(false)
+  const move = async (item: QueuedItem, direction: -1 | 1) => {
+    if (moving) return
+    setMoving(true)
+    try {
+      await onMove(item, direction)
+    } finally {
+      setMoving(false)
+    }
+  }
   const [open, setOpen] = useState(false)
   // 每条排队项的附件展开状态，按 localId 记。
   //
@@ -98,22 +110,39 @@ export default function QueueDrawer({ items, onSteer, onEdit, onCancel }: Props)
                       {filesOpen ? (
                         <span className="queue-files">
                           {attachments.map((file, fileIndex) => (
-                            <span
+                            <AttachmentPreviewButton
                               key={`${file.name || file.mimeType}-${fileIndex}`}
                               className="queue-attachment"
-                              title={`${file.name || file.mimeType}${
-                                file.bytes ? ` · ${formatBytes(file.bytes)}` : ''
-                              }`}
+                              item={file}
+                              read={async () => {
+                                if (!item.localId) throw new Error('这条排队消息缺少标识')
+                                const detail = await backend.queuedMessageDetail(sessionId, item.localId)
+                                const selected = detail.attachments?.[fileIndex]
+                                if (!selected || selected.name !== file.name || selected.mimeType !== file.mimeType) {
+                                  throw new Error('排队附件已变更，请重新打开')
+                                }
+                                return selected.dataUrl
+                              }}
                             >
                               {/* 图片用图钉，其它模态用文字：抽屉很窄，不放大图。 */}
                               {kindOf(file.mimeType) === 'image' ? <FileImageOutlined /> : null}
                               {file.name || file.mimeType}
-                            </span>
+                            </AttachmentPreviewButton>
                           ))}
                         </span>
                       ) : null}
                     </>
                   ) : null}
+                </span>
+                <span className="queue-order">
+                  <button type="button" className="msg-action" title="上移" aria-label="上移"
+                    disabled={moving || !item.localId || index === 0} onClick={() => void move(item, -1)}>
+                    <ArrowUpOutlined />
+                  </button>
+                  <button type="button" className="msg-action" title="下移" aria-label="下移"
+                    disabled={moving || !item.localId || index === items.length - 1} onClick={() => void move(item, 1)}>
+                    <ArrowDownOutlined />
+                  </button>
                 </span>
                 {/*
                  * 每一条都能「引导」：队头那条同样需要立刻打断当前回合。

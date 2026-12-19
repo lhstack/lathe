@@ -483,6 +483,25 @@ func (a *App) DeleteModel(modelID string) error {
 	return a.store.DeleteModel(a.ctx, modelID)
 }
 
+// DeleteModels 只接受同一供应商下明确勾选的一组模型 ID。
+func (a *App) DeleteModels(providerID string, modelIDs []string) error {
+	if strings.TrimSpace(providerID) == "" || len(modelIDs) == 0 {
+		return errors.New("请选择供应商和要删除的模型")
+	}
+	seen := make(map[string]bool, len(modelIDs))
+	for _, id := range modelIDs {
+		if strings.TrimSpace(id) == "" || seen[id] {
+			return errors.New("模型 ID 不能为空或重复，请重新选择")
+		}
+		seen[id] = true
+	}
+	err := a.store.DeleteModels(a.ctx, providerID, modelIDs)
+	if errors.Is(err, store.ErrNotFound) {
+		return errors.New("部分模型已不存在或不属于该供应商，未删除任何模型，请刷新后重试")
+	}
+	return err
+}
+
 // --- 会话 ---
 
 // CreateSession 新建会话。
@@ -524,13 +543,13 @@ func (a *App) ListMessages(sessionID string) ([]store.Message, error) {
 	return service.ListMessages(a.ctx, sessionID)
 }
 
-// ListMessagePage returns the latest bounded history window, aligned to a user turn.
-func (a *App) ListMessagePage(sessionID string, beforeSeq int64, limit int) (store.MessagePage, error) {
+// ListMessagePage 按用户提问分页，beforeSeq 为上一页首条消息的序号。
+func (a *App) ListMessagePage(sessionID string, beforeSeq int64, turnLimit int) (store.MessagePage, error) {
 	service, err := a.chatService()
 	if err != nil {
 		return store.MessagePage{}, err
 	}
-	return service.ListMessagesPage(a.ctx, sessionID, beforeSeq, limit)
+	return service.ListMessagesPage(a.ctx, sessionID, beforeSeq, turnLimit)
 }
 
 // RenameSession 重命名会话。
@@ -573,11 +592,15 @@ func (a *App) SendMessage(sessionID, content, reasoning string, files []chat.Att
 // 会话忙时（排队、引导插队）后端无法把参数里的占位 id 与回执一一对应，
 // 只能原样透传；前端靠它把 agent:user 回执贴回正确的气泡。
 func (a *App) SendTrackedMessage(sessionID, content, reasoning, localID string, files []chat.Attachment) error {
+	return a.SendTrackedMessageWithOptions(sessionID, content, reasoning, localID, files, chat.TurnOptions{})
+}
+
+func (a *App) SendTrackedMessageWithOptions(sessionID, content, reasoning, localID string, files []chat.Attachment, opts chat.TurnOptions) error {
 	service, err := a.chatService()
 	if err != nil {
 		return err
 	}
-	return service.SendTracked(a.ctx, sessionID, content, reasoning, localID, files, false)
+	return service.SendWithOptions(a.ctx, sessionID, content, reasoning, localID, files, opts)
 }
 
 // SendQueuedMessage 会话忙时排队或插队发送，而不是直接报错。
@@ -614,6 +637,15 @@ func (a *App) SteerQueuedMessage(sessionID, localID string) error {
 		return err
 	}
 	return service.SteerQueued(a.ctx, sessionID, localID)
+}
+
+// MoveQueuedMessage 调整等待顺序，不中断执行中的回合。
+func (a *App) MoveQueuedMessage(sessionID, localID string, direction int) error {
+	service, err := a.chatService()
+	if err != nil {
+		return err
+	}
+	return service.MoveQueued(a.ctx, sessionID, localID, direction)
 }
 
 // CancelQueuedMessage 把一条排队中的消息撤单（尚未开始执行的那一条）。
@@ -655,7 +687,9 @@ func (a *App) QueuedMessageDetail(sessionID, localID string) (events.QueuedItem,
 // 前端在切换会话时会把面板整体卸载重建，本地 running 会归 false；
 // 重新挂载后必须能问到这里，否则会出现「界面空闲、后端仍在跑」。
 type SessionRunState struct {
-	Running bool `json:"running"`
+	Searches      []events.Search `json:"searches,omitempty"`
+	QueueRevision uint64          `json:"queueRevision"`
+	Running       bool            `json:"running"`
 	// Pending 是排队中的消息条数。
 	Pending int `json:"pending"`
 	// Queued 是排队消息的快照，供界面渲染可展开的队列列表。
@@ -671,14 +705,15 @@ func (a *App) SessionRunState(sessionID string) (SessionRunState, error) {
 		return SessionRunState{}, err
 	}
 	id := strings.TrimSpace(sessionID)
-	queued := service.QueuedMessages(id)
-	running, compacting := service.RunProgress(id)
+	snapshot, compacting, retries, searches := service.RunSnapshot(id)
 	return SessionRunState{
-		Running:    running,
-		Pending:    len(queued),
-		Queued:     queued,
-		Retries:    service.SessionRetries(id),
-		Compacting: compacting,
+		Searches:      searches,
+		QueueRevision: snapshot.QueueRevision,
+		Running:       snapshot.Running,
+		Pending:       snapshot.Pending,
+		Queued:        snapshot.Items,
+		Retries:       retries,
+		Compacting:    compacting,
 	}, nil
 }
 
@@ -760,11 +795,15 @@ func (a *App) CancelToolCall(sessionID, callID string) error {
 
 // RegenerateMessage 丢弃上一轮输出并基于最后一条用户消息重跑。
 func (a *App) RegenerateMessage(sessionID string) error {
+	return a.RegenerateMessageWithOptions(sessionID, chat.TurnOptions{})
+}
+
+func (a *App) RegenerateMessageWithOptions(sessionID string, opts chat.TurnOptions) error {
 	service, err := a.chatService()
 	if err != nil {
 		return err
 	}
-	return service.Regenerate(a.ctx, sessionID)
+	return service.RegenerateWithOptions(a.ctx, sessionID, opts)
 }
 
 // SearchMessages 按关键词跨会话检索消息正文。
@@ -960,6 +999,15 @@ func (a *App) ReasoningLevelsForProtocol(protocol string) ([]string, error) {
 // ApprovalModes 返回可选的审批模式。
 func (a *App) ApprovalModes() []string {
 	return config.ApprovalModes()
+}
+
+// SetSessionWebSearch 保存当前会话的联网搜索开关。
+func (a *App) SetSessionWebSearch(sessionID string, enabled bool) error {
+	service, err := a.chatService()
+	if err != nil {
+		return err
+	}
+	return service.SetSessionWebSearch(a.ctx, strings.TrimSpace(sessionID), enabled)
 }
 
 // SetSessionApproval 切换会话的审批模式。

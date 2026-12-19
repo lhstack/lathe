@@ -1,14 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
-import { App as AntApp, Input, Modal, Spin } from 'antd'
+import { useEffect, useRef, useState } from 'react'
+import { Input, Modal, Spin } from 'antd'
 import { backend } from '../api/backend'
 import type { QueuedItem } from '../api/events'
 import { actionError } from '../lib/errors'
-import {
-  checkAttachmentFile,
-  kindOf,
-  pasteWithImages,
-  readAttachmentFile,
-} from '../lib/images'
+import { DraftAttachments } from './AttachmentPreview'
+import { useAttachmentInput } from './useAttachmentInput'
 import type { AttachmentDraft } from '../types/chat'
 
 interface Props {
@@ -35,7 +31,7 @@ interface Props {
  * 3. **保持排队位置**：后端按 localId 原地替换正文与附件，
  *    CreatedAt 不动，因此编辑不会把这条消息扔到队尾。
  *
- * 粘贴与选文件的行为与 composer 完全一致（同一套 `pasteWithImages`
+ * 粘贴行为与 composer 完全一致（同一套 `pasteWithAttachments`
  * 与 `readAttachmentFile`），避免「这里能粘、那里不能」的割裂感。
  */
 export default function QueuedEditor({ sessionId, item, onClose, onSaved }: Props) {
@@ -44,7 +40,6 @@ export default function QueuedEditor({ sessionId, item, onClose, onSaved }: Prop
   const [loading, setLoading] = useState(false)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
-  const { message } = AntApp.useApp()
   const aliveRef = useRef(true)
   const inputRef = useRef<HTMLTextAreaElement | null>(null)
 
@@ -96,41 +91,14 @@ export default function QueuedEditor({ sessionId, item, onClose, onSaved }: Prop
     }
   }, [item, localId, sessionId])
 
-  /** 追加一批文件；与 composer 共用同一套校验与读取。 */
-  const addFiles = useCallback(
-    async (files: File[]) => {
-      const accepted: AttachmentDraft[] = []
-      for (const file of files) {
-        const reason = checkAttachmentFile(file)
-        if (reason) {
-          message.warning(reason)
-          continue
-        }
-        try {
-          accepted.push(await readAttachmentFile(file))
-        } catch (err) {
-          message.error(actionError(`读取「${file.name}」失败`, err))
-        }
-      }
-      if (accepted.length === 0) return
-      setDrafts((prev) => [...prev, ...accepted])
-    },
-    [message],
-  )
-
-  const handlePaste = useCallback(
-    (event: React.ClipboardEvent<HTMLTextAreaElement>) => {
-      pasteWithImages(event, addFiles, (reason) => message.warning(reason))
-    },
-    [addFiles, message],
-  )
+  const { importFiles, readingAttachments } = useAttachmentInput(localId, setDrafts)
 
   const removeDraft = (id: string) => {
     setDrafts((prev) => prev.filter((item) => item.id !== id))
   }
 
   const submit = async () => {
-    if (!localId) return
+    if (!localId || readingAttachments()) return
     const text = content.trim()
     if (!text && drafts.length === 0) {
       setError('消息内容不能为空')
@@ -184,35 +152,15 @@ export default function QueuedEditor({ sessionId, item, onClose, onSaved }: Prop
             }}
             value={content}
             onChange={(e) => setContent(e.target.value)}
-            placeholder="消息内容，可粘贴图片"
+            placeholder="消息内容，可粘贴图片、音视频和其他文件"
             autoSize={{ minRows: 3, maxRows: 10 }}
-            onPaste={handlePaste}
+            onPaste={importFiles}
           />
 
-          {drafts.length > 0 ? (
-            <div className="composer-drafts queued-editor-drafts">
-              {drafts.map((file) => (
-                <div key={file.id} className="composer-draft">
-                  {kindOf(file.mimeType) === 'image' && file.dataUrl ? (
-                    <img src={file.dataUrl} alt={file.name} />
-                  ) : (
-                    <span className="composer-draft-name">{file.name || file.mimeType}</span>
-                  )}
-                  <button
-                    type="button"
-                    className="composer-draft-remove"
-                    title="移除"
-                    onClick={() => removeDraft(file.id)}
-                  >
-                    ×
-                  </button>
-                </div>
-              ))}
-            </div>
-          ) : null}
+          <DraftAttachments drafts={drafts} onRemove={removeDraft} className="queued-editor-drafts" />
 
           <div className="queued-editor-hint">
-            可直接粘贴图片。保存后这条消息保持原来的排队位置。
+            可直接粘贴文件。保存后这条消息保持原来的排队位置。
           </div>
         </div>
       )}

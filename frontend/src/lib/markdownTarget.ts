@@ -1,3 +1,5 @@
+import type { Root, RootContent } from 'hast'
+
 /**
  * Markdown 目标解析：只处理 `[]()` 与 `![]()` 里的地址。
  *
@@ -6,6 +8,23 @@
  * 把它们变成蓝色可点击链接会同时破坏「可复制」与「一眼看出这是代码」两件事。
  * 只有真正的链接/图片语法才走这里。
  */
+
+// 清洗器在 urlTransform 之前执行，会把 D:/src 和 main.go:12 误判为带协议的 URL。
+// 先将这两种文件引用转成清洗器认识的写法，保留原来的协议白名单。
+export function normalizeLinkTargets() {
+  function normalize(node: Root | RootContent) {
+    if (node.type === 'element' && node.tagName === 'a' && typeof node.properties.href === 'string') {
+      let href = node.properties.href.trim().replace(/^https?:/i, (scheme) => scheme.toLowerCase())
+      if (/^[a-z]:[\\/]/i.test(href)) href = `file:///${href}`
+      if (!/^[a-z][\w+.-]*:\/\//i.test(href) && !href.includes('#')) {
+        href = href.replace(/(\.[\w-]+):(\d+)(?::\d+)?$/, '$1#L$2')
+      }
+      node.properties.href = href
+    }
+    if ('children' in node) node.children.forEach(normalize)
+  }
+  return normalize
+}
 
 /** 解析结果：要么是可直接交给浏览器的外链，要么是工作区内的路径。 */
 export interface MarkdownTarget {
@@ -48,13 +67,17 @@ function decodePath(value: string): string {
 /**
  * 从地址里拆出行号锚点。
  *
- * 只认 GitHub 风格：`#L22` 与 `#L22-L27`（大小写不敏感）。
+ * 兼容编辑器的 :行号[:列号] 和 GitHub 风格：`#L22` 与 `#L22-L27`（大小写不敏感）。
  * 其它 fragment（`#section`）一律当页内锚点丢弃，不当文件名的一部分——
  * 否则后端会去读一个名叫 `wire.go#L22` 的文件，必然报「不存在」。
  */
 function splitLineAnchor(value: string): { path: string; line: number; anchor: boolean } {
   const hashIndex = value.indexOf('#')
-  if (hashIndex < 0) return { path: value, line: 0, anchor: false }
+  if (hashIndex < 0) {
+    const suffix = /^(.*?):(\d+)(?::\d+)?$/.exec(value)
+    if (suffix) return { path: suffix[1], line: Number(suffix[2]), anchor: false }
+    return { path: value, line: 0, anchor: false }
+  }
   const path = value.slice(0, hashIndex)
   const fragment = value.slice(hashIndex + 1)
   const match = /^L(\d+)(?:-L(\d+))?$/i.exec(fragment)

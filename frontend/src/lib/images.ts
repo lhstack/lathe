@@ -1,7 +1,6 @@
 // 附件的浏览器侧处理：读文件、转 data URL、基础校验。
 //
-// 后端才是唯一权威校验点（MIME 白名单与体积上限），这里只做前置过滤，
-// 让用户在选文件时就能看到明确的错误，而不是等到发送失败。
+// 后端负责校验实际数据和体积，前端提前提示空文件与超限文件。
 //
 // 注意语义：这里产出的 data URL 只用于「预览 + 上传落盘」，
 // 从不进入消息正文，也不会作为文本发给模型。
@@ -12,25 +11,7 @@ import { backend } from '../api/backend'
 import { actionError } from './errors'
 import type { AttachmentDraft, AttachmentView } from '../types/chat'
 
-/** 允许的 MIME 类型，与 internal/attachments 的白名单保持一致。 */
-const ACCEPTED_MIME = [
-  'image/png',
-  'image/jpeg',
-  'image/jpg',
-  'image/gif',
-  'image/webp',
-  'video/mp4',
-  'video/webm',
-  'video/quicktime',
-  'audio/mpeg',
-  'audio/wav',
-  'audio/x-wav',
-  'audio/ogg',
-  'audio/mp4',
-  'audio/m4a',
-  'audio/x-m4a',
-  'audio/webm',
-]
+const MAX_FILE_BYTES = 32 << 20
 
 /** 体积上限（字节），与 internal/config 的分档上限保持一致。 */
 export const MAX_IMAGE_BYTES = 8 << 20
@@ -55,15 +36,12 @@ export function limitOf(kind: ReturnType<typeof kindOf>): number {
     case 'audio':
       return MAX_AUDIO_BYTES
     default:
-      return 0
+      return MAX_FILE_BYTES
   }
 }
 
 /** 校验文件是否为受支持的附件；不支持时返回面向用户的中文原因。 */
 export function checkAttachmentFile(file: File): string | null {
-  if (!ACCEPTED_MIME.includes(file.type)) {
-    return `不支持的文件格式「${file.type || '未知'}」，支持 png / jpeg / gif / webp、mp4 / webm / mov、mp3 / wav / ogg / m4a`
-  }
   const limit = limitOf(kindOf(file.type))
   if (file.size === 0) {
     return '文件内容为空'
@@ -79,6 +57,7 @@ export function readAttachmentFile(file: File): Promise<AttachmentDraft> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader()
     reader.onerror = () => reject(new Error('读取文件失败，请重试'))
+    reader.onabort = () => reject(new Error('文件读取已取消'))
     reader.onload = () => {
       const result = reader.result
       if (typeof result !== 'string') {
@@ -87,7 +66,7 @@ export function readAttachmentFile(file: File): Promise<AttachmentDraft> {
       }
       resolve({
         id: `draft-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-        mimeType: file.type,
+        mimeType: file.type || 'application/octet-stream',
         bytes: file.size,
         dataUrl: result,
         name: file.name,
@@ -116,19 +95,20 @@ export function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
 }
 
-/** 纯文本走原生粘贴。图文混合时分别处理选区和附件，不能让 preventDefault 丢掉文字。 */
-export async function pasteWithImages(
+/** 纯文本走原生粘贴；有文件时先替换选区，再异步读取附件。 */
+export async function pasteWithAttachments(
   event: ClipboardEvent<HTMLTextAreaElement>,
   addFiles: (files: File[]) => Promise<void>,
   warn: (reason: string) => void,
 ) {
   const data = event.clipboardData
-  const files = Array.from(data.files).filter((file) => file.size && file.type.startsWith('image/'))
+  // files 与 items 通常是同一批对象的两种表示，不能把两份列表直接拼接。
+  const files = Array.from(data.files)
   if (!files.length) {
     for (const item of Array.from(data.items)) {
       if (item.kind !== 'file') continue
       const file = item.getAsFile()
-      if (file?.size && file.type.startsWith('image/')) files.push(file)
+      if (file) files.push(file)
     }
   }
 
@@ -157,8 +137,9 @@ export async function pasteWithImages(
     input.setRangeText(text, input.selectionStart, input.selectionEnd, 'end')
     input.dispatchEvent(new Event('input', { bubbles: true }))
   }
-  // 文件足够时直接使用，避免同一张图的 file / HTML / 位图被重复添加。
-  if (files.length && files.length >= images.length) return addFiles(files)
+  // 只有图片文件能替代 HTML 里的图片，其他附件不能被图片占位吞掉。
+  const imageFiles = files.filter(file => kindOf(file.type) === 'image')
+  if (files.length && imageFiles.length >= images.length) return addFiles(files)
 
   let failure = ''
   const slots = images.map((image, index) => {
@@ -174,10 +155,10 @@ export async function pasteWithImages(
   if (!slots.length) slots.push(undefined)
   // 先按文档顺序补入文件。Windows 只提供一张位图，且通常就是 file 的
   // 另一种表示，因此 WebView 未提供任何图片字节时才调用系统剪贴板。
-  for (let i = 0; i < slots.length && files.length; i++) {
-    if (!slots[i]) slots[i] = files.shift()
+  for (let i = 0; i < slots.length && imageFiles.length; i++) {
+    if (!slots[i]) slots[i] = imageFiles.shift()
   }
-  if (!isWeb && !slots.some(Boolean)) {
+  if (!isWeb && !files.length && !slots.some(Boolean)) {
     try {
       const bitmap = await backend.readClipboardImage()
       if (bitmap) slots[0] = embeddedImage(bitmap, 1)
@@ -188,7 +169,8 @@ export async function pasteWithImages(
   const attachments = slots.filter((file): file is File => Boolean(file))
   const missing = slots.length - attachments.length
   if (missing) warn(failure || `剪贴板中缺少 ${missing} 张图片的数据，请单独复制图片或添加附件`)
-  if (attachments.length) await addFiles(attachments)
+  const combined = [...files.filter(file => kindOf(file.type) !== 'image'), ...attachments]
+  if (combined.length) await addFiles(combined)
 }
 
 function embeddedImage(src: string, index: number): File {

@@ -100,6 +100,9 @@ internal/config
 
 ## 构建、测试和验证方式
 
+- **发布版本唯一来源是当前 Git 分支号**。桌面和 Web 打包前必须在仓库根目录核对 `git branch --show-current`，发行目录、文件名和应用版本元数据统一使用该分支的版本号。
+- 同一分支修复和重打必须沿用原版本号，禁止自动递增、猜测版本、用已有产物目录推算下一版本，或用环境变量指定不同版本。分支没有明确版本号或处于 detached HEAD 时停止打包。已有同版本产物按下方覆盖规则处理。
+
 后端编译：
 
 ```powershell
@@ -209,6 +212,29 @@ profile 或 PID 定向清理进程，**不得批量 `Stop-Process msedge`**。
   流式期间前端用的是占位 id（`stream-...`），只有对齐成真实 id 才能提交评价与分支，
   否则必然 `store: message "stream-..." record not found`。改动写入链路时不得删掉这两个字段。
 
+### 压缩进度与重试事件
+
+- `agent:compacting` 与会话快照共用 `events.Compacting`。`StartedAt` 标识本次压缩，`AttemptStartedAt` 用于计时。
+  `OnAttempt` 从第 1 个请求开始编号，每次实际调用前重置本次计时和计数。第 2 个请求对应第 1 次重试。
+- `Runes` 统计正文，`ReasoningRunes` 只统计网关返回的可见推理。进度事件不含原文。
+  同一请求的预览和最终消费按各自计数的最大值上报。`WaitingRetry` 期间保留失败请求的计数，停止时取消等待。
+- Responses 流式和同步返回 `incomplete` 且原因为 `max_output_tokens` 时，统一返回 `provider.ErrResponsesOutputLimit`。
+  请求日志按尝试记录 `request` 和 `retry`，超限错误码为 `max_output_tokens`。界面说明推理与正文共用额度。
+- 手动与自动压缩从首次请求就直接生成交接摘要。只在摘要输入副本中去重、摘录超长工具结果，保留调用配对，不改原始历史。
+  生成和落库前都要校验 `agent.MaxSummaryRunes`：最终文档最多 **4096 个 Unicode 字符**，与输出 token 预算分开。
+  附加说明放不下时省略说明；正文超长记 `summary_too_long`，不得截断保存。
+- 只有摘要请求设置 `RetryPolicy.RetryInput`。输出超限或正文超长后，重试时只在副本中替换末尾摘要指令，
+  字数目标逐次减半（最低 512），不改历史、工具配对或模型配置。普通网络重试不收紧目标。
+  失败片段不回放，失败或取消不得覆盖旧摘要或推进 `summarized_until`。
+
+## 对话滚动与历史分页
+
+- `ChatPanel` 每页加载 10 个完整轮次。`MessageList` 在 `.thread-virtual` 原生滚动容器内按消息 ID 渲染已加载的行。
+  滚动途中替换占位行和补偿估算高度会造成瞬时跳屏。回归测试应在滚轮反复换向时逐帧检查同一段落的位移。
+- 阅读历史时，前插完成后按原首行的 `offsetTop` 变化在绘制前补偿一次，避免计入请求期间的滚动和末尾新增内容。
+- 首批历史与实时消息合并后置底。处于跟随状态时正文增长和容器变高或变矮都要对齐底部。
+  主动上翻、定位历史或展开工具与思考时保留阅读位置，回到底部后恢复跟随。
+
 ## 错误文案三层约定
 
 - 后端 chat 层（`internal/chat`）的业务错误直接写中文可操作文案，例如
@@ -262,6 +288,7 @@ profile 或 PID 定向清理进程，**不得批量 `Stop-Process msedge`**。
   - `.ant-app` 必须显式 `height: 100%`，否则后代 `height: 100%` 退化为 `auto`，页面高度塌陷；
   - 滚动容器链上每一层 flex/grid 子孙必须带 `min-height: 0`，否则内容会撑高父级；
   - 滚动到底部用**容器自身**的 `scrollTop`，不能用 `scrollIntoView`，后者会连带滚动整个文档。
+  - `.thread-virtual` 的 `overflow-y: auto`、`min-height: 0`、`overflow-anchor: none` 和 `overscroll-behavior-y: contain` 必须保持在消息滚动容器上。内部 `.thread-inner` 必须显式 `width: 100%`。
 - 目录选择统一用 `components/DirectoryPicker.tsx`（全局通用组件），不要在页面里自己拼目录列表：
   它封装了面包屑、子目录列表、手输路径与系统选择框四个入口，底部还有「新建文件夹」。设置页用它改默认工作目录，
   「新建对话」用它先选目录（`initialPath` 取当前生效目录，确认后 `handleCreate(path)`）。
@@ -400,8 +427,8 @@ profile 或 PID 定向清理进程，**不得批量 `Stop-Process msedge`**。
 - `models`：属于某个 provider，`(provider_id, model_name)` 唯一；
   `context_window` 决定压缩阈值，`reasoning` 是该模型的默认推理级别。
   `max_output_tokens` 是该模型单次回复的**输出预算**（思考 + 正文 + 工具参数共享），
-  **0 表示不指定**、跟随供应商语义：Anthropic 回落到 `anthropicMaxOutputTokens`（8192），
-  OpenAI 分支则不下发 `max_completion_tokens`。
+  **0 表示未显式配置**：Anthropic 和 Gemini 默认使用 `32768`，
+  OpenAI Chat Completions 和 Responses 省略各自的输出上限字段。
   写死一个偏小的值会让长思考（`xhigh`）在正文开始前把预算吃光，
   表现为「回复是空的、却显示完成」；这正是引入该列的原因。
 - `UpdateProvider` 的 `apiKey` 为空表示保留原值，避免改名时误清密钥。
@@ -433,7 +460,7 @@ profile 或 PID 定向清理进程，**不得批量 `Stop-Process msedge`**。
     已在本地的不重复导入（置灰 + 「已在本地」标签），只 `SyncModels` 勾选项——
     不直接全量同步，否则几十个无用的模型会把模型选择器变成垃圾场；
   - 「手动添加」用多行输入框一次建多个模型（按行拆分、丢弃空行），显示名称前缀可选，
-    上下文 tokens 默认 64000，最大输出 tokens 默认 0（不指定）。
+    上下文 tokens 默认 64000，最大输出 tokens 默认 0（按协议取默认值）。
     新建与编辑弹窗都要有「最大输出 tokens」输入，并在下面写清「输出预算是思考、正文与
     工具参数共享的总额」——一句话说清为什么调大它。
   - 新建/编辑/添加模型/删除均用弹窗（`modal.confirm`），详情用 `modal.info` 只读展示。
@@ -452,19 +479,16 @@ profile 或 PID 定向清理进程，**不得批量 `Stop-Process msedge`**。
   不新增 `source` 列。
 - 供应商与模型全部在固定的供应商页管理，会话级只能切供应商 + 模型 + 推理级别 + 审批模式。
 
-### Anthropic 输出预算与非流式上限
+### Anthropic 与 Gemini 输出预算及同步超时
 
-- `anthropicMaxTokensFor(contextWindow, maxOutputTokens, nonStreaming)` 是 `max_tokens`
-  的唯一计算入口，取值顺序：模型登记的预算 → 未登记回落 8192 → 一律用 `context_window` 封顶。
-- **非流式路径必须夹回 8192**（`nonStreaming=true`）：Anthropic SDK 会按 `max_tokens`
-  估算耗时，超过约 10 分钟的量就直接报
-  `streaming is required for operations that may take longer than 10 minutes`，
-  请求根本发不出去。压缩摘要恰好走非流式（`summarization` 调 `Generate` 而不是 `Stream`）。
-- 因此 `buildAgent` 里 **`SummaryModel` 必须单独构造一个 `NonStreaming: true` 的实例**，
-  不能复用会话模型的 `chatModel`；`compactOptions`（手动压缩）同理设 `creds.NonStreaming = true`。
-  复用会让「把输出预算调大」顺带把自动压缩弄坏，而报错与输出预算毫无字面关联。
-- OpenAI 分支不为 0 时才下发 `max_completion_tokens`（新命名、涵盖推理 token），
-  不同时下发 `max_tokens`；0 表示跟随服务端默认，不猜各网关的支持差异。
+- 对话、手动压缩和自动压缩统一通过 `provider.Credentials.OutputBudget()` 计算预算，
+  优先使用实际调用模型的 `max_output_tokens`，未设置或为 0 时使用 `defaultOutputBudget`（32768）。
+  Anthropic 的 `max_tokens` 还受正数 `context_window` 封顶；Gemini 发送 `generationConfig.maxOutputTokens`。
+- `chat.Service.summaryModel` 单独构造摘要模型。`CompactionSync` 决定 `SummaryModel.Generate`
+  调用同步 `Generate` 还是流式 `Stream`，不改变输出预算。`creds.NonStreaming` 用于记录请求模式。
+- Anthropic 同步 `Generate` 显式设置 SDK 请求超时（默认 20 分钟），避免 SDK 按 `max_tokens`
+  预估耗时而在发送前拒绝请求。外层取消和摘要总时限仍生效，不因同步模式降低预算。
+- OpenAI Chat Completions 使用 `max_completion_tokens`，Responses 使用 `max_output_tokens`。预算为 0 时沿用服务端默认值。
 
 ## 离线 Mock 供应商约定
 
@@ -732,38 +756,38 @@ PowerShell 里写 `ls -la`、在 cmd 里写 `$(...)`：两边都跑不起来，�
 
 ## 多模态约定（元数据 + 动态工具 + 中间件注入）
 
-这一节是硬约束，**不要改回「发送时把 base64 拼进消息」的旧方案**。
+以下约定适用于启用本地工具的普通对话，不改变「仅联网搜索」模式。**不要把 base64 拼进消息正文**。
 
-三个环节必须同时成立，任缺一个都会退化成「用户以为发了文件、模型其实没看到」：
+普通文件与媒体都先发清单，只有媒体需要中间件注入：
 
 1. **发送侧只发元数据**（`chat.Service.Send` → `toSchemaMessage` → `withAttachmentList`）
-   - 用户附上文件时，正文仍是纯文本，末尾追加一行附件清单：
-     文件名、MIME、大小、相对路径、可调用的工具名。
+   - 用户消息仍是纯文本，构造模型输入时追加附件清单：文件名、MIME、大小、相对路径、对应工具名。
+     清单不包含文件内容，列出工具名不代表当前模型有该工具。
    - `store.Attachment` 只存 `id/name/mimeType/path/bytes`，二进制在
      `<dataDir>/attachments/<uuid>.<ext>`（`internal/attachments.Store`）。
    - **正文绝不内联 base64**：这段文本会落库、会被回放，一旦内联会把整个会话历史撑爆。
    - `toSchemaMessage` 对带附件的用户消息**不**返回 `UserInputMultiContent`，
      图片部分只能由中间件注入（测试：`TestToSchemaMessageWritesAttachmentMetadataOnly`）。
-2. **工具按 `models.capabilities` 动态注册**（`media.Tools` / `chat.Service.buildAgent`）
-   - 只注册模型声明的模态：`image` → `read_img`、`video` → `read_video`、`audio` → `read_audio`；
-     不支持的模态连工具名都看不到。
-   - 工具的 `Run` **只返回一句状态文本**，成功与失败都不回传二进制。
-   - 寻址分两级：**先查本轮附件，再查工作区文件**（`media.resolveMediaSource`）。
+2. **读取工具按附件类型和模型能力注册**（`chat.Service.buildAgent`）
+   - 本轮有普通附件（`attachments.KindOf` 为空）才注册只读 `read_attachment`（`internal/chat/attachment_tool.go`）。
+     只读本轮清单内的 UTF-8 文本，每次最多 12000 个字符，用返回的字符偏移 `offset` 续读。
+     不读历史附件，不回退到工作区；PDF、含 NUL 或非 UTF-8 的文件不能按文本读取。
+   - `media.Tools` 按模型能力注册媒体工具：`image` → `read_img`、`video` → `read_video`、`audio` → `read_audio`。
+     媒体工具的 `Run` **只返回一句状态文本**，成功与失败都不回传二进制。
+   - 媒体寻址分两级：**先查本轮附件，再查工作区文件**（`media.resolveMediaSource`）。
      附件命中优先——用户本轮明确挑出来的东西可能与工作区同名旧文件内容不同。
      工作区一级走 `media.Options.Workspace`（`WorkspaceReader` 窄接口，
      由 `chat.workspaceReader` 接 `tools.Browser.ReadRaw`），共用 `workspace.resolve` 边界。
      只认附件会造成「模型看到工作区里的 screenshot.png 却怎么都读不到」：
      附件路径是相对**数据目录**的存储路径，与工作区是两个空间。
-   - 所有失败（找不到路径 / 模态不匹配 / 超体积 / 读取失败）一律**返回文本而非 error**。
+   - 媒体读取失败（找不到路径 / 模态不匹配 / 超体积 / 读取失败）一律**返回文本而非 error**。
      回 error 会被 `invokableTool` 当宿主故障上抛，整轮直接失败——
      用户看到的就是「只想看一眼图片，整个回答都没了」。
      找不到时的文案必须同时提示「工作区路径」与「本轮附件」两种可能，
      只说「找不到附件」会让模型以为必须让用户重发文件。
    - 工作区文件超过读取上限（`tools.maxPreviewBytes`）时**拒绝而不是截断解码**：
      拿着半截字节去解码只会得到一张坏图。
-   - **不按能力校验附件**：`verifyAttachmentKinds` 只校验 MIME 白名单（`attachments.KindOf` 为空就拒绝）。
-     模型未声明某个模态时仍允许附上该类型文件：附件对模型只是一条元数据清单，
-     能力缺失只影响工具注册（不注册对应 `read_*`），**不得以此阻止发送**。
+   - **不按模型能力或 MIME 白名单拒收附件**。缺少媒体能力只影响工具注册，不阻止普通发送。
 3. **模态内容由中间件在本轮请求前注入**（`media.InjectionHandler`）
    - 工具把读到的内容按 `compose.GetToolCallID(ctx)` 登记到 `media.Loader`；
    - 中间件在 `BeforeModelRewriteState` 里按 `ToolCallID` 把内容挂到对应 tool 消息；
@@ -773,10 +797,8 @@ PowerShell 里写 `ls -la`、在 cmd 里写 `$(...)`：两边都跑不起来，�
    - 已注入的消息（`UserInputMultiContent` 非空）必须跳过，否则多轮迭代会把状态文本丢掉；
    - 内容**不落库、不回放**：本轮结束即丢，下一轮不再出现。
 
-体积上限只有一份来源：`config.MaxImageBytes` / `MaxVideoBytes` / `MaxAudioBytes`（`config.AttachmentLimit`）。
-落盘（attachments）与读取工具（media）必须用同一个值，不得各写一份。
-MIME 白名单也只在 `attachments.extensionOf` 里定义；前端 `lib/images.ts` 的副本可以更宽松，
-但后端拒绝并给出可读原因。
+单文件上限统一取 `config.AttachmentLimit`：图片 8 MiB、视频 32 MiB、音频 16 MiB、普通文件 32 MiB（`MaxFileBytes`）。
+媒体落盘与读取共用上限；普通文件可附上不代表可解析，读取边界由 `read_attachment` 单独校验。
 
 前端约定：
 
@@ -996,13 +1018,12 @@ MIME 白名单也只在 `attachments.extensionOf` 里定义；前端 `lib/images
 - `internal/agent.Options.OnSummarized` 是宿主钩子，由 `summarization.Config.Callback` 调用；
 - `chat.Service` 在该钩子里调 `store.MarkSummarized`，**先落库再让摘要生效**，
   回调返回错误会中断压缩，避免「摘要生效但未持久化」；
-- **摘要边界只能落在轮次末尾，绝不停在 tool / assistant 行上**（`store.summaryBoundaryTx`）：
-  回放只取 `seq > summarized_until`，停在 tool 行会让历史以 assistant / tool 开头，
-  上游协议要求第一条非 system 消息是 user，Anthropic 适配器会直接拒绕整条请求
-  （`first non-system message should be user message`），且这类拒绝与压缩本身毫无字面关联。
-  压缩触发时模型往往正在连续调工具，库里最后一条正好是 tool 行，所以**不能取 `MAX(seq)`**。
-  两条合法位置：最后一条是「assistant 且无待执行 `tool_calls`」时取它；
-  否则退到当前轮提问之前，整轮留在回放里（正在进行的轮次本来也不该被摘要吃掉）。
+- **摘要边界只能落在轮次末尾**：回放只取 `seq > summarized_until`。第一条非 system 消息必须是 user，
+  否则 Anthropic 等协议会拒绝整条请求。`summaryBoundaryTx` 遇到最终回答（无 `tool_calls` 的 assistant）
+  取该行；遇到仍在执行的轮次，退到该轮提问之前，保留整轮。
+  `MarkSummarized` 写入新摘要时还要识别**已结束的工具轮**：跳过末尾连续的 tool 行后，
+  若紧邻的 assistant 有停止、失败或接续标记，覆盖到最后一条工具结果，避免再次回放压缩前的用量。
+  不得跨过新提问查找旧轮结局，也不能用后来的结局扩展旧摘要的覆盖范围。
   另有 `store.Open` 里的 `repairSummarizedBoundaries` 修正旧库已写坏的边界：
   只修「回放第一条不是 user」的那些，且**只按旧边界所在 prefix 向后回退**——
   向前推等于凭空声称盖住了旧摘要未覆盖的消息，下一轮会直接丢掉它们。
@@ -1155,21 +1176,20 @@ MIME 白名单也只在 `attachments.extensionOf` 里定义；前端 `lib/images
 
 ## 用户消息落库回执
 
-- 前端发送时只能先放一个本地占位项（`user-<时间戳>`、`seq: 0`），
-  它对应的真实行在 `chat.Service.Send` 里 `AppendMessage` 后才存在。
-- `Send` 落库后必须立即推 `agent:user`（`events.User{sessionId, messageId, seq, localId}`），
-  前端 `ChatPanel` 用它把占位项原地换成真实 `id`/`seq`。
-  没有这个回执，刚发出的提问会一直停在 `seq: 0`，删除/分支/评价全被误判为「还没落库」。
+- 发送时只记录本地 `localId`，等待项只在队列中展示。`AppendMessage` 后立即推 `agent:user`，
+  携带 `sessionId`、`messageId`、`seq`、`localId`、落库正文和附件元数据（不含 base64）。
+  `ChatPanel` 按回执补入用户气泡；编辑或切换会话后不能依赖发送时的旧草稿。
 - **`localId` 必须原样回传，配对不得依赖到达顺序**：引导插队（`steer`）会把消息排到队头，
   落库顺序与前端发送顺序不一致；按顺序认领会把真实 `id`/`seq` 贴到错的气泡上。
   入口是 `App.SendTrackedMessage` / `App.SendTrackedQueuedMessage` → `chat.Service.SendTracked`；
-  `Send` / `SendQueued` 保留为不带占位 id 的简写（`localId` 为空时前端回落到顺序配对）。
+  `Send` / `SendQueued` 保留为不带占位 id 的简写；仅旧版缺正文回执回落到草稿配对。
 - 不要用「每轮结束后 `loadHistory`」替代该事件：那会打断打字机状态与本轮 `durationMs`。
 
 ## 会话视图与消息操作约定
 
 - 消息层操作靠 `frontend/src/components/MessageList.tsx`：每条助手消息尾部固定一行 `.msg-actions`
-  （状态徽标 + 用时 + 相对时间 + 复制/好评/差评/重新生成/分支）。
+  （状态徽标 + 用时 + 相对时间 + 复制/原文/好评/差评/重新生成/分支）。
+  用户和助手的「原文」与复制共用正文，弹窗仅按纯文本显示。
   操作条默认 `opacity: 0.6`，悬停整条消息才满不透明度，长会话不能被按钮塞满。
 - 消息评价落 `messages.feedback`（`good` / `bad` / 空串），空串表示撤销评价；
   写入走 `store.SetMessageFeedback`，非白名单值直接报错，不得静默写入。
@@ -1274,16 +1294,15 @@ MIME 白名单也只在 `attachments.extensionOf` 里定义；前端 `lib/images
 
 ## 排队、引导与挂起交互
 
-- **发送永远只是入队**：`ChatPanel.handleSend` 只调 `sendTrackedMessage`，不再区分「发/排/引导」。
-  空闲时后端立即开始，忙时排到队尾。界面上的「引导」是**队列项上的独立动作**
-  （`QueueDrawer` → `App.SteerQueuedMessage` → `chat.Service.SteerQueued`），
-  不是发送时的一个开关；否则用户会以为发送有两条互斥路径，而实际只想改一下顺序。
+- **普通 Enter 忙时排队，⌘/Ctrl+Enter 忙时直接引导**，空闲时都立即发送。引导一次提交，
+  联网搜索授权随消息保留。已有等待项仍可点「引导」调用 `SteerQueuedMessage`。
+  两种引导都在同一把锁内先插到队首并标记当前回合停止，再解锁取消该回合。
 - **队列快照必须随事件推全量**：`events.Queued.Items` 带内容与 `localId`，
   前端才能渲染可展开的排队列表（只给 `pending` 数字无法渲染）。
   队列是内存态，切走再切回会丢，因此 `App.SessionRunState` 也返回 `queued`。
-- **队列排序只用入队时间**（`QueuedMessage.CreatedAt`），不得使用会话 `updated_at`：
-  后者会被设置变更搅动，队列顺序必须只跟「谁先排队」有关。
-- **回合收尾的唯一入口是 `finishRun`**：它先 `releaseRun` 再取队头。
+- **执行顺序以队列快照为准**：普通消息追加，`MoveQueuedMessage` 按 `localId` 上下交换一位，
+  不打断当前回合，不按 `CreatedAt` 或会话 `updated_at` 再次排序。
+- **回合收尾的唯一入口是 `finishRun`**：在锁内释放执行槽、取队头并登记下一轮。
   任何占用回合锁的操作（发送、重新生成、**手动压缩**）结束时都必须走它；
   只调 `releaseRun`（只删登记、不取队头）会让排队消息永久滞留——
   这正是「压缩期间发的消息，压缩完就消失」的根因（回归测试 `TestFinishRunDrainsQueueAfterCompact`）。
@@ -1315,17 +1334,18 @@ MIME 白名单也只在 `attachments.extensionOf` 里定义；前端 `lib/images
   删完必须 `emitQueue` 重推快照（队列是纯内存态，不同步会留着已删条目）。
 - **编辑是原地替换，不是删了重发**：`chat.Service.EditQueued`（→ `App.EditQueuedMessage`）
   只换 `Content` 与 `Files`，`LocalID` / `CreatedAt` / `Steer` 全部保留——
-  换 `CreatedAt` 会把这条消息扔到队尾，而用户想改的是文字不是排队次序。
+  保留原来的队列位置和本轮联网搜索选项。
   附件是**整组替换**而非增量合并：用户删掉的图不能因「后端没收到删除信号」而复活。
-  校验与首次发送一致（正文/附件至少一样、MIME 白名单），否则会出现「编辑时能存进去、执行时才报错」。
+  与首次发送一样，正文和附件至少提供一项。入队、引导和编辑都要先用 `attachments.Validate` 校验编码、非空和单文件大小，
+  校验失败不得改队列或打断当前回合。
 - **附件分两档传输，不要合成一档**：
   - 列表快照（`events.Queued.Items` 与 `QueuedMessages`）只带元数据（name / mimeType / bytes）；
   - 点「编辑」时走 `App.QueuedMessageDetail` 按需取带 `dataUrl` 的完整内容。
   队列每次变化都推全量快照，一张 8MB 图 base64 后近 11MB，带上去会把桥撑垮。
   `QueuedMessages` 与 `emitQueue` 是两份实现，**改一处必须同步另一处**
   （手上踩过：只改了 emitQueue，切会话后列表就没附件了）。
-  前端对应 `QueuedEditor`（回显 / 移除 / 粘贴），附件草稿复用 composer 同一套
-  `AttachmentDraft` + `checkAttachmentFile` / `readAttachmentFile`。
+- `ChatPanel` 与 `QueuedEditor` 共用 `useAttachmentInput` 和 `AttachmentDraft`，支持选择或混合粘贴图片、音频、视频和普通文件。
+  附件仍在读取时提示并阻止提交；切换草稿或卸载后，旧回调不得把附件追加到新草稿。
 - **排队项的附件默认收起**：`QueueDrawer` 只显示「附件 N」汇总行（`.queue-files-toggle`），
   点击才展开 `.queue-files`。展开状态是**纯前端**的（`Record<localId, boolean>`），
   不往后端或快照里放：它只是显示偏好。附件平铺时会把抽屉撑得很长，正文反而看不见。
@@ -1338,8 +1358,8 @@ MIME 白名单也只在 `attachments.extensionOf` 里定义；前端 `lib/images
   而 Agent 每轮都会走 `WithTools`，丢了就等于重试完全不生效（`TestWithRetryKeepsDecoratorAfterWithTools`）。
 - **所有错误都重试**（用户明确要求，含 401/4xx）：不自作主张按错误类型过滤。
   唯一例外是 `context.Canceled`：用户点了停止就该立即退出，重试会违抗这个意图。
-- 只重试「建立请求/流」阶段；reader 已返回后的中途错误不重试，
-  否则会把已吐给界面的半截内容重来一遍。
+- 建连、首包和纯文本或推理流的中途错误共用一次请求的重试预算。重试前撤回本次对话预览，摘要只保留计数。
+  工具调用或其他不可重放的内容一旦移交给上层就停止重试，避免重复执行。取消或超时立即结束等待。
 - 参数全局设置（`retry_max` / `retry_delay_ms`），不提供会话级覆盖。
   旧库缺这两个键时保留默认值（3 次 / 1000ms），**不能回落成 0**——那等于默默关掉重试。
 - 抽屉语义是「当前这一轮」：`agent:retry` 逐次累加，`agent:retry-ok` 清空。
@@ -1364,7 +1384,7 @@ MIME 白名单也只在 `attachments.extensionOf` 里定义；前端 `lib/images
 
 ## 版本控制信息
 
-- 当前目录尚未初始化版本控制。
+- 当前分支号由 `git branch --show-current` 提供，不能从已有产物目录、文件名或环境变量推断版本。
 - 用户身份与编码习惯：未确认。
 
 ## 桌面宿主：无控制台、图标与托盘

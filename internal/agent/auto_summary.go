@@ -34,6 +34,9 @@ func summaryHistory(messages []*schema.Message) []*schema.Message {
 	return messages
 }
 
+// ErrAutoSummary 区分中止主回合的前置压缩失败与已完成回复后的压缩失败。
+var ErrAutoSummary = errors.New("自动压缩失败，本轮已中止，原始历史已保留")
+
 // autoSummary 将触发检查与摘要输入分开：新问题参与预算，但必须原样交给主模型。
 // 仍调用 Eino 的 Summarize，复用同一套指令、事件和先落库再替换的回调。
 type autoSummary struct {
@@ -42,7 +45,8 @@ type autoSummary struct {
 	count     summarization.TokenCounterFunc
 	limit     int
 	pending   func(string) []schema.MessageInputPart
-	warn      func(context.Context, error)
+	started   func(int)
+	finished  func(int, error)
 }
 
 func automaticSummary(base adk.ChatModelAgentMiddleware, opts Options) (*autoSummary, error) {
@@ -55,7 +59,7 @@ func automaticSummary(base adk.ChatModelAgentMiddleware, opts Options) (*autoSum
 		limit = config.DefaultContextTokens
 	}
 	return &autoSummary{ChatModelAgentMiddleware: base, compactor: compactor, count: newCountingFunc(opts),
-		limit: limit, pending: opts.PendingMedia, warn: opts.OnSummaryWarning}, nil
+		limit: limit, pending: opts.PendingMedia, started: opts.OnSummaryStarted, finished: opts.OnSummaryFinished}, nil
 }
 
 func (m *autoSummary) BeforeModelRewriteState(ctx context.Context, state *adk.ChatModelAgentState, _ *adk.ModelContext) (context.Context, *adk.ChatModelAgentState, error) {
@@ -76,15 +80,20 @@ func (m *autoSummary) BeforeModelRewriteState(ctx context.Context, state *adk.Ch
 		}
 	}
 	prefix.Messages = summaryHistory(prefix.Messages)
+	if m.started != nil {
+		m.started(len(prefix.Messages))
+	}
 	messages, err := m.compactor.Summarize(ctx, &prefix)
+	if m.finished != nil {
+		m.finished(len(messages), err)
+	}
 	if err != nil {
-		// 只有摘要模型请求失败可以在软阈值下继续。停止、落库失败和硬上限不可绕过。
-		var failure *summaryRequestError
-		if used < m.limit && ctx.Err() == nil && errors.As(err, &failure) && m.warn != nil {
-			m.warn(ctx, err)
-			return ctx, state, nil
+		// 已触发的压缩必须成功才允许调用主模型，否则每次工具返回都会
+		// 携带越来越长的原历史重新尝试压缩。用户停止仍走取消收尾。
+		if ctx.Err() != nil {
+			return ctx, nil, ctx.Err()
 		}
-		return ctx, nil, err
+		return ctx, nil, fmt.Errorf("%w：%w", ErrAutoSummary, err)
 	}
 	if question != nil {
 		messages = append(messages, question)

@@ -40,5 +40,6 @@ func summaryTextInput(input []*schema.Message) []*schema.Message {
 		}
 		out[i] = &plain
 	}
+	shortenSummaryTools(out)
 	return out
 }

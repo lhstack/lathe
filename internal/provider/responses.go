@@ -20,11 +20,13 @@ import (
 
 // responsesModel 只在供应商边界转换消息。历史由宿主管理，不引用上次 response_id。
 type responsesModel struct {
-	api       responses.ResponseService
-	name      string
-	effort    string
-	maxTokens int
-	tools     []*schema.ToolInfo
+	api        responses.ResponseService
+	name       string
+	effort     string
+	maxTokens  int
+	tools      []*schema.ToolInfo
+	webSearch  bool
+	compaction bool
 }
 
 var _ model.ToolCallingChatModel = (*responsesModel)(nil)
@@ -38,7 +40,8 @@ func newResponsesModel(creds Credentials) *responsesModel {
 	return &responsesModel{
 		api: responses.NewResponseService(option.WithBaseURL(base+"/"), option.WithAPIKey(creds.APIKey),
 			option.WithHTTPClient(http.DefaultClient), option.WithMaxRetries(0)),
-		name: creds.ModelName, effort: creds.Reasoning, maxTokens: creds.MaxOutputTokens,
+		webSearch: creds.WebSearch, name: creds.ModelName, effort: creds.Reasoning, maxTokens: creds.MaxOutputTokens,
+		compaction: creds.Compaction,
 	}
 }
 
@@ -57,7 +60,13 @@ func (m *responsesModel) Generate(ctx context.Context, messages []*schema.Messag
 	if err != nil {
 		return nil, fmt.Errorf("provider: Responses generate: %w", err)
 	}
-	return responseMessage(result)
+	msg, err := responseMessage(result)
+	if err == nil && m.webSearch {
+		refs := newWebSources(ctx)
+		refs.responses(result.Output)
+		msg.Content += refs.markdown()
+	}
+	return msg, err
 }
 
 func (m *responsesModel) request(messages []*schema.Message, opts []model.Option) (responses.ResponseNewParams, error) {
@@ -86,6 +95,11 @@ func (m *responsesModel) request(messages []*schema.Message, opts []model.Option
 	}
 	if err := setResponseTools(&req, options); err != nil {
 		return req, err
+	}
+	if m.webSearch && len(options.AllowedToolNames) == 0 &&
+		(options.ToolChoice == nil || *options.ToolChoice == schema.ToolChoiceAllowed) {
+		req.Tools = append(req.Tools, responses.ToolParamOfWebSearch(responses.WebSearchToolTypeWebSearch))
+		req.Include = append(req.Include, responses.ResponseIncludableWebSearchCallActionSources)
 	}
 	for _, msg := range messages {
 		items, err := responseInput(msg)

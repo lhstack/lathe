@@ -3,10 +3,18 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MODE="${1:-all}"
-VERSION="${VERSION:-0.0.3}"
+branch_version="$(git -C "$ROOT" branch --show-current)" || exit 2
+if [[ ! "$branch_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  echo "release requires a numeric major.minor.patch Git branch (got: ${branch_version:-detached HEAD})" >&2
+  exit 2
+fi
+if [[ -n "${VERSION:-}" && "$VERSION" != "$branch_version" ]]; then
+  echo "VERSION must match the current Git branch: $branch_version" >&2
+  exit 2
+fi
+VERSION="$branch_version"
 export GOPROXY="${GOPROXY:-off}"
 case "$MODE" in all|desktop|web) ;; *) echo "usage: $0 [all|desktop|web]" >&2; exit 2 ;; esac
-[[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "VERSION must be numeric major.minor.patch" >&2; exit 2; }
 OUT_FINAL="$ROOT/build/packages/$VERSION"
 OVERWRITE_RELEASE="${OVERWRITE_RELEASE:-0}"
 [[ "$OVERWRITE_RELEASE" == 0 || "$OVERWRITE_RELEASE" == 1 ]] || { echo "OVERWRITE_RELEASE must be 0 or 1" >&2; exit 2; }
@@ -19,8 +27,22 @@ fi
 command -v zip >/dev/null || { echo "missing required tool: zip" >&2; exit 1; }
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/lathe-package.XXXXXXXX")"
-cleanup(){ rm -rf "$WORK"; }
+STAGE=""
+cleanup() {
+ if [[ -n "$STAGE" ]]; then
+  if [[ -e "$STAGE/previous" && ! -e "$OUT_FINAL" ]]; then
+   if ! mv "$STAGE/previous" "$OUT_FINAL"; then
+    echo "restore failed, previous release preserved at $STAGE/previous" >&2
+    STAGE=""
+   fi
+  fi
+  if [[ -n "$STAGE" ]]; then rm -rf "$STAGE"; fi
+ fi
+ rm -rf "$WORK"
+}
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 SRC="$WORK/source"
 OUT="$WORK/release"
 mkdir -p "$SRC" "$OUT"
@@ -140,11 +162,14 @@ fi
  cd "$OUT"
  shasum -a 256 * > SHA256SUMS.txt
 )
+# Stage on the destination filesystem before moving the previous release aside.
 mkdir -p "$(dirname "$OUT_FINAL")"
+STAGE="$(mktemp -d "${OUT_FINAL}.stage.XXXXXXXX")"
+mv "$OUT" "$STAGE/next"
 if [[ -e "$OUT_FINAL" ]]; then
  if [[ "$OVERWRITE_RELEASE" != 1 ]]; then echo "refusing to overwrite existing release directory: $OUT_FINAL" >&2; exit 1; fi
- rm -rf "$OUT_FINAL"
+ mv "$OUT_FINAL" "$STAGE/previous"
 fi
-mv "$OUT" "$OUT_FINAL"
+mv "$STAGE/next" "$OUT_FINAL"
 printf 'Release artifacts: %s\n' "$OUT_FINAL"
 ls -lh "$OUT_FINAL"

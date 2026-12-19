@@ -214,14 +214,16 @@ const (
 	CapabilityVideo = "video"
 	// CapabilityAudio 是音频输入，对应 read_audio 工具。
 	CapabilityAudio = "audio"
+	// CapabilityWebSearch 允许用户在单轮对话中启用供应商原生搜索。
+	CapabilityWebSearch = "web_search"
 )
 
 // DefaultCapabilities 是新建模型时的默认能力：只支持文本。
 const DefaultCapabilities = CapabilityText
 
-// Capabilities 返回全部合法的输入模态。
+// Capabilities 返回全部合法的模型能力。
 func Capabilities() []string {
-	return []string{CapabilityText, CapabilityImage, CapabilityVideo, CapabilityAudio}
+	return []string{CapabilityText, CapabilityImage, CapabilityVideo, CapabilityAudio, CapabilityWebSearch}
 }
 
 // NormalizeCapabilities 校验并归一化模型能力列表。
@@ -236,8 +238,7 @@ func NormalizeCapabilities(raw []string) (string, error) {
 			if name == "" {
 				continue
 			}
-			if name != CapabilityText && name != CapabilityImage &&
-				name != CapabilityVideo && name != CapabilityAudio {
+			if !slices.Contains(Capabilities(), name) {
 				return "", fmt.Errorf("不支持的模型能力%s", quoteCapability(name))
 			}
 			seen[name] = struct{}{}
@@ -289,11 +290,7 @@ func quoteCapability(name string) string {
 	return fmt.Sprintf("「%s」", name)
 }
 
-// 单个附件的体积上限，按模态分档。
-//
-// 落盘（attachments）与读取（media 工具）必须用同一个值：
-// 落盘上限大于读取上限会让用户存进一个模型永远读不到的文件，
-// 反之又会让合法文件在发送后被拒绝。
+// 媒体附件落盘与读入模型上下文共用单文件上限。
 const (
 	// MaxImageBytes 是单张图片上限。
 	MaxImageBytes = 8 << 20
@@ -301,9 +298,11 @@ const (
 	MaxVideoBytes = 32 << 20
 	// MaxAudioBytes 是单个音频上限。
 	MaxAudioBytes = 16 << 20
+	// MaxFileBytes 是普通附件的单文件上限，不代表可一次读入模型的大小。
+	MaxFileBytes = 32 << 20
 )
 
-// AttachmentLimit 返回某个模态的单文件体积上限；未知模态返回 0。
+// AttachmentLimit 返回媒体或普通附件（空模态）的单文件上限。
 func AttachmentLimit(kind string) int64 {
 	switch kind {
 	case CapabilityImage:
@@ -312,6 +311,8 @@ func AttachmentLimit(kind string) int64 {
 		return MaxVideoBytes
 	case CapabilityAudio:
 		return MaxAudioBytes
+	case "":
+		return MaxFileBytes
 	default:
 		return 0
 	}

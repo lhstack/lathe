@@ -4,7 +4,7 @@ import { isWeb, webApp } from './web'
 //
 // 字段名与 Go 侧 json tag 一一对应。
 
-import type { ApprovalPayload, AskPayload, CompactingPayload, QueuedItem, RetryPayload } from './events'
+import type { ApprovalPayload, AskPayload, CompactingPayload, QueuedItem, RetryPayload, SearchPayload, SearchRecord } from './events'
 
 export interface FileSystemEntry {
   name: string
@@ -60,7 +60,7 @@ export interface ProviderModel {
   /** 单次回复的输出预算（思考 + 正文 + 工具参数共享），0 表示不指定。 */
   maxOutputTokens: number
   reasoning: string
-  /** 模型输入模态，逗号分隔（text,image,video,audio）；决定注册哪些读取工具。 */
+  /** 模型能力，逗号分隔（text,image,video,audio,web_search）。 */
   capabilities: string
   createdAt: number
 }
@@ -102,6 +102,7 @@ export interface Session {
   providerId: string
   modelId: string
   reasoning: string
+  webSearch: boolean
   /** 审批档位：suggest | auto-edit | full-auto。 */
   approval: string
   /** 创建时快照的工作目录；会话创建后不可更改。 */
@@ -160,10 +161,11 @@ export interface DirEntry {
   modTime: number
 }
 
-/** Markdown 引用路径的存在性与类型，用于显示合适的右键操作。 */
+/** 正文链接与右键菜单共用；超出预览限制的媒体无需读取内容。 */
 export interface WorkspacePathInfo {
   exists: boolean
   isDir: boolean
+  size: number
 }
 
 /** 一次工作区目录浏览结果。 */
@@ -206,10 +208,8 @@ export interface MessagePage {
   messages: Message[]
   hasMore: boolean
   earlierTurns: number
-  /** 下一页游标；超大轮次分段时可能落在轮次内部。 */
+  /** 下一页的排他游标。有更早轮次时，它是本页第一条提问的序号。 */
   nextBeforeSeq: number
-  /** true 表示单轮超过分页上限，当前页按消息块截断。 */
-  truncated: boolean
 }
 
 export interface SessionUsage {
@@ -337,6 +337,7 @@ export interface MessageToolCall {  id: string
 }
 
 export interface Message {
+  searches?: SearchRecord[]
   id: string
   sessionId: string
   seq: number
@@ -353,6 +354,8 @@ export interface Message {
   feedback: string
   /** 这条助手消息所属的回合是否被用户主动停止；回放时据此恢复「已停止」。 */
   stopped: boolean
+  /** 本轮结束后由队列接续下一轮（与 done.more 同源）。 */
+  continued: boolean
   /**
    * 这一轮失败的文案，空串表示没失败。
    *
@@ -467,13 +470,14 @@ declare global {
             capabilities: string[],
           ): Promise<void>
           DeleteModel(modelId: string): Promise<void>
+          DeleteModels(providerId: string, modelIds: string[]): Promise<void>
 
           // 会话
           CreateSession(title: string, workDir: string): Promise<Session>
           ListSessions(): Promise<Session[] | null>
           GetSession(sessionId: string): Promise<Session>
           ListMessages(sessionId: string): Promise<Message[] | null>
-          ListMessagePage(sessionId: string, beforeSeq: number, limit: number): Promise<MessagePage>
+          ListMessagePage(sessionId: string, beforeSeq: number, turnLimit: number): Promise<MessagePage>
           RenameSession(sessionId: string, title: string): Promise<void>
           DeleteSession(sessionId: string): Promise<void>
           SetSessionModel(
@@ -506,6 +510,14 @@ declare global {
             localId: string,
             files: AttachmentInput[] | null,
           ): Promise<void>
+          SendTrackedMessageWithOptions(
+            sessionId: string,
+            content: string,
+            reasoning: string,
+            localId: string,
+            files: AttachmentInput[] | null,
+            options: { webSearch: boolean; steer?: boolean },
+          ): Promise<void>
           SendTrackedQueuedMessage(
             sessionId: string,
             content: string,
@@ -516,10 +528,12 @@ declare global {
           ): Promise<void>
           // 会话真实的后台执行与排队状态。
           SessionRunState(sessionId: string): Promise<{
+            queueRevision: number
             running: boolean
             pending: number
             queued?: QueuedItem[]
             retries?: RetryPayload[]
+            searches?: SearchPayload[]
             compacting?: CompactingPayload
           }>
           // 会话当前挂起中的审批与提问（切换会话后靠它恢复卡片）。
@@ -530,6 +544,7 @@ declare global {
           }>
           // 把队列里的某一条提到队头并打断当前回合（引导）。
           SteerQueuedMessage(sessionId: string, localId: string): Promise<void>
+          MoveQueuedMessage(sessionId: string, localId: string, direction: -1 | 1): Promise<void>
           // 把一条尚未开始执行的排队消息撤单。
           CancelQueuedMessage(sessionId: string, localId: string): Promise<void>
           // 原地替换一条排队消息的正文与附件（不改排队位置）。
@@ -552,6 +567,7 @@ declare global {
           ProtocolReasoningLevels(): Promise<Record<string, string[]>>
           ReasoningLevelsForProtocol(protocol: string): Promise<string[]>
           ApprovalModes(): Promise<string[]>
+          SetSessionWebSearch(sessionId: string, enabled: boolean): Promise<void>
           SetSessionApproval(sessionId: string, approval: string): Promise<void>
           ResolveApproval(
             requestId: string,
@@ -599,6 +615,7 @@ declare global {
 
           // 重新生成与内容检索
           RegenerateMessage(sessionId: string): Promise<void>
+          RegenerateMessageWithOptions(sessionId: string, options: { webSearch: boolean; expectedUserId: string }): Promise<void>
           SearchMessages(keyword: string, limit: number): Promise<MessageHit[] | null>
           ExportSessionMarkdown(sessionId: string): Promise<string>
 
@@ -731,6 +748,7 @@ export const backend = {
     capabilities: string[],
   ) => app().UpdateModel(modelId, label, contextWindow, maxOutputTokens, reasoning, capabilities),
   deleteModel: (modelId: string) => app().DeleteModel(modelId),
+  deleteModels: (providerId: string, modelIds: string[]) => app().DeleteModels(providerId, modelIds),
 
   createSession: (title: string, workDir: string) => app().CreateSession(title, workDir),
   listSessions: async () => (await app().ListSessions()) ?? [],
@@ -753,7 +771,10 @@ export const backend = {
     reasoning: string,
     localId: string,
     files: AttachmentInput[] | null,
-  ) => app().SendTrackedMessage(sessionId, content, reasoning, localId, files),
+    webSearch = false,
+  ) => webSearch
+    ? app().SendTrackedMessageWithOptions(sessionId, content, reasoning, localId, files, { webSearch })
+    : app().SendTrackedMessage(sessionId, content, reasoning, localId, files),
   sendTrackedQueuedMessage: (
     sessionId: string,
     content: string,
@@ -761,7 +782,10 @@ export const backend = {
     localId: string,
     files: AttachmentInput[] | null,
     steer: boolean,
-  ) => app().SendTrackedQueuedMessage(sessionId, content, reasoning, localId, files, steer),
+    webSearch = false,
+  ) => webSearch
+    ? app().SendTrackedMessageWithOptions(sessionId, content, reasoning, localId, files, { webSearch, steer })
+    : app().SendTrackedQueuedMessage(sessionId, content, reasoning, localId, files, steer),
   sendQueuedMessage: (
     sessionId: string,
     content: string,
@@ -778,6 +802,8 @@ export const backend = {
       asks: value?.asks ?? [],
     }
   },
+  moveQueuedMessage: (sessionId: string, localId: string, direction: -1 | 1) =>
+    app().MoveQueuedMessage(sessionId, localId, direction),
   steerQueuedMessage: (sessionId: string, localId: string) =>
     app().SteerQueuedMessage(sessionId, localId),
   cancelQueuedMessage: (sessionId: string, localId: string) =>
@@ -795,7 +821,8 @@ export const backend = {
     app().CancelToolCall(sessionId, callId),
   quit: () => app().Quit(),
   setNativeAppearance: (mode: 'light' | 'dark') => app().SetNativeAppearance(mode),
-  regenerateMessage: (sessionId: string) => app().RegenerateMessage(sessionId),
+  regenerateMessage: (sessionId: string, webSearch: boolean, expectedUserId: string) =>
+    app().RegenerateMessageWithOptions(sessionId, { webSearch, expectedUserId }),
   searchMessages: async (keyword: string, limit: number) =>
     (await app().SearchMessages(keyword, limit)) ?? [],
   exportSessionMarkdown: (sessionId: string) => app().ExportSessionMarkdown(sessionId),
@@ -806,6 +833,8 @@ export const backend = {
   reasoningLevelsForProtocol: async (protocol: string) =>
     (await app().ReasoningLevelsForProtocol(protocol)) ?? [],
   approvalModes: async () => (await app().ApprovalModes()) ?? [],
+  setSessionWebSearch: (sessionId: string, enabled: boolean) =>
+    app().SetSessionWebSearch(sessionId, enabled),
   setSessionApproval: (sessionId: string, approval: string) =>
     app().SetSessionApproval(sessionId, approval),
   resolveApproval: (
@@ -828,7 +857,7 @@ export const backend = {
     (await app().ListApprovals(sessionId, limit)) ?? [],
 
   browseDir: (sessionId: string, path: string) => app().BrowseDir(sessionId, path),
-  listMessagePage: (sessionId: string, beforeSeq: number, limit: number) => app().ListMessagePage(sessionId, beforeSeq, limit),
+  listMessagePage: (sessionId: string, beforeSeq: number, turnLimit: number) => app().ListMessagePage(sessionId, beforeSeq, turnLimit),
   workspaceFilePaths: (sessionId: string) => app().WorkspaceFilePaths(sessionId),
   readWorkspaceFile: (sessionId: string, path: string) =>
     app().ReadWorkspaceFile(sessionId, path),

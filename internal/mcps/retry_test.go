@@ -3,8 +3,7 @@ package mcps
 import (
 	"context"
 	"errors"
-	"os"
-	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -127,18 +126,16 @@ func TestWrappedTimeoutIsNotCachedAsFailure(t *testing.T) {
 // （npm 缺包、node 版本不对、脚本路径错），不采集就只能让人干瞪眼。
 func TestStderrIsCapturedOnConnectFailure(t *testing.T) {
 	dir := t.TempDir()
-	script := filepath.Join(dir, "crash.cmd")
-	body := "@echo off\r\n" +
-		"echo Error: Cannot find package 'minimatch' 1>&2\r\n" +
-		"exit /b 1\r\n"
-	if err := os.WriteFile(script, []byte(body), 0o644); err != nil {
-		t.Fatalf("写入测试脚本失败: %v", err)
+	command, args := "/bin/sh", []string{"-c", "echo 'Error: Cannot find package minimatch' >&2; exit 1"}
+	if runtime.GOOS == "windows" {
+		command, args = "cmd.exe", []string{"/d", "/c", "echo Error: Cannot find package minimatch 1>&2 & exit /b 1"}
 	}
 
 	cfg := ServerConfig{
 		Name:      "crashing",
 		Transport: TransportStdio,
-		Command:   script,
+		Command:   command,
+		Args:      args,
 	}
 	registry := NewRegistry([]ScopedConfig{{ServerConfig: cfg, Scope: ScopeGlobal}}, dir)
 	defer registry.Close()

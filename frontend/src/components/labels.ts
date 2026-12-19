@@ -86,6 +86,7 @@ export const CAPABILITY_LABELS: Record<string, string> = {
   image: '图片',
   video: '视频',
   audio: '音频',
+  web_search: '联网搜索',
 }
 
 /** 模态的功能说明，供模型弹窗提示。 */
@@ -93,6 +94,7 @@ export const CAPABILITY_HINTS: Record<string, string> = {
   text: '纯文本输入，所有模型都具备',
   image: '声明后才注册 read_img，模型可主动读取本轮图片附件',
   video: '声明后才注册 read_video，模型可主动读取本轮视频附件',
+  web_search: '在输入框按需开启，需模型与服务商支持，可能额外计费',
   audio: '声明后才注册 read_audio，模型可主动读取本轮音频附件',
 }
 

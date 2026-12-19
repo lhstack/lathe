@@ -37,6 +37,69 @@ func TestOpenCreatesPrivateDataDirectory(t *testing.T) {
 	}
 }
 
+func TestSessionWebSearchSurvivesReopen(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	open := func() *Store {
+		t.Helper()
+		st, err := Open(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { st.Close() })
+		return st
+	}
+	st := open()
+	original, err := st.CreateSession(ctx, Session{ID: "first", Title: "已有对话"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 仅在临时库模拟尚未含搜索开关的旧版会话表。
+	if _, err := st.db.ExecContext(ctx, `ALTER TABLE sessions DROP COLUMN web_search`); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	st = open()
+	old, err := st.GetSession(ctx, original.ID)
+	if err != nil || old.WebSearch || old.Title != original.Title {
+		t.Fatalf("old session = %+v, err=%v", old, err)
+	}
+	if _, err := st.CreateSession(ctx, Session{ID: "second"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetSessionWebSearch(ctx, original.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	st = open()
+	got, err := st.GetSession(ctx, original.ID)
+	if err != nil || !got.WebSearch || got.UpdatedAt != original.UpdatedAt {
+		t.Fatalf("reopened = %+v, err=%v", got, err)
+	}
+	list, err := st.ListSessions(ctx)
+	if err != nil || len(list) != 2 {
+		t.Fatalf("list = %+v, err=%v", list, err)
+	}
+	for _, s := range list {
+		if s.WebSearch != (s.ID == original.ID) {
+			t.Fatalf("unexpected preference for %s: %v", s.ID, s.WebSearch)
+		}
+	}
+	if err := st.SetSessionWebSearch(ctx, original.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	if s, err := st.GetSession(ctx, original.ID); err != nil || s.WebSearch {
+		t.Fatalf("disabled = %+v, err=%v", s, err)
+	}
+	if err := st.SetSessionWebSearch(ctx, "missing", true); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing: %v", err)
+	}
+}
+
 // newTestStore 在临时目录创建独立数据库。
 func newTestStore(t *testing.T) *Store {
 	t.Helper()
@@ -139,11 +202,12 @@ func TestListMessagesPageKeepsTurnsTogether(t *testing.T) {
 		first, last  int64
 		earlierTurns int
 		hasMore      bool
-		truncated    bool
 	}{
-		{name: "newest oversized turn", limit: 1, first: 8, last: 8, earlierTurns: 2, hasMore: true, truncated: true},
-		{name: "newest complete turn", limit: 3, first: 7, last: 8, earlierTurns: 2, hasMore: true},
-		{name: "oversized previous turn chunk", before: 7, limit: 2, first: 5, last: 6, earlierTurns: 2, hasMore: true, truncated: true},
+		{name: "newest turn", limit: 1, first: 7, last: 8, earlierTurns: 2, hasMore: true},
+		{name: "two turns with tool", limit: 2, first: 3, last: 8, earlierTurns: 1, hasMore: true},
+		{name: "older tool turn", before: 7, limit: 1, first: 3, last: 6, earlierTurns: 1, hasMore: true},
+		{name: "legacy cursor inside tool turn", before: 5, limit: 1, first: 1, last: 2},
+		{name: "exact fit", limit: 3, first: 1, last: 8},
 		{name: "oldest page", before: 3, limit: 3, first: 1, last: 2},
 		{name: "default limit", first: 1, last: 8},
 		{name: "before first", before: 1, limit: 3},
@@ -158,11 +222,11 @@ func TestListMessagesPageKeepsTurnsTogether(t *testing.T) {
 			if tc.first == 0 {
 				wantLen = 0
 			}
-			if len(page.Messages) != wantLen || page.HasMore != tc.hasMore || page.EarlierTurns != tc.earlierTurns || page.Truncated != tc.truncated {
-				t.Fatalf("page has %d rows, hasMore=%v, earlierTurns=%d, truncated=%v, want %d, %v, %d, %v", len(page.Messages), page.HasMore, page.EarlierTurns, page.Truncated, wantLen, tc.hasMore, tc.earlierTurns, tc.truncated)
+			if len(page.Messages) != wantLen || page.HasMore != tc.hasMore || page.EarlierTurns != tc.earlierTurns {
+				t.Fatalf("page has %d rows, hasMore=%v, earlierTurns=%d, want %d, %v, %d", len(page.Messages), page.HasMore, page.EarlierTurns, wantLen, tc.hasMore, tc.earlierTurns)
 			}
-			if len(page.Messages) > tc.limit && tc.limit > 0 {
-				t.Fatalf("page exceeded limit: got %d, limit %d", len(page.Messages), tc.limit)
+			if len(page.Messages) > 0 && page.Messages[0].Role != "user" {
+				t.Fatalf("page starts within a turn: %+v", page.Messages[0])
 			}
 			if len(page.Messages) > 0 && page.NextBeforeSeq != page.Messages[0].Seq {
 				t.Fatalf("next cursor = %d, first seq = %d", page.NextBeforeSeq, page.Messages[0].Seq)
@@ -185,11 +249,11 @@ func TestListMessagesPageKeepsTurnsTogether(t *testing.T) {
 		t.Fatal(err)
 	}
 	page, err = st.ListMessagesPage(ctx, "paged", 7, 2)
-	if err != nil || len(page.Messages) != 2 || page.Messages[0].Seq != 5 || !page.HasMore || page.EarlierTurns != 1 || !page.Truncated {
+	if err != nil || len(page.Messages) != 4 || page.Messages[0].Seq != 3 || page.HasMore || page.EarlierTurns != 0 {
 		t.Fatalf("page after deletion and append = %+v, err = %v", page, err)
 	}
 
-	// Walk every page through the intra-turn chunk and sequence gap. Cursors
+	// Walk every page through the sequence gap and the pending last turn. Cursors
 	// must strictly decrease, and the reconstructed history must contain each
 	// surviving row exactly once.
 	var collected []Message
@@ -200,8 +264,14 @@ func TestListMessagesPageKeepsTurnsTogether(t *testing.T) {
 		if err != nil {
 			t.Fatalf("page cursor %d: %v", cursor, err)
 		}
-		if len(page.Messages) > 2 {
-			t.Fatalf("page cursor %d exceeded limit: %d", cursor, len(page.Messages))
+		users := 0
+		for _, row := range page.Messages {
+			if row.Role == "user" {
+				users++
+			}
+		}
+		if users < 1 || users > 2 || page.Messages[0].Role != "user" {
+			t.Fatalf("page cursor %d has %d turns", cursor, users)
 		}
 		for _, row := range page.Messages {
 			if seen[row.Seq] {
@@ -230,6 +300,59 @@ func TestListMessagesPageKeepsTurnsTogether(t *testing.T) {
 			t.Fatalf("row %d = %q, want %q", index, collected[index].ID, wantID)
 		}
 	}
+	if _, err := st.DeleteMessage(ctx, "paged", "u3"); err != nil {
+		t.Fatal(err)
+	}
+	page, err = st.ListMessagesPage(ctx, "paged", 7, 1)
+	if err != nil || len(page.Messages) != 4 || page.Messages[0].ID != "u2" || page.HasMore {
+		t.Fatalf("deleted cursor skipped previous turn: %+v, err = %v", page, err)
+	}
+}
+
+func TestListMessagesPageLongRunningTurn(t *testing.T) {
+	ctx := context.Background()
+	st := newTestStore(t)
+	providerID, modelID := seedProvider(t, st)
+	if _, err := st.CreateSession(ctx, Session{ID: "long", ProviderID: providerID, ModelID: modelID}); err != nil {
+		t.Fatal(err)
+	}
+	appendRow := func(row Message) {
+		t.Helper()
+		row.SessionID = "long"
+		if _, err := st.AppendMessage(ctx, row); err != nil {
+			t.Fatal(err)
+		}
+	}
+	appendRow(Message{ID: "previous", Role: "user"})
+	appendRow(Message{ID: "question", Role: "user"})
+	calls := []ToolCall{{ID: "a", Name: "bash"}, {ID: "b", Name: "grep"}}
+	appendRow(Message{ID: "first", Role: "assistant", Content: "第一段", ToolCalls: calls})
+	for _, call := range calls {
+		appendRow(Message{ID: call.ID, Role: "tool", ToolCallID: call.ID, ToolName: call.Name})
+	}
+	for i := 0; i < 39; i++ {
+		id := fmt.Sprintf("call-%d", i)
+		appendRow(Message{ID: id, Role: "assistant", ToolCalls: []ToolCall{{ID: id, Name: "read"}}})
+		appendRow(Message{ID: id + "-result", Role: "tool", ToolCallID: id})
+	}
+	// 旧的 80 行窗口此时从两条工具结果开始。整轮应从提问开始，并保留两次调用。
+	page, err := st.ListMessagesPage(ctx, "long", 0, 1)
+	if err != nil || len(page.Messages) != 82 || page.NextBeforeSeq != 2 || page.EarlierTurns != 1 || !page.HasMore {
+		t.Fatalf("running page: %d rows, cursor=%d, earlier=%d, err=%v", len(page.Messages), page.NextBeforeSeq, page.EarlierTurns, err)
+	}
+	if page.Messages[0].ID != "question" || len(page.Messages[1].ToolCalls) != 2 || page.Messages[2].ToolCallID != "a" || page.Messages[3].ToolCallID != "b" {
+		t.Fatal("missing question, tool calls or results")
+	}
+	appendRow(Message{ID: "answer", Role: "assistant", Content: "最后一段"})
+	appendRow(Message{ID: "next", Role: "user"})
+	older, err := st.ListMessagesPage(ctx, "long", page.NextBeforeSeq, 1)
+	if err != nil || len(older.Messages) != 1 || older.Messages[0].ID != "previous" || older.HasMore {
+		t.Fatalf("older page changed after append: %+v, err = %v", older, err)
+	}
+	latest, err := st.ListMessagesPage(ctx, "long", 0, 2)
+	if err != nil || len(latest.Messages) != 84 || latest.Messages[82].ID != "answer" || latest.Messages[83].ID != "next" || latest.NextBeforeSeq != 2 {
+		t.Fatalf("expected complete tool turn and new question, got %d rows, err=%v", len(latest.Messages), err)
+	}
 }
 
 func TestListMessagesPageSupportsHistoryWithoutUser(t *testing.T) {
@@ -245,7 +368,7 @@ func TestListMessagesPageSupportsHistoryWithoutUser(t *testing.T) {
 		}
 	}
 	page, err := st.ListMessagesPage(ctx, "s", 0, 1)
-	if err != nil || len(page.Messages) != 1 || page.Messages[0].Seq != 3 || !page.HasMore || page.EarlierTurns != 0 || !page.Truncated {
+	if err != nil || len(page.Messages) != 3 || page.Messages[0].Seq != 1 || page.HasMore || page.EarlierTurns != 0 {
 		t.Fatalf("legacy page = %+v, err = %v", page, err)
 	}
 }
@@ -359,6 +482,45 @@ func TestMarkSummarizedStopsBeforeUnfinishedTurn(t *testing.T) {
 	if firstAfter != "user" {
 		t.Fatalf("first message after boundary = %q, want user", firstAfter)
 	}
+}
+
+// 工具批次结束并转入下一轮后，旧轮结局不能让新问题或新一批运行中的工具被提前覆盖。
+func TestSummaryBoundaryAfterEndedToolBatch(t *testing.T) {
+	ctx := context.Background()
+	st := newTestStore(t)
+	providerID, modelID := seedProvider(t, st)
+	if _, err := st.CreateSession(ctx, Session{ID: "s1", Title: "接续", ProviderID: providerID, ModelID: modelID}); err != nil {
+		t.Fatal(err)
+	}
+	appendRow := func(m Message) int64 {
+		t.Helper()
+		m.SessionID = "s1"
+		saved, err := st.AppendMessage(ctx, m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return saved.Seq
+	}
+	appendRow(Message{ID: "u1", Role: "user", Content: "查看两个文件"})
+	appendRow(Message{ID: "a1", Role: "assistant", ToolCalls: []ToolCall{{ID: "c1", Name: "read", Arguments: "{}"}, {ID: "c2", Name: "read", Arguments: "{}"}}})
+	appendRow(Message{ID: "t1", Role: "tool", ToolCallID: "c1", Content: "文件一"})
+	tail := appendRow(Message{ID: "t2", Role: "tool", ToolCallID: "c2", Content: "文件二"})
+	if err := st.MarkMessageContinued(ctx, "a1"); err != nil {
+		t.Fatal(err)
+	}
+	check := func(stage string) {
+		t.Helper()
+		until, err := st.MarkSummarized(ctx, "s1", "第一轮工具摘要")
+		if err != nil || until != tail {
+			t.Fatalf("%s: boundary=%d want=%d err=%v", stage, until, tail, err)
+		}
+	}
+	check("接续前")
+	appendRow(Message{ID: "u2", Role: "user", Content: "新问题"})
+	check("新问题已落库")
+	appendRow(Message{ID: "a2", Role: "assistant", ToolCalls: []ToolCall{{ID: "c3", Name: "read", Arguments: "{}"}}})
+	appendRow(Message{ID: "t3", Role: "tool", ToolCallID: "c3", Content: "下一轮的工具结果"})
+	check("下一轮仍在执行")
 }
 
 // TestOpenRepairsStaleSummaryBoundary 守住旧库里已写坏的边界会被修正。
@@ -677,6 +839,59 @@ func TestDeleteProviderDetachesSessionsAndModels(t *testing.T) {
 	}
 	if session.ProviderID != "" || session.ModelID != "" {
 		t.Fatalf("session still bound: %+v", session)
+	}
+}
+
+func TestDeleteModelsIsAtomicAndScopedToProvider(t *testing.T) {
+	ctx := t.Context()
+	st := newTestStore(t)
+	providerID, first := seedProvider(t, st)
+	if _, err := st.CreateProvider(ctx, Provider{ID: "p2", Name: "其他"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range []Model{
+		{ID: "second", ProviderID: providerID, Name: "second"},
+		{ID: "keep", ProviderID: providerID, Name: "keep"},
+		{ID: "other", ProviderID: "p2", Name: "second"},
+	} {
+		if _, err := st.CreateModel(ctx, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, id := range []string{first, "second", "keep", "other"} {
+		m, err := st.GetModel(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.CreateSession(ctx, Session{ID: id, ProviderID: m.ProviderID, ModelID: id}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := st.AppendMessage(ctx, Message{ID: "msg", SessionID: first, Role: "user", Content: "保留"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, invalid := range []string{"other", "missing"} {
+		if err := st.DeleteModels(ctx, providerID, []string{first, invalid}); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("batch containing %s: %v", invalid, err)
+		}
+		if session, err := st.GetSession(ctx, first); err != nil || session.ModelID != first {
+			t.Fatalf("session changed after rollback: %+v, %v", session, err)
+		}
+	}
+	if err := st.DeleteModels(ctx, providerID, []string{first, "second"}); err != nil {
+		t.Fatal(err)
+	}
+	for id, want := range map[string]string{first: "", "second": "", "keep": "keep", "other": "other"} {
+		session, err := st.GetSession(ctx, id)
+		if err != nil || session.ModelID != want || session.ProviderID == "" {
+			t.Fatalf("session %s: %+v, %v", id, session, err)
+		}
+		if _, err := st.GetModel(ctx, id); (want == "" && !errors.Is(err, ErrNotFound)) || (want != "" && err != nil) {
+			t.Fatalf("model %s: %v", id, err)
+		}
+	}
+	if msgs, err := st.ListMessages(ctx, first); err != nil || len(msgs) != 1 || msgs[0].Content != "保留" {
+		t.Fatalf("history after deletion: %+v, %v", msgs, err)
 	}
 }
 

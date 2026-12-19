@@ -60,19 +60,22 @@ func TestSaveAcceptsDataURL(t *testing.T) {
 	}
 }
 
-func TestSaveRejectsUnsupportedKind(t *testing.T) {
+func TestSaveOrdinaryAttachments(t *testing.T) {
 	st := NewStore(t.TempDir())
-	if _, err := st.Save(Input{MimeType: "application/pdf", Base64Data: tinyPNG}); err == nil ||
-		!strings.Contains(err.Error(), "不支持的文件类型") {
-		t.Fatalf("err = %v, want unsupported kind", err)
-	}
-}
-
-func TestSaveRejectsUnknownFormat(t *testing.T) {
-	st := NewStore(t.TempDir())
-	if _, err := st.Save(Input{MimeType: "image/tiff", Base64Data: tinyPNG}); err == nil ||
-		!strings.Contains(err.Error(), "不支持的文件格式") {
-		t.Fatalf("err = %v, want unsupported format", err)
+	for _, in := range []Input{
+		{Name: "sample.pdf", MimeType: "application/pdf", Base64Data: tinyPNG},
+		{Name: "scan.tiff", MimeType: "image/tiff", Base64Data: tinyPNG},
+		{Name: "notes.txt", Base64Data: tinyPNG},
+		{Name: "unknown", Base64Data: tinyPNG},
+	} {
+		item, err := st.Save(in)
+		if err != nil || item.Name != in.Name || !strings.HasSuffix(item.Path, ".bin") || item.MimeType == "" {
+			t.Fatalf("metadata=%+v error=%v", item, err)
+		}
+		data, err := st.Read(item)
+		if err != nil || base64.StdEncoding.EncodeToString(data) != tinyPNG {
+			t.Fatalf("file roundtrip: %v", err)
+		}
 	}
 }
 

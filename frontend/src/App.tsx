@@ -52,7 +52,7 @@ import {
   type ChatContextState,
   type ViewKey,
 } from './types/chat'
-import { EVENT_DONE, onEvent, type DonePayload } from './api/events'
+import { EVENT_DONE, EVENT_QUEUED, EVENT_USER, onEvent, type DonePayload, type QueuedPayload, type UserPayload } from './api/events'
 
 /** 左侧图标轨道的入口，顺序即视觉顺序。 */
 const NAV_ITEMS: { key: ViewKey; icon: React.ReactNode }[] = [
@@ -148,6 +148,8 @@ function saveContextOpen(open: boolean): void {
 
 export default function App() {
   const [view, setView] = useState<ViewKey>('chat')
+  // 保存期间也按会话隔离，立即发送或切换面板时仍用刚选的值。
+  const [pendingWebSearch, setPendingWebSearch] = useState<Record<string, boolean>>({})
   const [sessions, setSessions] = useState<Session[]>([])
   const [projects, setProjects] = useState<SidebarProjects>({ dirs: [], removed: [] })
   const projectKey = useRef('')
@@ -159,7 +161,8 @@ export default function App() {
   const [providers, setProviders] = useState<ProviderView[]>([])
   const [protocolLevels, setProtocolLevels] = useState<Record<string, string[]>>({})
   const [activeId, setActiveId] = useState('')
-  const [runningBySession, setRunningBySession] = useState<Record<string, boolean>>({})
+  const liveStatus = useRef(new Map<string, { request: number; running: boolean; revision: number }>())
+  const savedSearch = useRef(new Map<string, { request: number; enabled: boolean }>())
   const [lastRead, setLastRead] = useState<Record<string, number>>(() => {
     try { return JSON.parse(localStorage.getItem('lathe.session-read') || '{}') as Record<string, number> }
     catch { return {} }
@@ -248,13 +251,17 @@ export default function App() {
       const list = await backend.listSessions()
       if (request !== listRequest.current) return null
       setProjects((prev) => mergeSessions(prev, list))
-      setSessions(list)
-      void Promise.all(list.map(async (session) => {
-        try { return [session.id, (await backend.sessionRunState(session.id)).running] as const }
-        catch { return [session.id, false] as const }
-      })).then((states) => {
-        if (request === listRequest.current) setRunningBySession(Object.fromEntries(states))
-      })
+      // 保护请求发出后刚保存的开关和实时运行状态，标题、未读仍接受刷新。
+      setSessions(list.map((session) => {
+        const saved = savedSearch.current.get(session.id)
+        const status = liveStatus.current.get(session.id)
+        if (saved && saved.request < request) savedSearch.current.delete(session.id)
+        return {
+          ...session,
+          webSearch: saved && saved.request >= request ? saved.enabled : session.webSearch,
+          running: status && status.request >= request ? status.running : session.running,
+        }
+      }))
       setActiveId((current) =>
         list.some((s) => s.id === current) ? current : (list[0]?.id ?? ''),
       )
@@ -269,11 +276,22 @@ export default function App() {
   // ChatPanel 只在当前会话挂载。切换到别的会话后，后台会话的 agent:done
   // 仍然必须由 App 层接收，否则侧栏只能等用户再次点击会话时才刷新。
   useEffect(() => {
+    const updateRunning = (id: string, running: boolean, revision?: number) => {
+      const last = liveStatus.current.get(id)?.revision ?? -1
+      if (revision != null && revision < last) return
+      liveStatus.current.set(id, { request: listRequest.current, running, revision: revision ?? last })
+      setSessions((prev) => prev.map((s) => s.id === id && s.running !== running ? { ...s, running } : s))
+    }
+    const offUser = onEvent<UserPayload>(EVENT_USER, (payload) => updateRunning(payload.sessionId, true))
+    const offQueued = onEvent<QueuedPayload>(EVENT_QUEUED, (payload) => {
+      if (payload.running != null) updateRunning(payload.sessionId, payload.running, payload.queueRevision)
+    })
     const offDone = onEvent<DonePayload>(EVENT_DONE, (payload) => {
       if (!payload?.sessionId) return
+      updateRunning(payload.sessionId, Boolean(payload.more), payload.queueRevision)
       void refreshSessions()
     })
-    return offDone
+    return () => { offUser(); offQueued(); offDone() }
   }, [refreshSessions])
 
   const refreshProviders = useCallback(async () => {
@@ -532,10 +550,6 @@ export default function App() {
     }
   }
 
-  // 切换会话。必须同时重拉会话列表：分支会在库里新建一个会话，
-  // 只改 activeId 而不刷新列表的话，侧栏要到下一次别的操作（例如删会话）才把它带出来。
-  // 先刷新再切：直连一个列表里不存在的 id 会让主区落到空状态，
-  // 因此刷新后找不到目标时明确报错，不假裝切换成功。
   const markSessionRead = useCallback((sessionId: string) => {
     if (!sessionId) return
     const readAt = Date.now()
@@ -557,22 +571,48 @@ export default function App() {
       setDrawer(null)
       setView('chat')
       setRefreshKey((prev) => prev + 1)
-      const list = await refreshSessions()
-      if (!list || intent !== selection.current) return
-      if (!list.some((s) => s.id === sessionId)) {
-        message.warning('会话列表里没有这个会话，请刷新后重试')
-        return
+      // 普通导航立即切换。新分支或搜索命中可能还不在本地列表，单独按 id 读取，
+      // 只有下一次导航才能废弃这次选择。
+      if (!sessions.some((s) => s.id === sessionId)) {
+        try {
+          const target = await backend.getSession(sessionId)
+          if (intent !== selection.current) return
+          if (target.id !== sessionId) throw new Error('会话不存在')
+          ++listRequest.current
+          setSessions((prev) => [target, ...prev.filter((s) => s.id !== sessionId)])
+          setProjects((prev) => mergeSessions(prev, [target]))
+        } catch (err) {
+          if (intent === selection.current) message.warning(actionError('打开会话失败', err))
+          return
+        }
       }
       markSessionRead(sessionId)
       setActiveId(sessionId)
     },
-    [refreshSessions, message, markSessionRead],
+    [sessions, message, markSessionRead],
   )
 
+  // 列表已由 App 的全局 done 订阅刷新，当前面板只需更新右栏。
   const handleFinished = useCallback(() => {
-    void refreshSessions()
     setRefreshKey((prev) => prev + 1)
-  }, [refreshSessions])
+  }, [])
+
+  const handleWebSearchChange = async (id: string, enabled: boolean) => {
+    setPendingWebSearch((prev) => ({ ...prev, [id]: enabled }))
+    try {
+      await backend.setSessionWebSearch(id, enabled)
+      savedSearch.current.set(id, { request: listRequest.current, enabled })
+      setSessions((prev) => prev.map((s) => s.id === id ? { ...s, webSearch: enabled } : s))
+    } catch (err) {
+      message.error(actionError('保存联网搜索设置失败', err))
+    } finally {
+      setPendingWebSearch((prev) => {
+        const next = { ...prev }
+        delete next[id]
+        return next
+      })
+    }
+  }
 
   const handleSessionChanged = useCallback(() => {
     void refreshSessions()
@@ -689,7 +729,7 @@ export default function App() {
         onDoubleClick={() => startRename(session)}
       >
         {(() => {
-          const status = runningBySession[session.id] || session.running || (active && context.running) ? 'running' : session.lastReplyAt > 0 && session.lastReplyAt > (lastRead[session.id] ?? 0) ? 'unread' : 'idle'
+          const status = (active ? context.running : session.running) ? 'running' : session.lastReplyAt > 0 && session.lastReplyAt > (lastRead[session.id] ?? 0) ? 'unread' : 'idle'
           return <span className={`session-state ${status}`} title={status === 'running' ? '进行中' : status === 'unread' ? '已完成（未读）' : '空闲中（已读或无消息）'}>{status === 'running' ? '进行中' : status === 'unread' ? '未读' : '空闲'}</span>
         })()}
         <span className="session-row-title" title={session.title || '未命名'}>
@@ -1039,6 +1079,8 @@ export default function App() {
             providers={providers}
             protocolLevels={protocolLevels}
             onFinished={handleFinished}
+            pendingWebSearch={pendingWebSearch[activeSession.id]}
+            onWebSearchChange={handleWebSearchChange}
             onSessionChanged={handleSessionChanged}
             onSelectSession={handleSelectSession}
             onCreateSession={() => void handleCreate()}

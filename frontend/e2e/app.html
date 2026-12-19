@@ -11,7 +11,7 @@
       const now = Date.now()
       const session = {
         id: 'e2e-session', title: 'E2E 会话', providerId: 'provider-1', modelId: 'model-1',
-        reasoning: 'medium', approval: 'suggest', workDir: '/workspace/e2e', useDefaultDir: false,
+        reasoning: 'medium', approval: 'suggest', webSearch: false, workDir: '/workspace/e2e', useDefaultDir: false,
         compactionProviderId: '', compactionModelId: '', compactionSync: false, contextUsed: 4096,
         pinned: false, archived: false, createdAt: now - 3600000, lastReplyAt: now,
         running: false, updatedAt: now,
@@ -20,14 +20,19 @@
         id: 'model-1', providerId: 'provider-1', name: 'e2e-model', label: 'E2E Model',
         contextWindow: 64000, maxOutputTokens: 0, reasoning: 'medium', capabilities: 'text,image', createdAt: now,
       }
+      if (new URLSearchParams(location.search).has('webSearch')) model.capabilities += ',web_search'
       let providers = [{
         id: 'provider-1', name: 'E2E Provider', baseURL: 'https://api.example.test/v1',
         protocol: 'openai-chat', hasAPIKey: true, apiKeyPreview: 'sk-e••••1234', models: [model],
       }]
       const sessions = [session]
+      if (new URLSearchParams(location.search).has('switchSessions')) {
+        sessions.push({ ...session, id: 'second-session', title: '另一段长对话', updatedAt: now - 60000 })
+      }
       let seq = 0
       const messages = []
-      for (let turn = 1; turn <= 100; turn += 1) {
+      const fourTurns = new URLSearchParams(location.search).get('fourTurns')
+      for (let turn = 1; turn <= (fourTurns ? 4 : 100); turn += 1) {
         seq += 1
         messages.push({
           id: `message-${seq}`, sessionId: session.id, seq, role: 'user', content: `问题 ${turn}`,
@@ -65,7 +70,9 @@
         seq += 1
         messages.push({
           id: `message-${seq}`, sessionId: session.id, seq, role: 'assistant',
-          content: `回答 ${turn}。这是用于滚动和轮次位置测试的历史消息。`,
+          content: fourTurns
+            ? (`回答 ${turn}。\n\n`).repeat(turn < 3 ? 40 : fourTurns === 'long' ? 32 : 1)
+            : `回答 ${turn}。这是用于滚动和轮次位置测试的历史消息。`,
           reasoning: '', toolName: '', toolCallId: '', toolCalls: [], attachments: [], feedback: '',
           stopped: false, error: '', promptTokens: 120, completionTokens: 80,
           createdAt: now - (400 - seq) * 60000,
@@ -105,31 +112,122 @@
         agentsMDInjected: true, agentsMDPath: '/workspace/e2e/AGENTS.md', agentsMDRunes: 1840,
         contextTokens: 64000, compactionThreshold: 52000,
       }
-      const pageOfMessages = (beforeSeq, limit) => {
-        const eligible = beforeSeq > 0 ? messages.filter((item) => item.seq < beforeSeq) : messages
-        const pageMessages = eligible.slice(-limit)
-        const firstSeq = pageMessages[0]?.seq ?? 0
-        const earlierTurns = messages.filter((item) => item.seq < firstSeq && item.role === 'user').length
+      // 旧的 80 行窗口会从同批 bash、grep 的结果开始，漏掉提问和两次调用。
+      function splitTurnHistory(sessionId, older) {
+        const rows = []
+        const add = (role, content, fields) => {
+          const seq = rows.length + 1
+          rows.push({ ...messages[0], id: `split-${seq}`, sessionId, seq, role, content, ...fields })
+        }
+        const call = (id, name) => ({ id, name, arguments: JSON.stringify({ path: `${id}.txt` }) })
+        const result = ({ id, name }) => add('tool', `结果 ${id}`, { toolName: name, toolCallId: id })
+        const batch = (content, ...toolCalls) => {
+          add('assistant', content, { toolCalls })
+          toolCalls.forEach(result)
+        }
+        add('user', '前一轮')
+        add('assistant', '前一轮完成')
+        add('user', '长工具任务')
+        for (let i = 0; i < 40; i++) batch(i ? '' : '最早的回复', call(`early-${i}`, 'read'))
+        batch('分页处的回复', call('left', 'bash'), call('right', 'grep'))
+        for (let i = 0; i < 38; i++) batch('', call(`late-${i}`, 'read'))
+        const last = [call('ready', 'read'), call('pending', 'find')]
+        add('assistant', '最近的回复', { toolCalls: last })
+        result(last[0])
+        if (older) {
+          result(last[1])
+          add('assistant', '长任务结束')
+          for (let turn = 3; turn <= 12; turn++) {
+            add('user', `新问题 ${turn}`)
+            add('assistant', `新回答 ${turn}`)
+          }
+        }
+        return rows
+      }
+      const pageOfMessages = (beforeSeq, turnLimit, history = messages) => {
+        const eligible = beforeSeq > 0 ? history.filter((item) => item.seq < beforeSeq) : history
+        const users = eligible.filter(item => item.role === 'user')
+        const earlierTurns = Math.max(0, users.length - turnLimit)
+        const firstSeq = users[earlierTurns]?.seq ?? 0
+        const pageMessages = eligible.filter(item => item.seq >= firstSeq)
         return {
           messages: pageMessages,
-          hasMore: firstSeq > 1,
+          hasMore: earlierTurns > 0,
           earlierTurns,
           nextBeforeSeq: firstSeq,
-          truncated: false,
         }
       }
       const handlers = {
         ListProviders: async () => providers,
-        ListSessions: async () => sessions,
+        ListSessions: async () => sessions.map((item) => ({ ...item })),
+        SetSessionWebSearch: async (id, enabled) => {
+          if (new URLSearchParams(location.search).has('failSearchSave')) throw new Error('无法写入会话')
+          const item = sessions.find((entry) => entry.id === id)
+          if (!item) throw new Error('会话不存在')
+          item.webSearch = enabled
+        },
         ProtocolReasoningLevels: async () => ({ 'openai-chat': ['none', 'minimal', 'low', 'medium', 'high'] }),
         RuntimeInfo: async () => runtimeInfo,
-        SessionRunState: async () => ({ running: false, pending: 0, queued: [], retries: [], compacting: null }),
+        SessionRunState: async (id) => ({
+          running: id === 'second-session' && new URLSearchParams(location.search).has('running'),
+          queueRevision: 0, pending: 0, queued: [], retries: [], compacting: null,
+        }),
         SessionUsage: async () => ({ promptTokens: 12000, completionTokens: 8000, cachedTokens: 0, cacheInputTokens: 0 }),
         UsageTotals: async () => ({ promptTokens: 12000, completionTokens: 8000, cachedTokens: 0, cacheInputTokens: 0 }),
         UsageBySession: async () => [{ sessionId: session.id, title: session.title, promptTokens: 12000, completionTokens: 8000, cacheInputTokens: 0, cachedTokens: 0, messages: messages.length, updatedAt: now }],
-        GetSession: async () => session,
-        ListMessagePage: async (_sessionId, beforeSeq, limit) => pageOfMessages(beforeSeq, limit),
-        PendingInteractions: async () => ({ sessionId: session.id, approvals: [], asks: [] }),
+        GetSession: async (id) => sessions.find((item) => item.id === id) ?? session,
+        ListMessagePage: async (sessionId, beforeSeq, turnLimit) => {
+          const params = new URLSearchParams(location.search)
+          if (sessionId === 'second-session' && params.has('splitTurn')) {
+            if (!beforeSeq && params.has('holdHistory')) {
+              await new Promise(resolve => window.addEventListener('release-history', resolve, { once: true }))
+            }
+            return pageOfMessages(beforeSeq, turnLimit, splitTurnHistory(sessionId, params.has('older')))
+          }
+          const page = pageOfMessages(beforeSeq, turnLimit)
+          if (sessions.length > 1 && sessionId === session.id) {
+            page.messages = page.messages.map((item) => {
+              if (item.role === 'tool' && item.toolCallId === 'tool-12') return { ...item, content: '用户拒绝执行工具 "bash"：测试拒绝。' }
+              if (item.role !== 'assistant') return item
+              if (item.content.startsWith('回答 96。')) return { ...item, stopped: true }
+              if (item.content.startsWith('回答 97。')) return { ...item, error: '请求失败', stopped: true, continued: true }
+              if (item.content.startsWith('回答 98。')) return { ...item, continued: true }
+              if (item.content === '第 99 轮工具任务完成。') return { ...item, stopped: true, continued: true }
+              return item
+            })
+          }
+          if (new URLSearchParams(location.search).has('emptyTurn') && sessionId === session.id && !beforeSeq) {
+            page.messages = page.messages.slice(0, -1)
+            page.messages[page.messages.length - 1] = { ...page.messages.at(-1), error: '首字前失败' }
+          }
+          // 工具调用合并后仅剩几轮的历史，以及整页都是对话的情况。各轮回复高度差异很大。
+          if (sessionId === 'second-session' && !beforeSeq && new URLSearchParams(location.search).has('unevenHistory')) {
+            if (new URLSearchParams(location.search).has('holdHistory')) {
+              await new Promise(resolve => window.addEventListener('release-history', resolve, { once: true }))
+            }
+            const rows = []
+            const lengths = params.has('fullPage')
+              ? [...Array.from({ length: 37 }, (_, i) => [68, 12, 35, 2, 3, 20, 1, 16][i % 8]), 12, 2, 32]
+              : params.has('shortTail') ? [68, 12, 115, 2] : [19, 4, 68, 12, 115, 38]
+            const earlierTurns = params.has('fullPage') ? 10 : 18 - lengths.length
+            for (const [index, paragraphs] of lengths.entries()) {
+              const turn = earlierTurns + index + 1
+              const seq = 2 * turn - 1
+              rows.push({ ...messages[0], id: `prompt-${turn}`, sessionId, seq, content: `问题 ${turn}` })
+              rows.push({ ...messages[1], id: `reply-${turn}`, sessionId, seq: seq + 1,
+                content: `第 ${turn} 轮的跨屏回复。\n\n`.repeat(paragraphs) + `末行 ${turn}` })
+            }
+            return { ...page, messages: rows, earlierTurns, nextBeforeSeq: rows[0].seq }
+          }
+          if (sessionId === 'second-session') {
+            page.messages = page.messages.map((item) => ({
+              ...item, sessionId, id: 'second-' + item.id,
+              content: item.seq === seq ? '跨屏长回复\n\n'.repeat(45) + '第二个会话的最后一行' : item.content,
+            }))
+          }
+          return page
+        },
+        PendingInteractions: async (sessionId) => ({ sessionId, approvals: [], asks: [] }),
         SessionTodos: async () => [
           { id: 'todo-1', content: '梳理项目目录和入口', activeForm: '正在梳理项目目录和入口', status: 'completed' },
           { id: 'todo-2', content: '检查文件浏览与编辑流程', activeForm: '正在检查文件浏览与编辑流程', status: 'in_progress' },
@@ -185,6 +283,11 @@
           { name: 'image.png', path: 'image.png', isDir: false, editable: false, size: 12, modTime: now },
           { name: 'src', path: 'src', isDir: true, editable: false, size: 0, modTime: now },
         ], truncated: false }),
+        WorkspacePathInfo: async (_sessionId, path) => {
+          const entry = fileEntries.find((item) => item.name === path || item.path === path)
+          return { exists: Boolean(entry), isDir: Boolean(entry?.isDir), size: entry?.size ?? 0 }
+        },
+        RevealWorkspace: async () => {},
         ReadWorkspaceFile: async (_sessionId, path) => ({ path, content: workspaceContent, size: new TextEncoder().encode(workspaceContent).length, language: 'markdown', revision: `workspace-r${workspaceRevision}`, editable: !path.endsWith('.png'), totalLines: workspaceContent ? workspaceContent.split('\n').length : 0, binary: path.endsWith('.png'), truncated: false }),
         SaveWorkspaceText: async (_sessionId, _path, content, expectedRevision) => {
           if (expectedRevision !== `workspace-r${workspaceRevision}`) throw new Error('文件已被外部修改，请重新载入后再编辑')
@@ -214,11 +317,42 @@
           providers = providers.map((item) => item.id === providerId ? { ...item, models: [...(item.models || []), created] } : item)
           return created
         },
+        RegenerateMessageWithOptions: async () => {},
         ListMessages: async () => messages,
       }
+      // 队列冒烟使用独立内存快照。只通过 agent:queued 更新页面，模拟真实回执与异步失败。
+      if (new URLSearchParams(location.search).has('queueSmoke')) {
+        window.__queueHandlers = handlers
+        let queueRevision = 0
+        const bySession = new Map()
+        const rows = id => bySession.get(id) ?? []
+        function publish(id, items, steer = false) {
+          bySession.set(id, items)
+          window.__e2eEmit('agent:queued', { sessionId: id, queueRevision: ++queueRevision, running: true, pending: items.length, items, steer })
+        }
+        const oldState = handlers.SessionRunState
+        handlers.SessionRunState = async id => ({ ...await oldState(id), queueRevision, queued: rows(id), pending: rows(id).length })
+        window.__seedQueue = (items) => publish(session.id, items)
+        handlers.MoveQueuedMessage = async (id, localId, direction) => {
+          const next = [...rows(id)]
+          const i = next.findIndex(row => row.localId === localId)
+          if (localId === 'rejected' || i < 0 || !next[i+direction]) throw new Error('这条消息已经不在队列里')
+          const moved = next.splice(i, 1)[0]
+          next.splice(i + direction, 0, moved)
+          publish(id, next)
+        }
+        handlers.SteerQueuedMessage = async (id, localId) => {
+          const next = [...rows(id)]
+          next.unshift(...next.splice(next.findIndex(row => row.localId === localId), 1))
+          publish(id, next, true)
+        }
+        handlers.CancelQueuedMessage = async (id, localId) => publish(id, rows(id).filter(row => row.localId !== localId))
+        handlers.QueuedMessageDetail = async (id, localId) => rows(id).find(row => row.localId === localId)
+        handlers.EditQueuedMessage = async (id, localId, content) => publish(id, rows(id).map(row => row.localId === localId ? { ...row, content } : row))
+      }
       const webMode = new URLSearchParams(window.location.search).get('transport') === 'web'
+      window.__e2eHandlers = handlers
       if (webMode) {
-        window.__e2eHandlers = handlers
         window.fetch = async (input, init = {}) => {
           const pathname = new URL(input, window.location.href).pathname
           if (pathname === '/api/auth') return new Response(null, { status: 204 })

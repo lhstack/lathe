@@ -44,7 +44,7 @@ var (
 //
 // 必须与当前发布版本和 frontend/package.json 的 version 一致：
 // 两处飘开后，右键属性里看到的版本与发布标签会各说各话。
-var appVersion = [4]uint16{0, 0, 3, 0}
+var appVersion = [4]uint16{0, 0, 4, 0}
 
 // appVersionString 是 appVersion 的字符串形式，由它派生而不是另写一份字面量。
 //

@@ -3,6 +3,8 @@ import { Empty, Input } from 'antd'
 import { CaretDownOutlined, CaretRightOutlined, SearchOutlined } from '@ant-design/icons'
 import { looksLikeDiff } from './DiffBlock'
 import DiffBlock from './DiffBlock'
+import type { SearchRecord } from '../api/events'
+import { SEARCH_STATUS, SearchDetail, searchSummary } from './SearchCard'
 import {
   formatDuration,
   summarizeToolArguments,
@@ -23,7 +25,8 @@ interface Props {
 interface TraceRow {
   key: string
   turn: number
-  kind: 'request' | 'reasoning' | 'answer' | 'tool'
+  kind: 'request' | 'reasoning' | 'answer' | 'tool' | 'search'
+  search?: SearchRecord
   /** 消息类型或工具名。 */
   title: string
   /** 工具参数摘要。 */
@@ -134,15 +137,17 @@ function TracePanel({ items, earlierTurns = 0, hasOlderMessages = false, loading
                   {row.durationMs > 0 ? (
                     <span className="trace-duration">{formatDuration(row.durationMs)}</span>
                   ) : null}
-                  {row.kind === 'tool' ? (
+                  {row.kind === 'tool' || row.search ? (
                     <span className={`tool-badge ${row.status}`}>
-                      {STATUS_TEXT[row.status] ?? row.status}
+                      {row.search ? SEARCH_STATUS[row.search.status] : STATUS_TEXT[row.status] ?? row.status}
                     </span>
                   ) : null}
                 </button>
                 {open ? (
                   <div className="trace-detail">
-                    {row.diff ? (
+                    {row.search ? (
+                      <SearchDetail record={row.search} />
+                    ) : row.diff ? (
                       <DiffBlock text={row.detail} />
                     ) : (
                       <pre className="trace-output">{row.detail || '（无内容）'}</pre>
@@ -179,7 +184,6 @@ function buildRows(items: ChatItem[], earlierTurns: number): TraceRow[] {
         detail: item.content,
         diff: false,
       })
-      return
     }
     if (item.role === 'system') {
       return
@@ -198,6 +202,26 @@ function buildRows(items: ChatItem[], earlierTurns: number): TraceRow[] {
         diff: false,
       })
     }
+
+    item.searches?.forEach((search) => {
+      rows.push({
+        key: `search-${search.id}`,
+        turn,
+        kind: 'search',
+        title: '联网搜索',
+        subtitle: searchSummary(search),
+        status: search.status,
+        durationMs: 0,
+        detail: [
+          ...(search.steps ?? []).map((step) => `${step.query ?? ''} ${step.url ?? ''}`),
+          ...[...(search.pages ?? []), ...(search.citations ?? [])].map((link) => `${link.title} ${link.url}`),
+          search.error,
+        ].join('\n'),
+        diff: false,
+        search,
+      })
+    })
+    if (item.role === 'user') return
 
     item.tools.forEach((tool) => {
       rows.push(toolRow(turn, item.id, tool))

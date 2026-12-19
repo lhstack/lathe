@@ -147,12 +147,14 @@ func TestNewProtocolSDKRetriesDisabled(t *testing.T) {
 	}
 }
 
-func TestResponsesStreamFailureAfterSummary(t *testing.T) {
+func TestResponsesExhaustsRetriesAfterSummary(t *testing.T) {
 	var count atomic.Int32
 	cm := newRetryStreamModel(t, config.ProtocolOpenAIResponses, func(w http.ResponseWriter) {
 		count.Add(1)
 		w.Header().Set("Content-Type", "text/event-stream")
-		io.WriteString(w, `data: {"type":"response.reasoning_summary_text.delta","delta":"why"}
+		io.WriteString(w, `data: {"type":"response.reasoning_text.delta","delta":"仅压缩计数"}
+
+data: {"type":"response.reasoning_summary_text.delta","delta":"why"}
 
 data: {"type":"response.failed","response":{"error":{"message":"bad upstream"}}}
 
@@ -168,7 +170,7 @@ data: {"type":"response.failed","response":{"error":{"message":"bad upstream"}}}
 		t.Fatalf("chunk=%+v err=%v", first, err)
 	}
 	_, err = reader.Recv()
-	if err == nil || !strings.Contains(err.Error(), "bad upstream") || count.Load() != 1 {
+	if err == nil || !strings.Contains(err.Error(), "bad upstream") || count.Load() != 2 {
 		t.Fatalf("requests=%d err=%v", count.Load(), err)
 	}
 }

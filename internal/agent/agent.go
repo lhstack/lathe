@@ -40,8 +40,10 @@ type Options struct {
 	// OnSummarized 在历史压缩完成后被调用，用于先落库再让摘要生效。
 	// 未设置时只清理内存历史，不做持久化。
 	OnSummarized func(ctx context.Context, summary string) error
-	// OnSummaryWarning 在未到硬上限且自动摘要请求失败时通知宿主，原历史仍可继续用。
-	OnSummaryWarning func(ctx context.Context, err error)
+	// OnSummaryStarted 在真正调用压缩中间件前报告参与摘要的历史条数。
+	OnSummaryStarted func(messages int)
+	// OnSummaryFinished 在自动压缩完成（含持久化）或失败、取消时收尾。
+	OnSummaryFinished func(messages int, err error)
 	// Tools 是暴露给模型的工具。
 	Tools []Tool
 	// Approver 在需要人工确认的工具执行前被调用。
@@ -282,11 +284,10 @@ func Build(ctx context.Context, opts Options) (adk.Agent, error) {
 func newSummarizeHandler(ctx context.Context, opts Options, emitInternalEvents bool) (adk.ChatModelAgentMiddleware, error) {
 	threshold := CompactionThreshold(opts.ContextTokens)
 	cfg := &summarization.Config{
-		Model: opts.SummaryModel,
-		// Eino 使用严格大于，减 1 才能在刚好达到阈值时触发。
-		Trigger: &summarization.TriggerCondition{ContextTokens: max(1, threshold-1)},
-		// 框架只会把该路径写进摘要文本，transcript 由宿主负责落盘。
-		TranscriptFilePath: opts.TranscriptPath,
+		Model:              opts.SummaryModel,
+		UserInstruction:    summaryInstruction,
+		Trigger:            &summarization.TriggerCondition{ContextTokens: max(1, threshold-1)},
+		Finalize:           summaryFinalizer(opts.TranscriptPath),
 		EmitInternalEvents: emitInternalEvents,
 	}
 	// 自建估算器：框架默认的 chars/4 对中文低估约 4 倍，

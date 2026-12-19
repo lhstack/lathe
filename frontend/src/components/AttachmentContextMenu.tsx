@@ -58,7 +58,7 @@ export async function copyAttachmentPath(item: AttachmentView): Promise<void> {
 }
 
 /** 另存为：用浏览器下载通道落一份到用户选择的位置。 */
-export function saveAttachment(item: AttachmentView, dataUrl: string): void {
+export function saveAttachment(item: Pick<AttachmentView, 'name'>, dataUrl: string): void {
   const link = document.createElement('a')
   link.href = dataUrl
   link.download = item.name || 'attachment'

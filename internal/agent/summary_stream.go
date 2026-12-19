@@ -13,18 +13,15 @@ import (
 	"github.com/cloudwego/eino/schema"
 )
 
-const summaryTimeout = 5 * time.Minute
+const summaryTimeout = 20 * time.Minute
 
-type summaryRequestError struct{ cause error }
-
-func (e *summaryRequestError) Error() string { return e.cause.Error() }
-func (e *summaryRequestError) Unwrap() error { return e.cause }
+var ErrSummaryOutputLimit = errors.New("摘要达到输出上限（max_tokens），已丢弃不完整的摘要。请调高摘要模型的最大输出或降低推理级别")
 
 // SummaryModel 让只调用 Generate 的摘要中间件按会话选择同步或流式端点。
 // 仅在真正压缩时解析模型，避免失效的摘要配置阻止正常对话。
 type SummaryModel struct {
 	Resolve    func(context.Context) (cm model.BaseChatModel, synchronous bool, err error)
-	OnProgress func(runes int)
+	OnProgress func(runes, reasoningRunes int)
 }
 
 func (m *SummaryModel) Stream(ctx context.Context, input []*schema.Message, opts ...model.Option) (*schema.StreamReader[*schema.Message], error) {
@@ -53,12 +50,58 @@ func (m *SummaryModel) Generate(ctx context.Context, input []*schema.Message, op
 		return nil, ctx.Err()
 	}
 	if summaryCtx.Err() == context.DeadlineExceeded {
-		err = fmt.Errorf("压缩摘要超时（5 分钟），已保留原始历史：%w", context.DeadlineExceeded)
-	}
-	if err != nil {
-		return nil, &summaryRequestError{cause: err}
+		return nil, fmt.Errorf("压缩摘要超时（%d 分钟），已保留原始历史：%w", summaryTimeout/time.Minute, context.DeadlineExceeded)
 	}
 	return msg, err
+}
+
+// SummaryProgress 在探读和最终消费时各自从零计数。思考只计可见字符，不进入摘要。
+type SummaryProgress struct {
+	Runes, ReasoningRunes int
+	last                  time.Time
+}
+
+// Add 返回本块正文以及是否需要推送进度。首个正文块不受上一条思考进度节流影响。
+func (p *SummaryProgress) Add(chunk *schema.Message) (string, bool) {
+	var parts strings.Builder
+	for _, part := range chunk.AssistantGenMultiContent {
+		if part.Type == schema.ChatMessagePartTypeText {
+			parts.WriteString(part.Text)
+		}
+	}
+	if parts.Len() == 0 {
+		for _, part := range chunk.MultiContent {
+			if part.Type == schema.ChatMessagePartTypeText {
+				parts.WriteString(part.Text)
+			}
+		}
+	}
+	body := chunk.Content
+	if parts.Len() > 0 {
+		body = parts.String()
+	}
+	firstBody := p.Runes == 0 && body != ""
+	p.Runes += utf8.RuneCountInString(body)
+	p.ReasoningRunes += utf8.RuneCountInString(chunk.ReasoningContent)
+	if firstBody || (body != "" || chunk.ReasoningContent != "") && time.Since(p.last) >= 200*time.Millisecond {
+		p.last = time.Now()
+		return body, true
+	}
+	return body, false
+}
+
+// CheckLimit 在探读阶段与最终消费阶段都生效。无正文的完成标记仍由最终消费处理。
+func (p *SummaryProgress) CheckLimit(chunk *schema.Message) error {
+	if p.Runes > MaxSummaryRunes {
+		return ErrSummaryTooLong
+	}
+	if p.Runes > 0 && chunk.ResponseMeta != nil {
+		switch strings.ToLower(chunk.ResponseMeta.FinishReason) {
+		case "max_tokens", "length":
+			return ErrSummaryOutputLimit
+		}
+	}
+	return nil
 }
 
 func (m *SummaryModel) generate(ctx context.Context, input []*schema.Message, opts ...model.Option) (*schema.Message, error) {
@@ -74,8 +117,7 @@ func (m *SummaryModel) generate(ctx context.Context, input []*schema.Message, op
 	// 中间件只使用正文。按块汇总，不保留思考内容，也不把摘要混进对话 delta。
 	var text strings.Builder
 	var finish string
-	var last time.Time
-	count, reported := 0, 0
+	var progress SummaryProgress
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -93,19 +135,13 @@ func (m *SummaryModel) generate(ctx context.Context, input []*schema.Message, op
 		if meta := chunk.ResponseMeta; meta != nil && meta.FinishReason != "" {
 			finish = meta.FinishReason
 		}
-		start := text.Len()
-		for _, part := range chunk.AssistantGenMultiContent {
-			if part.Type == schema.ChatMessagePartTypeText {
-				text.WriteString(part.Text)
-			}
+		body, report := progress.Add(chunk)
+		if err := progress.CheckLimit(chunk); err != nil {
+			return nil, err
 		}
-		if text.Len() == start {
-			text.WriteString(chunk.Content)
-		}
-		count += utf8.RuneCountInString(text.String()[start:])
-		if m.OnProgress != nil && count > reported && time.Since(last) >= 200*time.Millisecond {
-			m.OnProgress(count)
-			last, reported = time.Now(), count
+		text.WriteString(body)
+		if report && m.OnProgress != nil {
+			m.OnProgress(progress.Runes, progress.ReasoningRunes)
 		}
 	}
 	if err := ctx.Err(); err != nil {
@@ -114,6 +150,8 @@ func (m *SummaryModel) generate(ctx context.Context, input []*schema.Message, op
 	// 部分 SDK 将网关提前断开也表示成 EOF。不能将残缺正文当成有效摘要。
 	switch strings.ToLower(finish) {
 	case "stop", "end_turn", "stop_sequence":
+	case "max_tokens", "length":
+		return nil, ErrSummaryOutputLimit
 	case "":
 		return nil, fmt.Errorf("摘要缺少完成标记：%w", io.ErrUnexpectedEOF)
 	default:
@@ -122,8 +160,8 @@ func (m *SummaryModel) generate(ctx context.Context, input []*schema.Message, op
 	if strings.TrimSpace(text.String()) == "" {
 		return nil, errors.New("摘要模型没有返回正文")
 	}
-	if m.OnProgress != nil && count > reported {
-		m.OnProgress(count)
+	if m.OnProgress != nil {
+		m.OnProgress(progress.Runes, progress.ReasoningRunes)
 	}
 	return schema.AssistantMessage(text.String(), nil), nil
 }

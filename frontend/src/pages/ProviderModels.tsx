@@ -1,0 +1,239 @@
+import { memo, useCallback, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { Button, Checkbox, Input, Modal, Tag, Tooltip } from 'antd'
+import { DeleteOutlined, EditOutlined, InfoCircleOutlined, SearchOutlined } from '@ant-design/icons'
+import type { ProviderModel } from '../api/backend'
+import { CAPABILITY_HINTS, CAPABILITY_LABELS, REASONING_LABELS, parseCapabilities } from '../components/labels'
+
+interface ModelActions {
+  defaultOutputHint: string
+  onDetail: (model: ProviderModel) => void
+  onEdit: (model: ProviderModel) => void
+  onDelete: (models: ProviderModel | ProviderModel[]) => void
+}
+
+/** 每个展开的供应商独立管理筛选和勾选，收起后不遗留待删除项。 */
+export function ProviderModelTable({ models, ...actions }: ModelActions & { models: ProviderModel[] }) {
+  const tableRef = useRef<HTMLDivElement>(null)
+  const selection = useModelSelection(models)
+  const { visible, selected, checked, choose } = selection
+
+  // 从长列表中途搜索时，让第一条结果回到工具栏下方，只滚动当前管理页。
+  useLayoutEffect(() => {
+    const table = tableRef.current
+    const body = table?.closest<HTMLElement>('.providers-body')
+    if (!table || !body) return
+    const offset = table.getBoundingClientRect().top - body.getBoundingClientRect().top
+    if (offset < 0) body.scrollTop += offset
+  }, [selection.query])
+
+  return (
+    <div ref={tableRef} className="model-table">
+      <ModelSelectionBar selection={selection}>
+        <Button
+          size="small"
+          danger
+          icon={<DeleteOutlined />}
+          disabled={!selected.length}
+          onClick={() => actions.onDelete(selected)}
+        >
+          批量删除
+        </Button>
+      </ModelSelectionBar>
+      <div className="model-row model-head">
+        <span>名称</span>
+        <span>显示名</span>
+        <span>上下文</span>
+        <span>输出</span>
+        <span>推理</span>
+        <span>模态</span>
+        <span className="model-actions-head">操作</span>
+      </div>
+      {visible.length === 0 && <div className="model-empty">没有匹配的模型</div>}
+      {visible.map((model) => (
+        <ModelRow
+          key={model.id}
+          model={model}
+          checked={checked.has(model.id)}
+          choose={choose}
+          {...actions}
+        />
+      ))}
+    </div>
+  )
+}
+
+// 勾选单行时不重新渲染其他行的标签、提示和操作按钮。
+const ModelRow = memo(function ModelRow({ model, checked, choose, defaultOutputHint, onDetail, onEdit, onDelete }: ModelActions & {
+  model: ProviderModel
+  checked: boolean
+  choose: (models: ModelChoice[], checked: boolean) => void
+}) {
+  const capabilities = parseCapabilities(model.capabilities)
+  const capabilityTitle = capabilities
+    .map((item) => `${CAPABILITY_LABELS[item] ?? item}：${CAPABILITY_HINTS[item] ?? ''}`)
+    .join('\n') || '未声明'
+  const output = model.maxOutputTokens > 0 ? model.maxOutputTokens.toLocaleString() : ''
+  return (
+    <div className={`model-row${checked ? ' selected' : ''}`}>
+      <Checkbox
+        className="model-choice"
+        checked={checked}
+        onChange={(e) => choose([model], e.target.checked)}
+      >
+        <code className="model-name" title={model.name}>{model.name}</code>
+      </Checkbox>
+      <span className="model-label" title={model.label || model.name}>{model.label || model.name}</span>
+      <span className="model-ctx">{model.contextWindow > 0 ? model.contextWindow.toLocaleString() : '—'}</span>
+      <span className="model-out" title={output ? `${output} tokens，覆盖思考、正文与工具参数` : defaultOutputHint}>
+        {output || '默认'}
+      </span>
+      <span className="model-reasoning">
+        {model.reasoning ? (
+          <Tag bordered={false} style={{ fontSize: 10, marginInlineEnd: 0 }}>
+            {REASONING_LABELS[model.reasoning] ?? model.reasoning}
+          </Tag>
+        ) : '—'}
+      </span>
+      <span className="model-caps" title={capabilityTitle}>
+        {capabilities.filter((item) => item !== 'text').map((item) => CAPABILITY_LABELS[item] ?? item).join('·') || '文本'}
+      </span>
+      <span className="model-actions">
+        <Tooltip title="详情">
+          <Button size="small" type="text" icon={<InfoCircleOutlined />} onClick={() => onDetail(model)} />
+        </Tooltip>
+        <Tooltip title="编辑">
+          <Button size="small" type="text" icon={<EditOutlined />} onClick={() => onEdit(model)} />
+        </Tooltip>
+        <Tooltip title="删除">
+          <Button size="small" type="text" danger icon={<DeleteOutlined />} onClick={() => onDelete(model)} />
+        </Tooltip>
+      </span>
+    </div>
+  )
+})
+
+export function RemoteModelModal({ providerName, models, busy, onCancel, onImport }: {
+  providerName: string
+  models: ModelChoice[]
+  busy: boolean
+  onCancel: () => void
+  onImport: (names: string[]) => void
+}) {
+  const listRef = useRef<HTMLDivElement>(null)
+  const selection = useModelSelection(models, true)
+  const { visible, selected, checked, choose } = selection
+  useLayoutEffect(() => {
+    if (listRef.current) listRef.current.scrollTop = 0
+  }, [selection.query])
+
+  return (
+    <Modal
+      open
+      className="remote-model-modal"
+      title={`导入「${providerName}」的模型`}
+      width={560}
+      okText={`导入 ${selected.length} 个`}
+      okButtonProps={{ disabled: !selected.length }}
+      confirmLoading={busy}
+      cancelText="取消"
+      cancelButtonProps={{ disabled: busy }}
+      onCancel={busy ? undefined : onCancel}
+      onOk={() => onImport(selected.map((m) => m.name))}
+    >
+      <div className="remote-model-summary">
+        远端共返回 {models.length} 个模型。已在本地的模型不会重复导入。
+      </div>
+      <ModelSelectionBar selection={selection} remote disabled={busy} />
+      <div ref={listRef} className="remote-model-list">
+        {visible.length === 0 && <div className="model-empty">没有匹配的模型</div>}
+        {visible.map((model) => (
+          <Checkbox
+            key={model.id}
+            checked={model.disabled || checked.has(model.id)}
+            disabled={model.disabled || busy}
+            onChange={(e) => choose([model], e.target.checked)}
+          >
+            <span className="remote-model-name">{model.name}</span>
+            {model.disabled && (
+              <Tag bordered={false} style={{ fontSize: 10, marginInlineStart: 6 }}>已在本地</Tag>
+            )}
+          </Checkbox>
+        ))}
+      </div>
+    </Modal>
+  )
+}
+
+export interface ModelChoice {
+  id: string
+  name: string
+  label?: string
+  disabled?: boolean
+}
+
+function useModelSelection<T extends ModelChoice>(models: T[], initiallyAll = false) {
+  const [query, setQuery] = useState('')
+  const [checked, setChecked] = useState(() =>
+    new Set(initiallyAll ? models.filter((m) => !m.disabled).map((m) => m.id) : []),
+  )
+  const keyword = query.trim().toLowerCase()
+  const visible = keyword
+    ? models.filter((m) => m.name.toLowerCase().includes(keyword) || m.label?.toLowerCase().includes(keyword))
+    : models
+  // 从完整的最新列表取交集：跨搜索保留勾选，刷新后已删除的模型不再计数或提交。
+  const selected = models.filter((m) => !m.disabled && checked.has(m.id))
+  const choose = useCallback((items: ModelChoice[], value: boolean) => {
+    setChecked((previous) => {
+      const next = new Set(previous)
+      for (const item of items) {
+        if (value) next.add(item.id)
+        else next.delete(item.id)
+      }
+      return next
+    })
+  }, [])
+  return { query, setQuery, visible, selected, checked, choose }
+}
+
+function ModelSelectionBar({ selection, remote = false, disabled = false, children }: {
+  selection: ReturnType<typeof useModelSelection>
+  remote?: boolean
+  children?: ReactNode
+  disabled?: boolean
+}) {
+  const { query, setQuery, visible, selected, checked, choose } = selection
+  const selectable = visible.filter((m) => !m.disabled)
+  const count = selectable.filter((m) => checked.has(m.id)).length
+  const hidden = selected.length - count
+  return (
+    <div className="model-selection-bar">
+      <Checkbox
+        checked={count > 0 && count === selectable.length}
+        indeterminate={count > 0 && count < selectable.length}
+        disabled={disabled || !selectable.length}
+        onChange={(e) => choose(selectable, e.target.checked)}
+      >
+        {query.trim() ? '全选结果' : '全选'}
+      </Checkbox>
+      <Button size="small" type="text" disabled={disabled || !selected.length} onClick={() => choose(selected, false)}>
+        全不选
+      </Button>
+      <Input
+        size="small"
+        className="model-search"
+        prefix={<SearchOutlined />}
+        allowClear
+        disabled={disabled}
+        aria-label={remote ? '搜索远端模型' : '搜索本地模型'}
+        placeholder={remote ? '搜索远端模型' : '搜索模型 ID 或显示名'}
+        value={query}
+        onChange={(e) => setQuery(e.target.value)}
+      />
+      <span className="model-selection-count" aria-live="polite">
+        {query.trim() && `匹配 ${visible.length} 个 · `}已选 {selected.length} 个
+        {hidden > 0 && `（含 ${hidden} 个未显示）`}
+      </span>
+      {children}
+    </div>
+  )
+}

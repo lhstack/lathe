@@ -4,6 +4,7 @@ package chat
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -81,6 +82,8 @@ type Service struct {
 	// queue 按会话保存等待执行的消息（排队与引导插队）。
 	// 后台 runner 结束时从队头取下一条继续跑，因此同一会话始终至多一轮在执行。
 	queue map[string][]QueuedMessage
+	// 单调序号随快照在锁内分配，桥接层的投递顺序不影响新旧判定。
+	queueRevision uint64
 	// todos 按会话保存待办清单，只在内存中，不落库。
 	todos map[string]*tools.TodoList
 	// retries 保存当前请求的失败记录，耗尽时保留到下一轮，成功或停止即丢弃。
@@ -98,7 +101,8 @@ type Service struct {
 
 // runningSession 保存单个会话正在执行中的取消函数。
 type runningSession struct {
-	cancel context.CancelFunc
+	searches *searchTurn
+	cancel   context.CancelFunc
 	// cancels 记录本轮正在执行的工具调用，供界面按 callID 单独取消。
 	//
 	// 跟着回合走而不是放在 Service 全局：回合结束后旧 callID 必须立即失效，
@@ -108,8 +112,9 @@ type runningSession struct {
 	// 收尾时据此决定发出去的 done 事件是否带 Stopped。
 	stopped bool
 	// 已通知界面结束，后台还在收尾，执行槽尚未释放。
-	ended      bool
-	compacting *events.Compacting
+	ended       bool
+	continueSeq int64
+	compacting  *events.Compacting
 }
 
 // NewService 构造对话服务。
@@ -226,9 +231,9 @@ func (s *Service) ListMessages(ctx context.Context, sessionID string) ([]store.M
 	return s.store.ListMessages(ctx, sessionID)
 }
 
-// ListMessagesPage loads the newest turn-aligned slice of a session history.
-func (s *Service) ListMessagesPage(ctx context.Context, sessionID string, beforeSeq int64, limit int) (store.MessagePage, error) {
-	return s.store.ListMessagesPage(ctx, sessionID, beforeSeq, limit)
+// ListMessagesPage 读取游标之前的整轮对话，包含正在执行的回合已保存的部分。
+func (s *Service) ListMessagesPage(ctx context.Context, sessionID string, beforeSeq int64, turnLimit int) (store.MessagePage, error) {
+	return s.store.ListMessagesPage(ctx, sessionID, beforeSeq, turnLimit)
 }
 
 // GetSession 读取会话设置。
@@ -269,6 +274,20 @@ func (s *Service) DeleteSession(ctx context.Context, sessionID string) error {
 	// 否则会话 ID 被复用时旧 tag 会神奇地对上。
 	s.snapshots.DropSession(sessionID)
 	return s.store.DeleteSession(ctx, sessionID)
+}
+
+// SetSessionWebSearch 保存后续回合的偏好；已排队的消息仍使用发送时的选项。
+func (s *Service) SetSessionWebSearch(ctx context.Context, sessionID string, enabled bool) error {
+	if enabled {
+		session, err := s.store.GetSession(ctx, sessionID)
+		if err != nil {
+			return err
+		}
+		if err := s.verifyTurnOptions(ctx, session, TurnOptions{WebSearch: true}); err != nil {
+			return err
+		}
+	}
+	return s.store.SetSessionWebSearch(ctx, sessionID, enabled)
 }
 
 // SetSessionApproval 切换会话的审批模式。
@@ -366,28 +385,15 @@ func (s *Service) SetMessageFeedback(ctx context.Context, messageID, feedback st
 // 也不会让边界失效（边界是序号，不依赖某条消息存在）。
 // 早前这里直接拒绝，等于让「压缩过一次的会话永远删不掉任何旧消息」。
 func (s *Service) DeleteMessage(ctx context.Context, sessionID, messageID string) error {
-	if _, release, err := s.beginRun(ctx, sessionID); err != nil {
-		return err
-	} else {
-		defer release()
-	}
-
-	messages, err := s.store.ListMessages(ctx, sessionID)
-	if err != nil {
+	if _, err := s.claimRun(ctx, sessionID); err != nil {
 		return err
 	}
-	var target *store.Message
-	for i := range messages {
-		if messages[i].ID == messageID {
-			target = &messages[i]
-			break
-		}
-	}
-	if target == nil {
-		return fmt.Errorf("要删除的消息已不存在，刷新后重试")
-	}
+	defer s.finishRun(sessionID, context.WithoutCancel(ctx))
 
 	deleted, err := s.store.DeleteMessage(ctx, sessionID, messageID)
+	if errors.Is(err, store.ErrNotFound) {
+		return errors.New("要删除的消息已不存在，刷新后重试")
+	}
 	if err != nil {
 		return err
 	}
@@ -407,11 +413,10 @@ func (s *Service) DeleteMessage(ctx context.Context, sessionID, messageID string
 // 而对话原文早就不在了（用户报障）。清空必须与 DeleteSession 一致地
 // 把 s.todos 里那一份也删掉，否则下一次 loadTodos 又原样拉回来。
 func (s *Service) ClearMessages(ctx context.Context, sessionID string) error {
-	if _, release, err := s.beginRun(ctx, sessionID); err != nil {
+	if _, err := s.claimRun(ctx, sessionID); err != nil {
 		return err
-	} else {
-		defer release()
 	}
+	defer s.finishRun(sessionID, context.WithoutCancel(ctx))
 	if _, err := s.store.GetSession(ctx, sessionID); err != nil {
 		return err
 	}
@@ -738,6 +743,8 @@ func (s *Service) Compact(ctx context.Context, sessionID string) (CompactResult,
 	}()
 
 	s.clearRetries(sessionID)
+	// 手动压缩没有 agent:user，切走后侧栏靠这份快照感知开始；结束由 finishRun 交接。
+	s.emitQueue(sessionID, false)
 
 	before, err := s.store.LoadSummary(runCtx, sessionID)
 	if err != nil {
@@ -747,12 +754,22 @@ func (s *Service) Compact(ctx context.Context, sessionID string) (CompactResult,
 	if err == nil {
 		s.emitSummaryIfChanged(context.WithoutCancel(runCtx), sessionID, before)
 	}
+	if hint := modelErrorHint(err); hint != "" {
+		return CompactResult{}, errors.New(hint)
+	}
 	return result, err
 }
 
 // compactHistory 复用已占用的执行槽。手动和回合末自动压缩都从已落库的完整历史生成摘要。
-func (s *Service) compactHistory(runCtx context.Context, session store.Session, reasoning string, manual bool, usage *turnUsage) (CompactResult, error) {
+func (s *Service) compactHistory(runCtx context.Context, session store.Session, reasoning string, manual bool, usage *turnUsage) (result CompactResult, err error) {
 	sessionID := session.ID
+	trace := reqlog.Entry{Kind: reqlog.KindSummarize, SessionID: sessionID, Phase: "before", Detail: "auto:turn-end",
+		Estimated: int(usage.context), Threshold: int(usage.threshold)}
+	if manual {
+		trace.Detail = "manual"
+	}
+	s.recorder.Write(trace)
+	defer func() { s.logSummaryResult(trace, err) }()
 	history, err := s.loadHistory(runCtx, sessionID)
 	if err != nil {
 		return CompactResult{}, err
@@ -772,7 +789,7 @@ func (s *Service) compactHistory(runCtx context.Context, session store.Session, 
 	}
 
 	summary, err := agent.Compact(runCtx, agent.Options{
-		SummaryModel:   s.summaryModel(session, reasoning, settings, manual),
+		SummaryModel:   s.summaryModel(session, reasoning, settings, manual, &trace),
 		TranscriptPath: s.transcriptPath(sessionID),
 	}, history)
 	if err != nil {
@@ -887,19 +904,19 @@ type Attachment struct {
 // Send 发起一轮对话。方法在后台执行，事件通过 Emitter 推送。
 //
 // 供应商与模型取自会话设置；reasoning 非空时覆盖会话级设置。
-// 附件只做 MIME 白名单校验，**不按模型能力校验**：发送的内容只是元数据清单，
-// 模型没声明某个模态时只是不注册对应的读取工具，不影响本轮消息送达。
+// 普通对话只向模型发送附件清单，发送前校验数据和大小，不按 MIME 白名单或模型能力拒收。
+// 模型未声明某个模态时不注册对应的媒体读取工具。
 func (s *Service) Send(ctx context.Context, sessionID, content, reasoning string, files []Attachment) error {
-	return s.send(ctx, sessionID, content, reasoning, "", files, false)
+	return s.send(ctx, sessionID, content, reasoning, "", files, false, TurnOptions{})
 }
 
 // SendQueued 发送一条消息：会话忙时进入排队，或作为「引导」插队。
 //
 // steer 为真的语义是「我已改变主意，先停下当前回合，按我说的做」：
-// 它会设置停止标记并取消当前回合，然后把本条消息排在队头。
+// 它会先把本条消息排在队头并标记当前回合停止，再取消该回合。
 // 两者都不再报「上一轮还没结束」：那是把并发限制泄露成了用户操作失败。
 func (s *Service) SendQueued(ctx context.Context, sessionID, content, reasoning string, files []Attachment, steer bool) error {
-	return s.send(ctx, sessionID, content, reasoning, "", files, steer)
+	return s.send(ctx, sessionID, content, reasoning, "", files, steer, TurnOptions{})
 }
 
 // SendTracked 与 SendQueued 语义相同，额外带上前端生成的本地占位 id。
@@ -908,10 +925,23 @@ func (s *Service) SendQueued(ctx context.Context, sessionID, content, reasoning 
 // 前端都能把真实 id/seq 贴回正确的气泡。
 func (s *Service) SendTracked(ctx context.Context, sessionID, content, reasoning, localID string,
 	files []Attachment, steer bool) error {
-	return s.send(ctx, sessionID, content, reasoning, localID, files, steer)
+	return s.send(ctx, sessionID, content, reasoning, localID, files, steer, TurnOptions{})
 }
 
-func (s *Service) send(ctx context.Context, sessionID, content, reasoning, localID string, files []Attachment, steer bool) error {
+// TurnOptions 在入队时固定，摘要、子代理和下一轮不继承本轮的联网授权。
+type TurnOptions struct {
+	ExpectedUserID string `json:"expectedUserId,omitempty"` // 重做前核对界面看到的末轮。
+	WebSearch      bool   `json:"webSearch"`
+	Steer          bool   `json:"steer,omitempty"` // 只在提交时使用，不传给后续回合。
+}
+
+func (s *Service) SendWithOptions(ctx context.Context, sessionID, content, reasoning, localID string, files []Attachment, opts TurnOptions) error {
+	steer := opts.Steer
+	opts.Steer = false
+	return s.send(ctx, sessionID, content, reasoning, localID, files, steer, opts)
+}
+
+func (s *Service) send(ctx context.Context, sessionID, content, reasoning, localID string, files []Attachment, steer bool, opts TurnOptions) error {
 	content = strings.TrimSpace(content)
 	if content == "" && len(files) == 0 {
 		return errors.New("消息内容不能为空")
@@ -928,16 +958,23 @@ func (s *Service) send(ctx context.Context, sessionID, content, reasoning, local
 	if err := s.verifyReasoning(ctx, session.ProviderID, reasoning); err != nil {
 		return err
 	}
-	if err := verifyAttachmentKinds(files); err != nil {
+	if err := s.verifyTurnOptions(ctx, session, opts); err != nil {
+		return err
+	}
+	if err := validateAttachments(files); err != nil {
 		return err
 	}
 
+	if err := s.checkSearchFiles(ctx, session, opts, files); err != nil {
+		return err
+	}
 	// 调用方未显式指定时，回落到会话级保存的推理级别。
 	if reasoning == "" {
 		reasoning = session.Reasoning
 	}
 
 	message := QueuedMessage{
+		Options:   opts,
 		Content:   content,
 		Reasoning: reasoning,
 		Files:     files,
@@ -946,19 +983,15 @@ func (s *Service) send(ctx context.Context, sessionID, content, reasoning, local
 		CreatedAt: time.Now(),
 	}
 
-	// 引导必须先把当前回合停掉，否则它只会在后面排队，失去「插队」的含义。
-	if steer {
-		s.interrupt(sessionID)
-	}
-
-	if s.enqueueIfBusy(sessionID, message) {
+	runCtx := s.enqueueOrClaim(ctx, sessionID, message)
+	if runCtx == nil {
 		return nil
 	}
 
 	// 会话空闲：同步完成「校验后的准备工作」，错误才能返回给调用方。
-	if err := s.persistAndStart(ctx, session, message); err != nil {
-		// 准备失败必须把登记清掉，否则会话会卡在「执行中」而永远无人·
-		s.releaseRun(sessionID)
+	if err := s.persistAndStart(ctx, runCtx, session, message); err != nil {
+		// 准备期间也可能收到新消息或引导，失败时继续处理队列。
+		s.finishRun(sessionID, context.WithoutCancel(ctx))
 		return err
 	}
 	return nil
@@ -966,44 +999,49 @@ func (s *Service) send(ctx context.Context, sessionID, content, reasoning, local
 
 // QueuedMessage 是一条已通过校验、等待执行的消息。
 type QueuedMessage struct {
-	Content   string
-	Reasoning string
-	Files     []Attachment
+	continueSeq int64
+	Options     TurnOptions
+	Content     string
+	Reasoning   string
+	Files       []Attachment
 	// LocalID 是前端为这条消息生成的占位 id，落库后原样回传。
 	// 引导插队会改变落库顺序，因此配对不能只依赖到达顺序。
 	// 同时它也是队列里这条消息的唯一身份（尚未落库，没有真实 id）。
 	LocalID string
 	// Steer 为真时本条会打断当前回合（仅对入队时的判定有意义）。
 	Steer bool
-	// CreatedAt 是入队时间，用于稳定队列顺序与界面展示。
-	//
-	// 不用会话的 updated_at 当排序依据：后者会被设置变更（换模型、改审批）撑动，
-	// 队列顺序必须只跟“谁先排队”有关。
+	// CreatedAt 记录原始入队时间；实际顺序以队列切片为准。
 	CreatedAt time.Time
 }
 
-// enqueueIfBusy 在会话忙时把消息入队并返回 true。
-//
-// 引导消息排在队头：用户说「换成这个」时，希望的是下一轮就是它。
-func (s *Service) enqueueIfBusy(sessionID string, message QueuedMessage) bool {
+// enqueueOrClaim 在同一个临界区决定入队或登记新回合。入队时返回 nil。
+func (s *Service) enqueueOrClaim(ctx context.Context, sessionID string, message QueuedMessage) context.Context {
 	s.mu.Lock()
 	if _, busy := s.sessions[sessionID]; !busy && len(s.queue[sessionID]) == 0 {
+		runCtx := s.claimRunLocked(ctx, sessionID, nil)
 		s.mu.Unlock()
-		return false
+		return runCtx
 	}
 	if message.CreatedAt.IsZero() {
 		message.CreatedAt = time.Now()
 	}
+	var cancel context.CancelFunc
 	if message.Steer {
 		s.queue[sessionID] = append([]QueuedMessage{message}, s.queue[sessionID]...)
+		cancel = s.markStoppedLocked(sessionID)
 	} else {
 		s.queue[sessionID] = append(s.queue[sessionID], message)
 	}
+	s.queueRevision++
 	s.mu.Unlock()
 
+	// 先插入并锁定要中断的回合，再取消。收尾不会先消费旧队头，也不会误停新回合。
+	if cancel != nil {
+		cancel()
+	}
 	// 先解锁再发事件：事件同步走到底层，持锁期间发会让回调里再查状态时死锁。
 	s.emitQueue(sessionID, message.Steer)
-	return true
+	return nil
 }
 
 // emitQueue 推送队列快照。
@@ -1012,23 +1050,29 @@ func (s *Service) enqueueIfBusy(sessionID string, message QueuedMessage) bool {
 // 界面不需要自己猜“还剩几条”。steer 只用于让界面区分本次变化的语义。
 func (s *Service) emitQueue(sessionID string, steer bool) {
 	s.mu.Lock()
-	items := make([]events.QueuedItem, 0, len(s.queue[sessionID]))
-	for _, message := range s.queue[sessionID] {
-		items = append(items, events.QueuedItem{
-			LocalID:     message.LocalID,
-			Content:     summarizeQueuedContent(message.Content),
-			Attachments: queueAttachments(message.Files),
-		})
-	}
-	pending := len(items)
+	event := s.queueSnapshotLocked(sessionID)
 	s.mu.Unlock()
+	event.Steer = steer
+	s.emitter.Emit(events.NameAgentQueued, event)
+}
 
-	s.emitter.Emit(events.NameAgentQueued, events.Queued{
-		SessionID: sessionID,
-		Pending:   pending,
-		Steer:     steer,
-		Items:     items,
-	})
+func (s *Service) queueSnapshotLocked(sessionID string) events.Queued {
+	items := s.queuedMessagesLocked(sessionID)
+	run := s.sessions[sessionID]
+	return events.Queued{SessionID: sessionID, Items: items, Pending: len(items),
+		Running: run != nil && (!run.ended || len(items) > 0), QueueRevision: s.queueRevision}
+}
+
+// RunSnapshot 避免跨交接点分两次读出上一轮的队列和下一轮的运行状态。
+func (s *Service) RunSnapshot(sessionID string) (events.Queued, *events.Compacting, []events.Retry, []events.Search) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, progress := s.runProgressLocked(sessionID)
+	var searches []events.Search
+	if run := s.sessions[sessionID]; run != nil && !run.ended {
+		searches = run.searches.snapshot()
+	}
+	return s.queueSnapshotLocked(sessionID), progress, append([]events.Retry(nil), s.retries[sessionID]...), searches
 }
 
 // queueAttachments 把附件转成队列快照用的元数据。
@@ -1087,61 +1131,70 @@ func summarizeQueuedContent(content string) string {
 }
 
 // persistAndStart 落库用户消息、准备历史并启动后台回合。
-func (s *Service) persistAndStart(ctx context.Context, session store.Session, message QueuedMessage) error {
+func (s *Service) persistAndStart(ctx, runCtx context.Context, session store.Session, message QueuedMessage) error {
 	sessionID := session.ID
-	runCtx, err := s.claimRun(ctx, sessionID)
-	if err != nil {
+	// 交接期间新引导可取消 runCtx。仍需完成已接收消息的落库和回执，再让该轮按停止收尾。
+	if err := s.checkSearchFiles(ctx, session, message.Options, message.Files); err != nil {
 		return err
 	}
-
 	saved, err := s.saveAttachments(message.Files)
 	if err != nil {
-		s.releaseRun(sessionID)
 		return err
 	}
 
-	history, err := s.loadHistory(runCtx, sessionID)
+	persisted := false
+	defer func() {
+		if !persisted {
+			for _, file := range saved {
+				_ = s.files.Remove(file)
+			}
+		}
+	}()
+	history, err := s.loadHistory(ctx, sessionID)
 	if err != nil {
-		s.releaseRun(sessionID)
 		return err
 	}
-	stored, err := s.store.AppendMessage(runCtx, store.Message{
+	stored, err := s.store.AppendAfterTurn(ctx, store.Message{
 		ID:          uuid.NewString(),
 		SessionID:   sessionID,
 		Role:        string(schema.User),
 		Content:     message.Content,
 		Attachments: saved,
-	})
+	}, message.continueSeq)
 	if err != nil {
-		s.releaseRun(sessionID)
 		return err
 	}
+	persisted = true
 	// 回传落库后的真实 id/seq：前端发出时只有本地占位项，
 	// 没有这个回执就无法把气泡对齐到数据库里的那条消息。
 	// LocalID 原样回传前端占位 id：引导插队会改变落库顺序，
 	// 只靠到达顺序配对会把真实 id 配给错的用户气泡。
-	s.emitter.Emit(events.NameAgentUser, events.User{
-		SessionID: sessionID,
-		MessageID: stored.ID,
-		Seq:       stored.Seq,
-		LocalID:   message.LocalID,
-	})
+	receipt := events.User{
+		ContinuedSeq: message.continueSeq,
+		Content:      stored.Content,
+		SessionID:    sessionID,
+		MessageID:    stored.ID,
+		Seq:          stored.Seq,
+		LocalID:      message.LocalID,
+	}
+	for _, file := range stored.Attachments {
+		receipt.Attachments = append(receipt.Attachments, events.UserAttachment(file))
+	}
+	s.emitter.Emit(events.NameAgentUser, receipt)
 	userMessage, err := s.toSchemaMessage(stored)
 	if err != nil {
-		s.releaseRun(sessionID)
 		return err
 	}
 	history = append(history, userMessage)
 
 	// 首个用户消息是天然的会话标题：标题仍为默认值时自动改名，
 	// 之后不再覆盖，避免用户手动改名被覆盖。
-	title, err := s.autoTitle(runCtx, session, message.Content)
+	title, err := s.autoTitle(ctx, session, message.Content)
 	if err != nil {
-		s.releaseRun(sessionID)
 		return err
 	}
 
-	s.launch(runCtx, session, message.Reasoning, title, history, stored.Seq)
+	s.launch(runCtx, session, message.Reasoning, title, history, stored.Seq, message.Options)
 	return nil
 }
 
@@ -1149,10 +1202,10 @@ func (s *Service) persistAndStart(ctx context.Context, session store.Session, me
 //
 // 登记（claimRun）与启动分开：准备工作可能失败，失败时必须能回退登记，
 // 否则会话会永久卡在「执行中」而没有任何人在跑。
-func (s *Service) launch(runCtx context.Context, session store.Session, reasoning, title string, history []*schema.Message, userSeq int64) {
+func (s *Service) launch(runCtx context.Context, session store.Session, reasoning, title string, history []*schema.Message, userSeq int64, opts TurnOptions) {
 	s.clearRetries(session.ID)
 	go func() {
-		s.run(runCtx, session, reasoning, title, history, userSeq)
+		s.run(runCtx, session, reasoning, title, history, userSeq, opts)
 		s.finishRun(session.ID, context.WithoutCancel(runCtx))
 	}()
 }
@@ -1171,22 +1224,15 @@ func (s *Service) claimRunWithProgress(ctx context.Context, sessionID string, pr
 	if _, busy := s.sessions[sessionID]; busy {
 		return nil, errors.New("这个会话上一轮还没结束，请等它完成或先停止")
 	}
-	runCtx, cancel := context.WithCancel(ctx)
-	s.sessions[sessionID] = &runningSession{cancel: cancel, cancels: agent.NewToolCancels(), compacting: progress}
-	return runCtx, nil
+	return s.claimRunLocked(ctx, sessionID, progress), nil
 }
 
-// releaseRun 在启动失败时清理登记，避免会话卡在忙状态。
-func (s *Service) releaseRun(sessionID string) {
-	s.mu.Lock()
-	entry, ok := s.sessions[sessionID]
-	if ok {
-		delete(s.sessions, sessionID)
-	}
-	s.mu.Unlock()
-	if ok {
-		entry.cancel()
-	}
+// 调用方已持有 s.mu 并确认执行槽可用。
+func (s *Service) claimRunLocked(ctx context.Context, sessionID string, progress *events.Compacting) context.Context {
+	runCtx, cancel := context.WithCancel(ctx)
+	s.queueRevision++
+	s.sessions[sessionID] = &runningSession{cancel: cancel, cancels: agent.NewToolCancels(), compacting: progress}
+	return runCtx
 }
 
 // finishRun 在一轮结束后清理登记，并拉起排队的下一条。
@@ -1195,33 +1241,44 @@ func (s *Service) releaseRun(sessionID string) {
 // 结束时都必须走这里，否则排队中的消息会永久滞留——
 // 压缩期间发的消息就是这样丢的（之前压缩收尾调了 releaseRun，只删登记、不取队头）。
 func (s *Service) finishRun(sessionID string, base context.Context) {
-	s.releaseRun(sessionID)
-
-	s.mu.Lock()
-	queue := s.queue[sessionID]
-	if len(queue) == 0 {
-		delete(s.queue, sessionID)
+	for {
+		// 释放上一轮、取队头和登记下一轮必须原子交接。发快照时可重入发送，
+		// 不能让它抢占刚取出的队头，也不能让引导取消到别的回合。
+		s.mu.Lock()
+		previous := s.sessions[sessionID]
+		s.queueRevision++
+		delete(s.sessions, sessionID)
+		var next QueuedMessage
+		var runCtx context.Context
+		if queue := s.queue[sessionID]; len(queue) > 0 {
+			next = queue[0]
+			if previous != nil {
+				next.continueSeq = previous.continueSeq
+			}
+			queue[0] = QueuedMessage{}
+			s.queue[sessionID] = queue[1:]
+			runCtx = s.claimRunLocked(base, sessionID, nil)
+			s.sessions[sessionID].continueSeq = next.continueSeq
+		} else {
+			delete(s.queue, sessionID)
+		}
 		s.mu.Unlock()
-		// 队列空了也要推一次快照，否则界面会一直卡着最后一条「待发送」。
+		if previous != nil {
+			previous.cancel()
+		}
 		s.emitQueue(sessionID, false)
-		return
-	}
-	next := queue[0]
-	s.queue[sessionID] = queue[1:]
-	s.mu.Unlock()
+		if runCtx == nil {
+			return
+		}
 
-	// 队列缩短了：先把新快照推出去，界面才能立即把已取出的那条从列表里去掉。
-	s.emitQueue(sessionID, false)
-
-	session, err := s.store.GetSession(base, sessionID)
-	if err != nil {
-		s.emitError(sessionID, err)
-		s.finishRun(sessionID, base)
-		return
-	}
-	if err := s.persistAndStart(base, session, next); err != nil {
-		s.emitError(sessionID, fmt.Errorf("排队中的消息无法发送：%w", err))
-		s.finishRun(sessionID, base)
+		session, err := s.store.GetSession(base, sessionID)
+		if err == nil {
+			err = s.persistAndStart(base, runCtx, session, next)
+		}
+		if err == nil {
+			return
+		}
+		s.emitter.Emit(events.NameAgentError, events.Error{SessionID: sessionID, LocalID: next.LocalID, Message: "排队中的消息无法发送：" + err.Error()})
 	}
 }
 
@@ -1258,13 +1315,47 @@ func (s *Service) SteerQueued(ctx context.Context, sessionID, localID string) er
 	rest = append(rest, queue[:index]...)
 	rest = append(rest, queue[index+1:]...)
 	s.queue[sessionID] = append([]QueuedMessage{picked}, rest...)
+	s.queueRevision++
+	cancel := s.markStoppedLocked(sessionID)
 	s.mu.Unlock()
-
-	// 先重排再打断：打断会让当前回合立即收尾，收尾时会取队头，
-	// 顺序反了会把旧队头先拉起来。
-	s.interrupt(sessionID)
+	if cancel != nil {
+		cancel()
+	}
 	s.emitQueue(sessionID, true)
 	return nil
+}
+
+// MoveQueued 只交换相邻的等待项，绝不打断当前回合。客户端用 localID 而非可能过期的下标定位。
+func (s *Service) MoveQueued(ctx context.Context, sessionID, localID string, direction int) error {
+	localID = strings.TrimSpace(localID)
+	if localID == "" {
+		return errors.New("这条排队消息缺少标识，无法移动")
+	}
+	if direction != -1 && direction != 1 {
+		return errors.New("只能向上或向下移动一位")
+	}
+	if _, err := s.store.GetSession(ctx, sessionID); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	queue := s.queue[sessionID]
+	for i := range queue {
+		if queue[i].LocalID != localID {
+			continue
+		}
+		to := i + direction
+		if to < 0 || to >= len(queue) {
+			s.mu.Unlock()
+			return errors.New("消息已在队首或队尾，无法继续移动")
+		}
+		s.queueRevision++
+		queue[i], queue[to] = queue[to], queue[i]
+		s.mu.Unlock()
+		s.emitQueue(sessionID, false)
+		return nil
+	}
+	s.mu.Unlock()
+	return errors.New("这条消息已经不在队列里（可能已开始执行）")
 }
 
 // CancelQueued 把一条排队中的消息从队列里移除。
@@ -1305,6 +1396,7 @@ func (s *Service) CancelQueued(ctx context.Context, sessionID, localID string) e
 	rest := make([]QueuedMessage, 0, len(queue)-1)
 	rest = append(rest, queue[:index]...)
 	rest = append(rest, queue[index+1:]...)
+	s.queueRevision++
 	s.queue[sessionID] = rest
 	s.mu.Unlock()
 
@@ -1321,7 +1413,7 @@ func (s *Service) CancelQueued(ctx context.Context, sessionID, localID string) e
 // 用户删掉的那张不应该因为「后端没收到删除信号」而复活。
 // files 为空也可以：用户可能把附件全删了，只留文字。
 //
-// 校验与首次发送完全一致（内容/附件至少一样、MIME 白名单），
+// 校验与首次发送一致：正文和附件至少提供一项，替换前校验附件数据和大小，
 // 否则会出现「编辑时能存进去、执行时才报错」的不一致。
 func (s *Service) EditQueued(ctx context.Context, sessionID, localID, content string, files []Attachment) error {
 	localID = strings.TrimSpace(localID)
@@ -1332,10 +1424,18 @@ func (s *Service) EditQueued(ctx context.Context, sessionID, localID, content st
 	if content == "" && len(files) == 0 {
 		return errors.New("消息内容不能为空")
 	}
-	if _, err := s.store.GetSession(ctx, sessionID); err != nil {
+	session, err := s.store.GetSession(ctx, sessionID)
+	if err != nil {
 		return err
 	}
-	if err := verifyAttachmentKinds(files); err != nil {
+	if err := validateAttachments(files); err != nil {
+		return err
+	}
+	detail, err := s.QueuedDetail(sessionID, localID)
+	if err != nil {
+		return err
+	}
+	if err := s.checkSearchFiles(ctx, session, TurnOptions{WebSearch: detail.WebSearch}, files); err != nil {
 		return err
 	}
 
@@ -1359,6 +1459,7 @@ func (s *Service) EditQueued(ctx context.Context, sessionID, localID, content st
 	edited := queue[index]
 	edited.Content = content
 	edited.Files = files
+	s.queueRevision++
 	s.queue[sessionID] = append(queue[:index], append([]QueuedMessage{edited}, queue[index+1:]...)...)
 	s.mu.Unlock()
 
@@ -1387,8 +1488,9 @@ func (s *Service) QueuedDetail(sessionID, localID string) (events.QueuedItem, er
 			continue
 		}
 		item := events.QueuedItem{
-			LocalID: message.LocalID,
-			Content: message.Content,
+			WebSearch: message.Options.WebSearch,
+			LocalID:   message.LocalID,
+			Content:   message.Content,
 		}
 		for _, file := range message.Files {
 			item.Attachments = append(item.Attachments, events.QueuedAttachment{
@@ -1413,18 +1515,19 @@ func (s *Service) PendingMessages(sessionID string) int {
 // QueuedMessages 返回会话排队中的消息快照（不含正在执行的那条）。
 //
 // 队列只在内存里，界面切换会话后必须能查回去，否则「已排队 N 条」无从展开。
-// QueuedMessages 返回会话排队中的消息快照（不含正在执行的那条）。
 //
-// 队列只在内存里，界面切换会话后必须能查回去，否则「已排队 N 条」无从展开。
-//
-// **必须与 emitQueue 保持同一形状**：两处都是「把队列转成快照」，
-// 只改一处会让切会话后的列表少掉附件（手上就踩过这个坑）。
+// emitQueue 与切换会话后的状态回读复用同一份快照逻辑。
 func (s *Service) QueuedMessages(sessionID string) []events.QueuedItem {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.queuedMessagesLocked(sessionID)
+}
+
+func (s *Service) queuedMessagesLocked(sessionID string) []events.QueuedItem {
 	items := make([]events.QueuedItem, 0, len(s.queue[sessionID]))
 	for _, message := range s.queue[sessionID] {
 		items = append(items, events.QueuedItem{
+			WebSearch:   message.Options.WebSearch,
 			LocalID:     message.LocalID,
 			Content:     summarizeQueuedContent(message.Content),
 			Attachments: queueAttachments(message.Files),
@@ -1458,20 +1561,116 @@ func (s *Service) IsRunning(sessionID string) bool {
 // interrupt 标记当前回合为用户主动停止，并取消它。
 func (s *Service) interrupt(sessionID string) {
 	s.mu.Lock()
-	running, ok := s.sessions[sessionID]
-	if ok {
-		running.stopped = true
-	}
+	cancel := s.markStoppedLocked(sessionID)
 	s.mu.Unlock()
-	if ok {
-		running.cancel()
+	if cancel != nil {
+		cancel()
 	}
+}
+
+// 调用者持有 s.mu，解锁后只取消当时的回合。
+func (s *Service) markStoppedLocked(sessionID string) context.CancelFunc {
+	run := s.sessions[sessionID]
+	if run == nil || run.ended {
+		return nil
+	}
+	run.stopped = true
+	return run.cancel
 }
 
 // Regenerate 丢弃上一轮的全部输出并基于同一条用户消息重跑。
 //
 // 只在最后一轮上生效：历史末尾必须是助手（或工具）输出，否则没有可重做的内容。
 func (s *Service) Regenerate(ctx context.Context, sessionID string) error {
+	return s.RegenerateWithOptions(ctx, sessionID, TurnOptions{})
+}
+
+// 只使用原生搜索的模型没有 read_*，只对明确支持的本轮附件走直接输入。
+func (s *Service) checkSearchFiles(ctx context.Context, session store.Session, opts TurnOptions, files []Attachment) error {
+	if !opts.WebSearch || len(files) == 0 {
+		return nil
+	}
+	creds, m, err := s.credentials(ctx, session.ProviderID, session.ModelID, session.Reasoning)
+	if err != nil {
+		return err
+	}
+	creds.WebSearch = true
+	if !creds.SearchOnly() {
+		return nil
+	}
+	for _, f := range files {
+		if !config.HasCapability(m.Capabilities, attachments.KindOf(f.MimeType)) {
+			return errors.New("当前搜索模型不支持这种附件，请关闭联网搜索或切换模型")
+		}
+	}
+	return nil
+}
+
+// 仅改写本次请求的末条用户消息，不把媒体数据写进历史、摘要或下一轮。
+func (s *Service) attachSearchInput(ctx context.Context, sessionID string, seq int64, history []*schema.Message, model store.Model) error {
+	if seq <= 0 || len(history) == 0 {
+		return nil
+	}
+	rows, err := s.store.ListMessagesAfter(ctx, sessionID, seq-1)
+	if err != nil {
+		return err
+	}
+	if len(rows) == 0 || rows[0].Seq != seq || rows[0].Role != "user" {
+		return errors.New("未找到本轮提问，请刷新会话")
+	}
+	q := rows[0]
+	if len(q.Attachments) == 0 {
+		return nil
+	}
+	parts := make([]schema.MessageInputPart, 0, len(q.Attachments)+1)
+	if q.Content != "" {
+		parts = append(parts, schema.MessageInputPart{Type: schema.ChatMessagePartTypeText, Text: q.Content})
+	}
+	for _, f := range q.Attachments {
+		kind := attachments.KindOf(f.MimeType)
+		if !config.HasCapability(model.Capabilities, kind) {
+			return errors.New("搜索模型不支持这种附件，请关闭联网搜索或切换模型")
+		}
+		data, err := s.files.Read(f)
+		if err != nil {
+			return fmt.Errorf("读取搜索附件失败：%w", err)
+		}
+		part, err := media.DirectInput(media.Kind(kind), f.MimeType, base64.StdEncoding.EncodeToString(data))
+		if err != nil {
+			return err
+		}
+		parts = append(parts, part)
+	}
+	history[len(history)-1] = &schema.Message{Role: schema.User, UserInputMultiContent: parts}
+	return nil
+}
+
+func (s *Service) verifyTurnOptions(ctx context.Context, session store.Session, opts TurnOptions) error {
+	if !opts.WebSearch {
+		return nil
+	}
+	m, err := s.store.GetModel(ctx, session.ModelID)
+	if err != nil {
+		return err
+	}
+	if !config.HasCapability(m.Capabilities, config.CapabilityWebSearch) {
+		return errors.New("当前模型未声明联网搜索能力，请在供应商设置中启用")
+	}
+	return nil
+}
+
+func (s *Service) RegenerateWithOptions(ctx context.Context, sessionID string, opts TurnOptions) error {
+	// 先占用执行槽，再决定裁剪边界。准备期间的发送也必须有人接手。
+	runCtx, err := s.claimRun(ctx, sessionID)
+	if err != nil {
+		return err
+	}
+	launched := false
+	defer func() {
+		if !launched {
+			s.finishRun(sessionID, context.WithoutCancel(ctx))
+		}
+	}()
 	session, err := s.store.GetSession(ctx, sessionID)
 	if err != nil {
 		return err
@@ -1480,6 +1679,9 @@ func (s *Service) Regenerate(ctx context.Context, sessionID string) error {
 		return err
 	}
 
+	if err := s.verifyTurnOptions(ctx, session, opts); err != nil {
+		return err
+	}
 	messages, err := s.store.ListMessages(ctx, sessionID)
 	if err != nil {
 		return err
@@ -1495,10 +1697,24 @@ func (s *Service) Regenerate(ctx context.Context, sessionID string) error {
 	if lastUser < 0 {
 		return errors.New("这个会话还没有提问，没有可重新生成的内容")
 	}
-	if lastUser == len(messages)-1 {
+	question := messages[lastUser]
+	if opts.ExpectedUserID != "" && opts.ExpectedUserID != question.ID {
+		return errors.New("最后一轮已变化，请刷新后再重新生成")
+	}
+	if opts.WebSearch && len(question.Attachments) > 0 {
+		files := make([]Attachment, len(question.Attachments))
+		for i, f := range question.Attachments {
+			files[i].MimeType = f.MimeType
+		}
+		if err := s.checkSearchFiles(ctx, session, opts, files); err != nil {
+			return err
+		}
+	}
+	emptyTurn := lastUser == len(messages)-1
+	if emptyTurn && !question.Stopped && !question.Continued && question.Error == "" {
 		return errors.New("最后一条消息还没得到回答，没有可重新生成的内容")
 	}
-	boundary := messages[lastUser].Seq
+	boundary := question.Seq
 
 	// 被摘要覆盖的历史不再回放原文，此时重跑会丢失这一条用户消息。
 	summary, err := s.store.LoadSummary(ctx, sessionID)
@@ -1509,26 +1725,23 @@ func (s *Service) Regenerate(ctx context.Context, sessionID string) error {
 		return errors.New("这一轮已被压缩进程摘要覆盖，无法重新生成")
 	}
 
-	runCtx, err := s.claimRun(ctx, sessionID)
+	// 先验证可回放的上下文，防止准备失败时丢失已有回复。
+	history, err := s.replayMessages(runCtx, sessionID, summary, messages[:lastUser+1])
 	if err != nil {
 		return err
 	}
 	if err := s.store.DeleteMessagesAfter(runCtx, sessionID, boundary); err != nil {
-		s.releaseRun(sessionID)
 		return err
 	}
 
-	history, err := s.loadHistory(runCtx, sessionID)
-	if err != nil {
-		s.releaseRun(sessionID)
-		return err
+	// 首个片段前结束的回合，结局保存在问题上；确认能够启动重试后才清除它。
+	if emptyTurn {
+		if err := s.store.SetEmptyTurnOutcome(runCtx, sessionID, boundary, false, false, ""); err != nil {
+			return err
+		}
 	}
-	if len(history) == 0 {
-		s.releaseRun(sessionID)
-		return errors.New("裁剪后没有可用的历史消息，无法重新生成")
-	}
-
-	s.launch(runCtx, session, session.Reasoning, "", history, messages[lastUser].Seq)
+	launched = true
+	s.launch(runCtx, session, session.Reasoning, "", history, boundary, opts)
 	return nil
 }
 
@@ -1606,18 +1819,6 @@ func (s *Service) cancelsFor(sessionID string) *agent.ToolCancels {
 	return entry.cancels
 }
 
-// beginRun 登记一个运行中的回合，返回可取消的上下文与释放函数。
-//
-// 供「只占锁不跑回合」的同步操作使用（删除、清空、压缩）；
-// 真正要跑回合的入口用 claimRun + launch，这样才能在启动失败时回退登记。
-func (s *Service) beginRun(ctx context.Context, sessionID string) (context.Context, func(), error) {
-	runCtx, err := s.claimRun(ctx, sessionID)
-	if err != nil {
-		return nil, nil, err
-	}
-	return runCtx, func() { s.releaseRun(sessionID) }, nil
-}
-
 // run 在后台驱动 Agent 并把事件写入存储与前端。
 func (s *Service) run(
 	ctx context.Context,
@@ -1625,6 +1826,7 @@ func (s *Service) run(
 	reasoning, updatedTitle string,
 	history []*schema.Message,
 	userSeq int64,
+	opts TurnOptions,
 ) {
 	sessionID := session.ID
 	var (
@@ -1632,7 +1834,7 @@ func (s *Service) run(
 		summaryLoaded bool
 		startedAt     = time.Now()
 		turn          assistantTurn
-		answer        strings.Builder
+		searches      *searchTurn
 		usage         turnUsage
 		runErr        error
 		compactionErr error
@@ -1642,6 +1844,9 @@ func (s *Service) run(
 	defer func() {
 		finalizeCtx := context.WithoutCancel(ctx)
 		stopped = s.takeStopped(sessionID)
+		if stopped && isCanceled(runErr) {
+			runErr = nil
+		}
 		if message, err := s.flushAssistant(finalizeCtx, sessionID, &turn, &usage, stopped); err != nil {
 			if runErr == nil {
 				runErr = err
@@ -1652,42 +1857,75 @@ func (s *Service) run(
 		if last.ID == "" && stopped {
 			last = s.markLastAssistantStopped(finalizeCtx, sessionID)
 		}
+		if last.ID == "" {
+			last = turn.last
+		}
 		if text := errorText(runErr); text != "" {
 			last = s.markLastAssistantFailed(finalizeCtx, sessionID, last, text)
+		}
+		// more 只是交接意向，真正的 continued 随下一条用户消息原子提交。
+		if last.ID == "" && userSeq > 0 && (stopped || runErr != nil) {
+			if err := s.store.SetEmptyTurnOutcome(finalizeCtx, sessionID, userSeq, stopped, false, errorText(runErr)); err != nil {
+				s.emitError(sessionID, fmt.Errorf("保存本轮状态失败：%w", err))
+			}
+		}
+		status := "ok"
+		if stopped {
+			status = "interrupted"
+		} else if runErr != nil || ctx.Err() != nil {
+			status = "error"
+		}
+		records := searches.finish(status)
+		if len(records) > 0 {
+			seq := last.Seq
+			if last.ID == "" {
+				seq = userSeq
+			}
+			if err := s.store.SetMessageSearches(finalizeCtx, sessionID, seq, records); err != nil {
+				s.emitError(sessionID, fmt.Errorf("保存联网搜索记录失败：%w", err))
+			}
 		}
 		s.repairDanglingToolCalls(finalizeCtx, sessionID)
 		// 最后一次输出也可能跨过 95%，此时不会再进入 BeforeModel。
 		// 只在回复完整落库后检查，不截断生成，也不把摘要故障记成回复失败。
 		if runErr == nil && !stopped && ctx.Err() == nil && usage.compactAfterReply {
-			s.recorder.Write(reqlog.Entry{Kind: reqlog.KindSummarize, SessionID: sessionID, Phase: "before",
-				Estimated: int(usage.context), Threshold: int(usage.threshold), Detail: "auto:turn-end"})
 			_, compactionErr = s.compactHistory(ctx, session, reasoning, false, &usage)
 			if isCanceled(compactionErr) {
 				compactionErr = nil
 			}
-			s.recorder.Write(reqlog.Entry{Kind: reqlog.KindSummarize, SessionID: sessionID, Phase: "after",
-				Detail: "auto:turn-end", Err: errorText(compactionErr)})
 		}
 		s.finishCompaction(sessionID)
 		s.logUsage(sessionID, usage)
-		if stopped || runErr == nil {
+		if stopped || (runErr == nil && compactionErr == nil) {
 			s.clearRetries(sessionID)
 		}
 		s.mu.Lock()
+		more := len(s.queue[sessionID]) > 0
+		s.queueRevision++
+		revision := s.queueRevision
 		if run := s.sessions[sessionID]; run != nil {
 			run.ended = true
+			run.continueSeq = 0
+			if more {
+				run.continueSeq = last.Seq
+				if last.ID == "" {
+					run.continueSeq = userSeq
+				}
+			}
 		}
 		s.mu.Unlock()
 		s.emitter.Emit(events.NameAgentDone, events.Done{
-			SessionID: sessionID, UserSeq: userSeq, Content: answer.String(), Title: updatedTitle,
+			Searches:      records,
+			QueueRevision: revision, SessionID: sessionID, UserSeq: userSeq,
+			Content: turn.content.String(), Reasoning: turn.reasoning.String(), Title: updatedTitle,
 			CompactionError: errorText(compactionErr), MessageID: last.ID, Seq: last.Seq,
-			Stopped: stopped, More: s.PendingMessages(sessionID) > 0, Error: errorText(runErr),
+			Stopped: stopped, More: more, Error: errorText(runErr),
 		})
 		s.recorder.Write(reqlog.Entry{
 			Kind: reqlog.KindRun, SessionID: sessionID, Phase: "finish", Seq: last.Seq,
 			Detail: fmt.Sprintf("stopped=%t promptTokens=%d completionTokens=%d contextUsed=%d durationMs=%d",
 				stopped, usage.prompt, usage.completion, usage.context, time.Since(startedAt).Milliseconds()),
-			Err: errorText(runErr),
+			Err: requestErrorCode(runErr),
 		})
 		if summaryLoaded {
 			s.emitSummaryIfChanged(finalizeCtx, sessionID, before)
@@ -1719,14 +1957,37 @@ func (s *Service) run(
 		runErr = err
 		return
 	}
-	mcpConnections, configErrs := s.acquireMCP(workDir)
-	defer s.releaseMCP(workDir, mcpConnections)
-	for _, configErr := range configErrs {
-		// 坏配置文件只影响它自己，但不能默默咽下。
-		s.emitError(sessionID, configErr)
+	creds, model, err := s.credentials(ctx, session.ProviderID, session.ModelID, reasoning)
+	if err != nil {
+		runErr = err
+		return
+	}
+	creds.WebSearch = opts.WebSearch
+	var mcpConnections []*mcpConnection
+	if creds.SearchOnly() {
+		if err := s.attachSearchInput(ctx, sessionID, userSeq, history, model); err != nil {
+			runErr = err
+			return
+		}
+	} else {
+		var configErrs []error
+		mcpConnections, configErrs = s.acquireMCP(workDir)
+		defer s.releaseMCP(workDir, mcpConnections)
+		for _, configErr := range configErrs {
+			s.emitError(sessionID, configErr)
+		}
 	}
 
-	a, err := s.buildAgent(ctx, session, reasoning, workDir, mcpConnections, userSeq)
+	if opts.WebSearch {
+		searches = &searchTurn{sessionID: sessionID, userSeq: userSeq, emitter: s.emitter}
+		s.mu.Lock()
+		if run := s.sessions[sessionID]; run != nil {
+			run.searches = searches
+		}
+		s.mu.Unlock()
+		ctx = provider.WithSearchObserver(ctx, searches.observe)
+	}
+	a, err := s.buildAgent(ctx, session, reasoning, workDir, mcpConnections, userSeq, creds, model, searches)
 	if err != nil {
 		runErr = err
 		return
@@ -1749,12 +2010,18 @@ func (s *Service) run(
 			}
 			break
 		}
+		if event.Action != nil {
+			if preview, ok := event.Action.CustomizedAction.(streamPreview); ok {
+				s.previewAssistant(sessionID, userSeq, &turn, &usage, preview)
+				continue
+			}
+		}
 		// 与流式回复在同一迭代器内按顺序处理，避免上一条回复覆盖下一次估算。
 		s.watchContextAction(context.WithoutCancel(ctx), sessionID, event, &usage)
 		if event.Output == nil || event.Output.MessageOutput == nil {
 			continue
 		}
-		if err := s.consumeVariant(ctx, sessionID, event.Output.MessageOutput, &turn, &answer, &usage, userSeq); err != nil {
+		if err := s.consumeVariant(ctx, sessionID, event.Output.MessageOutput, &turn, &usage, userSeq); err != nil {
 			if !isCanceled(err) {
 				runErr = err
 			}
@@ -1771,6 +2038,12 @@ func errorText(err error) string {
 	}
 	if errors.Is(err, adk.ErrExceedMaxIterations) {
 		return "本轮已达到最大迭代次数。可发送「继续」接着处理，或在「设置」中调高「最大迭代次数」。"
+	}
+	if hint := modelErrorHint(err); hint != "" {
+		if errors.Is(err, agent.ErrAutoSummary) {
+			return agent.ErrAutoSummary.Error() + "：" + hint
+		}
+		return hint
 	}
 	return err.Error()
 }
@@ -1873,38 +2146,14 @@ func (s *Service) watchContextAction(ctx context.Context, sessionID string, even
 	if !ok || action == nil {
 		return
 	}
-	switch action.Type {
-	case summarization.ActionTypeBeforeSummarize:
-		// 自动压缩在这里才真正开始：日志记下前后条数，
-		// 时间耗时长时与 estimate 条目对照即可看出哪一轮被压缩。
-		beforeCount := 0
-		if action.Before != nil {
-			beforeCount = len(action.Before.Messages)
-		}
-		s.recorder.Write(reqlog.Entry{
-			Kind:      reqlog.KindSummarize,
-			SessionID: sessionID,
-			Phase:     "before",
-			Messages:  beforeCount,
-			Detail:    "auto",
-		})
-	case summarization.ActionTypeAfterSummarize:
-		afterCount := 0
+	if action.Type == summarization.ActionTypeAfterSummarize {
 		usage.context = 0
 		if action.After != nil {
-			afterCount = len(action.After.Messages)
 			for _, msg := range action.After.Messages {
 				usage.context += int64(agent.EstimateMessageTokens(msg))
 			}
 		}
 		s.publishUsage(ctx, sessionID, *usage)
-		s.recorder.Write(reqlog.Entry{
-			Kind:      reqlog.KindSummarize,
-			SessionID: sessionID,
-			Phase:     "after",
-			Messages:  afterCount,
-			Detail:    "auto",
-		})
 	}
 }
 
@@ -1972,8 +2221,56 @@ const interruptedToolMarker = "本轮已停止，正在进行中的工具调用�
 // 流式模式下模型以增量片段给出内容与 tool_calls，必须整条合并后再落库，
 // 才能保证历史回放时 ConcatMessages 的 toolCallID 配对成立。
 type assistantTurn struct {
+	// 工具调用和正常流结束时会提前落库；保留本轮最后一行，供收尾回填和 done 对齐。
+	last   store.Message
 	chunks []*schema.Message
 	output agent.TextCounter
+	// 已完成的模型请求组成同一轮气泡的固定前缀，断流只撤回其后的文字。
+	content, reasoning            strings.Builder
+	previewText, previewReasoning strings.Builder
+}
+
+// 预览和正式输出经同一个 ADK 迭代器串行消费，避免跨工具请求乱序。
+type streamPreview struct{ chunk *schema.Message }
+
+func (s *Service) previewAssistant(sessionID string, userSeq int64, turn *assistantTurn, usage *turnUsage, preview streamPreview) {
+	if chunk := preview.chunk; chunk != nil {
+		if chunk.Content == "" && chunk.ReasoningContent == "" {
+			return
+		}
+		// 主动停止时 ADK 可能不再发出正式流，保留预览供收尾落库。
+		turn.previewText.WriteString(chunk.Content)
+		turn.previewReasoning.WriteString(chunk.ReasoningContent)
+		s.emitAssistantDelta(sessionID, userSeq, turn, usage, chunk)
+		return
+	}
+	if turn.previewSize() == 0 {
+		return
+	}
+	turn.discardPreview()
+	s.emitter.Emit(events.NameAgentDelta, events.Delta{
+		SessionID: sessionID, UserSeq: userSeq, Replace: true, ContextUsed: usage.context,
+		Content: turn.content.String(), Reasoning: turn.reasoning.String(),
+	})
+}
+
+func (t *assistantTurn) previewSize() int {
+	return t.previewText.Len() + t.previewReasoning.Len()
+}
+
+func (t *assistantTurn) discardPreview() {
+	t.previewText.Reset()
+	t.previewReasoning.Reset()
+	t.output = agent.TextCounter{}
+}
+
+func (s *Service) emitAssistantDelta(sessionID string, userSeq int64, turn *assistantTurn, usage *turnUsage, chunk *schema.Message) {
+	turn.output.Add(chunk.Content)
+	turn.output.Add(chunk.ReasoningContent)
+	s.emitter.Emit(events.NameAgentDelta, events.Delta{
+		SessionID: sessionID, UserSeq: userSeq, Content: chunk.Content, Reasoning: chunk.ReasoningContent,
+		ContextUsed: usage.context + int64(turn.output.Tokens()),
+	})
 }
 
 // add 追加一个片段。
@@ -2001,7 +2298,6 @@ func (s *Service) consumeVariant(
 	sessionID string,
 	variant *adk.MessageVariant,
 	turn *assistantTurn,
-	answer *strings.Builder,
 	usage *turnUsage,
 	userSeq int64,
 ) error {
@@ -2012,7 +2308,7 @@ func (s *Service) consumeVariant(
 		}
 		return s.consumeTool(storeCtx, sessionID, variant)
 	}
-	return s.consumeAssistant(ctx, storeCtx, sessionID, variant, turn, answer, usage, userSeq)
+	return s.consumeAssistant(ctx, storeCtx, sessionID, variant, turn, usage, userSeq)
 }
 
 // consumeAssistant 处理助手消息：累积片段、推送增量、必要时立即落库。
@@ -2024,7 +2320,6 @@ func (s *Service) consumeAssistant(
 	sessionID string,
 	variant *adk.MessageVariant,
 	turn *assistantTurn,
-	answer *strings.Builder,
 	usage *turnUsage,
 	userSeq int64,
 ) error {
@@ -2035,7 +2330,11 @@ func (s *Service) consumeAssistant(
 		}
 		reader.SetAutomaticClose()
 		defer reader.Close()
-
+		// 正式流保留协议元数据和工具参数，已预览过的文字不再次推给界面。
+		previewed := turn.previewSize()
+		if previewed > 0 {
+			turn.discardPreview()
+		}
 		for {
 			chunk, err := reader.Recv()
 			if err != nil {
@@ -2054,18 +2353,16 @@ func (s *Service) consumeAssistant(
 				continue
 			}
 			turn.add(chunk)
-			turn.output.Add(chunk.Content)
-			turn.output.Add(chunk.ReasoningContent)
-			answer.WriteString(chunk.Content)
-			if chunk.Content != "" || chunk.ReasoningContent != "" {
-				s.emitter.Emit(events.NameAgentDelta, events.Delta{
-					SessionID:   sessionID,
-					UserSeq:     userSeq,
-					Content:     chunk.Content,
-					Reasoning:   chunk.ReasoningContent,
-					ContextUsed: usage.context + int64(turn.output.Tokens()),
-				})
+			if chunk.Content == "" && chunk.ReasoningContent == "" {
+				continue
 			}
+			if previewed > 0 {
+				previewed -= len(chunk.Content) + len(chunk.ReasoningContent)
+				turn.output.Add(chunk.Content)
+				turn.output.Add(chunk.ReasoningContent)
+				continue
+			}
+			s.emitAssistantDelta(sessionID, userSeq, turn, usage, chunk)
 		}
 	}
 
@@ -2076,7 +2373,6 @@ func (s *Service) consumeAssistant(
 		return nil
 	}
 	turn.add(msg)
-	answer.WriteString(msg.Content)
 	if msg.Content != "" || msg.ReasoningContent != "" {
 		s.emitter.Emit(events.NameAgentDelta, events.Delta{
 			SessionID: sessionID,
@@ -2103,6 +2399,11 @@ func (s *Service) flushAssistant(
 	usage *turnUsage,
 	stopped bool,
 ) (store.Message, error) {
+	if turn != nil && turn.previewSize() > 0 {
+		// 主动停止时 ADK 可能没有交付正式流，此时只落库已展示的文字。
+		turn.add(&schema.Message{Role: schema.Assistant, Content: turn.previewText.String(), ReasoningContent: turn.previewReasoning.String()})
+		turn.discardPreview()
+	}
 	if turn == nil || !turn.pending() {
 		return store.Message{}, nil
 	}
@@ -2140,6 +2441,9 @@ func (s *Service) flushAssistant(
 		return store.Message{}, err
 	}
 	// 只有真的写进去才可以丢弃累积片段。
+	turn.content.WriteString(merged.Content)
+	turn.reasoning.WriteString(merged.ReasoningContent)
+	turn.last = stored
 	turn.chunks = nil
 	turn.output = agent.TextCounter{}
 	beforeReply := usage.context
@@ -2414,12 +2718,11 @@ func (s *Service) ShellCatalog(ctx context.Context) (shell.Catalog, error) {
 }
 
 // buildAgent 按会话选择的供应商与模型装配 Agent。
-func (s *Service) buildAgent(ctx context.Context, session store.Session, reasoning, workDir string, mcpConnections []*mcpConnection, userSeq int64) (adk.Agent, error) {
-	creds, model, err := s.credentials(ctx, session.ProviderID, session.ModelID, reasoning)
-	if err != nil {
-		return nil, err
+func (s *Service) buildAgent(ctx context.Context, session store.Session, reasoning, workDir string, mcpConnections []*mcpConnection, userSeq int64, creds provider.Credentials, model store.Model, searches *searchTurn) (adk.Agent, error) {
+	// 排队后模型配置可能发生变化，按实际执行时的模型再次检查。
+	if creds.WebSearch && !config.HasCapability(model.Capabilities, config.CapabilityWebSearch) {
+		return nil, errors.New("当前模型未声明联网搜索能力")
 	}
-
 	chatModel, err := provider.NewChatModel(ctx, creds)
 	if err != nil {
 		return nil, err
@@ -2429,7 +2732,19 @@ func (s *Service) buildAgent(ctx context.Context, session store.Session, reasoni
 	if err != nil {
 		return nil, err
 	}
+	trace := reqlog.Entry{Kind: reqlog.KindRun, SessionID: session.ID, Detail: "chat"}
 	retryPolicy := s.modelRetryPolicy(session.ID, settings)
+	s.trackRequests(&retryPolicy, &trace, creds)
+	onRetry := retryPolicy.OnRetry
+	retryPolicy.OnRetry = func(attempt, max int, err error, wait time.Duration) {
+		if searches != nil {
+			searches.finish("retried")
+		}
+		onRetry(attempt, max, err, wait)
+	}
+	retryPolicy.OnPreview = func(streamCtx context.Context, chunk *schema.Message) {
+		_ = adk.SendEvent(streamCtx, &adk.AgentEvent{Action: &adk.AgentAction{CustomizedAction: streamPreview{chunk: chunk}}})
+	}
 	chatModel = provider.WithRetry(chatModel, retryPolicy)
 
 	contextTokens := effectiveContextTokens(settings.ContextTokens, model.ContextWindow)
@@ -2438,60 +2753,69 @@ func (s *Service) buildAgent(ctx context.Context, session store.Session, reasoni
 		return nil, err
 	}
 
-	// 工具集：内置工具 + 因项目/全局配置而生效的 MCP 工具 + read_skill
-	// + 按模型能力动态注册的 read_img / read_video / read_audio。
-	// shell 只读一次并同时传给前台与后台：两处各读一次会在
-	// 「读完之后设置被改」的窗口里拿到不同的值，而模型只看见一份描述。
-	shellID := s.commandShell(ctx)
-	agentTools := tools.Builtin(tools.BuiltinOptions{
-		WorkDir:        workDir,
-		ShellID:        shellID,
-		Todos:          s.todoListFor(session.ID),
-		Snapshots:      s.snapshots,
-		SessionID:      session.ID,
-		OnTodosChanged: func(items []tools.TodoItem) { s.emitTodos(session.ID, items) },
-	})
-	for _, connection := range mcpConnections {
-		agentTools = append(agentTools, connection.registry.AgentTools(ctx)...)
-	}
-
-	skillList, skillErrs := s.loadSkills(workDir)
-	if len(skillErrs) > 0 {
-		// 坏技能只跳过它自己，但必须让用户看见，不能静静失效。
-		for _, skillErr := range skillErrs {
-			s.emitError(session.ID, skillErr)
-		}
-	}
-	if len(skillList) > 0 {
-		agentTools = append(agentTools, skills.Tool(skillList))
-		instruction = instruction + "\n\n" + skills.Catalog(skillList)
-	}
-
-	// 管理端工具：让模型自己增删改 MCP 配置与技能包（含整块导入）。
-	// 它们改的是用户环境里的配置，因此全部按 PolicyWrite 走审批。
-	agentTools = append(agentTools, s.managementTools(ctx, session.ID)...)
-
-	// 后台命令：与 bash 共用审批档位与同一个 shell，但不阻塞本轮对话。
-	agentTools = append(agentTools, tools.BackgroundTools(workDir, shellID, s.processManagerFor(workDir))...)
-
-	// 问答选项与子代理：都是让模型能主动向「外部」请求信息或扩展算力。
-	agentTools = append(agentTools, askTool(s.asker, session.ID))
-	agentTools = append(agentTools, s.subAgentTools(ctx, session, workDir, shellID, settings)...)
-
-	// 媒体工具只根据模型声明的能力注册：不支持的模态连工具名都不会出现。
-	//
-	// 还要再按协议收窄：Anthropic 适配器只处理图片（ImageURL）部分，
-	// 视频与音频部分它不认识，注进去只会换来一个请求失败。
 	loader := media.NewLoader()
-	agentTools = append(agentTools, media.Tools(narrowCapabilities(creds.Protocol, model.Capabilities), media.Options{
-		Loader:      loader,
-		Attachments: s.turnAttachments(ctx, session.ID),
-		Workspace:   workspaceReader{workDir: workDir},
-	})...)
+	var agentTools []agent.Tool
+	if creds.SearchOnly() {
+		instruction += "\n本轮仅使用供应商的联网搜索，不可调用本地工具。"
+	} else {
+		// 工具集：内置工具 + 因项目/全局配置而生效的 MCP 工具 + read_skill
+		// + 按模型能力动态注册的 read_img / read_video / read_audio。
+		// shell 只读一次并同时传给前台与后台：两处各读一次会在
+		// 「读完之后设置被改」的窗口里拿到不同的值，而模型只看见一份描述。
+		shellID := s.commandShell(ctx)
+		agentTools = tools.Builtin(tools.BuiltinOptions{
+			WorkDir:        workDir,
+			ShellID:        shellID,
+			Todos:          s.todoListFor(session.ID),
+			Snapshots:      s.snapshots,
+			SessionID:      session.ID,
+			OnTodosChanged: func(items []tools.TodoItem) { s.emitTodos(session.ID, items) },
+		})
+		for _, connection := range mcpConnections {
+			agentTools = append(agentTools, connection.registry.AgentTools(ctx)...)
+		}
 
+		skillList, skillErrs := s.loadSkills(workDir)
+		if len(skillErrs) > 0 {
+			// 坏技能只跳过它自己，但必须让用户看见，不能静静失效。
+			for _, skillErr := range skillErrs {
+				s.emitError(session.ID, skillErr)
+			}
+		}
+		if len(skillList) > 0 {
+			agentTools = append(agentTools, skills.Tool(skillList))
+			instruction = instruction + "\n\n" + skills.Catalog(skillList)
+		}
+
+		// 管理端工具：让模型自己增删改 MCP 配置与技能包（含整块导入）。
+		// 它们改的是用户环境里的配置，因此全部按 PolicyWrite 走审批。
+		agentTools = append(agentTools, s.managementTools(ctx, session.ID)...)
+
+		// 后台命令：与 bash 共用审批档位与同一个 shell，但不阻塞本轮对话。
+		agentTools = append(agentTools, tools.BackgroundTools(workDir, shellID, s.processManagerFor(workDir))...)
+
+		// 问答选项与子代理：都是让模型能主动向「外部」请求信息或扩展算力。
+		agentTools = append(agentTools, askTool(s.asker, session.ID))
+		agentTools = append(agentTools, s.subAgentTools(ctx, session, workDir, shellID, settings)...)
+
+		// 媒体工具只根据模型声明的能力注册：不支持的模态连工具名都不会出现。
+		//
+		// 还要再按协议收窄：Anthropic 适配器只处理图片（ImageURL）部分，
+		// 视频与音频部分它不认识，注进去只会换来一个请求失败。
+		mediaOptions := media.Options{Loader: loader, Workspace: workspaceReader{workDir: workDir}}
+		if files := s.turnAttachments(ctx, session.ID, userSeq); files != nil {
+			mediaOptions.Attachments = files
+			if files.hasOrdinaryFile() {
+				agentTools = append(agentTools, files.textTool())
+			}
+		}
+		agentTools = append(agentTools, media.Tools(narrowCapabilities(creds.Protocol, model.Capabilities), mediaOptions)...)
+
+	}
+	var summaryTrace reqlog.Entry
 	return agent.Build(ctx, agent.Options{
 		Model:          chatModel,
-		SummaryModel:   s.summaryModel(session, reasoning, settings, false),
+		SummaryModel:   s.summaryModel(session, reasoning, settings, false, &summaryTrace),
 		Instruction:    instruction,
 		MaxIterations:  settings.MaxIterations,
 		ContextTokens:  contextTokens,
@@ -2516,17 +2840,22 @@ func (s *Service) buildAgent(ctx context.Context, session store.Session, reasoni
 		// 模态内容只在本轮请求前注入，不落库、不回放。
 		PendingMedia: loader.Peek,
 		Middlewares:  []adk.ChatModelAgentMiddleware{media.NewInjectionHandler(loader)},
-		OnSummaryWarning: func(_ context.Context, err error) {
-			s.finishCompaction(session.ID)
-			s.emitter.Emit(events.NameCompactionWarning, events.CompactionWarning{SessionID: session.ID, Message: err.Error()})
+		// 在发起压缩的 goroutine 内成对写日志，避免异步消费 Before 事件时请求已经结束。
+		OnSummaryStarted: func(messages int) {
+			summaryTrace = reqlog.Entry{Kind: reqlog.KindSummarize, SessionID: session.ID, Phase: "before", Detail: "auto", Messages: messages}
+			s.recorder.Write(summaryTrace)
 		},
 		// 摘要必须先落库，随后才允许中间件用它替换内存历史。
 		OnSummarized: func(callbackCtx context.Context, summary string) error {
-			defer s.finishCompaction(session.ID)
 			if _, err := s.store.MarkSummarized(callbackCtx, session.ID, summary); err != nil {
 				return err
 			}
 			return nil
+		},
+		OnSummaryFinished: func(messages int, err error) {
+			summaryTrace.Messages = messages
+			s.logSummaryResult(summaryTrace, err)
+			s.finishCompaction(session.ID)
 		},
 		// 工具进度实时推送：开始→运行中，结束→带结局与耗时。
 		OnToolStart: func(callbackCtx context.Context, call agent.ToolCallEvent) {
@@ -2550,7 +2879,7 @@ func narrowCapabilities(protocol, capabilities string) []string {
 	}
 	out := make([]string, 0, len(supported))
 	for _, name := range supported {
-		if name == config.CapabilityVideo || name == config.CapabilityAudio {
+		if name == config.CapabilityVideo || (name == config.CapabilityAudio && protocol == config.ProtocolAnthropic) {
 			continue
 		}
 		out = append(out, name)
@@ -2606,23 +2935,20 @@ func (w workspaceReader) ReadRaw(path string) (media.RawFile, error) {
 	}, nil
 }
 
-// turnAttachments 返回本论可被 read_* 工具读取的附件。
+// turnAttachments 返回本轮可被 read_* 工具读取的附件。
 //
 // 只取「最后一条用户消息」的附件：模型只能看到自己这一轮被给到的东西，
 // 不应该能翻出历史里早已过去的文件。文件仍在，只是不再属于当前上下文。
-func (s *Service) turnAttachments(ctx context.Context, sessionID string) media.AttachmentProvider {
-	history, err := s.store.ListMessages(ctx, sessionID)
+func (s *Service) turnAttachments(ctx context.Context, sessionID string, userSeq int64) *turnAttachments {
+	history, err := s.store.ListMessagesAfter(ctx, sessionID, userSeq-1)
 	if err != nil {
 		s.emitError(sessionID, err)
 		return nil
 	}
-	for i := len(history) - 1; i >= 0; i-- {
-		if history[i].Role != string(schema.User) {
-			continue
-		}
-		return &turnAttachments{files: s.files, items: history[i].Attachments}
+	if len(history) == 0 || history[0].Seq != userSeq || history[0].Role != string(schema.User) || len(history[0].Attachments) == 0 {
+		return nil
 	}
-	return nil
+	return &turnAttachments{files: s.files, items: history[0].Attachments}
 }
 
 // turnAttachments 是一次对话轮次里可供 read_* 工具读取的附件集合。
@@ -2786,16 +3112,11 @@ func (s *Service) verifyReasoning(ctx context.Context, providerID, reasoning str
 		quoteValue(level), strings.Join(config.ReasoningLevelsFor(protocol), " / "))
 }
 
-// verifyAttachmentKinds 校验每个附件的 MIME 是否落在受支持的模态白名单内。
-//
-// 只做「类型白名单」这一件事，不看模型能力：附件发给模型的内容只有一条文件清单，
-// 模型没有声明某个模态时只是不会注册 read_img / read_video / read_audio，
-// 用户仍然可以附上文件并正常提问。真正的白名单与体积上限在 attachments.Save 里，
-// 这里只是把它提前到开跑之前，避免先起一轮再失败。
-func verifyAttachmentKinds(files []Attachment) error {
+// 普通发送不按模态或扩展名拒收；排队、引导和编辑都要在改变队列前检查数据和大小。
+func validateAttachments(files []Attachment) error {
 	for _, item := range files {
-		if attachments.KindOf(item.MimeType) == "" {
-			return fmt.Errorf("不支持的文件类型「%s」，只能附上图片、视频或音频", item.MimeType)
+		if err := attachments.Validate(attachments.Input{Name: item.Name, MimeType: item.MimeType, Base64Data: item.Base64Data}); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -3020,11 +3341,14 @@ func (s *Service) loadHistory(ctx context.Context, sessionID string) ([]*schema.
 	if err != nil {
 		return nil, err
 	}
-	messages, err := s.store.ListMessages(ctx, sessionID)
+	messages, err := s.store.ListMessagesAfter(ctx, sessionID, summary.SummarizedUntil)
 	if err != nil {
 		return nil, err
 	}
+	return s.replayMessages(ctx, sessionID, summary, messages)
+}
 
+func (s *Service) replayMessages(ctx context.Context, sessionID string, summary store.SessionSummary, messages []store.Message) ([]*schema.Message, error) {
 	history := make([]*schema.Message, 0, len(messages)+1)
 	if summary.Summary != "" {
 		history = append(history, agent.ReplayedSummary(summary.Summary))
@@ -3124,7 +3448,7 @@ func toolNameForMime(mimeType string) string {
 	case config.CapabilityAudio:
 		return media.ToolReadAudio
 	default:
-		return "（无）"
+		return toolReadAttachment
 	}
 }
 
@@ -3232,7 +3556,7 @@ func (s *Service) clearRetries(sessionID string) {
 func (s *Service) emitRetry(sessionID string, attempt, max int, cause error, wait time.Duration) {
 	reason := "请求失败"
 	if cause != nil {
-		reason = cause.Error()
+		reason = errorText(cause)
 	}
 	item := events.Retry{
 		SessionID:   sessionID,

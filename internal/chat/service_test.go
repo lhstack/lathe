@@ -89,7 +89,7 @@ func TestRunEmitsDoneWhenTranscriptFails(t *testing.T) {
 	}
 	service.cfg.DataDir = badDataPath
 
-	service.run(ctx, session, "", session.Title, nil, 0)
+	service.run(ctx, session, "", session.Title, nil, 0, TurnOptions{})
 
 	var doneEvents []events.Done
 	for index, name := range emitter.names {
@@ -190,6 +190,36 @@ func TestSendRequiresSelectedModel(t *testing.T) {
 	err := service.Send(ctx, session.ID, "hi", "", nil)
 	if err == nil || !strings.Contains(err.Error(), "还没有选择模型") {
 		t.Fatalf("Send error = %v, want model is not selected", err)
+	}
+}
+
+func TestSessionWebSearchChecksModelOnEnable(t *testing.T) {
+	ctx := t.Context()
+	service, st, _, modelID := newTestService(t)
+	session := newSession(t, st, modelID)
+	if err := service.SetSessionWebSearch(ctx, session.ID, true); err == nil {
+		t.Fatal("enabled search without model capability")
+	}
+	m, err := st.GetModel(ctx, modelID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.Capabilities = "text,web_search"
+	if err := st.UpdateModel(ctx, m); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.SetSessionWebSearch(ctx, session.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	if s, err := service.GetSession(ctx, session.ID); err != nil || !s.WebSearch {
+		t.Fatalf("enabled = %+v, err=%v", s, err)
+	}
+	m.Capabilities = "text"
+	if err := st.UpdateModel(ctx, m); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.SetSessionWebSearch(ctx, session.ID, false); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -503,22 +533,14 @@ func TestToSchemaMessageWithoutAttachmentsLeavesContentIntact(t *testing.T) {
 	}
 }
 
-// TestVerifyAttachmentKindsOnlyChecksMimeWhitelist 验证发送前只做 MIME 白名单校验。
-//
-// 附件发给模型的只是一条文件清单，而「模型是否读得懂」由工具注册决定，
-// 所以这里不关心模型声明了什么能力：纯文本模型附图片也必须能通过。
-func TestVerifyAttachmentKindsOnlyChecksMimeWhitelist(t *testing.T) {
-	for _, mimeType := range []string{"image/png", "video/mp4", "audio/mpeg"} {
-		if err := verifyAttachmentKinds([]Attachment{{MimeType: mimeType}}); err != nil {
+func TestValidateAttachmentsDoesNotFilterType(t *testing.T) {
+	for _, mimeType := range []string{"image/png", "video/mp4", "audio/mpeg", "application/pdf", "text/plain", "", "application/octet-stream"} {
+		if err := validateAttachments([]Attachment{{MimeType: mimeType, Base64Data: "YQ=="}}); err != nil {
 			t.Fatalf("verify %s: %v", mimeType, err)
 		}
 	}
-	if err := verifyAttachmentKinds(nil); err != nil {
+	if err := validateAttachments(nil); err != nil {
 		t.Fatalf("verify nil: %v", err)
-	}
-	err := verifyAttachmentKinds([]Attachment{{MimeType: "application/pdf"}})
-	if err == nil || !strings.Contains(err.Error(), "不支持的文件类型") {
-		t.Fatalf("err = %v, want unsupported mime rejection", err)
 	}
 }
 
@@ -537,7 +559,7 @@ func TestTextOnlyModelStillGetsAttachmentList(t *testing.T) {
 		t.Fatalf("update model: %v", err)
 	}
 
-	if err := verifyAttachmentKinds([]Attachment{{MimeType: "image/png"}}); err != nil {
+	if err := validateAttachments([]Attachment{{MimeType: "image/png", Base64Data: "YQ=="}}); err != nil {
 		t.Fatalf("verify: %v", err)
 	}
 
@@ -1782,5 +1804,43 @@ func TestFlushAssistantKeepsChunksOnFailure(t *testing.T) {
 	}
 	if !turn.pending() {
 		t.Fatal("写库失败后不能清空累积片段：收尾阶段还要重试落库")
+	}
+}
+
+// 测试专用的占位回合。清理时不启动模拟队列中的请求。
+func (s *Service) releaseRun(sessionID string) {
+	s.mu.Lock()
+	entry, ok := s.sessions[sessionID]
+	if ok {
+		delete(s.sessions, sessionID)
+	}
+	s.mu.Unlock()
+	if ok {
+		entry.cancel()
+	}
+}
+
+func (s *Service) beginRun(ctx context.Context, sessionID string) (context.Context, func(), error) {
+	runCtx, err := s.claimRun(ctx, sessionID)
+	if err != nil {
+		return nil, nil, err
+	}
+	return runCtx, func() { s.releaseRun(sessionID) }, nil
+}
+
+func TestRegenerateRejectsStaleQuestion(t *testing.T) {
+	ctx := t.Context()
+	s, db, _, model := newTestService(t)
+	id := newSession(t, db, model).ID
+	for _, n := range []string{"1", "2"} {
+		appendMessage(t, db, id, "u"+n, "user", "ask"+n)
+		appendMessage(t, db, id, "a"+n, "assistant", "answer"+n)
+	}
+	if err := s.RegenerateWithOptions(ctx, id, TurnOptions{ExpectedUserID: "u1"}); err == nil || !strings.Contains(err.Error(), "最后一轮已变化") {
+		t.Fatalf("stale regenerate: %v", err)
+	}
+	rows, err := db.ListMessages(ctx, id)
+	if err != nil || len(rows) != 4 || rows[3].ID != "a2" || s.IsRunning(id) {
+		t.Fatalf("rows=%+v err=%v", rows, err)
 	}
 }

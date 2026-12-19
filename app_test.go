@@ -77,6 +77,30 @@ func TestCreateMockProviderRegistersBuiltinModels(t *testing.T) {
 	}
 }
 
+func TestDeleteModelsValidatesSelection(t *testing.T) {
+	app, _ := newTestApp(t)
+	view, err := app.CreateProvider(provider.MockProviderName, "", "", "", config.ProtocolOpenAIChat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := view.Models[0].ID
+	for _, ids := range [][]string{nil, {id, " "}, {id, id}, {id, "missing"}} {
+		if err := app.DeleteModels(view.ID, ids); err == nil {
+			t.Fatalf("accepted invalid selection %v", ids)
+		}
+	}
+	if err := app.DeleteModels("", []string{id}); err == nil {
+		t.Fatal("accepted empty provider ID")
+	}
+	if err := app.DeleteModels(view.ID, []string{id, view.Models[1].ID}); err != nil {
+		t.Fatal(err)
+	}
+	providers, err := app.ListProviders()
+	if err != nil || len(providers) != 1 || len(providers[0].Models) != len(view.Models)-2 {
+		t.Fatalf("after batch deletion: %+v, %v", providers, err)
+	}
+}
+
 // TestCreateProviderStillRequiresAPIKey 验证普通供应商不会被放宽校验。
 func TestCreateProviderStillRequiresAPIKey(t *testing.T) {
 	app, _ := newTestApp(t)

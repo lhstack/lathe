@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 
@@ -26,6 +27,14 @@ func responseInput(msg *schema.Message) (responses.ResponseInputParam, error) {
 		for _, part := range msg.UserInputMultiContent {
 			if part.Type == schema.ChatMessagePartTypeText {
 				parts = append(parts, responses.ResponseInputContentParamOfInputText(part.Text))
+				continue
+			}
+			if part.Type == schema.ChatMessagePartTypeAudioURL && msg.Role == schema.User {
+				audio, err := responseAudio(part.Audio)
+				if err != nil {
+					return nil, err
+				}
+				parts = append(parts, param.Override[responses.ResponseInputContentUnionParam](audio))
 				continue
 			}
 			url, err := responseImageURL(part)
@@ -75,6 +84,12 @@ func responseToolResult(msg *schema.Message) (responses.ResponseInputItemUnionPa
 		var item responses.ResponseFunctionCallOutputItemUnionParam
 		if part.Type == schema.ChatMessagePartTypeText {
 			item.OfInputText = &responses.ResponseInputTextContentParam{Text: part.Text}
+		} else if part.Type == schema.ChatMessagePartTypeAudioURL {
+			audio, err := responseAudio(part.Audio)
+			if err != nil {
+				return responses.ResponseInputItemUnionParam{}, err
+			}
+			item = param.Override[responses.ResponseFunctionCallOutputItemUnionParam](audio)
 		} else {
 			url, err := responseImageURL(part)
 			if err != nil {
@@ -85,6 +100,28 @@ func responseToolResult(msg *schema.Message) (responses.ResponseInputItemUnionPa
 		output = append(output, item)
 	}
 	return responses.ResponseInputItemParamOfFunctionCallOutput(msg.ToolCallID, output), nil
+}
+
+// openai-go v3 的联合类型还缺少新版 ResponseToolAudio。用户输入与工具结果
+// 都使用 input_audio + audio_url（内联 data URL），不是 Chat 的 input_audio.data。
+func responseAudio(audio *schema.MessageInputAudio) (map[string]string, error) {
+	if audio == nil || audio.Base64Data == nil || *audio.Base64Data == "" {
+		return nil, fmt.Errorf("Responses 音频缺少内联数据")
+	}
+	mime, _, _ := strings.Cut(audio.MIMEType, ";")
+	mime = strings.ToLower(strings.TrimSpace(mime))
+	switch mime {
+	case "audio/x-wav":
+		mime = "audio/wav"
+	case "audio/m4a", "audio/x-m4a":
+		mime = "audio/mp4"
+	case "audio/mp3":
+		mime = "audio/mpeg"
+	case "audio/mpeg", "audio/wav", "audio/mp4", "audio/ogg", "audio/webm":
+	default:
+		return nil, fmt.Errorf("Responses 不支持音频格式 %q，请使用 MP3、WAV、M4A、Ogg 或 WebM", mime)
+	}
+	return map[string]string{"type": "input_audio", "audio_url": "data:" + mime + ";base64," + *audio.Base64Data}, nil
 }
 
 func responseImageURL(part schema.MessageInputPart) (string, error) {
@@ -99,11 +136,17 @@ func responseImageURL(part schema.MessageInputPart) (string, error) {
 	return "", fmt.Errorf("Responses 不支持该输入内容：%s", part.Type)
 }
 
+// ErrResponsesOutputLimit 保留协议的截断原因，不能把残缺输出当成已完成的回复。
+var ErrResponsesOutputLimit = errors.New("provider: Responses response.incomplete: max_output_tokens")
+
 func responseMessage(result *responses.Response) (*schema.Message, error) {
 	if result.Status == "failed" || result.Error.Message != "" {
 		return nil, fmt.Errorf("provider: Responses failed: %s %s", result.Error.Code, result.Error.Message)
 	}
 	if result.Status == "incomplete" {
+		if result.IncompleteDetails.Reason == "max_output_tokens" {
+			return nil, ErrResponsesOutputLimit
+		}
 		return nil, fmt.Errorf("provider: Responses incomplete: %s", result.IncompleteDetails.Reason)
 	}
 	msg := schema.AssistantMessage("", nil)

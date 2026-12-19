@@ -1,4 +1,4 @@
-// Package attachments 负责多模态附件的落盘与回读。
+// Package attachments 负责消息附件的落盘与回读。
 //
 // 附件二进制不进数据库：库里只存文件名、MIME、大小与相对路径，
 // 原始字节写在 <dataDir>/attachments/<id>.<ext>，
@@ -60,46 +60,32 @@ type Input struct {
 	Base64Data string `json:"base64Data"`
 }
 
-// Save 把一份附件写入数据目录并返回它的元信息。
-//
-// MIME 必须是受支持的模态；不做格式转换，也不猜测类型：
-// 前端读到的原始类型就是唯一可信来源，猜错会让上游解码失败。
+// Validate 在入队或打断当前回合前执行与落盘一致的检查。
+func Validate(item Input) error {
+	_, _, err := decodeAttachment(item, MimeType(item.Name, item.MimeType))
+	return err
+}
+
+// Save 校验附件后按原始字节保存。
 func (s *Store) Save(item Input) (store.Attachment, error) {
-	mimeType := normalizeMime(item.MimeType)
-	kind := KindOf(mimeType)
-	if kind == "" {
-		return store.Attachment{}, fmt.Errorf("不支持的文件类型「%s」，只能附上图片、视频或音频", mimeType)
-	}
-	ext, err := extensionOf(mimeType)
+	mimeType := MimeType(item.Name, item.MimeType)
+	data, ext, err := decodeAttachment(item, mimeType)
 	if err != nil {
 		return store.Attachment{}, err
 	}
-
-	data, err := decodeBase64(item.Base64Data)
-	if err != nil {
-		return store.Attachment{}, err
-	}
-	if len(data) == 0 {
-		return store.Attachment{}, errors.New("文件内容为空")
-	}
-	limit := config.AttachmentLimit(kind)
-	if int64(len(data)) > limit {
-		return store.Attachment{}, fmt.Errorf(
-			"单个文件不能超过 %d MB，当前 %.1f MB", limit>>20, float64(len(data))/(1<<20))
-	}
-
+	name := displayName(item.Name, mimeType)
 	id := uuid.NewString()
 	rel := filepath.ToSlash(filepath.Join("attachments", id+ext))
 	abs := filepath.Join(s.dataDir, filepath.FromSlash(rel))
 	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
 		return store.Attachment{}, fmt.Errorf("attachments: create dir: %w", err)
 	}
-	if err := os.WriteFile(abs, data, 0o644); err != nil {
+	if err := os.WriteFile(abs, data, 0o600); err != nil {
 		return store.Attachment{}, fmt.Errorf("attachments: write file: %w", err)
 	}
 	return store.Attachment{
 		ID:       id,
-		Name:     displayName(item.Name, mimeType),
+		Name:     name,
 		MimeType: mimeType,
 		Path:     rel,
 		Bytes:    int64(len(data)),
@@ -171,10 +157,33 @@ func (s *Store) absPath(rel string) (string, error) {
 	return filepath.Join(s.dataDir, clean), nil
 }
 
+// 附件格式不限制上传；只为已知媒体分配受控扩展名，其他格式保留原名和 MIME 作元数据。
+func decodeAttachment(item Input, mimeType string) ([]byte, string, error) {
+	kind := KindOf(mimeType)
+	ext := extensionOf(mimeType)
+	if ext == "" {
+		ext = ".bin"
+	}
+	content, err := decodeBase64(item.Base64Data)
+	if err != nil {
+		return nil, "", err
+	}
+	if len(content) == 0 {
+		return nil, "", errors.New("文件内容为空")
+	}
+	if limit := config.AttachmentLimit(kind); int64(len(content)) > limit {
+		return nil, "", fmt.Errorf("单个文件不能超过 %d MB，当前 %.1f MB", limit>>20, float64(len(content))/(1<<20))
+	}
+	return content, ext, nil
+}
+
 // decodeBase64 解码附件内容：兼容带 data URL 前缀的写法。
 func decodeBase64(raw string) ([]byte, error) {
 	text := strings.TrimSpace(raw)
-	if idx := strings.Index(text, ";base64,"); idx >= 0 {
+	if text == "" {
+		return nil, errors.New("缺少附件数据")
+	}
+	if idx := strings.Index(text, ";base64,"); strings.HasPrefix(text, "data:") && idx >= 0 {
 		text = text[idx+len(";base64,"):]
 	}
 	data, err := base64.StdEncoding.DecodeString(text)
@@ -184,48 +193,51 @@ func decodeBase64(raw string) ([]byte, error) {
 	return data, nil
 }
 
-// normalizeMime 统一 MIME 写法：小写，且把 image/jpg 归到 image/jpeg。
-func normalizeMime(raw string) string {
-	mimeType := strings.ToLower(strings.TrimSpace(raw))
-	if mimeType == "image/jpg" {
-		return "image/jpeg"
+// MimeType 兼容系统剪贴板未提供类型的文件。只用扩展名推断，不解析文件正文。
+func MimeType(name, raw string) string {
+	kind, _, err := mime.ParseMediaType(raw)
+	if err != nil || !strings.Contains(kind, "/") || kind == "application/octet-stream" {
+		kind, _, _ = mime.ParseMediaType(mime.TypeByExtension(filepath.Ext(name)))
 	}
-	return mimeType
+	switch kind {
+	case "":
+		return "application/octet-stream"
+	case "image/jpg":
+		return "image/jpeg"
+	default:
+		return kind
+	}
 }
 
-// extensionOf 校验 MIME 类型并返回落盘扩展名。
-//
-// 白名单而不是「任意 image/*」：模型侧要按 MIME 拼 data URL，
-// 编错格式只会在上游换回一个难懂的 400。
-func extensionOf(mimeType string) (string, error) {
+// extensionOf 只返回模型支持的媒体格式对应的扩展名。
+func extensionOf(mimeType string) string {
 	switch mimeType {
 	case "image/png":
-		return ".png", nil
+		return ".png"
 	case "image/jpeg":
-		return ".jpg", nil
+		return ".jpg"
 	case "image/gif":
-		return ".gif", nil
+		return ".gif"
 	case "image/webp":
-		return ".webp", nil
+		return ".webp"
 	case "video/mp4":
-		return ".mp4", nil
+		return ".mp4"
 	case "video/webm":
-		return ".webm", nil
+		return ".webm"
 	case "video/quicktime":
-		return ".mov", nil
+		return ".mov"
 	case "audio/mpeg":
-		return ".mp3", nil
+		return ".mp3"
 	case "audio/wav", "audio/x-wav":
-		return ".wav", nil
+		return ".wav"
 	case "audio/ogg":
-		return ".ogg", nil
+		return ".ogg"
 	case "audio/mp4", "audio/m4a", "audio/x-m4a":
-		return ".m4a", nil
+		return ".m4a"
 	case "audio/webm":
-		return ".weba", nil
+		return ".weba"
 	default:
-		return "", fmt.Errorf("不支持的文件格式「%s」，支持 png / jpeg / gif / webp、"+
-			"mp4 / webm / mov、mp3 / wav / ogg / m4a", mimeType)
+		return ""
 	}
 }
 
@@ -246,5 +258,5 @@ func displayName(raw, mimeType string) string {
 		return "粘贴的文件" + ext
 	}
 	// 只保留末段，避免前端把整条本地路径当文件名传上来。
-	return path.Base(filepath.ToSlash(name))
+	return path.Base(strings.ReplaceAll(name, `\`, "/"))
 }

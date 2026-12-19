@@ -9,9 +9,6 @@ import {
   Typography,
   Spin,
   Tooltip,
-  Modal,
-  Checkbox,
-  Tag,
   App as AntApp,
 } from 'antd'
 import {
@@ -32,7 +29,6 @@ import { backend, type ProviderModel, type ProviderView } from '../api/backend'
 import { actionError } from '../lib/errors'
 import {
   REASONING_LABELS,
-  CAPABILITY_HINTS,
   CAPABILITY_LABELS,
   PROTOCOL_HINTS,
   PROTOCOL_LABELS,
@@ -41,6 +37,7 @@ import {
   reasoningHint,
 } from '../components/labels'
 import { CapabilityField } from '../components/CapabilityPicker'
+import { ProviderModelTable, RemoteModelModal, type ModelChoice } from './ProviderModels'
 
 const { Text } = Typography
 
@@ -94,19 +91,10 @@ function hostOf(baseURL: string): string {
   return baseURL.replace(/^https?:\/\//, '').replace(/\/+$/, '')
 }
 
-/** 模型列表里的模态单元格：只列非文本能力，悬停给出完整说明。 */
-function capabilityTitle(raw: string): string {
-  const items = parseCapabilities(raw)
-  if (items.length === 0) return '未声明'
-  return items
-    .map((item) => `${CAPABILITY_LABELS[item] ?? item}：${CAPABILITY_HINTS[item] ?? ''}`)
-    .join('\n')
-}
-
-/** 模型列表里的输出预算单元格：0 表示不指定，悬停解释这份预算覆盖什么。 */
-function outputBudgetTitle(maxOutputTokens: number): string {
-  if (maxOutputTokens <= 0) return '不指定输出预算，跟随供应商默认值'
-  return `${maxOutputTokens.toLocaleString()} tokens，覆盖思考、正文与工具参数`
+function outputBudgetHint(protocol: string): string {
+  if (protocol === 'anthropic') return '填 0 时默认使用 32768 tokens，输出预算不超过模型上下文窗口。'
+  if (protocol === 'gemini') return '填 0 时默认使用 32768 tokens。'
+  return '填 0 时使用供应商默认值。'
 }
 
 /** 时间戳按本地时区展示，用于详情弹窗。 */
@@ -137,8 +125,7 @@ export default function ProvidersPage({ onChanged }: Props) {
   // 只做一次默认展开，用户手动收起后不再强行展开。
   const initialExpandDone = useRef(false)
   // 远端模型导入弹窗。
-  const [remote, setRemote] = useState<{ provider: ProviderView; names: string[] } | null>(null)
-  const [picked, setPicked] = useState<string[]>([])
+  const [remote, setRemote] = useState<{ provider: ProviderView; models: ModelChoice[] } | null>(null)
   const { message, modal } = AntApp.useApp()
 
   const refresh = useCallback(async () => {
@@ -460,7 +447,7 @@ export default function ProvidersPage({ onChanged }: Props) {
     let raw = ''
     let label = ''
     let contextWindow = 64000
-    // 输出预算默认 0（不指定），与后端「0 = 跟随供应商语义」一致。
+    // 保留 0，由后端根据协议选择默认预算。
     let maxOutputTokens = 0
     // 只支持文本：新建模型默认不声明图片能力，避免把图发给不支持的端点。
     let capabilities: string[] = ['text']
@@ -497,14 +484,13 @@ export default function ProvidersPage({ onChanged }: Props) {
             defaultValue={0}
             min={0}
             addonBefore="最大输出 tokens"
-            placeholder="0 表示跟随供应商默认"
+            placeholder={outputBudgetHint(provider.protocol)}
             onChange={(value) => {
               maxOutputTokens = value ?? 0
             }}
           />
           <Text style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-            输出预算是思考、正文与工具参数共享的总额。思考重的模型请给大一些，
-            否则思考会先把预算用完，表现为「回复是空的，却显示完成」。
+            {outputBudgetHint(provider.protocol)}输出预算是思考、正文与工具参数共享的总额。
           </Text>
           <CapabilityField
             initialValue={capabilities}
@@ -578,11 +564,14 @@ export default function ProvidersPage({ onChanged }: Props) {
             defaultValue={model.maxOutputTokens}
             min={0}
             addonBefore="最大输出 tokens"
-            placeholder="0 表示跟随供应商默认"
+            placeholder={outputBudgetHint(provider.protocol)}
             onChange={(value) => {
               maxOutputTokens = value ?? 0
             }}
           />
+          <Text style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+            {outputBudgetHint(provider.protocol)}输出预算是思考、正文与工具参数共享的总额。
+          </Text>
           <Select
             style={{ width: '100%' }}
             defaultValue={model.reasoning}
@@ -621,19 +610,37 @@ export default function ProvidersPage({ onChanged }: Props) {
     })
   }
 
-  const handleDeleteModel = (model: ProviderModel) => {
+  const handleDeleteModels = (provider: ProviderView, targets: ProviderModel | ProviderModel[]) => {
+    const batch = Array.isArray(targets)
     modal.confirm({
-      title: `删除模型「${model.label || model.name}」？`,
-      content: '引用该模型的会话需要重新选择模型。',
+      title: batch
+        ? `删除「${provider.name}」下选中的 ${targets.length} 个模型？`
+        : `删除模型「${targets.label || targets.name}」？`,
+      content: (
+        <>
+          {batch && (
+            <div className="model-delete-list">
+              {targets.map((model) => (
+                <div key={model.id}>
+                  <code>{model.name}</code>
+                  {model.label && model.label !== model.name && ` · ${model.label}`}
+                </div>
+              ))}
+            </div>
+          )}
+          只删除本地模型配置，不删除历史消息。使用这些模型的会话需要重新选择模型。
+        </>
+      ),
       okText: '删除',
       okButtonProps: { danger: true },
       cancelText: '取消',
       onOk: async () => {
         try {
-          await backend.deleteModel(model.id)
+          if (batch) await backend.deleteModels(provider.id, targets.map((model) => model.id))
+          else await backend.deleteModel(targets.id)
           await refresh()
           onChanged()
-          message.success('已删除')
+          message.success(batch ? `已删除 ${targets.length} 个模型` : '已删除')
         } catch (err) {
           message.error(actionError('删除失败', err))
         }
@@ -701,19 +708,19 @@ export default function ProvidersPage({ onChanged }: Props) {
   const handleProbeRemote = async (provider: ProviderView) => {
     setBusy(true)
     try {
-      const ids = await backend.testProvider(provider.id)
-      if (ids.length === 0) {
+      const names = await backend.testProvider(provider.id)
+      const ids = new Set(names.map((name) => name.trim()).filter(Boolean))
+      if (ids.size === 0) {
         message.warning('连接成功，但该供应商未返回任何模型')
         return
       }
       const local = new Set((provider.models ?? []).map((m) => m.name))
-      const fresh = ids.filter((name) => !local.has(name))
-      if (fresh.length === 0) {
-        message.info(`远端返回 ${ids.length} 个模型，全部已在本地`)
+      const models = Array.from(ids, (name) => ({ id: name, name, disabled: local.has(name) }))
+      if (models.every((m) => m.disabled)) {
+        message.info(`远端返回 ${models.length} 个模型，全部已在本地`)
         return
       }
-      setRemote({ provider, names: ids })
-      setPicked(fresh)
+      setRemote({ provider, models })
     } catch (err) {
       // 探测失败必须把服务端错误原文报出，不做静默回退。
       message.error(actionError('获取远端模型失败', err))
@@ -722,12 +729,8 @@ export default function ProvidersPage({ onChanged }: Props) {
     }
   }
 
-  const commitRemoteSelection = async () => {
-    if (!remote) return
-    if (picked.length === 0) {
-      message.warning('还没有勾选要导入的模型')
-      throw new Error('nothing selected')
-    }
+  const commitRemoteSelection = async (picked: string[]) => {
+    if (!remote || busy || picked.length === 0) return
     setBusy(true)
     try {
       await backend.syncModels(remote.provider.id, picked)
@@ -738,16 +741,13 @@ export default function ProvidersPage({ onChanged }: Props) {
       onChanged()
       message.success(`已导入 ${picked.length} 个模型`)
       setRemote(null)
-      setPicked([])
     } catch (err) {
       message.error(actionError('导入模型失败', err))
-      throw err
     } finally {
       setBusy(false)
     }
   }
 
-  const remoteLocal = new Set((remote?.provider.models ?? []).map((m) => m.name))
   const totalModels = providers.reduce((sum, p) => sum + (p.models?.length ?? 0), 0)
 
   return (
@@ -937,83 +937,13 @@ export default function ProvidersPage({ onChanged }: Props) {
                           这个供应商还没有模型。点「获取远端模型」按端点声明导入，或「手动添加」逐个填。
                         </div>
                       ) : (
-                        <div className="model-table">
-                          <div className="model-row model-head">
-                            <span>名称</span>
-                            <span>显示名</span>
-                            <span>上下文</span>
-                            <span>输出</span>
-                            <span>推理</span>
-                            <span>模态</span>
-                            <span className="model-actions-head">操作</span>
-                          </div>
-                          {models.map((model) => (
-                            <div key={model.id} className="model-row">
-                              <code className="model-name" title={model.name}>
-                                {model.name}
-                              </code>
-                              <span className="model-label" title={model.label || model.name}>
-                                {model.label || model.name}
-                              </span>
-                              <span className="model-ctx">
-                                {model.contextWindow > 0
-                                  ? `${model.contextWindow.toLocaleString()}`
-                                  : '—'}
-                              </span>
-                              {/* 输出预算必须能在列表里看到：它是「回复为空却显示完成」的直接成因，
-                                  只藏在编辑弹窗里的话用户无从判断自己是不是撞了上限。 */}
-                              <span className="model-out" title={outputBudgetTitle(model.maxOutputTokens)}>
-                                {model.maxOutputTokens > 0
-                                  ? `${model.maxOutputTokens.toLocaleString()}`
-                                  : '默认'}
-                              </span>
-                              <span className="model-reasoning">
-                                {model.reasoning ? (
-                                  <Tag bordered={false} style={{ fontSize: 10, marginInlineEnd: 0 }}>
-                                    {REASONING_LABELS[model.reasoning] ?? model.reasoning}
-                                  </Tag>
-                                ) : (
-                                  '—'
-                                )}
-                              </span>
-                              {/* 模态必须回到列表里：它是界面上唯一能看见「已开启读图/读视频」的地方，
-                                  只存在库里等于用户选完看不出区别。 */}
-                              <span className="model-caps" title={capabilityTitle(model.capabilities)}>
-                                {parseCapabilities(model.capabilities)
-                                  .filter((item) => item !== 'text')
-                                  .map((item) => CAPABILITY_LABELS[item] ?? item)
-                                  .join('·') || '文本'}
-                              </span>
-                              <span className="model-actions">
-                                <Tooltip title="详情">
-                                  <Button
-                                    size="small"
-                                    type="text"
-                                    icon={<InfoCircleOutlined />}
-                                    onClick={() => handleModelDetail(model, provider.name)}
-                                  />
-                                </Tooltip>
-                                <Tooltip title="编辑">
-                                  <Button
-                                    size="small"
-                                    type="text"
-                                    icon={<EditOutlined />}
-                                    onClick={() => handleEditModel(model, provider)}
-                                  />
-                                </Tooltip>
-                                <Tooltip title="删除">
-                                  <Button
-                                    size="small"
-                                    type="text"
-                                    danger
-                                    icon={<DeleteOutlined />}
-                                    onClick={() => handleDeleteModel(model)}
-                                  />
-                                </Tooltip>
-                              </span>
-                            </div>
-                          ))}
-                        </div>
+                        <ProviderModelTable
+                          models={models}
+                          defaultOutputHint={outputBudgetHint(provider.protocol)}
+                          onDetail={(model) => handleModelDetail(model, provider.name)}
+                          onEdit={(model) => handleEditModel(model, provider)}
+                          onDelete={(targets) => handleDeleteModels(provider, targets)}
+                        />
                       )}
                     </div>
                   ) : null}
@@ -1024,49 +954,15 @@ export default function ProvidersPage({ onChanged }: Props) {
         )}
       </div>
 
-      <Modal
-        open={remote !== null}
-        title={`导入「${remote?.provider.name ?? ''}」的模型`}
-        width={560}
-        okText={`导入${picked.length ? ` ${picked.length} 个` : ''}`}
-        cancelText="取消"
-        confirmLoading={busy}
-        onCancel={() => {
-          setRemote(null)
-          setPicked([])
-        }}
-        onOk={() => void commitRemoteSelection()}
-      >
-        <Space direction="vertical" style={{ width: '100%' }}>
-          <Text style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-            远端共返回 {remote?.names.length ?? 0} 个模型。已在本地的不重复导入，勾选后只同步选中项。
-          </Text>
-          <div className="remote-model-list">
-            {(remote?.names ?? []).map((name) => {
-              const exists = remoteLocal.has(name)
-              return (
-                <Checkbox
-                  key={name}
-                  checked={exists || picked.includes(name)}
-                  disabled={exists}
-                  onChange={(e) =>
-                    setPicked((prev) =>
-                      e.target.checked ? [...prev, name] : prev.filter((item) => item !== name),
-                    )
-                  }
-                >
-                  <span className="remote-model-name">{name}</span>
-                  {exists ? (
-                    <Tag bordered={false} style={{ fontSize: 10, marginInlineStart: 6 }}>
-                      已在本地
-                    </Tag>
-                  ) : null}
-                </Checkbox>
-              )
-            })}
-          </div>
-        </Space>
-      </Modal>
+      {remote && (
+        <RemoteModelModal
+          providerName={remote.provider.name}
+          models={remote.models}
+          busy={busy}
+          onCancel={() => setRemote(null)}
+          onImport={commitRemoteSelection}
+        />
+      )}
     </div>
   )
 }

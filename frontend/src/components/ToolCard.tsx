@@ -104,7 +104,7 @@ export default function ToolCard({ tool, onCancel }: Props) {
           <span className="tool-arg">
             {editOps ? `· ${editOps}` : summary ? `· ${summary}` : toolLabel(tool.name)}
           </span>
-          {duration ? <span className="tool-arg" style={{ flex: 'none' }}>{duration}</span> : null}
+          {duration ? <span className="tool-duration">{duration}</span> : null}
           <span className={`tool-badge ${tool.status}`}>
             <StatusIcon status={tool.status} /> {STATUS_TEXT[tool.status]}
           </span>

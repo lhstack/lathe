@@ -5,8 +5,9 @@ import remarkGfm from 'remark-gfm'
 import rehypeRaw from 'rehype-raw'
 import rehypeSanitize, { defaultSchema } from 'rehype-sanitize'
 import MarkdownImage from './MarkdownImage'
+import WebLink from './WebLink'
 import WorkspaceResourceContextMenu from './WorkspaceResourceContextMenu'
-import { parseMarkdownTarget } from '../lib/markdownTarget'
+import { normalizeLinkTargets, parseMarkdownTarget } from '../lib/markdownTarget'
 import { highlightToHtml } from '../lib/highlight'
 import { backend } from '../api/backend'
 
@@ -221,7 +222,7 @@ export default function Markdown({ content, sessionId, onOpenPath }: Props) {
     <div className="md-body">
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
-        rehypePlugins={[rehypeRaw, [rehypeSanitize, htmlSchema]]}
+        rehypePlugins={[rehypeRaw, normalizeLinkTargets, [rehypeSanitize, htmlSchema]]}
         urlTransform={urlTransform}
         components={{
           audio({ src, children, node, autoPlay, controls, loop, muted, preload }) {
@@ -297,7 +298,7 @@ export default function Markdown({ content, sessionId, onOpenPath }: Props) {
               />
             )
           },
-          // 链接分三路：外链/页内锚点交给浏览器，工作区路径交给预览弹层。
+          // 网页交给系统浏览器或新标签页，工作区路径留在应用内预览。
           a({ href, children }) {
             const raw = typeof href === 'string' ? href : ''
             const target = parseMarkdownTarget(raw)
@@ -309,26 +310,19 @@ export default function Markdown({ content, sessionId, onOpenPath }: Props) {
             const fallbackLabel = target.value || raw
             if (!hasLabel && !fallbackLabel) return null
             const label = hasLabel ? children : fallbackLabel
-            if (target.kind === 'external') {
-              return (
-                <a href={target.value} target="_blank" rel="noreferrer noopener">
-                  {label}
-                </a>
-              )
-            }
-            if (target.kind === 'anchor') {
+            if (target.kind === 'external') return <WebLink href={target.value}>{label}</WebLink>
+            if (target.kind === 'anchor' || !target.value || !onOpenPath || /^(mailto|tel|irc|ircs|xmpp):/i.test(raw)) {
               return <span>{label}</span>
             }
-            // 本地路径：绝不能让 WebView 自己导航（那会把整个应用页面换掉，
-            // 用户看到的就是「点了没反应 / 或者白屏」）。
-            const openable = Boolean(onOpenPath) && Boolean(target.value)
+            // 本地引用由会话选择预览或在系统中定位，不能导航 WebView。
             const link = (
               <a
                 href={raw}
-                className={openable ? 'md-path-link' : undefined}
+                className="md-path-link"
+                onAuxClick={(event) => event.preventDefault()}
                 onClick={(event) => {
                   event.preventDefault()
-                  if (openable && onOpenPath) onOpenPath(target.value, target.line || undefined)
+                  onOpenPath(target.value, target.line || undefined)
                 }}
               >
                 {label}

@@ -1,7 +1,6 @@
 package provider
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -14,17 +13,14 @@ import (
 	"lathe/internal/config"
 )
 
-// anthropicStreamStub 记录收到的最后一个请求体，并按 SSE 回一段最小流。
-//
-// 用流式而不是非流式：真实对话走 Stream，且 Anthropic SDK 会对非流式请求
-// 按 max_tokens 估算耗时，预算一大就直接拒绝发送（见 client.go 的 expectedTime®）。
-type anthropicStreamStub struct {
+// 按实际发送的 stream 标志返回 JSON 或 SSE，不能只传 NonStreaming 却仍调用 Stream。
+type anthropicBudgetStub struct {
 	body chan map[string]any
 }
 
-func newAnthropicStreamStub(t *testing.T) (*anthropicStreamStub, *httptest.Server) {
+func newAnthropicBudgetStub(t *testing.T) (*anthropicBudgetStub, *httptest.Server) {
 	t.Helper()
-	stub := &anthropicStreamStub{body: make(chan map[string]any, 1)}
+	stub := &anthropicBudgetStub{body: make(chan map[string]any, 1)}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
 		var parsed map[string]any
@@ -34,6 +30,11 @@ func newAnthropicStreamStub(t *testing.T) (*anthropicStreamStub, *httptest.Serve
 		default:
 		}
 
+		if parsed["stream"] != true {
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, `{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`)
+			return
+		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		flusher, _ := w.(http.Flusher)
 		write := func(event, data string) {
@@ -53,69 +54,85 @@ func newAnthropicStreamStub(t *testing.T) (*anthropicStreamStub, *httptest.Serve
 	return stub, server
 }
 
-// streamOnce 用给定窗口与输出预算发一次流式请求，返回请求体。
-func streamOnce(t *testing.T, window, maxOutput int, nonStreaming bool) map[string]any {
+func sendBudgetRequest(t *testing.T, creds Credentials) {
 	t.Helper()
-	stub, server := newAnthropicStreamStub(t)
-
-	cm, err := NewChatModel(context.Background(), Credentials{
-		ProviderName:    "anthropic",
-		BaseURL:         server.URL,
-		APIKey:          "sk-ant-test",
-		ModelName:       config.DefaultAnthropicModelName,
-		Reasoning:       config.ReasoningXHigh,
-		ContextWindow:   window,
-		MaxOutputTokens: maxOutput,
-		NonStreaming:    nonStreaming,
-		Protocol:        config.ProtocolAnthropic,
-	})
+	cm, err := NewChatModel(t.Context(), creds)
 	if err != nil {
-		t.Fatalf("new anthropic model: %v", err)
+		t.Fatal(err)
 	}
-	reader, err := cm.Stream(context.Background(), []*schema.Message{schema.UserMessage("ping")})
+	input := []*schema.Message{schema.UserMessage("ping")}
+	if creds.NonStreaming {
+		if _, err := cm.Generate(t.Context(), input); err != nil {
+			t.Fatalf("generate: %v", err)
+		}
+		return
+	}
+	reader, err := cm.Stream(t.Context(), input)
 	if err != nil {
 		t.Fatalf("stream: %v", err)
 	}
-	reader.Close()
-
-	select {
-	case body := <-stub.body:
-		return body
-	default:
-		t.Fatal("stub 没有收到请求")
-		return nil
+	defer reader.Close()
+	if _, err := reader.Recv(); err != nil {
+		t.Fatalf("read stream: %v", err)
 	}
 }
 
-// TestAnthropicRequestSendsConfiguredOutputBudget 钉住「模型登记的输出预算真的进请求体」。
-//
-// 这条链路的失效方式很隐蔽：预算读不进 Credentials 时会静默回落到 8192，
-// 请求照发、不报错，只是长思考的模型持续只产出思考，症状与「参数没改」完全一样。
 func TestAnthropicRequestSendsConfiguredOutputBudget(t *testing.T) {
-	cases := []struct {
-		name      string
-		window    int
-		maxOut    int
-		nonStream bool
-		want      float64
-	}{
-		{name: "登记 32000", window: 252000, maxOut: 32000, want: 32000},
-		{name: "登记 65536", window: 252000, maxOut: 65536, want: 65536},
-		// 未登记时回落保守默认值，而不是变成 0（0 会被服务端拒）。
-		{name: "未登记回落默认", window: 252000, maxOut: 0, want: anthropicMaxOutputTokens},
-		// 预算超过窗口时用窗口封顶。
-		{name: "超过窗口封顶", window: 4000, maxOut: 65536, want: 4000},
-		// 摘要实例即使走 Stream 也沿用保守预算。
-		{name: "非流式夹回上限", window: 252000, maxOut: 65536, nonStream: true, want: anthropicMaxOutputTokens},
-	}
-	for _, item := range cases {
-		body := streamOnce(t, item.window, item.maxOut, item.nonStream)
-		got, ok := body["max_tokens"].(float64)
-		if !ok {
-			t.Fatalf("%s: max_tokens missing from request body: %v", item.name, body)
+	for _, tc := range []struct{ window, configured, want int }{
+		{252000, 32000, 32000},
+		{252000, 65536, 65536},
+		{252000, 0, 32768},
+		{4000, 65536, 4000},
+	} {
+		for _, sync := range []bool{false, true} {
+			t.Run(fmt.Sprintf("window=%d/max=%d/sync=%t", tc.window, tc.configured, sync), func(t *testing.T) {
+				stub, server := newAnthropicBudgetStub(t)
+				sendBudgetRequest(t, Credentials{
+					Protocol: config.ProtocolAnthropic, APIKey: "test", BaseURL: server.URL,
+					ModelName: config.DefaultAnthropicModelName, Reasoning: config.ReasoningXHigh,
+					ContextWindow: tc.window, MaxOutputTokens: tc.configured, NonStreaming: sync,
+				})
+				select {
+				case body := <-stub.body:
+					if (body["stream"] == true) != !sync || body["max_tokens"] != float64(tc.want) {
+						t.Fatalf("stream=%v max_tokens=%v, want %t/%d", body["stream"], body["max_tokens"], !sync, tc.want)
+					}
+				default:
+					t.Fatal("stub 没有收到请求")
+				}
+			})
 		}
-		if got != item.want {
-			t.Fatalf("%s: max_tokens = %v, want %v", item.name, got, item.want)
+	}
+}
+
+func TestGeminiRequestSendsConfiguredOutputBudget(t *testing.T) {
+	for _, tc := range []struct{ configured, want int }{{0, 32768}, {65536, 65536}} {
+		for _, sync := range []bool{false, true} {
+			t.Run(fmt.Sprintf("max=%d/sync=%t", tc.configured, sync), func(t *testing.T) {
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					var body struct {
+						GenerationConfig struct {
+							MaxOutputTokens int `json:"maxOutputTokens"`
+						} `json:"generationConfig"`
+					}
+					if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+						t.Error(err)
+					} else if got := body.GenerationConfig.MaxOutputTokens; got != tc.want {
+						t.Errorf("maxOutputTokens=%d, want %d", got, tc.want)
+					}
+					const result = `{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]}`
+					if sync {
+						w.Header().Set("Content-Type", "application/json")
+						io.WriteString(w, result)
+					} else {
+						w.Header().Set("Content-Type", "text/event-stream")
+						fmt.Fprintf(w, "data: %s\n\n", result)
+					}
+				}))
+				defer server.Close()
+				sendBudgetRequest(t, Credentials{Protocol: config.ProtocolGemini, BaseURL: server.URL,
+					APIKey: "test", ModelName: "gemini-2.5-pro", MaxOutputTokens: tc.configured, NonStreaming: sync})
+			})
 		}
 	}
 }

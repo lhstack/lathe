@@ -18,8 +18,8 @@ func callIDFrom(ctx context.Context) string {
 	return compose.GetToolCallID(ctx)
 }
 
-// inputPart 把一段 base64 模态内容包装成请求里的输入部分。
-func inputPart(kind Kind, mimeType, base64Data string) (schema.MessageInputPart, error) {
+// DirectInput 将已编码的媒体包装为请求输入，供媒体工具和仅支持原生搜索的模型共用。
+func DirectInput(kind Kind, mimeType, base64Data string) (schema.MessageInputPart, error) {
 	if mimeType == "" {
 		return schema.MessageInputPart{}, errors.New("缺少附件的 MIME 类型，无法发送")
 	}
