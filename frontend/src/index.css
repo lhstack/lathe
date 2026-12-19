@@ -1936,8 +1936,17 @@ body {
 }
 
 .composer-hint {
+  flex: 1;
+  min-width: 0;
   font-size: 11px;
   color: var(--text-muted);
+}
+
+.composer-actions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
 }
 
 .send-btn {
@@ -1987,6 +1996,7 @@ body {
 
 .stop-btn {
   display: inline-flex;
+  flex: none;
   align-items: center;
   gap: 5px;
   height: 28px;
@@ -1997,6 +2007,7 @@ body {
   color: var(--text-secondary);
   cursor: pointer;
   font-size: 12px;
+  white-space: nowrap;
 }
 
 .stop-btn:hover {

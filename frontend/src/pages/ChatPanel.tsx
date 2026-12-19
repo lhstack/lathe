@@ -1843,7 +1843,7 @@ export default function ChatPanel({
                     : '正在执行 · Enter 排到队尾'
                   : 'Shift+Enter 换行 · / 命令 · @ 文件 · 可粘贴图片或添加文件'}
               </span>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              <div className="composer-actions">
                 <input
                   ref={fileInputRef}
                   type="file"

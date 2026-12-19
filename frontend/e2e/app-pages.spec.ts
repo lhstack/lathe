@@ -140,6 +140,65 @@ test('queued user messages keep their replies paired in order on desktop, mobile
   }
 })
 
+test('queued and stop buttons stay intact on a narrow screen while a message is queued', async ({ page }) => {
+  await openApp(page, { width: 390, height: 844 })
+  await page.locator('.composer textarea').fill('先发送一条消息建立运行状态')
+  await page.keyboard.press('Enter')
+
+  const composerActions = page.locator('.composer-actions')
+  const queuedButton = composerActions.getByRole('button', { name: /排队/ })
+  const stopButton = composerActions.getByRole('button', { name: /停止/ })
+  await expect(stopButton).toBeVisible()
+  await page.locator('.composer textarea').fill('这条消息等待当前回合结束后执行')
+  await page.evaluate(() => {
+    window.__e2eEmit('agent:queued', {
+      sessionId: 'e2e-session', pending: 1, steer: false,
+      items: [{ localId: 'queued-mobile-1', content: '请继续处理这条排队消息' }],
+    })
+  })
+  await expect(queuedButton).toBeVisible()
+  await expect(page.locator('.composer-hint')).toContainText('可在队列里选择「引导」插队')
+
+  const geometry = await page.locator('.composer').evaluate((composer) => {
+    const composerBounds = composer.getBoundingClientRect()
+    const buttons = Array.from(composer.querySelectorAll<HTMLButtonElement>('.composer-actions .stop-btn'))
+    return {
+      composer: { left: composerBounds.left, right: composerBounds.right },
+      buttons: buttons.map((button) => {
+        const bounds = button.getBoundingClientRect()
+        const text = document.createTreeWalker(button, NodeFilter.SHOW_TEXT)
+        const lineTops = new Set<number>()
+        while (text.nextNode()) {
+          const node = text.currentNode
+          if (!node.textContent?.trim()) continue
+          const range = document.createRange()
+          range.selectNodeContents(node)
+          for (const rect of Array.from(range.getClientRects())) lineTops.add(Math.round(rect.top))
+        }
+        return {
+          left: bounds.left,
+          right: bounds.right,
+          height: bounds.height,
+          clientWidth: button.clientWidth,
+          scrollWidth: button.scrollWidth,
+          whiteSpace: getComputedStyle(button).whiteSpace,
+          textLines: lineTops.size,
+        }
+      }),
+    }
+  })
+
+  expect(geometry.buttons).toHaveLength(2)
+  for (const button of geometry.buttons) {
+    expect(button.left).toBeGreaterThanOrEqual(geometry.composer.left)
+    expect(button.right).toBeLessThanOrEqual(geometry.composer.right)
+    expect(button.whiteSpace).toBe('nowrap')
+    expect(button.textLines).toBe(1)
+    expect(button.height).toBeLessThanOrEqual(30)
+    expect(button.scrollWidth).toBeLessThanOrEqual(button.clientWidth + 1)
+  }
+})
+
 test('all application pages render within the viewport with aligned content and working navigation', async ({ page }, testInfo) => {
   const errors: string[] = []
   page.on('pageerror', (error) => errors.push(error.message))
