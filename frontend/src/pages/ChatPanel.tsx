@@ -230,8 +230,11 @@ export default function ChatPanel({
   const turnStartedAtRef = useRef(0)
   // 本轮是否被用户主动停止，决定尾部显示「已停止」还是「完成」。
   const stoppedRef = useRef(false)
-  // 当前正在累积的助手消息 id。
+  // 当前正在累积的助手消息 id；流式事件同时按所属用户消息序号索引。
   const streamIdRef = useRef('')
+  const streamIdsByUserSeqRef = useRef(new Map<number, string>())
+  const activeTurnUserSeqRef = useRef(0)
+  const turnStartedAtByUserSeqRef = useRef(new Map<number, number>())
   // 本轮用户气泡的本地占位 id，等后端回传落库 id/seq 后消掉。
   // 忙时可能连发多条：后端按落库顺序推 agent:user，因此这里必须按队列保存，
   // 只留最后一个会让先发的那几条永远拿不到真实 id（删除/分支被前端拦）。
@@ -244,47 +247,50 @@ export default function ChatPanel({
   const pendingUserDraftsRef = useRef<
     Map<string, { content: string; attachments: AttachmentView[] }>
   >(new Map())
-  // 流式消息逐字显示的目标缓冲。
-  const bufferRef = useRef('')
-  const timerRef = useRef<number | null>(null)
+  // 流式消息逐字显示的缓冲与定时器按助手气泡隔离，避免跨回合事件共享状态。
+  const buffersRef = useRef(new Map<string, string>())
+  const timersRef = useRef(new Map<string, number>())
 
-  /** 清空打字机缓冲与定时器。 */
-  const resetTypewriter = useCallback(() => {
-    if (timerRef.current !== null) {
-      window.clearInterval(timerRef.current)
-      timerRef.current = null
+  /** 清空指定气泡的打字机状态；不传 id 时清理当前会话全部状态。 */
+  const resetTypewriter = useCallback((id?: string) => {
+    const ids = id ? [id] : [...timersRef.current.keys()]
+    for (const target of ids) {
+      const timer = timersRef.current.get(target)
+      if (timer !== undefined) window.clearInterval(timer)
+      timersRef.current.delete(target)
+      buffersRef.current.delete(target)
     }
-    bufferRef.current = ''
   }, [])
 
   /** 把缓冲内容逐步写入目标消息，形成打字机效果。 */
   const startTypewriter = useCallback((id: string) => {
-    if (timerRef.current !== null) return
-    timerRef.current = window.setInterval(() => {
-      const pending = bufferRef.current
+    if (timersRef.current.has(id)) return
+    const timer = window.setInterval(() => {
+      const pending = buffersRef.current.get(id) ?? ''
       if (!pending) {
         // 缓冲区排空后立刻停表，避免空转定时器累积。
-        resetTypewriter()
+        resetTypewriter(id)
         return
       }
       const take = Math.min(3, pending.length)
       const chunk = pending.slice(0, take)
-      bufferRef.current = pending.slice(take)
+      buffersRef.current.set(id, pending.slice(take))
       setItems((prev) =>
         prev.map((it) => (it.id === id ? { ...it, content: it.content + chunk } : it)),
       )
     }, 16)
+    timersRef.current.set(id, timer)
   }, [resetTypewriter])
 
-  /** 刷新整个缓冲到目标消息（结束后立刻补齐，避免还在慢慢打字）。 */
+  /** 刷新指定气泡的缓冲（结束后立刻补齐，避免还在慢慢打字）。 */
   const flushTypewriter = useCallback((id: string) => {
-    const rest = bufferRef.current
-    bufferRef.current = ''
+    const rest = buffersRef.current.get(id) ?? ''
+    resetTypewriter(id)
     if (!rest) return
     setItems((prev) =>
       prev.map((it) => (it.id === id ? { ...it, content: it.content + rest } : it)),
     )
-  }, [])
+  }, [resetTypewriter])
 
   /**
    * 回读最新的历史窗口并重建消息流；更早消息由滚动到顶时分页补载。
@@ -318,9 +324,15 @@ export default function ChatPanel({
         if (inFlight) {
           // 历史请求可能与实时 delta 并发：库里已出现刚 flush 的 assistant，
           // 但前端 stream-* 气泡还在继续累积。合并成同一项，避免切会话时偶现拆成两条。
-          const live = [...previous.items].reverse().find((item) => item.role === 'assistant' && item.pending)
           const tailIndex = loaded.length - 1
           const persisted = loaded[tailIndex]
+          const persistedTurnUserSeq = persisted?.role === 'assistant'
+            ? persisted.turnUserSeq
+            : [...loaded].reverse().find((item) => item.role === 'user')?.seq
+          const live = [...previous.items].reverse().find((item) =>
+            item.role === 'assistant' && item.pending &&
+            (!persistedTurnUserSeq || item.turnUserSeq === persistedTurnUserSeq),
+          )
           if (live?.id.startsWith('stream-') && persisted?.role === 'assistant') {
             const content = live.content.startsWith(persisted.content)
               ? live.content
@@ -364,7 +376,7 @@ export default function ChatPanel({
         const anchor = previous.items.findIndex((item) => positions.has(item.id))
         const nextAnchor = positions.get(previous.items[anchor]?.id) ?? 0
         return {
-          items: [...reconciled, ...extra],
+          items: sortBySeq([...reconciled, ...extra]),
           firstItemIndex: previous.firstItemIndex + (anchor >= 0 ? anchor - nextAnchor : 0),
           beforeSeq: page.nextBeforeSeq || firstSeq,
           earlierTurns: page.earlierTurns,
@@ -461,6 +473,9 @@ export default function ChatPanel({
     liveRunRef.current = false
     resetTypewriter()
     streamIdRef.current = ''
+    streamIdsByUserSeqRef.current.clear()
+    turnStartedAtByUserSeqRef.current.clear()
+    activeTurnUserSeqRef.current = 0
     pendingUserIdsRef.current = []
     historyLoadingRef.current = false
     loadingOlderRef.current = false
@@ -513,8 +528,15 @@ export default function ChatPanel({
       // 于是同一轮出现两个气泡——其中一个永远停在「已中断」。
       // 末尾项必定是助手消息（库以 user 开头、后续都是它的输出）。
       const tail = loaded[loaded.length - 1]
+      const lastUser = [...loaded].reverse().find((item) => item.role === 'user')
+      const activeUserSeq = tail?.role === 'assistant' ? tail.turnUserSeq || lastUser?.seq : lastUser?.seq
+      activeTurnUserSeqRef.current = activeUserSeq ?? 0
       if (!tail || tail.role !== 'assistant') return
       streamIdRef.current = tail.id
+      if (activeUserSeq) {
+        streamIdsByUserSeqRef.current.set(activeUserSeq, tail.id)
+        turnStartedAtByUserSeqRef.current.set(activeUserSeq, Date.now())
+      }
       turnStartedAtRef.current = Date.now()
       setItems((prev) =>
         prev.map((it) => (it.id === tail.id ? { ...it, pending: true } : it)),
@@ -543,32 +565,39 @@ export default function ChatPanel({
   useEffect(() => {
     const isCurrent = (id: string) => id === sessionId
 
-    /** 取得（必要时创建）当前正在累积的助手消息 id。 */
-    const ensureStreamId = () => {
-      if (streamIdRef.current) return streamIdRef.current
-      const id = `stream-${Date.now()}`
-      streamIdRef.current = id
-      setItems((prev) => [
-        ...prev,
-        {
-          id,
-          seq: 0,
-          role: 'assistant',
-          content: '',
-          reasoning: '',
-          tools: [],
-          attachments: [],
-          pending: true,
-          error: '',
-          createdAt: Date.now(),
-          promptTokens: 0,
-          completionTokens: 0,
-          feedback: '',
-          durationMs: 0,
-          stopped: false,
-          continued: false,
-        },
-      ])
+    /** 取得（必要时创建）与用户消息序号对应的助手流气泡。 */
+    const ensureStreamId = (userSeq = activeTurnUserSeqRef.current) => {
+      const existing = userSeq > 0 ? streamIdsByUserSeqRef.current.get(userSeq) : ''
+      if (existing) {
+        if (!activeTurnUserSeqRef.current || userSeq >= activeTurnUserSeqRef.current) streamIdRef.current = existing
+        return existing
+      }
+      if (userSeq <= 0 && streamIdRef.current) return streamIdRef.current
+      const id = `stream-${userSeq || Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+      if (userSeq > 0) streamIdsByUserSeqRef.current.set(userSeq, id)
+      if (!activeTurnUserSeqRef.current || userSeq >= activeTurnUserSeqRef.current) {
+        streamIdRef.current = id
+        activeTurnUserSeqRef.current = userSeq
+      }
+      setItems((prev) => insertBySeq(prev, {
+        id,
+        seq: 0,
+        role: 'assistant',
+        turnUserSeq: userSeq > 0 ? userSeq : undefined,
+        content: '',
+        reasoning: '',
+        tools: [],
+        attachments: [],
+        pending: true,
+        error: '',
+        createdAt: Date.now(),
+        promptTokens: 0,
+        completionTokens: 0,
+        feedback: '',
+        durationMs: 0,
+        stopped: false,
+        continued: false,
+      }))
       return id
     }
 
@@ -577,17 +606,26 @@ export default function ChatPanel({
       // 首个增量就是「这一轮真的开始了」的权威信号：
       // 发送后到首个 delta 之间可能有一段空窗（排队、建连、模型预热），
       // 那条路径上界面不能先变成空闲，否则停止按钮会消失、用户以为发丢了。
-      liveRunRef.current = true
-      runEndedRef.current = false
-      setRunning(true)
-      if (payload.contextUsed != null) setStreamContext(payload.contextUsed)
+      const isActiveTurn = !payload.userSeq || !activeTurnUserSeqRef.current || payload.userSeq >= activeTurnUserSeqRef.current
+      if (isActiveTurn) {
+        liveRunRef.current = true
+        runEndedRef.current = false
+        setRunning(true)
+        if (payload.contextUsed != null) setStreamContext(payload.contextUsed)
+      }
+      if (payload.userSeq) {
+        activeTurnUserSeqRef.current = Math.max(activeTurnUserSeqRef.current, payload.userSeq)
+        if (!turnStartedAtByUserSeqRef.current.has(payload.userSeq)) {
+          turnStartedAtByUserSeqRef.current.set(payload.userSeq, Date.now())
+        }
+      }
       if (payload.content) {
-        const id = ensureStreamId()
-        bufferRef.current += payload.content
+        const id = ensureStreamId(payload.userSeq)
+        buffersRef.current.set(id, (buffersRef.current.get(id) ?? '') + payload.content)
         startTypewriter(id)
       }
       if (payload.reasoning) {
-        const id = ensureStreamId()
+        const id = ensureStreamId(payload.userSeq)
         setItems((prev) =>
           prev.map((it) =>
             it.id === id ? { ...it, reasoning: it.reasoning + payload.reasoning } : it,
@@ -601,6 +639,10 @@ export default function ChatPanel({
       liveRunRef.current = true
       runEndedRef.current = false
       turnStartedAtRef.current = Date.now()
+      if (payload.seq > 0) {
+        activeTurnUserSeqRef.current = Math.max(activeTurnUserSeqRef.current, payload.seq)
+        turnStartedAtByUserSeqRef.current.set(payload.seq, Date.now())
+      }
       stoppedRef.current = false
       setRunning(true)
       setRetries([])
@@ -659,8 +701,10 @@ export default function ChatPanel({
         setApprovals((prev) => prev.filter((item) => item.callId !== next.callId))
         setAsks((prev) => prev.filter((item) => item.callId !== next.callId))
       }
-      // 工具可能先于正文到达。先建好气泡，再排入卡片更新，避免在 setItems 中嵌套更新。
-      const id = next.status === 'running' ? ensureStreamId() : streamIdRef.current
+      // 工具可能先于正文到达。按用户消息序号建/取所属气泡，避免跨回合共用流指针。
+      const id = payload.userSeq
+        ? ensureStreamId(payload.userSeq)
+        : next.status === 'running' ? ensureStreamId() : streamIdRef.current
       const matches = (tool: ToolCallView) =>
         next.callId ? tool.callId === next.callId : tool.index === next.index
       setItems((prev) =>
@@ -680,12 +724,20 @@ export default function ChatPanel({
 
     const offDone = onEvent<DonePayload>(EVENT_DONE, (payload) => {
       if (!isCurrent(payload.sessionId)) return
-      liveRunRef.current = true
-      runEndedRef.current = !payload.more
+      const isActiveTurn = !payload.userSeq || payload.userSeq === activeTurnUserSeqRef.current
+      if (isActiveTurn) {
+        liveRunRef.current = true
+        runEndedRef.current = !payload.more
+        if (!payload.error || payload.stopped || payload.more) setRetries([])
+      }
       if (payload.compactionError) message.warning(actionError('自动压缩失败，已保留历史', payload.compactionError))
-      if (!payload.error || payload.stopped || payload.more) setRetries([])
-      const id = streamIdRef.current
-      const elapsed = turnStartedAtRef.current ? Date.now() - turnStartedAtRef.current : 0
+      const id = payload.userSeq
+        ? streamIdsByUserSeqRef.current.get(payload.userSeq) ?? (isActiveTurn ? streamIdRef.current : '')
+        : streamIdRef.current
+      const startedAt = payload.userSeq
+        ? turnStartedAtByUserSeqRef.current.get(payload.userSeq) ?? 0
+        : turnStartedAtRef.current
+      const elapsed = startedAt ? Date.now() - startedAt : 0
       if (id) {
         flushTypewriter(id)
         setItems((prev) => {
@@ -699,7 +751,7 @@ export default function ChatPanel({
                   seq: payload.seq ?? it.seq,
                   pending: false,
                   durationMs: elapsed,
-                  stopped: payload.stopped || stoppedRef.current,
+                  stopped: payload.stopped || (isActiveTurn && stoppedRef.current),
                   continued: payload.more || false,
                   error: payload.error
                     ? humanizeError(payload.error, '这一轮执行失败了')
@@ -711,49 +763,49 @@ export default function ChatPanel({
           if (!finalized || finalized.seq <= 0) return updated
           return insertBySeq(updated.filter((item) => item.id !== finalized.id), finalized)
         })
-      } else if (payload.error) {
-        // 没拿到流式气泡但又真的报错了：建一条只带错误的气泡，
-        // 不能静默（否则用户看不到任何失败反馈）。
-        setItems((prev) => [
-          ...prev,
-          {
-            id: `err-${Date.now()}`,
-            seq: 0,
-            role: 'assistant',
-            content: '',
-            reasoning: '',
-            tools: [],
-            attachments: [],
-            pending: false,
-            error: humanizeError(payload.error, '这一轮执行失败了'),
-            createdAt: Date.now(),
-            promptTokens: 0,
-            completionTokens: 0,
-            feedback: '',
-            durationMs: elapsed,
-            stopped: false,
-            continued: false,
-          },
-        ])
+        resetTypewriter(id)
+      } else if (payload.error && isActiveTurn) {
+        // 没拿到流式气泡但又真的报错了：建一条只带错误的气泡，不能静默。
+        setItems((prev) => insertBySeq(prev, {
+          id: `err-${Date.now()}`,
+          seq: payload.seq ?? 0,
+          role: 'assistant',
+          turnUserSeq: payload.userSeq,
+          content: '',
+          reasoning: '',
+          tools: [],
+          attachments: [],
+          pending: false,
+          error: humanizeError(payload.error, '这一轮执行失败了'),
+          createdAt: Date.now(),
+          promptTokens: 0,
+          completionTokens: 0,
+          feedback: '',
+          durationMs: elapsed,
+          stopped: false,
+          continued: false,
+        }))
       }
-      // 不再为「本轮没有文本输出」造一条假消息：
-      //
-      // 它从不落库（id 是 done-<时间戳>、seq 为 0），切会话必然消失，
-      // 于是用户看到「同一次停止，切回来就少了一张卡」——本人报的就是这个。
-      // 停止/空输出的语义由轮次状态（已停止）与工具卡片承载，
-      // 不需要一条只在内存里闪一下的占位消息。
-      resetTypewriter()
-      streamIdRef.current = ''
+
+      // 不再为「本轮没有文本输出」造一条假消息；停止/空输出的语义由轮次状态与工具卡片承载。
+      if (payload.userSeq) {
+        streamIdsByUserSeqRef.current.delete(payload.userSeq)
+        turnStartedAtByUserSeqRef.current.delete(payload.userSeq)
+      }
+      if (!isActiveTurn) {
+        onFinished(payload.title)
+        return
+      }
+      if (streamIdRef.current === id) streamIdRef.current = ''
       turnStartedAtRef.current = 0
       stoppedRef.current = false
       if (payload.more) {
-        // 队列里还有下一轮：保持「执行中」，不结算、不报完成。
-        // 下一轮的 delta 会重新建/复用流式气泡。
-        turnStartedAtRef.current = Date.now()
+        // 队列里还有下一轮：保持「执行中」，下一轮由自己的 userSeq 建立流式气泡。
         setCompacting(null)
         onFinished(payload.title)
         return
       }
+      activeTurnUserSeqRef.current = 0
       setRunning(false)
       setCompacting(null)
       onFinished(payload.title)
@@ -799,8 +851,14 @@ export default function ChatPanel({
           },
         ])
       }
-      resetTypewriter()
+      const userSeq = activeTurnUserSeqRef.current
+      if (userSeq) {
+        streamIdsByUserSeqRef.current.delete(userSeq)
+        turnStartedAtByUserSeqRef.current.delete(userSeq)
+      }
+      resetTypewriter(id || undefined)
       streamIdRef.current = ''
+      activeTurnUserSeqRef.current = 0
       turnStartedAtRef.current = 0
       stoppedRef.current = false
       setRunning(false)
@@ -1132,8 +1190,11 @@ export default function ChatPanel({
   )
 
   const handleStop = useCallback(() => {
-    const id = streamIdRef.current
-    const elapsed = turnStartedAtRef.current ? Date.now() - turnStartedAtRef.current : 0
+    const userSeq = activeTurnUserSeqRef.current
+    const id = streamIdRef.current || (userSeq ? streamIdsByUserSeqRef.current.get(userSeq) ?? '' : '')
+    const elapsed = userSeq
+      ? Date.now() - (turnStartedAtByUserSeqRef.current.get(userSeq) ?? Date.now())
+      : turnStartedAtRef.current ? Date.now() - turnStartedAtRef.current : 0
     // 主动停止不是失败：标记 stopped，尾部显式区分「已停止」与「完成」。
     stoppedRef.current = true
     if (id) {
@@ -1144,7 +1205,7 @@ export default function ChatPanel({
         ),
       )
     }
-    resetTypewriter()
+    resetTypewriter(id || undefined)
     setRunning(false)
     // 后端停止会一并释放挂起的审批与提问，但它们的卡片只活在前端 state 里。
     // 不在这里清掉，界面会留着一张永远无法推进的卡：点下去只会拿到
@@ -1250,6 +1311,9 @@ export default function ChatPanel({
     setPinned(true)
     setTab('chat')
     streamIdRef.current = ''
+    streamIdsByUserSeqRef.current.clear()
+    turnStartedAtByUserSeqRef.current.clear()
+    activeTurnUserSeqRef.current = 0
     resetTypewriter()
     setItems((prev) => prev.slice(0, lastUser + 1))
     // 重跑是新一轮：耗时与停止标记都必须重置，否则会沿用上一轮的旧值。
@@ -1894,6 +1958,7 @@ function toolStatusOfResult(content: string): ToolStatus {
 /** 把持久化消息组装成界面项：一轮模型输出只占一个气泡，工具结果按 id 回填。 */
 function groupHistory(history: Message[], inFlight = false): ChatItem[] {
   const items: ChatItem[] = []
+  let turnUserSeq = 0
   // toolCallId → 该调用在 items 中的落点，用于回填工具结果。
   const pending = new Map<string, { itemIndex: number; toolIndex: number }>()
   // 当前轮助手气泡在 items 中的下标；-1 表示还没有。
@@ -1904,6 +1969,7 @@ function groupHistory(history: Message[], inFlight = false): ChatItem[] {
   for (const msg of history) {
     if (msg.role === 'user') {
       bubbleIndex = -1
+      turnUserSeq = msg.seq
       items.push({
         id: msg.id,
         seq: msg.seq,
@@ -1941,6 +2007,7 @@ function groupHistory(history: Message[], inFlight = false): ChatItem[] {
           id: msg.id,
           seq: msg.seq,
           role: 'assistant',
+          turnUserSeq,
           content: '',
           reasoning: '',
           tools: [
@@ -2038,6 +2105,7 @@ function groupHistory(history: Message[], inFlight = false): ChatItem[] {
       id: msg.id,
       seq: msg.seq,
       role: 'assistant',
+      turnUserSeq,
       content: msg.content,
       reasoning: msg.reasoning || '',
       tools,
@@ -2071,10 +2139,16 @@ function joinParagraphs(prev: string, next: string): string {
 
 /** 按数据库 seq 插入已确认消息，保留尚未落库的流式项相对位置。 */
 function insertBySeq(items: ChatItem[], item: ChatItem): ChatItem[] {
-  const index = items.findIndex((current) => current.seq <= 0 || current.seq > item.seq)
-  return index < 0
-    ? [...items, item]
-    : [...items.slice(0, index), item, ...items.slice(index)]
+  return sortBySeq([...items.filter((current) => current.id !== item.id), item])
+}
+
+function sortBySeq(items: ChatItem[]): ChatItem[] {
+  const order = (candidate: ChatItem) => candidate.seq > 0
+    ? candidate.seq
+    : candidate.role === 'assistant' && candidate.turnUserSeq
+      ? candidate.turnUserSeq + 0.5
+      : Number.POSITIVE_INFINITY
+  return [...items].sort((left, right) => order(left) - order(right))
 }
 
 /** 后端返回的待办状态是字符串，归一化成界面联合类型；未知值按 pending 处理。 */

@@ -4,14 +4,7 @@ declare global {
   interface Window {
     __e2eCalls: Array<{ method: string; args: unknown[] }>
     __e2eExternalModify: (kind: 'workspace' | 'external') => void
-  }
-}
-
-
-declare global {
-  interface Window {
-    __e2eCalls: Array<{ method: string; args: unknown[] }>
-    __e2eExternalModify: (kind: 'workspace' | 'external') => void
+    __e2eEmit: (name: string, payload: unknown) => void
   }
 }
 
@@ -27,9 +20,9 @@ const navigation = [
   { label: '设置', heading: '设置' },
 ]
 
-async function openApp(page: Page, viewport = { width: 1440, height: 1000 }) {
+async function openApp(page: Page, viewport = { width: 1440, height: 1000 }, transport: 'wails' | 'web' = 'wails') {
   await page.setViewportSize(viewport)
-  await page.goto('/e2e/app.html')
+  await page.goto(`/e2e/app.html${transport === 'web' ? '?transport=web' : ''}`)
   await expect(page.locator('.chat-turn-label')).toContainText('/ 100 轮')
   await expect.poll(async () => {
     const label = await page.locator('.chat-turn-label').textContent()
@@ -93,6 +86,59 @@ async function checkLayout(page: Page) {
   expect(layout.heading.top).toBeGreaterThanOrEqual(layout.pane.top - 1)
   expect(layout.heading.bottom).toBeLessThanOrEqual(layout.pane.bottom + 1)
 }
+
+test('queued user messages keep their replies paired in order on desktop, mobile, and Web transports', async ({ page }) => {
+  for (const scenario of [
+    { viewport: { width: 1440, height: 1000 }, transport: 'wails' as const },
+    { viewport: { width: 390, height: 844 }, transport: 'wails' as const },
+    { viewport: { width: 1440, height: 1000 }, transport: 'web' as const },
+    { viewport: { width: 390, height: 844 }, transport: 'web' as const },
+  ]) {
+    await openApp(page, scenario.viewport, scenario.transport)
+    const initialSeq = await page.evaluate(() => window.__e2eNextSeq as number)
+    const localIds: string[] = []
+
+    for (const text of ['concurrent prompt one', 'concurrent prompt two', 'concurrent prompt three']) {
+      await page.locator('.composer textarea').fill(text)
+      await page.keyboard.press('Enter')
+      await expect.poll(() => page.evaluate(() => window.__e2eCalls.filter((call) => call.method === 'SendTrackedMessage').length)).toBe(localIds.length + 1)
+      localIds.push(await page.evaluate(() => String(window.__e2eCalls.filter((call) => call.method === 'SendTrackedMessage').at(-1)?.args[3])))
+    }
+
+    for (let index = 0; index < localIds.length; index += 1) {
+      const userSeq = initialSeq + index * 2
+      await page.evaluate(({ localId, index, userSeq }) => {
+        window.__e2eEmit('agent:user', { sessionId: 'e2e-session', messageId: `live-user-${index}`, seq: userSeq, localId })
+      }, { localId: localIds[index], index, userSeq })
+    }
+
+    // 模拟多个回合事件在宿主/浏览器任务队列中交错到达，旧的单一 streamId 会把这些增量串到同一个气泡。
+    for (const index of [0, 1, 2]) {
+      const userSeq = initialSeq + index * 2
+      await page.evaluate(({ index, userSeq }) => {
+        window.__e2eEmit('agent:delta', { sessionId: 'e2e-session', userSeq, content: `live reply ${index + 1}` })
+      }, { index, userSeq })
+    }
+    for (const index of [1, 2, 0]) {
+      const userSeq = initialSeq + index * 2
+      await page.evaluate(({ index, userSeq }) => {
+        window.__e2eEmit('agent:done', { sessionId: 'e2e-session', userSeq, messageId: `live-assistant-${index}`, seq: userSeq + 1, more: index < 2 })
+      }, { index, userSeq })
+    }
+
+    await expect.poll(() => page.evaluate(() => {
+      const items = Array.from(document.querySelectorAll('.thread-inner .msg-user, .thread-inner .msg-assistant'))
+      return items.filter((element) => /concurrent prompt|live reply/.test(element.textContent ?? '')).map((element) => ({
+        role: element.classList.contains('msg-user') ? 'user' : 'assistant',
+        content: element.querySelector('.msg-user-bubble, .md-body')?.textContent?.trim(),
+      }))
+    })).toEqual([
+      { role: 'user', content: 'concurrent prompt one' }, { role: 'assistant', content: 'live reply 1' },
+      { role: 'user', content: 'concurrent prompt two' }, { role: 'assistant', content: 'live reply 2' },
+      { role: 'user', content: 'concurrent prompt three' }, { role: 'assistant', content: 'live reply 3' },
+    ])
+  }
+})
 
 test('all application pages render within the viewport with aligned content and working navigation', async ({ page }, testInfo) => {
   const errors: string[] = []

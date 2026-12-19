@@ -57,7 +57,9 @@ const (
 // Delta 是模型输出的增量文本。
 type Delta struct {
 	SessionID string `json:"sessionId"`
-	Content   string `json:"content"`
+	// UserSeq 标识发起本轮生成的用户消息，用于前端跨回合关联实时事件。
+	UserSeq int64  `json:"userSeq,omitempty"`
+	Content string `json:"content"`
 	// Reasoning 是模型返回的思考内容（若供应商支持）。
 	Reasoning string `json:"reasoning,omitempty"`
 	// ContextUsed 为流式生成中的临时估算，最终由 Usage 校准。
@@ -90,6 +92,8 @@ type User struct {
 // tool_call id 去认回设备上的那一卡，Index 会从 0 重新分配。
 type Tool struct {
 	SessionID string `json:"sessionId"`
+	// UserSeq 标识发起本轮工具调用的用户消息。
+	UserSeq int64 `json:"userSeq,omitempty"`
 	// CallID 是模型给出的工具调用标识，与消息里 toolCalls[].id 同源。
 	// 空串表示框架未提供（自建调用），此时只能按 Index 展示。
 	CallID string `json:"callId,omitempty"`
@@ -117,7 +121,9 @@ type Done struct {
 	// 回答已成功落库后，独立报告回合末自动摘要的失败。
 	CompactionError string `json:"compactionError,omitempty"`
 	SessionID       string `json:"sessionId"`
-	Content         string `json:"content"`
+	// UserSeq 标识本次完成事件所属的用户消息，避免并发/排队回合共享前端流指针。
+	UserSeq int64  `json:"userSeq,omitempty"`
+	Content string `json:"content"`
 	// Title 是本轮更新后的会话标题，空表示标题未变。
 	Title string `json:"title,omitempty"`
 	// MessageID 是最后一条助手消息落库后的真实 id。

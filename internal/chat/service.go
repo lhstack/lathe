@@ -1141,7 +1141,7 @@ func (s *Service) persistAndStart(ctx context.Context, session store.Session, me
 		return err
 	}
 
-	s.launch(runCtx, session, message.Reasoning, title, history)
+	s.launch(runCtx, session, message.Reasoning, title, history, stored.Seq)
 	return nil
 }
 
@@ -1149,10 +1149,10 @@ func (s *Service) persistAndStart(ctx context.Context, session store.Session, me
 //
 // 登记（claimRun）与启动分开：准备工作可能失败，失败时必须能回退登记，
 // 否则会话会永久卡在「执行中」而没有任何人在跑。
-func (s *Service) launch(runCtx context.Context, session store.Session, reasoning, title string, history []*schema.Message) {
+func (s *Service) launch(runCtx context.Context, session store.Session, reasoning, title string, history []*schema.Message, userSeq int64) {
 	s.clearRetries(session.ID)
 	go func() {
-		s.run(runCtx, session, reasoning, title, history)
+		s.run(runCtx, session, reasoning, title, history, userSeq)
 		s.finishRun(session.ID, context.WithoutCancel(runCtx))
 	}()
 }
@@ -1528,7 +1528,7 @@ func (s *Service) Regenerate(ctx context.Context, sessionID string) error {
 		return errors.New("裁剪后没有可用的历史消息，无法重新生成")
 	}
 
-	s.launch(runCtx, session, session.Reasoning, "", history)
+	s.launch(runCtx, session, session.Reasoning, "", history, messages[lastUser].Seq)
 	return nil
 }
 
@@ -1624,6 +1624,7 @@ func (s *Service) run(
 	session store.Session,
 	reasoning, updatedTitle string,
 	history []*schema.Message,
+	userSeq int64,
 ) {
 	sessionID := session.ID
 	var (
@@ -1678,7 +1679,7 @@ func (s *Service) run(
 		}
 		s.mu.Unlock()
 		s.emitter.Emit(events.NameAgentDone, events.Done{
-			SessionID: sessionID, Content: answer.String(), Title: updatedTitle,
+			SessionID: sessionID, UserSeq: userSeq, Content: answer.String(), Title: updatedTitle,
 			CompactionError: errorText(compactionErr), MessageID: last.ID, Seq: last.Seq,
 			Stopped: stopped, More: s.PendingMessages(sessionID) > 0, Error: errorText(runErr),
 		})
@@ -1725,7 +1726,7 @@ func (s *Service) run(
 		s.emitError(sessionID, configErr)
 	}
 
-	a, err := s.buildAgent(ctx, session, reasoning, workDir, mcpConnections)
+	a, err := s.buildAgent(ctx, session, reasoning, workDir, mcpConnections, userSeq)
 	if err != nil {
 		runErr = err
 		return
@@ -1753,7 +1754,7 @@ func (s *Service) run(
 		if event.Output == nil || event.Output.MessageOutput == nil {
 			continue
 		}
-		if err := s.consumeVariant(ctx, sessionID, event.Output.MessageOutput, &turn, &answer, &usage); err != nil {
+		if err := s.consumeVariant(ctx, sessionID, event.Output.MessageOutput, &turn, &answer, &usage, userSeq); err != nil {
 			if !isCanceled(err) {
 				runErr = err
 			}
@@ -2002,6 +2003,7 @@ func (s *Service) consumeVariant(
 	turn *assistantTurn,
 	answer *strings.Builder,
 	usage *turnUsage,
+	userSeq int64,
 ) error {
 	storeCtx := context.WithoutCancel(ctx)
 	if variant.Role == schema.Tool {
@@ -2010,7 +2012,7 @@ func (s *Service) consumeVariant(
 		}
 		return s.consumeTool(storeCtx, sessionID, variant)
 	}
-	return s.consumeAssistant(ctx, storeCtx, sessionID, variant, turn, answer, usage)
+	return s.consumeAssistant(ctx, storeCtx, sessionID, variant, turn, answer, usage, userSeq)
 }
 
 // consumeAssistant 处理助手消息：累积片段、推送增量、必要时立即落库。
@@ -2024,6 +2026,7 @@ func (s *Service) consumeAssistant(
 	turn *assistantTurn,
 	answer *strings.Builder,
 	usage *turnUsage,
+	userSeq int64,
 ) error {
 	if variant.IsStreaming {
 		reader := variant.MessageStream
@@ -2057,6 +2060,7 @@ func (s *Service) consumeAssistant(
 			if chunk.Content != "" || chunk.ReasoningContent != "" {
 				s.emitter.Emit(events.NameAgentDelta, events.Delta{
 					SessionID:   sessionID,
+					UserSeq:     userSeq,
 					Content:     chunk.Content,
 					Reasoning:   chunk.ReasoningContent,
 					ContextUsed: usage.context + int64(turn.output.Tokens()),
@@ -2076,6 +2080,7 @@ func (s *Service) consumeAssistant(
 	if msg.Content != "" || msg.ReasoningContent != "" {
 		s.emitter.Emit(events.NameAgentDelta, events.Delta{
 			SessionID: sessionID,
+			UserSeq:   userSeq,
 			Content:   msg.Content,
 			Reasoning: msg.ReasoningContent,
 		})
@@ -2310,9 +2315,10 @@ func (s *Service) persistTool(ctx context.Context, sessionID string, msg *schema
 // 用户就能看出卡住的是哪一次调用。
 // CallID 必须原样带上：前端会用它把快照对回历史里的那次调用，
 // 重挂载后 Index 不再可靠。
-func (s *Service) emitToolStart(ctx context.Context, sessionID string, call agent.ToolCallEvent) {
+func (s *Service) emitToolStart(ctx context.Context, sessionID string, userSeq int64, call agent.ToolCallEvent) {
 	s.emitter.Emit(events.NameAgentTool, events.Tool{
 		SessionID: sessionID,
+		UserSeq:   userSeq,
 		CallID:    call.CallID,
 		Index:     call.Index,
 		ToolName:  call.Name,
@@ -2322,9 +2328,10 @@ func (s *Service) emitToolStart(ctx context.Context, sessionID string, call agen
 }
 
 // emitToolEnd 推送工具结束的快照，包含输出与结局。
-func (s *Service) emitToolEnd(ctx context.Context, sessionID string, call agent.ToolCallEvent) {
+func (s *Service) emitToolEnd(ctx context.Context, sessionID string, userSeq int64, call agent.ToolCallEvent) {
 	snapshot := events.Tool{
 		SessionID:  sessionID,
+		UserSeq:    userSeq,
 		CallID:     call.CallID,
 		Index:      call.Index,
 		ToolName:   call.Name,
@@ -2407,7 +2414,7 @@ func (s *Service) ShellCatalog(ctx context.Context) (shell.Catalog, error) {
 }
 
 // buildAgent 按会话选择的供应商与模型装配 Agent。
-func (s *Service) buildAgent(ctx context.Context, session store.Session, reasoning, workDir string, mcpConnections []*mcpConnection) (adk.Agent, error) {
+func (s *Service) buildAgent(ctx context.Context, session store.Session, reasoning, workDir string, mcpConnections []*mcpConnection, userSeq int64) (adk.Agent, error) {
 	creds, model, err := s.credentials(ctx, session.ProviderID, session.ModelID, reasoning)
 	if err != nil {
 		return nil, err
@@ -2523,10 +2530,10 @@ func (s *Service) buildAgent(ctx context.Context, session store.Session, reasoni
 		},
 		// 工具进度实时推送：开始→运行中，结束→带结局与耗时。
 		OnToolStart: func(callbackCtx context.Context, call agent.ToolCallEvent) {
-			s.emitToolStart(callbackCtx, session.ID, call)
+			s.emitToolStart(callbackCtx, session.ID, userSeq, call)
 		},
 		OnToolEnd: func(callbackCtx context.Context, call agent.ToolCallEvent) {
-			s.emitToolEnd(callbackCtx, session.ID, call)
+			s.emitToolEnd(callbackCtx, session.ID, userSeq, call)
 		},
 	})
 }

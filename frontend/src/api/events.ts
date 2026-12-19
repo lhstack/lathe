@@ -20,6 +20,8 @@ export const EVENT_RETRY_OK = 'agent:retry-ok'
 
 export interface DeltaPayload {
   sessionId: string
+  /** 持久化用户消息序号，用于将增量关联到所属回合。 */
+  userSeq?: number
   content: string
   reasoning?: string
   /** 当前流式输出的临时估算，结束时由 usage 校准。 */
@@ -43,6 +45,8 @@ export interface UserPayload {
 
 export interface ToolPayload {
   sessionId: string
+  /** 持久化用户消息序号，用于把工具状态关联到所属回合。 */
+  userSeq?: number
   /**
    * 模型给出的工具调用标识，与消息里 toolCalls[].id 同源。
    *
@@ -67,6 +71,8 @@ export interface ToolPayload {
 export interface DonePayload {
   compactionError?: string
   sessionId: string
+  /** 持久化用户消息序号，用于精确结算对应的助手气泡。 */
+  userSeq?: number
   content: string
   /** 本轮更新后的会话标题；缺省表示标题未变。 */
   title?: string

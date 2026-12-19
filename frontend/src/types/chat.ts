@@ -111,6 +111,8 @@ export interface ChatItem {
   durationMs: number
   /** 本轮是被用户主动停止的（与自然完成、出错区分）。 */
   stopped: boolean
+  /** 持久化用户消息序号；流式助手项据此锚定到其所属轮次。 */
+  turnUserSeq?: number
   /**
    * 本段后面还有下一轮（被引导打断后继续）。
    *

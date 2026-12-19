@@ -90,6 +90,16 @@
         maxIterations: 100, retryMax: 3, retryDelayMs: 1000, commandShell: 'bash',
       }
       window.__e2eCalls = []
+      window.__e2eNextSeq = Math.max(...messages.map((item) => item.seq)) + 1
+      const eventHandlers = new Map()
+      let eventStreamController = null
+      window.__e2eEmit = (name, payload) => {
+        if (eventStreamController) {
+          eventStreamController.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ name, payload })}\n\n`))
+          return
+        }
+        for (const handler of eventHandlers.get(name) ?? []) handler(payload)
+      }
       const runtimeInfo = {
         dataDir: '/tmp/lathe-e2e', workDir: '/workspace/e2e', workDirSource: 'session',
         agentsMDInjected: true, agentsMDPath: '/workspace/e2e/AGENTS.md', agentsMDRunes: 1840,
@@ -212,11 +222,12 @@
         window.fetch = async (input, init = {}) => {
           const pathname = new URL(input, window.location.href).pathname
           if (pathname === '/api/auth') return new Response(null, { status: 204 })
-          if (pathname === '/api/events') return new Response(new ReadableStream({ start() {} }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } })
+          if (pathname === '/api/events') return new Response(new ReadableStream({ start(controller) { eventStreamController = controller } }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } })
           const prefix = '/api/call/'
           const method = pathname.startsWith(prefix) ? pathname.slice(prefix.length) : ''
           if (method) {
             const args = JSON.parse(init.body || '[]')
+            window.__e2eCalls.push({ method, args })
             const handler = handlers[method]
             const value = typeof handler === 'function' ? await handler(...args) : null
             return new Response(JSON.stringify(value ?? null), { status: 200, headers: { 'Content-Type': 'application/json' } })
@@ -233,7 +244,12 @@
             }
           },
         }) } }
-        window.runtime = { EventsOn: () => () => {}, EventsOff: () => {} }
+        window.runtime = { EventsOn: (name, handler) => {
+          const listeners = eventHandlers.get(name) ?? []
+          listeners.push(handler)
+          eventHandlers.set(name, listeners)
+          return () => eventHandlers.set(name, listeners.filter((listener) => listener !== handler))
+        }, EventsOff: () => {} }
       }
       window.runtime ??= { EventsOn: () => () => {}, EventsOff: () => {} }
     </script>

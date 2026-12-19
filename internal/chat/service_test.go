@@ -89,7 +89,7 @@ func TestRunEmitsDoneWhenTranscriptFails(t *testing.T) {
 	}
 	service.cfg.DataDir = badDataPath
 
-	service.run(ctx, session, "", session.Title, nil)
+	service.run(ctx, session, "", session.Title, nil, 0)
 
 	var doneEvents []events.Done
 	for index, name := range emitter.names {
@@ -1651,7 +1651,7 @@ func TestEmitToolEndMarksCancelled(t *testing.T) {
 
 	recorder := &cancelEventRecorder{}
 	service := NewService(st, recorder, &config.Config{DataDir: t.TempDir()})
-	service.emitToolEnd(context.Background(), "s1", agent.ToolCallEvent{
+	service.emitToolEnd(context.Background(), "s1", 0, agent.ToolCallEvent{
 		CallID:    "call_x",
 		Name:      "bash",
 		Cancelled: true,
@@ -1694,7 +1694,7 @@ func TestEmitToolEndMarksFailedKeepsReason(t *testing.T) {
 
 	recorder := &cancelEventRecorder{}
 	service := NewService(st, recorder, &config.Config{DataDir: t.TempDir()})
-	service.emitToolEnd(context.Background(), "s1", agent.ToolCallEvent{
+	service.emitToolEnd(context.Background(), "s1", 0, agent.ToolCallEvent{
 		CallID: "call_f",
 		Name:   "edit",
 		Failed: true,
@@ -1738,7 +1738,7 @@ func TestEmitToolEndMarksInterruptedWhenStopped(t *testing.T) {
 
 	recorder := &cancelEventRecorder{}
 	service := NewService(st, recorder, &config.Config{DataDir: t.TempDir()})
-	service.emitToolEnd(context.Background(), "s1", agent.ToolCallEvent{
+	service.emitToolEnd(context.Background(), "s1", 0, agent.ToolCallEvent{
 		CallID:  "call_y",
 		Name:    "bash",
 		Stopped: true,
