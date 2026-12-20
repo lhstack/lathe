@@ -113,6 +113,16 @@ export const DENIED_TOOL_RESULT = '用户拒绝执行工具 "'
  */
 export const TOOL_FAILURE_RESULT = '工具执行失败：'
 
+/** 引导是轮内分隔点。只记各序列的结束位置，工具和搜索的状态始终读同一份快照。 */
+export interface SteeringInput {
+  id: string
+  seq: number
+  createdAt: number
+  content: string
+  attachments: AttachmentView[]
+  before: { content: number; reasoning: number; tools: number; searches: number }
+}
+
 /** 消息在界面上的统一形态。 */
 export interface ChatItem {
   id: string
@@ -120,8 +130,8 @@ export interface ChatItem {
   seq: number
   role: ChatRole
   task?: TaskNotice
-  /** 本轮工具批次之后追加的用户输入，按落库顺序展示。 */
-  steering?: { id: string; seq: number; content: string; attachments: AttachmentView[] }[]
+  /** 只挂在轮首；不参与轮次编号或独立操作。 */
+  steering?: SteeringInput[]
   /** 轮内工具边界及批量续跑的其余回执只属于本轮，不参与轮次编号。 */
   taskResults?: { id: string; seq: number; task: TaskNotice; content: string; initial: boolean }[]
   content: string
@@ -133,6 +143,8 @@ export interface ChatItem {
   attachments: AttachmentView[]
   /** 流式进行中。 */
   pending: boolean
+  /** replace 已给出整轮前缀，重挂载时不能再给预览补上历史文字。 */
+  fullPreview?: boolean
   /** 本轮错误文案。 */
   error: string
   /** 产生时间（毫秒），0 表示未知。 */

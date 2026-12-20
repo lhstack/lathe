@@ -1098,6 +1098,15 @@ body {
   min-width: 0;
 }
 
+/* 引导与普通提问共用右侧气泡；和前后助手内容留出消息间距。 */
+.msg-assistant > .msg-steering {
+  margin-block: 10px;
+}
+
+.msg-assistant > .msg-steering + .msg-steering {
+  margin-top: -5px;
+}
+
 .msg-tools {
   display: flex;
   flex-direction: column;
@@ -3982,6 +3991,7 @@ button.dir-picker-crumb:hover {
 .filesystem-preview .docx-preview { height: 100%; max-height: none; margin: 0; overflow: auto; }
 .filesystem-preview .pdf-preview { max-height: min(72vh, 820px); }
 .filesystem-preview .preview-text { height: 100%; }
+.filesystem-preview .preview-picture { height: 100%; display: flex; flex-direction: column; }
 .filesystem-preview .preview-code { max-height: 72vh; }
 .text-file-editor { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
 .text-file-editor-path { overflow: hidden; color: var(--text-muted); font: 11px var(--font-mono, monospace); text-overflow: ellipsis; white-space: nowrap; }
@@ -4030,6 +4040,14 @@ button.dir-picker-crumb:hover {
   opacity: 0.35;
   background: transparent;
   cursor: default;
+}
+
+.files-create {
+  flex: none;
+  display: flex;
+  gap: 4px;
+  padding-left: 5px;
+  border-left: 1px solid var(--border-default);
 }
 
 .files-path {
@@ -5649,8 +5667,10 @@ code.detail-value {
 .preview-canvas {
   flex: 1;
   min-height: 0;
-  display: grid;
-  place-items: center;
+  /* WebKit 在弹窗的自动高度网格中会把已解码的图片压到 0 高。 */
+  display: flex;
+  align-items: center;
+  justify-content: center;
   overflow: hidden;
   padding: 14px;
   background: repeating-conic-gradient(#1b1b21 0 25%, #16161b 0 50%) 0 / 20px 20px;
@@ -5710,6 +5730,8 @@ code.detail-value {
 .files-view .preview-audio { margin: auto; width: 90%; }
 .files-view .preview-unsupported, .files-view .preview-loading { margin: auto; padding: 20px; overflow-wrap: anywhere; }
 
+/* 横屏小窗口给标题、操作栏和弹窗边距留出空间。 */
+.ant-modal-body .preview-image { max-height: min(62vh, max(100px, 100dvh - 184px)); }
 .preview-image,
 .preview-video {
   display: block;

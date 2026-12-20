@@ -15,6 +15,34 @@ import (
 	"lathe/internal/store"
 )
 
+var errSteeringTurnChanged = errors.New("当前回合已变化，请重新引导或普通排队")
+
+// 旧调用方没有带执行 ID 时，在校验草稿前固定目标。手动压缩等非对话操作
+// 没有进行中的模型循环，等待项仍按新一轮的设置校验。
+func (s *Service) steeringRunID(id string) uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if run := s.sessions[id]; run != nil {
+		return run.target.RunID
+	}
+	return 0
+}
+
+// 引导只追加输入，不会重建模型或工具。只按正在执行的模型校验附件，
+// 不改消息原有的搜索选项，避免准备失败后交接到新一轮时带出本轮授权。
+func (run *runningSession) validateSteeringFiles(files []Attachment) error {
+	if len(files) == 0 {
+		return nil
+	}
+	if run.searchModel != nil {
+		return validateSearchFiles(*run.searchModel, files)
+	}
+	if run.target.WebSearch && run.searches == nil {
+		return errors.New("本轮搜索模型正在准备中，请稍后再提交附件")
+	}
+	return nil
+}
+
 // 引导组成队头的一段 FIFO。仍在等待的消息可以编辑或撤回；工具、审批和提问
 // 与引导队列无关，只有迭代器消费完工具结果才允许取走这一段。
 func (s *Service) queueSteeringLocked(id string, msg QueuedMessage, index int) error {
@@ -22,8 +50,8 @@ func (s *Service) queueSteeringLocked(id string, msg QueuedMessage, index int) e
 	if run == nil || run.stopped || run.ended || run.sealed {
 		return errors.New("当前回合已结束，无法插入引导，请正常发送")
 	}
-	if run.activeUserSeq != 0 && msg.Options.WebSearch != run.webSearch {
-		return errors.New("引导不能更改本轮联网搜索选项，请保持与当前回合一致或使用普通排队")
+	if err := run.validateSteeringFiles(msg.Files); err != nil {
+		return err
 	}
 	q := s.queue[id]
 	if index >= 0 {
@@ -79,6 +107,10 @@ type steeringDelivery struct {
 	pending     func(string) []schema.MessageInputPart
 	files       *turnAttachments
 	searchModel *store.Model
+	searches    *searchTurn
+	// 仅由消费迭代器的 goroutine 在成功提交引导后推进，不改变模型和工具的执行。
+	turn                     *assistantTurn
+	contentPos, reasoningPos int
 }
 
 type steerBoundary chan steerReceipt
@@ -170,11 +202,18 @@ func (d *steeringDelivery) appendInputs(ctx context.Context, seq int64, batch []
 	if err != nil {
 		return nil, fmt.Errorf("保存引导失败：%w", err)
 	}
+	d.searches.advanceSegment(len(stored))
 	for i, row := range stored {
 		if d.files != nil {
 			d.files.items = append(d.files.items, row.Attachments...)
 		}
 		receipt := events.User{SessionID: d.id, InTurnSeq: seq, Seq: row.Seq, MessageID: row.ID, LocalID: batch[i].LocalID, Content: row.Content}
+		receipt.CreatedAt = row.CreatedAt
+		if d.turn != nil {
+			text, thought := d.turn.content.String(), d.turn.reasoning.String()
+			receipt.Preceding = &events.AssistantSegment{Content: text[d.contentPos:], Reasoning: thought[d.reasoningPos:]}
+			d.contentPos, d.reasoningPos = len(text), len(thought)
+		}
 		for _, file := range row.Attachments {
 			receipt.Attachments = append(receipt.Attachments, events.UserAttachment(file))
 		}

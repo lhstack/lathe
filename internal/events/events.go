@@ -67,7 +67,9 @@ type Search struct {
 
 // SearchRecord 随消息保存，不含会话标识和供应商原始对象。
 type SearchRecord struct {
-	ID        string       `json:"id"`
+	ID string `json:"id"`
+	// Segment 是首次发起检索时本轮已有的引导数；分支重排消息序号不影响它。
+	Segment   int          `json:"segment"`
 	Revision  int          `json:"revision"`
 	Status    string       `json:"status"` // running / ok / error / interrupted / retried
 	Steps     []SearchStep `json:"steps,omitempty"`
@@ -101,13 +103,22 @@ type Delta struct {
 	ContextUsed int64 `json:"contextUsed,omitempty"`
 }
 
+// AssistantSegment 只含上次引导后已确认的助手文字。切回会话时可能漏收部分预览，
+// 在下一次引导处补全这一段，无需反复发送整轮前缀。
+type AssistantSegment struct {
+	Content   string `json:"content"`
+	Reasoning string `json:"reasoning"`
+}
+
 // User 报告用户消息已落库。
 //
 // 前端发出消息时只能先放一个本地占位项（无真实 id/seq），
 // 没有这个回执就无法写库操作（评价、删除、分支）并为「还没落库」误拒。
 type User struct {
 	// 非零时是当前轮内的真实用户引导，不是下一轮轮首。
-	InTurnSeq int64 `json:"inTurnSeq,omitempty"`
+	InTurnSeq int64             `json:"inTurnSeq,omitempty"`
+	Preceding *AssistantSegment `json:"preceding,omitempty"`
+	CreatedAt int64             `json:"createdAt,omitempty"`
 	// ContinuedSeq 非零表示前一轮已与本条提问一起成功提交接续标记。
 	ContinuedSeq int64  `json:"continuedSeq,omitempty"`
 	SessionID    string `json:"sessionId"`
@@ -267,13 +278,20 @@ type Done struct {
 	Error string `json:"error,omitempty"`
 }
 
+// SteeringTarget 标识可接收引导的这一次执行。重做会复用轮首序号，但不会复用 RunID。
+type SteeringTarget struct {
+	RunID     uint64 `json:"runId"`
+	WebSearch bool   `json:"webSearch"`
+}
+
 // Queued 报告排队状态变化（含消息入队、开始执行、清空）。
 type Queued struct {
 	// ActiveUserSeq 为 0 表示尚无执行中的轮首，即使交接期间 Running 为真。
-	ActiveUserSeq int64  `json:"activeUserSeq"`
-	QueueRevision uint64 `json:"queueRevision"`
-	Running       bool   `json:"running"`
-	SessionID     string `json:"sessionId"`
+	ActiveUserSeq  int64           `json:"activeUserSeq"`
+	SteeringTarget *SteeringTarget `json:"steeringTarget,omitempty"`
+	QueueRevision  uint64          `json:"queueRevision"`
+	Running        bool            `json:"running"`
+	SessionID      string          `json:"sessionId"`
 	// Pending 是当前会话等待执行的消息总数。
 	Pending int `json:"pending"`
 	// Steer 为真表示事件来自引导入队，不是停止指令。

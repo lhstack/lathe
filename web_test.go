@@ -47,8 +47,10 @@ func TestWebHandlerScopesAPIToTokenAndOrigin(t *testing.T) {
 	if err := json.Unmarshal([]byte(body), &protocols); err != nil || len(protocols) == 0 {
 		t.Fatalf("Protocols body=%q err=%v", body, err)
 	}
-	if status, _ := call("https://"+host, "Bearer secret", "Quit"); status != http.StatusNotFound {
-		t.Fatalf("Quit must not be exposed, status=%d", status)
+	for _, method := range []string{"Quit", "RevealWorkspace", "RevealWorkspaceEntry"} {
+		if status, _ := call("https://"+host, "Bearer secret", method); status != http.StatusNotFound {
+			t.Fatalf("%s must not be exposed, status=%d", method, status)
+		}
 	}
 	auth := httptest.NewRequest(http.MethodPost, "https://"+host+"/api/auth", bytes.NewBufferString("[]"))
 	auth.Host = host

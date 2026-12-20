@@ -117,12 +117,43 @@ func TestResponsesSearchAndAudioTurn(t *testing.T) {
 	}
 }
 
+func TestSteerLocalTurnIgnoresDraftSearchAttachmentLimits(t *testing.T) {
+	ctx := t.Context()
+	s, db, _, model := newTestService(t)
+	session := newSession(t, db, model)
+	enableSteeringSearch(t, s, session)
+	if err := db.UpdateProvider(ctx, store.Provider{ID: "p1", Name: "test", BaseURL: "http://localhost", Protocol: config.ProtocolOpenAIChat}); err != nil {
+		t.Fatal(err)
+	}
+	id := session.ID
+	if _, err := s.claimRunWithOptions(ctx, id, &TurnOptions{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	audio := []Attachment{{Name: "sound.wav", MimeType: "audio/wav", Base64Data: "UklGRgAAAABXQVZFZm10IA=="}}
+	// 同一个附件，独立搜索轮不支持，追加到当前普通轮则可以作为文件使用。
+	if err := s.SendWithOptions(ctx, id, "later", "", "later", audio, TurnOptions{WebSearch: true}); err == nil {
+		t.Fatal("ordinary queue bypassed search-only attachment validation")
+	}
+	if err := s.SendWithOptions(ctx, id, "now", "", "now", audio, TurnOptions{WebSearch: true, Steer: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EditQueued(ctx, id, "now", "edited", audio); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CancelQueued(ctx, id, "now"); err != nil {
+		t.Fatal(err)
+	}
+	s.finishRun(id, ctx)
+}
+
 func TestSearchOnlyDirectImageAndUnsupportedSteer(t *testing.T) {
 	ctx := t.Context()
 	s, db, _, model := newTestService(t)
 	bus := newEventBus()
 	s.emitter = bus
 	const image = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+	id := newSession(t, db, model).ID
+	audio := []Attachment{{Name: "sound.wav", MimeType: "audio/wav", Base64Data: "UklGRgAAAABXQVZFZm10IA=="}}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		b, err := io.ReadAll(r.Body)
 		if err != nil {
@@ -131,6 +162,34 @@ func TestSearchOnlyDirectImageAndUnsupportedSteer(t *testing.T) {
 		}
 		if !gjson.GetBytes(b, "web_search_options").Exists() || len(gjson.GetBytes(b, "tools").Array()) != 0 || !strings.Contains(string(b), image) || strings.Contains(string(b), "read_img") {
 			t.Error("expected search with direct image and no local tools")
+		}
+		// 非搜索消息本可排队；改为引导时必须按本轮实际的仅搜索模型重新验证附件。
+		if err := s.SendTracked(ctx, id, "listen", "", "audio", audio, false); err != nil {
+			t.Error(err)
+		}
+		if err := s.SteerQueued(ctx, id, "audio"); err == nil || !strings.Contains(err.Error(), "不支持这种附件") {
+			t.Errorf("unsupported queued audio: %v", err)
+		}
+		if err := s.SendTracked(ctx, id, "listen now", "", "direct", audio, true); err == nil {
+			t.Error("unsupported audio accepted as search guidance")
+		}
+		if q := s.QueuedMessages(id); len(q) != 1 || q[0].WebSearch || q[0].Steering || len(q[0].Attachments) != 1 {
+			t.Errorf("rejected conversion changed queued message: %+v", q)
+		}
+		if err := s.CancelQueued(ctx, id, "audio"); err != nil {
+			t.Error(err)
+		}
+		if err := s.SendTracked(ctx, id, "text only", "", "edit", nil, true); err != nil {
+			t.Error(err)
+		}
+		if err := s.EditQueued(ctx, id, "edit", "listen", audio); err == nil {
+			t.Error("unsupported edit accepted as search guidance")
+		}
+		if q := s.QueuedMessages(id); len(q) != 1 || !q[0].Steering || q[0].Content != "text only" || len(q[0].Attachments) != 0 {
+			t.Errorf("rejected edit changed guidance: %+v", q)
+		}
+		if err := s.CancelQueued(ctx, id, "edit"); err != nil {
+			t.Error(err)
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		io.WriteString(w, `data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"answer"},"finish_reason":"stop"}]}`+"\n\ndata: [DONE]\n\n")
@@ -156,12 +215,11 @@ func TestSearchOnlyDirectImageAndUnsupportedSteer(t *testing.T) {
 	if err := s.SaveSettings(ctx, cfg); err != nil {
 		t.Fatal(err)
 	}
-	id := newSession(t, db, model).ID
 	run, err := s.claimRun(ctx, id)
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = s.SendWithOptions(ctx, id, "listen", "", "q", []Attachment{{Name: "sound.wav", MimeType: "audio/wav", Base64Data: "UklGRgAAAABXQVZFZm10IA=="}}, TurnOptions{WebSearch: true, Steer: true})
+	err = s.SendWithOptions(ctx, id, "listen", "", "q", audio, TurnOptions{WebSearch: true, Steer: true})
 	if err == nil || run.Err() != nil || s.PendingMessages(id) > 0 {
 		t.Fatalf("unsupported search input err=%v, run=%v", err, run.Err())
 	}

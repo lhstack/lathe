@@ -605,7 +605,7 @@ func (a *App) SendTrackedMessageWithOptions(sessionID, content, reasoning, local
 
 // SendQueuedMessage 会话忙时排队或插队发送，而不是直接报错。
 //
-// steer 为真时先停掉当前回合，把本条排在队头——「打断并转向」的语义。
+// steer 为真时等待当前工具结束后追加到本轮，不中断正在执行的工具。
 func (a *App) SendQueuedMessage(
 	sessionID, content, reasoning string,
 	files []chat.Attachment,
@@ -627,16 +627,22 @@ func (a *App) SendTrackedQueuedMessage(
 	return service.SendTracked(a.ctx, sessionID, content, reasoning, localID, files, steer)
 }
 
-// SteerQueuedMessage 把队列里指定的一条提到队头，并打断当前回合。
-//
-// 与 SendQueued 的区别：那条是「发一条新消息并顺便插队」，
-// 这里是对已经在排队的消息重新排位——界面上的「引导」按钮就点在这条上。
+// SteerQueuedMessage 将等待项追加到当前回合，不切换本轮的搜索设置。
 func (a *App) SteerQueuedMessage(sessionID, localID string) error {
 	service, err := a.chatService()
 	if err != nil {
 		return err
 	}
 	return service.SteerQueued(a.ctx, sessionID, localID)
+}
+
+// SteerQueuedMessageWithOptions 核对界面看到的执行，避免引导误投到下一轮。
+func (a *App) SteerQueuedMessageWithOptions(sessionID, localID string, target events.SteeringTarget) error {
+	service, err := a.chatService()
+	if err != nil {
+		return err
+	}
+	return service.SteerQueuedWithOptions(a.ctx, sessionID, localID, target)
 }
 
 // MoveQueuedMessage 调整等待顺序，不中断执行中的回合。
@@ -687,12 +693,13 @@ func (a *App) QueuedMessageDetail(sessionID, localID string) (events.QueuedItem,
 // 前端在切换会话时会把面板整体卸载重建，本地 running 会归 false；
 // 重新挂载后必须能问到这里，否则会出现「界面空闲、后端仍在跑」。
 type SessionRunState struct {
-	ActiveUserSeq int64               `json:"activeUserSeq"`
-	Subagents     []events.Subagent   `json:"subagents,omitempty"`
-	Searches      []events.Search     `json:"searches,omitempty"`
-	Tasks         []events.TaskNotice `json:"tasks,omitempty"`
-	QueueRevision uint64              `json:"queueRevision"`
-	Running       bool                `json:"running"`
+	ActiveUserSeq  int64                  `json:"activeUserSeq"`
+	SteeringTarget *events.SteeringTarget `json:"steeringTarget,omitempty"`
+	Subagents      []events.Subagent      `json:"subagents,omitempty"`
+	Searches       []events.Search        `json:"searches,omitempty"`
+	Tasks          []events.TaskNotice    `json:"tasks,omitempty"`
+	QueueRevision  uint64                 `json:"queueRevision"`
+	Running        bool                   `json:"running"`
 	// Pending 是排队中的消息条数。
 	Pending int `json:"pending"`
 	// Queued 是排队消息的快照，供界面渲染可展开的队列列表。
@@ -710,16 +717,17 @@ func (a *App) SessionRunState(sessionID string) (SessionRunState, error) {
 	id := strings.TrimSpace(sessionID)
 	snapshot, compacting, retries, searches := service.RunSnapshot(id)
 	return SessionRunState{
-		ActiveUserSeq: snapshot.ActiveUserSeq,
-		Subagents:     service.SubagentRuns(id),
-		Searches:      searches,
-		Tasks:         snapshot.Tasks,
-		QueueRevision: snapshot.QueueRevision,
-		Running:       snapshot.Running,
-		Pending:       snapshot.Pending,
-		Queued:        snapshot.Items,
-		Retries:       retries,
-		Compacting:    compacting,
+		ActiveUserSeq:  snapshot.ActiveUserSeq,
+		SteeringTarget: snapshot.SteeringTarget,
+		Subagents:      service.SubagentRuns(id),
+		Searches:       searches,
+		Tasks:          snapshot.Tasks,
+		QueueRevision:  snapshot.QueueRevision,
+		Running:        snapshot.Running,
+		Pending:        snapshot.Pending,
+		Queued:         snapshot.Items,
+		Retries:        retries,
+		Compacting:     compacting,
 	}, nil
 }
 
@@ -1306,6 +1314,19 @@ func (a *App) RevealWorkspace(sessionID, path string) error {
 		return err
 	}
 	return openPathInFileManager(abs, isDir)
+}
+
+// RevealWorkspaceEntry 仅供桌面版工作区右键菜单使用，目录也在父目录中定位。
+func (a *App) RevealWorkspaceEntry(sessionID, path string) error {
+	browser, err := a.browserFor(sessionID)
+	if err != nil {
+		return err
+	}
+	abs, err := browser.ResolveWorkspaceEntry(path)
+	if err != nil {
+		return err
+	}
+	return revealInFileManager(abs)
 }
 
 // WorkspaceFilePaths 为 @ 补全提供会话工作区的相对文件路径，不读取文件正文。

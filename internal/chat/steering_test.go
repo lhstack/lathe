@@ -39,6 +39,232 @@ func gatedCommand() string {
 	return `echo 1 > started; echo waiting; while [ ! -f release ]; do sleep 0.02; done; cat release`
 }
 
+func enableSteeringSearch(t *testing.T, s *Service, session store.Session) {
+	t.Helper()
+	ctx := t.Context()
+	model, err := s.store.GetModel(ctx, session.ModelID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	model.Capabilities = "text,web_search"
+	if err := s.store.UpdateModel(ctx, model); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSteerRegeneratedSearchTurn(t *testing.T) {
+	ctx := t.Context()
+	var submit func()
+	s, bus, session, calls := newTaskSession(t, func(n int, body string) string {
+		if !strings.Contains(body, `"web_search_20250305"`) {
+			t.Errorf("request %d lost search permission", n)
+		}
+		if n == 1 {
+			submit()
+		} else if strings.Count(body, "extra-input!") != 1 || strings.Count(body, "queued-guide!") != 1 || strings.Count(body, "direct-guide!") != 1 {
+			t.Error("missing or duplicate guidance")
+		}
+		return anthropicChatTestStream
+	})
+	id := session.ID
+	enableSteeringSearch(t, s, session)
+	appendMessage(t, s.store, id, "question", "user", "start")
+	appendMessage(t, s.store, id, "old", "assistant", "old reply")
+	opts := TurnOptions{WebSearch: true}
+	submit = func() {
+		state, _, _, _ := s.RunSnapshot(id)
+		if state.SteeringTarget == nil || !state.SteeringTarget.WebSearch {
+			t.Errorf("missing search target: %+v", state)
+			return
+		}
+		// 入队和快捷键均未选搜索，但追加输入不改变重做回合的工具集。
+		if err := s.SendTracked(ctx, id, "extra-input!", "", "change", nil, false); err != nil {
+			t.Error(err)
+		}
+		if err := s.SteerQueued(ctx, id, "change"); err != nil {
+			t.Error(err)
+		}
+		if err := s.SendWithOptions(ctx, id, "queued-guide!", "", "queued", nil, opts); err != nil {
+			t.Error(err)
+		} else if err := s.SteerQueued(ctx, id, "queued"); err != nil {
+			t.Errorf("steer queued: %v", err)
+		}
+		if err := s.SendTracked(ctx, id, "direct-guide!", "", "direct", nil, true); err != nil {
+			t.Errorf("steer directly: %v", err)
+		}
+	}
+	if err := s.RegenerateWithOptions(ctx, id, opts); err != nil {
+		t.Fatal(err)
+	}
+	waitIdleSession(t, s, id)
+	done := bus.waitFor(t, events.NameAgentDone).(events.Done)
+	rows, err := s.store.ListMessages(ctx, id)
+	if err != nil || calls.Load() != 2 || done.Error != "" || done.More || done.Stopped || len(rows) != 6 ||
+		rows[2].Role != store.RoleSteer || rows[2].Content != "extra-input!" || rows[3].Role != store.RoleSteer || rows[4].Role != store.RoleSteer {
+		t.Fatalf("completion: %+v calls=%d rows=%d err=%v", done, calls.Load(), len(rows), err)
+	}
+}
+
+func TestSteerTaskTurnPreservesSearchForOrdinaryQueue(t *testing.T) {
+	ctx := t.Context()
+	var submit func()
+	s, _, session, calls := newTaskSession(t, func(n int, body string) string {
+		if strings.Contains(body, `"web_search_20250305"`) != (n == 3) {
+			t.Errorf("wrong search permission on request %d", n)
+		}
+		if n == 1 {
+			submit()
+		} else if n == 2 && (strings.Count(body, "guide-now!") != 1 || strings.Count(body, "direct-now!") != 1 || strings.Contains(body, "search-later!")) {
+			t.Error("wrong guidance on task turn")
+		}
+		return anthropicChatTestStream
+	})
+	id := session.ID
+	enableSteeringSearch(t, s, session)
+	if err := s.SetSessionWebSearch(ctx, id, true); err != nil {
+		t.Fatal(err)
+	}
+	origin := appendMessage(t, s.store, id, "origin", "user", "run")
+	var target events.SteeringTarget
+	submit = func() {
+		for _, text := range []string{"search-later!", "guide-now!"} {
+			if err := s.SendWithOptions(ctx, id, text, "", text, nil, TurnOptions{WebSearch: true}); err != nil {
+				t.Error(err)
+			}
+		}
+		state, _, _, _ := s.RunSnapshot(id)
+		if state.SteeringTarget == nil || state.SteeringTarget.WebSearch || state.SteeringTarget.RunID == 0 {
+			t.Errorf("wrong task target: %+v", state)
+			return
+		}
+		target = *state.SteeringTarget
+		stale := target
+		stale.RunID++
+		if err := s.SteerQueuedWithOptions(ctx, id, "guide-now!", stale); err != errSteeringTurnChanged {
+			t.Errorf("stale target: %v", err)
+		}
+		// 客户端带来的搜索设置既不能否决引导，也不能给任务回合增加搜索权限。
+		if err := s.SteerQueuedWithOptions(ctx, id, "guide-now!", events.SteeringTarget{RunID: target.RunID, WebSearch: true}); err != nil {
+			t.Error(err)
+		}
+		if err := s.SendWithOptions(ctx, id, "direct-now!", "", "direct", nil, TurnOptions{WebSearch: true, Steer: true, SteerRunID: target.RunID}); err != nil {
+			t.Error(err)
+		}
+		q := s.QueuedMessages(id)
+		if len(q) != 3 || q[0].LocalID != "guide-now!" || !q[0].Steering || q[1].LocalID != "direct" || !q[1].Steering ||
+			q[2].LocalID != "search-later!" || !q[2].WebSearch || q[2].Steering {
+			t.Errorf("queue: %+v", q)
+		}
+	}
+	s.taskTargetFor(id, origin.ID).command(process.Task{ID: "cmd", Status: process.StatusOK, Output: "ready"})
+	waitIdleSession(t, s, id)
+	if err := s.SendWithOptions(ctx, id, "stale", "", "late", nil, TurnOptions{Steer: true, SteerRunID: target.RunID}); err != errSteeringTurnChanged {
+		t.Fatalf("late guidance started another turn: %v", err)
+	}
+	current, err := s.GetSession(ctx, id)
+	if err != nil || !current.WebSearch || calls.Load() != 3 {
+		t.Fatalf("session preference=%v calls=%d err=%v", current.WebSearch, calls.Load(), err)
+	}
+}
+
+func TestSteerDuringCompactKeepsDifferentSearchOptionsSeparate(t *testing.T) {
+	ctx := t.Context()
+	s, _, session, calls := newTaskSession(t, func(n int, body string) string {
+		if strings.Contains(body, `"web_search_20250305"`) != (n == 1) || strings.Contains(body, "offline!") != (n == 2) {
+			t.Errorf("mixed permissions on request %d", n)
+		}
+		return anthropicChatTestStream
+	})
+	enableSteeringSearch(t, s, session)
+	id := session.ID
+	if _, err := s.claimRunWithOptions(ctx, id, nil, &events.Compacting{Manual: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SendWithOptions(ctx, id, "online!", "", "first", nil, TurnOptions{WebSearch: true, Steer: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SendTracked(ctx, id, "offline!", "", "second", nil, true); err != nil {
+		t.Fatal(err)
+	}
+	s.finishRun(id, ctx)
+	waitIdleSession(t, s, id)
+	if calls.Load() != 2 {
+		t.Fatalf("expected two distinct turns, got %d requests", calls.Load())
+	}
+}
+
+func TestSteeringReceiptsConfirmOnlyTheirPrecedingSegment(t *testing.T) {
+	ctx := t.Context()
+	var submit func(string)
+	replies := []string{"设计 🧩", "实现", "打包"}
+	s, bus, session, calls := newTaskSession(t, func(n int, _ string) string {
+		switch n {
+		case 1:
+			submit("继续")
+			submit("保留旧数据")
+		case 2:
+			submit("打包吧")
+		case 3:
+		default:
+			t.Errorf("unexpected request: %d", n)
+			return anthropicChatTestStream
+		}
+		return strings.Replace(anthropicChatTestStream, `"text":"ok"`, `"text":"`+replies[n-1]+`"`, 1)
+	})
+	submit = func(text string) {
+		if err := s.SendTracked(ctx, session.ID, text, "", text, nil, true); err != nil {
+			t.Error(err)
+		}
+	}
+	if err := s.Send(ctx, session.ID, "请设计", "", nil); err != nil {
+		t.Fatal(err)
+	}
+	waitIdleSession(t, s, session.ID)
+	rows, err := s.store.ListMessages(ctx, session.ID)
+	if err != nil || len(rows) != 7 || calls.Load() != 3 {
+		t.Fatalf("rows=%v calls=%d err=%v", rows, calls.Load(), err)
+	}
+	bus.mu.Lock()
+	defer bus.mu.Unlock()
+	var parts []string
+	ends := 0
+	for _, event := range bus.events {
+		switch e := event.payload.(type) {
+		case events.User:
+			if e.InTurnSeq == 0 {
+				continue
+			}
+			row := rows[e.Seq-1]
+			if e.InTurnSeq != rows[0].Seq || e.MessageID != row.ID || row.Role != store.RoleSteer || e.CreatedAt != row.CreatedAt || e.Preceding == nil {
+				t.Fatalf("steering receipt=%+v row=%+v", e, row)
+			}
+			parts = append(parts, e.Preceding.Content)
+		case events.Done:
+			ends++
+			if e.Content != strings.Join(replies, "") || e.MessageID != rows[6].ID || e.Seq != rows[6].Seq || e.Error != "" {
+				t.Fatalf("unexpected completion: %+v", e)
+			}
+		}
+	}
+	if ends != 1 || !slices.Equal(parts, []string{replies[0], "", replies[1]}) {
+		t.Fatalf("done=%d segments=%q", ends, parts)
+	}
+}
+
+func TestSteeringKeepsSearchInItsStartingSegment(t *testing.T) {
+	turn := &searchTurn{emitter: newEventBus()}
+	turn.observe(events.SearchRecord{ID: "first", Status: "running", Revision: 1})
+	turn.advanceSegment(2)
+	turn.observe(events.SearchRecord{ID: "second", Status: "running", Revision: 1})
+	turn.observe(events.SearchRecord{ID: "first", Status: "ok", Revision: 2})
+	turn.advanceSegment(1)
+	turn.observe(events.SearchRecord{ID: "second", Status: "ok", Revision: 2})
+	records := turn.finish("ok")
+	if len(records) != 2 || records[0].Segment != 0 || records[1].Segment != 2 {
+		t.Fatalf("searches moved to the last segment: %+v", records)
+	}
+}
+
 func TestSteerAtFinalReplyKeepsBudget(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
@@ -226,6 +452,9 @@ func TestSteerWaitsForRunningBash(t *testing.T) {
 	ctx := t.Context()
 	const first, second, result = "guide-first!", "guide-second!", "completed-normally!"
 	s, bus, session, calls := newTaskSession(t, func(n int, request string) string {
+		if strings.Contains(request, `"web_search_20250305"`) {
+			t.Errorf("steering enabled search on request %d", n)
+		}
 		if n == 1 {
 			return commandTestStream("bash", gatedCommand())
 		}
@@ -236,6 +465,7 @@ func TestSteerWaitsForRunningBash(t *testing.T) {
 		return anthropicChatTestStream
 	})
 	id := session.ID
+	enableSteeringSearch(t, s, session)
 	if err := s.Send(ctx, id, "run command", "", nil); err != nil {
 		t.Fatal(err)
 	}
@@ -251,7 +481,7 @@ func TestSteerWaitsForRunningBash(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if err := s.SendTracked(ctx, id, first, "", "a", nil, false); err != nil {
+	if err := s.SendWithOptions(ctx, id, first, "", "a", nil, TurnOptions{WebSearch: true}); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.SteerQueued(ctx, id, "a"); err != nil {

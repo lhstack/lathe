@@ -45,6 +45,7 @@ import {
   type QueuedItem,
   type RetryPayload,
   type SearchPayload,
+  type SteeringTarget,
   type SummarizePayload,
   type TaskNotice,
   type TaskPayload,
@@ -87,6 +88,7 @@ import type {
   ChatContextState,
   ChatItem,
   MessageFeedback,
+  SteeringInput,
   ToolCallView,
   ToolStatus,
 } from '../types/chat'
@@ -156,14 +158,18 @@ function CompactionStatus({ progress }: { progress: CompactingPayload }) {
 }
 
 /** 同轮的实时工具快照可能先于历史返回。按调用标识更新，保留历史中的参数和顺序。 */
-function mergeToolSnapshots(stored: ToolCallView[], incoming: ToolCallView[]): ToolCallView[] {
+function mergeToolSnapshots(stored: ToolCallView[], incoming: ToolCallView[], segmentStart = 0): ToolCallView[] {
   if (!incoming.length) return stored
   const tools = [...stored]
   for (const next of incoming) {
-    const index = tools.findIndex((tool) => next.callId
-      ? tool.callId === next.callId
-      : tool.index === next.index && tool.name === next.name)
-    if (index < 0) {
+    // 有的模型（含离线 Mock）在引导后复用调用 ID。从后往前配对；只有明确的新启动
+    // 才能与前段已结束的同名调用分开，跨段仍在运行的调用继续原位更新。
+    let index = tools.length - 1
+    for (; index >= 0; index--) {
+      const tool = tools[index]
+      if (next.callId ? tool.callId === next.callId : tool.index === next.index && tool.name === next.name) break
+    }
+    if (index < 0 || (index < segmentStart && next.status === 'running' && tools[index].status !== 'running')) {
       tools.push(next)
       continue
     }
@@ -300,7 +306,10 @@ export default function ChatPanel({
   const [retries, setRetries] = useState<RetryPayload[] | null>(null)
   const runEndedRef = useRef(false)
   const queueRevision = useRef(-1)
+  const steeringTarget = useRef<SteeringTarget>()
   const historyCompletions = useRef<Completion[]>([])
+  // 轮首尚未挂载时收到的轮内回执可能比正在读取的页面新。
+  const inlineSeq = useRef(0)
   // 面板挂载时的运行快照可能晚于实时事件返回。
   const liveRunRef = useRef(false)
   // 正在编辑的排队消息；null 表示编辑器关闭。
@@ -346,6 +355,9 @@ export default function ChatPanel({
   const searchOnly = activeProvider?.protocol === 'openai-chat' ||
     (activeProvider?.protocol === 'gemini' && /^(models\/)?gemini-2/.test(activeModel?.name ?? ''))
   const webSearch = searchAvailable && (pendingWebSearch ?? session.webSearch)
+  const searchHint = running
+    ? '下一轮的联网搜索（引导沿用本轮设置）'
+    : searchOnly ? '联网搜索（需搜索模型，开启后本轮不使用本地工具）' : '联网搜索（由模型按需搜索）'
   const messageScrollRef = useRef<((index: number, align?: 'start' | 'end') => void) | null>(null)
   const inputRef = useRef<HTMLTextAreaElement | null>(null)
   // 当前轮的起始时间，用于计算「用时」。
@@ -428,11 +440,19 @@ export default function ChatPanel({
     const oldestSeq = historyRef.current.beforeSeq
     const knownAtStart = new Set(historyRef.current.items.map((item) => item.id))
     historyLoadingRef.current = true
+    inlineSeq.current = 0
     historyCompletions.current = []
     setHistoryPhase((phase) => phase === 'opening' ? phase : 'refreshing')
     try {
       let page = await backend.listMessagePage(sessionId, 0, HISTORY_TURNS_PER_PAGE)
       let history = page.messages
+      // 轮内回执已提交事务。只在读取期间又有更新且页面落后时补读一次新版本。
+      let requestedSeq = 0
+      while (historyRequestRef.current.isCurrent(request) && inlineSeq.current > Math.max(requestedSeq, history[history.length - 1]?.seq ?? 0)) {
+        requestedSeq = inlineSeq.current
+        page = await backend.listMessagePage(sessionId, 0, HISTORY_TURNS_PER_PAGE)
+        history = page.messages
+      }
       // 删除与压缩后刷新已浏览的窗口，所有页都按数据库事实重建。
       while (historyRequestRef.current.isCurrent(request) && page.hasMore && oldestSeq > 0 && page.nextBeforeSeq > oldestSeq) {
         page = await backend.listMessagePage(sessionId, page.nextBeforeSeq, HISTORY_TURNS_PER_PAGE)
@@ -446,6 +466,9 @@ export default function ChatPanel({
       // 在途页面可能早于 done 取数。对同一快照重放收尾，保留工具并补齐整轮正文。
       const completions = historyCompletions.current
       const loaded = completions.reduce(settleTurn, groupHistory(history, activeUserSeq))
+      // 待显示的尾部也可能已写进返回页，先补齐，再与数据库中的同段内容去重。
+      const liveId = streamIdsByUserSeqRef.current.get(activeUserSeq)
+      if (liveId) flushTypewriter(liveId)
       const completedIds = new Set(completions.map(({ payload }) => payload.messageId))
       const lastSeq = history[history.length - 1]?.seq ?? 0
       setHistoryState((previous) => {
@@ -466,18 +489,12 @@ export default function ChatPanel({
           const live = previous.items.find((item) =>
             item.role === 'assistant' && item.pending && item.turnUserSeq === activeUserSeq,
           )
-          if (live?.id.startsWith('stream-')) {
-            const content = live.content.startsWith(persisted.content)
-              ? live.content
-              : persisted.content.startsWith(live.content)
-                ? persisted.content
-                : joinParagraphs(persisted.content, live.content)
-            const reasoning = live.reasoning.startsWith(persisted.reasoning)
-              ? live.reasoning
-              : persisted.reasoning.startsWith(live.reasoning)
-                ? persisted.reasoning
-                : joinParagraphs(persisted.reasoning, live.reasoning)
-            const tools = mergeToolSnapshots(persisted.tools, live.tools)
+          if (live) {
+            const savedInput = loaded.find(it => isTurnInput(it.role) && it.seq === activeUserSeq)
+            const liveInput = previous.items.find(it => isTurnInput(it.role) && it.seq === activeUserSeq)
+            const { content, reasoning } = mergeStreamText(persisted, live, savedInput?.steering, liveInput?.steering)
+            const guides = savedInput?.steering
+            const tools = mergeToolSnapshots(persisted.tools, live.tools, guides?.[guides.length - 1]?.before.tools)
             reconciled = [...reconciled]
             reconciled[tailIndex] = {
               ...persisted,
@@ -487,6 +504,7 @@ export default function ChatPanel({
               content,
               reasoning,
               tools,
+              searches: live.searches ?? persisted.searches,
               promptTokens: Math.max(persisted.promptTokens, live.promptTokens),
               completionTokens: Math.max(persisted.completionTokens, live.completionTokens),
               feedback: live.feedback || persisted.feedback,
@@ -524,7 +542,7 @@ export default function ChatPanel({
         setHistoryPhase('ready')
       }
     }
-  }, [sessionId, message])
+  }, [sessionId, message, flushTypewriter])
 
   const loadOlderMessages = useCallback(async () => {
     const { beforeSeq, hasMore } = historyRef.current
@@ -650,6 +668,7 @@ export default function ChatPanel({
     let active = true
     liveRunRef.current = false
     queueRevision.current = -1
+    steeringTarget.current = undefined
     resetTypewriter()
     streamIdRef.current = ''
     streamIdsByUserSeqRef.current.clear()
@@ -700,6 +719,7 @@ export default function ChatPanel({
         if ((state.queueRevision ?? 0) > queueRevision.current) {
           if (!liveRunRef.current) setRunning(runningNow)
           queueRevision.current = state.queueRevision ?? 0
+          steeringTarget.current = state.steeringTarget
           setPending(state.pending)
           setQueued(state.queued ?? [])
           setPendingTasks(state.tasks ?? [])
@@ -774,7 +794,7 @@ export default function ChatPanel({
         const id = ensureStreamId(payload.userSeq)
         resetTypewriter(id)
         setItems((prev) => prev.map((it) => it.id === id
-          ? { ...it, content: payload.content, reasoning: payload.reasoning ?? '' }
+          ? { ...it, content: payload.content, reasoning: payload.reasoning ?? '', fullPreview: true }
           : it))
         return
       }
@@ -796,14 +816,19 @@ export default function ChatPanel({
     const receiveInput = (payload: UserPayload, task?: TaskNotice) => {
       if (!isCurrent(payload.sessionId)) return
       if (payload.inTurnSeq) {
-        // 引导不创建轮首，也不接管当前流、计时器或挂起的交互。
+        // 确认旧片段时排空打字机；后续增量仍用同一个执行 ID、计时和审批。
+        inlineSeq.current = Math.max(inlineSeq.current, payload.seq)
         if (payload.localId) {
           pendingUserIdsRef.current = pendingUserIdsRef.current.filter(id => id !== payload.localId)
           pendingUserDraftsRef.current.delete(payload.localId)
         }
-        const input = { id: payload.messageId, seq: payload.seq, content: payload.content ?? '', attachments: payload.attachments ?? [] }
-        setItems(prev => prev.map(item => isTurnInput(item.role) && item.seq === payload.inTurnSeq
-          ? addSteering(item, [input]) : item))
+        const id = streamIdsByUserSeqRef.current.get(payload.inTurnSeq)
+        if (id) flushTypewriter(id)
+        else if (payload.inTurnSeq === activeTurnUserSeqRef.current && (payload.preceding?.content || payload.preceding?.reasoning)) {
+          ensureStreamId(payload.inTurnSeq)
+        }
+        const at = payload.createdAt ?? Date.now()
+        setItems(prev => receiveSteering(prev, payload, at))
         return
       }
       liveRunRef.current = true
@@ -865,6 +890,7 @@ export default function ChatPanel({
       if (!payload.inTurnSeq) return receiveInput(payload, payload.task)
       if (!isCurrent(payload.sessionId)) return
       // 轮内通知不是轮首：不得清除流式气泡、重试、计时器或认领用户草稿。
+      inlineSeq.current = Math.max(inlineSeq.current, payload.seq)
       setPendingTasks(prev => prev.filter(item => item.id !== payload.task.id))
       setItems(prev => {
         const index = prev.findIndex(item => isTurnInput(item.role) && item.seq === payload.inTurnSeq)
@@ -909,7 +935,8 @@ export default function ChatPanel({
           // 整轮停止时流式 id 已清空，仍要接住尾部气泡上正在运行的工具结局。
           if (id ? it.id !== id : index !== prev.length - 1) return it
           if (!id && !it.tools.some((tool) => matches(tool) && tool.status === 'running')) return it
-          return { ...it, tools: mergeToolSnapshots(it.tools, [next]) }
+          const guides = prev.find(row => isTurnInput(row.role) && row.seq === it.turnUserSeq)?.steering
+          return { ...it, tools: mergeToolSnapshots(it.tools, [next], guides?.[guides.length - 1]?.before.tools) }
         }),
       )
     })
@@ -956,6 +983,7 @@ export default function ChatPanel({
       stoppedRef.current = false
       // more 只表示队列非空，不能把刚结束的轮次重新挂到在途历史上。
       activeTurnUserSeqRef.current = 0
+      steeringTarget.current = undefined
       if (payload.more) {
         setRunning(true)
         // 队列里还有下一轮：保持「执行中」，下一轮由自己的 userSeq 建立流式气泡。
@@ -1096,6 +1124,7 @@ export default function ChatPanel({
       const revision = payload.queueRevision ?? queueRevision.current + 1
       if (revision < queueRevision.current) return
       queueRevision.current = revision
+      steeringTarget.current = payload.steeringTarget
       setPending(payload.pending)
       setQueued(payload.items ?? [])
       setPendingTasks(payload.tasks ?? [])
@@ -1229,6 +1258,7 @@ export default function ChatPanel({
 
   const { importFiles, readingAttachments } = useAttachmentInput(sessionId, setDrafts)
   const localSequence = useRef(0)
+
   const handleSend = useCallback(
     async (steer = false) => {
       if (readingAttachments()) return
@@ -1265,7 +1295,8 @@ export default function ChatPanel({
 
       try {
         if (steer && busy) {
-          await backend.sendTrackedQueuedMessage(sessionId, text, '', localUserId, files, true, webSearch)
+          // 引导只绑定当前执行；搜索偏好仅在没有执行、需要独立开一轮时使用。
+          await backend.sendTrackedQueuedMessage(sessionId, text, '', localUserId, files, true, webSearch, steeringTarget.current?.runId)
         } else {
           await backend.sendTrackedMessage(sessionId, text, '', localUserId, files, webSearch)
         }
@@ -1310,7 +1341,7 @@ export default function ChatPanel({
         return
       }
       try {
-        await backend.steerQueuedMessage(sessionId, item.localId)
+        await backend.steerQueuedMessage(sessionId, item.localId, steeringTarget.current)
         message.success('已加入引导，当前工具完成后追加')
       } catch (err) {
         message.error(actionError('插入引导失败', err))
@@ -2063,7 +2094,7 @@ export default function ChatPanel({
               </span>
               <div className="composer-actions">
                 {searchAvailable && (
-                  <Tooltip title={`${webSearch ? '关闭' : '开启'}联网搜索${searchOnly ? '（需搜索模型，开启后本轮不使用本地工具）' : '（由模型按需搜索）'}`}>
+                  <Tooltip title={`${webSearch ? '关闭' : '开启'}${searchHint}`}>
                     <button type="button" className="composer-icon-btn" aria-label="联网搜索"
                       aria-pressed={webSearch} disabled={pendingWebSearch !== undefined}
                       onClick={() => onWebSearchChange(sessionId, !webSearch)}>
@@ -2182,7 +2213,59 @@ function toolStatusOfResult(content: string): ToolStatus {
   return 'ok'
 }
 
-function addSteering(owner: ChatItem, inputs: NonNullable<ChatItem['steering']>): ChatItem {
+function replyBoundary(reply?: ChatItem): SteeringInput['before'] {
+  return {
+    content: reply?.content.length ?? 0,
+    reasoning: reply?.reasoning.length ?? 0,
+    tools: reply?.tools.length ?? 0,
+    searches: reply?.searches?.length ?? 0,
+  }
+}
+
+function receiveSteering(items: ChatItem[], payload: UserPayload, createdAt: number): ChatItem[] {
+  const owner = items.find(it => isTurnInput(it.role) && it.seq === payload.inTurnSeq)
+  if (owner?.steering?.some(input => input.id === payload.messageId)) return items
+  const reply = items.find(it => it.role === 'assistant' && it.turnUserSeq === payload.inTurnSeq)
+  // 开屏时轮首还在查询中，旧片段会随已提交的引导一起读回，只保留之后的增量。
+  if (!owner) return reply ? items.map(it => it === reply
+    ? { ...it, content: '', reasoning: '', fullPreview: false } : it) : items
+  const prior = owner.steering?.[owner.steering.length - 1]?.before
+  const confirmed = payload.preceding
+  const completed = reply && confirmed ? {
+    ...reply,
+    content: reply.content.slice(0, prior?.content ?? 0) + confirmed.content,
+    reasoning: reply.reasoning.slice(0, prior?.reasoning ?? 0) + confirmed.reasoning,
+  } : reply
+  const input: SteeringInput = {
+    id: payload.messageId, seq: payload.seq, createdAt, content: payload.content ?? '',
+    attachments: payload.attachments ?? [], before: replyBoundary(completed),
+  }
+  return items.map(it => {
+    if (it === owner) return addSteering(it, [input])
+    return it === reply && completed ? completed : it
+  })
+}
+
+// 已封口的段以历史为准。只合并同一引导后的在途文字，不能用整轮前缀判断：
+// 两次模型请求完全可能以相同的字句开头。
+function mergeStreamText(saved: ChatItem, live: ChatItem, stored?: SteeringInput[], current?: SteeringInput[]) {
+  // replace 自带自轮首起的全部文字，不是重挂载后才收到的增量。
+  const cut = stored?.[stored.length - 1]
+  if (cut && live.fullPreview) return { content: live.content, reasoning: live.reasoning }
+  const local = cut && current?.find(input => input.id === cut.id)
+  function merge(key: 'content' | 'reasoning') {
+    const offset = cut?.before[key] ?? 0
+    const prefix = saved[key].slice(0, offset)
+    const persisted = saved[key].slice(offset)
+    const incoming = live[key].slice(local?.before[key] ?? 0)
+    if (incoming.startsWith(persisted)) return prefix + incoming
+    if (persisted.startsWith(incoming)) return saved[key]
+    return cut ? saved[key] + incoming : joinParagraphs(saved[key], incoming)
+  }
+  return { content: merge('content'), reasoning: merge('reasoning') }
+}
+
+function addSteering(owner: ChatItem, inputs: SteeringInput[]): ChatItem {
   const unique = new Map(owner.steering?.map(input => [input.id, input]))
   for (const input of inputs) unique.set(input.id, input)
   return { ...owner, steering: [...unique.values()].sort((a, b) => a.seq - b.seq) }
@@ -2191,6 +2274,14 @@ function addSteering(owner: ChatItem, inputs: NonNullable<ChatItem['steering']>)
 /** 把持久化消息组装成界面项：一轮模型输出只占一个气泡，工具结果按 id 回填。 */
 function groupHistory(history: Message[], activeUserSeq = 0): ChatItem[] {
   const items: ChatItem[] = []
+  let ownerSeq = 0
+  // 引导的分界、回执、replace 和 done 都基于模型原文。回放同一轮时也不在模型请求
+  // 之间另插空行，否则会改变片段内容和后续分界。普通历史仍用原来的段落格式。
+  const rawTurns = new Set<number>()
+  for (const msg of history) {
+    if (isTurnInput(msg.role)) ownerSeq = msg.seq
+    if (msg.role === 'steer') rawTurns.add(ownerSeq)
+  }
   let turnUserSeq = 0
   // toolCallId → 该调用在 items 中的落点，用于回填工具结果。
   const pending = new Map<string, { itemIndex: number; toolIndex: number }>()
@@ -2204,7 +2295,8 @@ function groupHistory(history: Message[], activeUserSeq = 0): ChatItem[] {
     if (msg.role === 'steer' && inputIndex >= 0) {
       const owner = items[inputIndex]
       owner.steering ??= []
-      owner.steering.push({ id: msg.id, seq: msg.seq, content: msg.content, attachments: msg.attachments ?? [] })
+      owner.steering.push({ id: msg.id, seq: msg.seq, content: msg.content, createdAt: msg.createdAt,
+        attachments: msg.attachments ?? [], before: replyBoundary(items[bubbleIndex]) })
       continue
     }
     if (msg.role === 'task_result' && msg.task && inputIndex >= 0) {
@@ -2336,8 +2428,8 @@ function groupHistory(history: Message[], activeUserSeq = 0): ChatItem[] {
         ...prev,
         id: msg.id,
         seq: msg.seq,
-        content: joinParagraphs(prev.content, msg.content),
-        reasoning: joinParagraphs(prev.reasoning, msg.reasoning || ''),
+        content: rawTurns.has(turnUserSeq) ? prev.content + msg.content : joinParagraphs(prev.content, msg.content),
+        reasoning: rawTurns.has(turnUserSeq) ? prev.reasoning + (msg.reasoning || '') : joinParagraphs(prev.reasoning, msg.reasoning || ''),
         tools: [...prev.tools, ...tools],
         searches: msg.searches ?? prev.searches,
         promptTokens: prev.promptTokens + msg.promptTokens,

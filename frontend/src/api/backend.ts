@@ -4,7 +4,7 @@ import { isWeb, webApp } from './web'
 //
 // 字段名与 Go 侧 json tag 一一对应。
 
-import type { ApprovalPayload, AskPayload, CompactingPayload, QueuedItem, RetryPayload, SearchPayload, SearchRecord, SubagentRun, TaskNotice } from './events'
+import type { ApprovalPayload, AskPayload, CompactingPayload, QueuedItem, RetryPayload, SearchPayload, SearchRecord, SteeringTarget, SubagentRun, TaskNotice } from './events'
 
 export interface FileSystemEntry {
   name: string
@@ -521,7 +521,7 @@ declare global {
             reasoning: string,
             localId: string,
             files: AttachmentInput[] | null,
-            options: { webSearch: boolean; steer?: boolean },
+            options: { webSearch: boolean; steer?: boolean; steerRunId?: number },
           ): Promise<void>
           SendTrackedQueuedMessage(
             sessionId: string,
@@ -534,6 +534,7 @@ declare global {
           // 会话真实的后台执行与排队状态。
           SessionRunState(sessionId: string): Promise<{
             activeUserSeq: number
+            steeringTarget?: SteeringTarget
             queueRevision: number
             running: boolean
             pending: number
@@ -552,6 +553,7 @@ declare global {
           }>
           // 将队列中的消息用作当前回合的引导。
           SteerQueuedMessage(sessionId: string, localId: string): Promise<void>
+          SteerQueuedMessageWithOptions(sessionId: string, localId: string, target: SteeringTarget): Promise<void>
           MoveQueuedMessage(sessionId: string, localId: string, direction: -1 | 1): Promise<void>
           // 把一条尚未开始执行的排队消息撤单。
           CancelQueuedMessage(sessionId: string, localId: string): Promise<void>
@@ -603,6 +605,8 @@ declare global {
           WorkspacePathInfo(sessionId: string, path: string): Promise<WorkspacePathInfo>
           DownloadPreviewWorkspace(sessionId: string, path: string): Promise<WorkspaceDownload>
           RevealWorkspace(sessionId: string, path: string): Promise<void>
+          /** 仅桌面端：在父目录中定位工作区条目，不进入被选中的文件夹。 */
+          RevealWorkspaceEntry(sessionId: string, path: string): Promise<void>
           BrowseDirectories(path: string): Promise<DirTree>
           CreateDirectory(parentPath: string, name: string): Promise<string>
           PickDirectory(): Promise<string>
@@ -792,8 +796,9 @@ export const backend = {
     files: AttachmentInput[] | null,
     steer: boolean,
     webSearch = false,
-  ) => webSearch
-    ? app().SendTrackedMessageWithOptions(sessionId, content, reasoning, localId, files, { webSearch, steer })
+    steerRunId?: number,
+  ) => webSearch || steerRunId
+    ? app().SendTrackedMessageWithOptions(sessionId, content, reasoning, localId, files, { webSearch, steer, steerRunId })
     : app().SendTrackedQueuedMessage(sessionId, content, reasoning, localId, files, steer),
   sendQueuedMessage: (
     sessionId: string,
@@ -813,8 +818,9 @@ export const backend = {
   },
   moveQueuedMessage: (sessionId: string, localId: string, direction: -1 | 1) =>
     app().MoveQueuedMessage(sessionId, localId, direction),
-  steerQueuedMessage: (sessionId: string, localId: string) =>
-    app().SteerQueuedMessage(sessionId, localId),
+  steerQueuedMessage: (sessionId: string, localId: string, target?: SteeringTarget) => target
+    ? app().SteerQueuedMessageWithOptions(sessionId, localId, target)
+    : app().SteerQueuedMessage(sessionId, localId),
   cancelQueuedMessage: (sessionId: string, localId: string) =>
     app().CancelQueuedMessage(sessionId, localId),
   editQueuedMessage: (
@@ -882,6 +888,7 @@ export const backend = {
   downloadWorkspace: (sessionId: string, path: string) => app().DownloadWorkspace(sessionId, path) as Promise<WorkspaceDownload>,
   workspacePathInfo: (sessionId: string, path: string) => app().WorkspacePathInfo(sessionId, path),
   revealWorkspace: (sessionId: string, path: string) => app().RevealWorkspace(sessionId, path),
+  revealWorkspaceEntry: (sessionId: string, path: string) => app().RevealWorkspaceEntry(sessionId, path),
   createDirectory: (parentPath: string, name: string) =>
     app().CreateDirectory(parentPath, name),
   pickDirectory: () => app().PickDirectory(),

@@ -14,11 +14,21 @@ type searchTurn struct {
 	userSeq   int64
 	emitter   Emitter
 	records   []events.SearchRecord
+	segment   int
 	closed    bool
 }
 
 func (t *searchTurn) event(record events.SearchRecord) events.Search {
 	return events.Search{SessionID: t.sessionID, UserSeq: t.userSeq, Search: record}
+}
+
+func (t *searchTurn) advanceSegment(count int) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	t.segment += count
+	t.mu.Unlock()
 }
 
 func (t *searchTurn) observe(record events.SearchRecord) {
@@ -29,8 +39,10 @@ func (t *searchTurn) observe(record events.SearchRecord) {
 	}
 	i := slices.IndexFunc(t.records, func(r events.SearchRecord) bool { return r.ID == record.ID })
 	if i < 0 {
+		record.Segment = t.segment
 		t.records = append(t.records, record)
 	} else if t.records[i].Status == "running" && t.records[i].Revision < record.Revision {
+		record.Segment = t.records[i].Segment
 		t.records[i] = record
 	} else {
 		t.mu.Unlock()

@@ -13,6 +13,23 @@ async function taskOffsets(reply: Locator) {
   })
 }
 
+// 读取实际排版顺序；每个片段仍共用原轮次的导航锚点和操作条。
+async function expectTimeline(reply: Locator, expected: (string | RegExp)[]) {
+  const blocks = reply.locator(':scope > :is(.md-body, .msg-steering, .tool-group, .search-card, .reasoning), :scope > div:not(.task-group) > div > .msg-task')
+  await expect(blocks).toHaveText(expected)
+  const layout = await blocks.evaluateAll(nodes => nodes.map(node => {
+    const { top, bottom, right } = node.getBoundingClientRect()
+    return { top, bottom, right, user: node.matches('.msg-steering') }
+  }))
+  const right = await reply.evaluate(node => node.getBoundingClientRect().right)
+  for (const [i, block] of layout.entries()) {
+    if (i) expect(block.top).toBeGreaterThanOrEqual(layout[i - 1].bottom - 1)
+    if (block.user) expect(Math.abs(right - block.right)).toBeLessThanOrEqual(1)
+  }
+  await expect(reply.locator('.msg-steering .msg-turn')).toHaveCount(0)
+  await expect(reply.locator('.msg-role-line .msg-turn').filter({ hasText: /第 \d+ 轮/ })).toHaveCount(1)
+}
+
 for (const transport of ['wails', 'web']) {
   test(`${transport}: grouped searches and manual subagent cancellation stay independent`, async ({ page }, testInfo) => {
     const errors: string[] = []
@@ -131,6 +148,21 @@ for (const transport of ['wails', 'web']) {
     await expect(page.locator('.bg-task')).toHaveCount(1)
     await expect(page.locator('.bg-task-output')).toHaveText('正在构建')
     await card.screenshot({ path: testInfo.outputPath('running-bash.png') })
+    // 在同一事件循环内打断打字机，工具还在执行；后到的结果必须回到已展开的原位。
+    await page.evaluate(({ sessionId }) => {
+      const emit = window.__e2eEmit
+      const turn = { sessionId, userSeq: 9 }
+      emit('agent:tool', { ...turn, toolName: 'read', callId: 'check', index: 1, status: 'running' })
+      emit('agent:delta', { ...turn, content: '初步设计 🧩，已启动检查。', reasoning: '先看目录' })
+      emit('agent:user', { sessionId, seq: 13, inTurnSeq: 9, messageId: 'guide', content: '嗯，就是这样设计' })
+      emit('agent:delta', { ...turn, content: '这一段需要撤回'.repeat(40), reasoning: '撤回思考' })
+    }, command)
+    await expect(card.locator('pre')).toHaveText('正在构建')
+    await expect(reply.locator('.md-body').first()).toHaveText('初步设计 🧩，已启动检查。')
+    await expect(reply.locator('.tool-group-head')).toContainText('1 个运行中')
+    await expect(reply.locator('.msg-actions')).toHaveCount(0)
+    await reply.locator('.tool-group-head').click()
+    await expect(reply.locator('.tool-card')).toHaveCount(2)
     await card.getByRole('button', { name: '取消后台命令' }).click()
     await expect(page.locator('.bg-task button')).toBeDisabled()
     expect(await page.evaluate(() => window.__e2eCalls.filter(c => c.method === 'StopBackgroundTask').map(c => c.args)))
@@ -143,20 +175,52 @@ for (const transport of ['wails', 'web']) {
       emit('agent:command', command)
       const task = { ...finished, name: command.command, kind: 'command' }
       emit('agent:queued', { sessionId, running: true, pending: 0, activeUserSeq: 9, queueRevision: 4, tasks: [task] })
-      emit('agent:task', { sessionId, task, seq: 12, inTurnSeq: 9, messageId: 'notice', content: '已手动取消' })
-      const steering = { sessionId, seq: 13, inTurnSeq: 9, messageId: 'guide', content: '补充说明' }
-      emit('agent:user', steering)
-      emit('agent:user', steering)
-      emit('agent:delta', { sessionId, userSeq: 9, content: '已经收到' })
-      emit('agent:done', { sessionId, userSeq: 9, messageId: 'answer', seq: 14, content: '已经收到', more: false })
+      emit('agent:task', { sessionId, task, seq: 14, inTurnSeq: 9, messageId: 'notice', content: '已手动取消' })
+      const turn = { sessionId, userSeq: 9 }
+      const content = '初步设计 🧩，已启动检查。'
+      emit('agent:delta', { ...turn, replace: true, content, reasoning: '先看目录' })
+      emit('agent:tool', { ...turn, toolName: 'edit', callId: 'change', index: 2, status: 'ok' })
+      emit('agent:tool', { ...turn, toolName: 'read', callId: 'check', index: 0, status: 'ok', content: '检查完成' })
+      emit('agent:delta', { ...turn, content: '已修改并验证。', reasoning: '再修改' })
+      emit('agent:user', { sessionId, seq: 13, inTurnSeq: 9, messageId: 'guide', content: '嗯，就是这样设计' })
+      emit('agent:user', { sessionId, seq: 17, inTurnSeq: 9, messageId: 'package', content: '做完之后打个包吧' })
+      // 引导后的下一次请求复用已经结算的调用 ID，也必须是独立的新工具。
+      const build = { ...turn, toolName: 'bash', callId: 'change', index: 3 }
+      emit('agent:tool', { ...build, status: 'running' })
+      emit('agent:tool', { ...build, status: 'ok' })
+      emit('agent:delta', { ...turn, content: '打包中' })
+    }, command)
+    await expect(reply.locator('.md-body')).toHaveText(['初步设计 🧩，已启动检查。', '已修改并验证。', '打包中'])
+    await expect(reply.locator('.tool-group-head').first()).toHaveAttribute('aria-expanded', 'true')
+    await expect(reply.locator('.tool-card')).toHaveCount(2)
+    await expect(reply.locator('.tool-group-head').first()).not.toContainText('运行中')
+    await expect(reply.locator('.caret')).toHaveCount(1)
+    await expect(reply.locator('.turn-status')).toHaveCount(0)
+    await page.evaluate(({ sessionId }) => {
+      window.__e2eEmit('agent:done', { sessionId, userSeq: 9, messageId: 'answer', seq: 20,
+        content: '初步设计 🧩，已启动检查。已修改并验证。打包完成。', reasoning: '先看目录再修改', more: false })
     }, command)
     await expect(card).toHaveCount(1)
     await expect(card).toHaveClass(/stopped/)
     await expect(card.locator('pre')).toHaveText('已手动取消')
     await expect(page.locator('.bg-task.stopped')).toHaveCount(1)
-    await expect(reply.locator('.msg-steering .msg-user-bubble')).toHaveText(['补充说明'])
-    await expect(reply).toContainText('已经收到')
+    await expect(reply.locator('.msg-steering .msg-user-bubble')).toHaveText(['嗯，就是这样设计', '做完之后打个包吧'])
+    await expect(reply.locator('.md-body')).toHaveText(['初步设计 🧩，已启动检查。', '已修改并验证。', '打包完成。'])
+    await expect(reply.locator('.msg-actions')).toHaveCount(1)
+    await expect(reply.locator('.caret')).toHaveCount(0)
+    await expect(reply.locator('.tool-group-head').first()).toHaveAttribute('aria-expanded', 'true')
+    await reply.locator('.tool-group-head').first().click()
+    for (const toggle of await reply.locator('.reasoning-toggle').all()) await toggle.click()
+    await expectTimeline(reply, [
+      /先看目录/, /2 次工具调用.*read/, /已手动取消/, '初步设计 🧩，已启动检查。', '嗯，就是这样设计',
+      /再修改/, /1 次工具调用.*edit/, '已修改并验证。', '做完之后打个包吧', /1 次工具调用.*bash/, '打包完成。',
+    ])
+    await expect(reply).not.toContainText('撤回')
+    await expect(page.locator('.chat-turn-label')).toContainText('/ 5 轮')
+    await page.setViewportSize({ width: 1440, height: 1260 })
+    await reply.screenshot({ path: testInfo.outputPath('steering-timeline.png') })
     await expect(page.locator('.msg-assistant')).toHaveCount(5)
+    expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1)
     expect(errors).toEqual([])
   })
 
@@ -183,8 +247,15 @@ for (const transport of ['wails', 'web']) {
           ...calls.map((call, i) => ({ ...message(9 + i, 'tool', '已启动'), toolName: call.name, toolCallId: call.id })),
           { ...message(11, 'task_result', '审查已通过'), task: { ...notice, id: 'review', kind: 'subagent', name: 'review', startedAt: 2000 } },
           { ...message(12, 'task_result', '构建已通过'), task: { ...notice, id: 'build', kind: 'command', name: 'make', exitCode: 0 } },
-          message(13, 'steer', '请再检查一次'),
-          message(14, 'assistant', '两项均已完成。'),
+          { ...message(13, 'steer', '请再检查一次'), createdAt: 6000 },
+          { ...message(14, 'assistant', '两项均已完成。'), toolCalls: [{ id: 'late', name: 'run_command_background', arguments: '{}' }] },
+          { ...message(15, 'tool', '已启动'), toolCallId: 'late', toolName: 'run_command_background' },
+          { ...message(16, 'steer', '完成后打包'), createdAt: 9000 },
+          { ...message(17, 'task_result', '测试结果'), task: { ...notice, id: 'verify', kind: 'command', name: 'test', startedAt: 7000, finishedAt: 10000 } },
+          { ...message(18, 'assistant', '已打包。'), searches: [
+            { id: 's1', segment: 0, revision: 2, status: 'ok', steps: [{ kind: 'search', query: '第一份资料' }] },
+            { id: 's2', segment: 2, revision: 2, status: 'ok', steps: [{ kind: 'search', query: '打包资料' }] },
+          ] },
         ]
         return history
       }
@@ -193,16 +264,156 @@ for (const transport of ['wails', 'web']) {
     const reply = page.locator('.msg-assistant[data-turn="4"]')
     await expect(reply).toContainText('两项均已完成。')
     await expect(reply).toContainText('正在核对。')
-    await expect(reply.locator('.msg-steering .msg-user-bubble')).toHaveText(['请再检查一次'])
+    await expect(reply.locator('.msg-steering .msg-user-bubble')).toHaveText(['请再检查一次', '完成后打包'])
+    await expect(reply.locator('.md-body')).toHaveText(['正在核对。', '两项均已完成。', '已打包。'])
+    await expectTimeline(reply, [
+      /第一份资料/, /2 次工具调用/, /2 个后台任务/, '正在核对。', '请再检查一次', /1 次工具调用/,
+      /test/, '两项均已完成。', '完成后打包', /打包资料/, '已打包。',
+    ])
+    await expect(reply.locator('.msg-actions')).toHaveCount(1)
     await expect(page.locator('.msg-assistant')).toHaveCount(4)
     await reply.locator('.task-group > .activity-group-head').click()
-    await expect(reply.locator('.msg-task-name')).toHaveText(['make', 'review'])
+    await expect(reply.locator('.msg-task-name')).toHaveText(['make', 'review', 'test'])
     for (const [id, text] of [['review', '审查已通过'], ['build', '构建已通过']]) {
       const card = reply.locator(`[data-task-id="${id}"]`)
       await card.locator('.msg-task-head').click()
       await expect(card.locator('pre')).toHaveText(text)
       await expect(card.getByTitle('删除通知与这一轮回复')).toHaveCount(0)
     }
+    await page.evaluate(() => {
+      window.__e2eHandlers.SetMessageFeedback = async () => {}
+      window.__e2eHandlers.BranchSession = async () => ({ id: 'e2e-session' })
+    })
+    const actions = reply.locator('.msg-actions-buttons')
+    await actions.locator('.msg-action').filter({ has: page.locator('.anticon-like') }).click()
+    await actions.locator('.msg-action').filter({ has: page.locator('.anticon-fork') }).click()
+    await expect.poll(() => page.evaluate(() => window.__e2eCalls.filter(c => ['SetMessageFeedback', 'BranchSession'].includes(c.method))))
+      .toEqual([{ method: 'SetMessageFeedback', args: ['inline-18', 'good'] }, { method: 'BranchSession', args: ['second-session', 18] }])
+    expect(errors).toEqual([])
+  })
+
+  test(`${transport}: remount resumes after the last guide, then replays and regenerates one turn`, async ({ page }, testInfo) => {
+    const errors: string[] = []
+    page.on('pageerror', err => errors.push(err.message))
+    await page.setViewportSize({ width: 1440, height: 1080 })
+    await page.goto(`/e2e/app.html?switchSessions&fourTurns=1&transport=${transport}`)
+    await expect(page.locator('.msg-assistant')).toHaveCount(4)
+    const turn = { sessionId: 'second-session', userSeq: 7 }
+    await page.evaluate(turn => {
+      const api = window.__e2eHandlers
+      const list = api.ListMessagePage
+      const state = api.SessionRunState
+      let done = false
+      window.addEventListener('finish-reply', () => { done = true })
+      const search = { id: 'search', segment: 0, status: 'ok', revision: 2, steps: [{ kind: 'search', query: '设计资料' }] }
+      api.SessionRunState = async id => id !== turn.sessionId || done ? state(id) : {
+        running: true, activeUserSeq: turn.userSeq, queueRevision: 5, pending: 0, searches: [{ ...turn, search }],
+      }
+      api.ListMessagePage = async (...args) => {
+        const result = await list(...args) as { messages: Record<string, unknown>[] }
+        if (args[0] !== turn.sessionId) return result
+        const row = result.messages.find(m => m.seq === turn.userSeq)!
+        const msg = (seq: number, role: string, content: string) => ({ ...row, seq, role, content, id: `m${seq}` })
+        result.messages = [
+          ...result.messages.slice(0, 6), msg(7, 'user', '给工作区加上文件操作'),
+          { ...msg(8, 'assistant', '先梳理入口。'), toolCalls: [{ name: 'read', id: 'files', arguments: '{}' }], promptTokens: 10 },
+          { ...msg(9, 'tool', '找到入口'), toolName: 'read', toolCallId: 'files' },
+          msg(10, 'assistant', '右键打开目录。'), msg(11, 'steer', '嗯，就是这样设计'),
+          { ...msg(12, 'assistant', '已修改。'), toolCalls: [{ name: 'edit', id: 'edit', arguments: '{}' }], promptTokens: 11 },
+        ]
+        if (done) result.messages.push(
+          { ...msg(13, 'tool', '已保存'), toolName: 'edit', toolCallId: 'edit' },
+          msg(14, 'assistant', '测试通过。'), msg(15, 'steer', '做完之后打个包吧'),
+          { ...msg(16, 'assistant', '已打包。'), searches: [search], promptTokens: 12, completionTokens: 5 },
+        )
+        return result
+      }
+    }, turn)
+    const select = (title: string) => page.locator('.session-row-title').filter({ hasText: title }).click()
+    await select('另一段长对话')
+    const reply = page.locator('.msg-assistant[data-turn="4"]')
+    await expect(reply.locator('.caret')).toHaveCount(1)
+    await expectTimeline(reply, [/设计资料/, /read/, /先梳理入口.*右键打开目录/, '嗯，就是这样设计', /运行中/, '已修改。'])
+    await page.evaluate(turn => {
+      const emit = window.__e2eEmit
+      emit('agent:tool', { ...turn, index: 0, callId: 'edit', toolName: 'edit', status: 'ok', content: '已保存' })
+      // 切回时已错过预览的“测试”，落库回执应只补齐第二段，而非追加一份完整前缀。
+      emit('agent:delta', { ...turn, content: '通过。' })
+      const guide = { sessionId: turn.sessionId, inTurnSeq: turn.userSeq, seq: 15, messageId: 'm15',
+        content: '做完之后打个包吧', preceding: { content: '已修改。测试通过。', reasoning: '' } }
+      emit('agent:user', guide)
+      emit('agent:delta', { ...turn, content: '打包中。' })
+      emit('agent:user', guide)
+    }, turn)
+    const prefix = ['先梳理入口。右键打开目录。', '已修改。测试通过。']
+    await expect(reply.locator('.md-body')).toHaveText([...prefix, '打包中。'])
+    await expect(reply.locator('.msg-actions')).toHaveCount(0)
+    await page.evaluate(({ turn, prefix }) => {
+      window.dispatchEvent(new Event('finish-reply'))
+      window.__e2eEmit('agent:done', { ...turn, messageId: 'm16', seq: 16, queueRevision: 6, content: prefix.join('') + '已打包。' })
+    }, { turn, prefix })
+    const expected = [/设计资料/, /read/, prefix[0], '嗯，就是这样设计', /edit.*完成/, prefix[1], '做完之后打个包吧', '已打包。']
+    await expectTimeline(reply, expected)
+    await select('E2E 会话')
+    await expect(reply.locator('.msg-steering')).toHaveCount(0)
+    await select('另一段长对话')
+    await expectTimeline(reply, expected)
+    await expect(reply.locator('.msg-role-line')).toHaveCount(3)
+    await expect(reply.locator('.msg-turn').filter({ hasText: '33 入 / 5 出' })).toHaveCount(1)
+    await expect(reply.locator('.msg-actions')).toHaveCount(1)
+    await expect(page.locator('.chat-turn-label')).toContainText('/ 4 轮')
+    await page.locator('.thread-virtual').screenshot({ path: testInfo.outputPath('steering-replay.png') })
+    await reply.locator('.msg-action').filter({ has: page.locator('.anticon-redo') }).click()
+    await expect.poll(() => page.evaluate(() => window.__e2eCalls.filter(c => c.method === 'RegenerateMessageWithOptions').map(c => c.args)))
+      .toEqual([[turn.sessionId, { webSearch: false, expectedUserId: 'm7' }]])
+    await expect(page.locator('.msg-steering')).toHaveCount(0)
+    await expect(page.locator('.thread-inner > .msg-user').last()).toContainText('给工作区加上文件操作')
+    await expect(page.locator('.msg-assistant')).toHaveCount(3)
+    expect(errors).toEqual([])
+  })
+
+  test(`${transport}: steering and completion racing a stale page preserve the tool and the guide exactly once`, async ({ page }) => {
+    const errors: string[] = []
+    page.on('pageerror', err => errors.push(err.message))
+    await page.setViewportSize({ width: 1280, height: 850 })
+    await page.goto(`/e2e/app.html?switchSessions&running&fourTurns=1&transport=${transport}`)
+    await expect(page.locator('.msg-assistant')).toHaveCount(4)
+    await page.evaluate(() => {
+      const api = window.__e2eHandlers
+      const list = api.ListMessagePage
+      let fresh = false
+      api.ListMessagePage = async (...args) => {
+        const result = await list(...args) as { messages: Record<string, unknown>[] }
+        if (args[0] !== 'second-session') return result
+        const row = result.messages[6]
+        result.messages[7] = { ...row, id: 'start', seq: 8, role: 'assistant', content: '初步分析',
+          toolCalls: [{ name: 'find', id: 'lookup', arguments: '{}' }] }
+        if (fresh) result.messages.push(
+          { ...row, id: 'result', seq: 9, role: 'tool', toolCallId: 'lookup', toolName: 'find', content: '查到了' },
+          { ...row, id: 'guide', seq: 10, role: 'steer', content: '继续' },
+        )
+        else await new Promise<void>(resolve => {
+          window.__releaseQueueRequest = () => { fresh = true; resolve() }
+        })
+        return result
+      }
+    })
+    await page.locator('.session-row-title').filter({ hasText: '另一段长对话' }).click()
+    await page.waitForFunction(() => typeof window.__releaseQueueRequest === 'function')
+    await page.evaluate(() => {
+      const turn = { sessionId: 'second-session', userSeq: 7 }
+      const emit = window.__e2eEmit
+      emit('agent:tool', { ...turn, index: 0, callId: 'lookup', toolName: 'find', status: 'ok', content: '查到了' })
+      emit('agent:user', { sessionId: turn.sessionId, inTurnSeq: 7, seq: 10, messageId: 'guide', content: '继续',
+        preceding: { content: '初步分析', reasoning: '' } })
+      emit('agent:delta', { ...turn, content: '初步分析之后' })
+      emit('agent:done', { ...turn, content: '初步分析初步分析之后', seq: 11, messageId: 'final', queueRevision: 2 })
+    })
+    await page.evaluate(() => window.__releaseQueueRequest!())
+    const reply = page.locator('.msg-assistant[data-turn="4"]')
+    await expectTimeline(reply, [/1 次工具调用.*find.*完成/, '初步分析', '继续', '初步分析之后'])
+    await expect(reply.locator('.caret')).toHaveCount(0)
+    await expect(reply.locator('.msg-actions')).toHaveCount(1)
     expect(errors).toEqual([])
   })
 

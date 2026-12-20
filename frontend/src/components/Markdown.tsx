@@ -1,6 +1,6 @@
-import { isValidElement, useEffect, useRef, useState, type ReactNode } from 'react'
+import { isValidElement, memo, useEffect, useRef, useState, type ReactNode } from 'react'
 import { CheckOutlined, CopyOutlined } from '@ant-design/icons'
-import ReactMarkdown from 'react-markdown'
+import ReactMarkdown, { type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import rehypeRaw from 'rehype-raw'
 import rehypeSanitize, { defaultSchema } from 'rehype-sanitize'
@@ -25,7 +25,7 @@ function hasVisibleText(children: ReactNode): boolean {
 }
 
 /** 代码块：语言标签 + 高亮 + 复制。 */
-function CodeBlock({ language, code }: CodeBlockProps) {
+const CodeBlock = memo(function CodeBlock({ language, code }: CodeBlockProps) {
   const [copied, setCopied] = useState(false)
   const label = language || 'text'
   // 高亮统一走 lib/highlight：整包语言，标记写 `Go` / `language-go` 都能认。
@@ -59,6 +59,23 @@ function CodeBlock({ language, code }: CodeBlockProps) {
       </pre>
     </div>
   )
+})
+
+// react-markdown 会把渲染函数当作组件类型。退出跟随或流式追加时若重建 pre/code，
+// WebKit 会在旧代码块被移除的瞬间截短外层 scrollTop，导致上滚一次跳过整块代码。
+const codeRenderers: Components = {
+  pre({ children }) {
+    return <>{children}</>
+  },
+  // 行内代码保持原样，只有真正的链接语法才参与路径解析。
+  code({ className, children, node }) {
+    const text = String(children ?? '').replace(/\n$/, '')
+    // `c++` / `objective-c` / `f#` 这类语言名带非单词字符，`\w+` 会截断。
+    const match = /language-([\w+#.-]+)/.exec(className ?? '')
+    const isBlock = Boolean(node?.position) && (text.includes('\n') || Boolean(match))
+    if (!isBlock) return <code className={className}>{children}</code>
+    return <CodeBlock language={match?.[1] ?? ''} code={text} />
+  },
 }
 
 interface Props {
@@ -198,7 +215,7 @@ function LocalHTMLMedia({
 
 
 /** Markdown 正文渲染器，支持安全 HTML、表格、代码高亮与路径引用打开。 */
-export default function Markdown({ content, sessionId, onOpenPath }: Props) {
+function Markdown({ content, sessionId, onOpenPath }: Props) {
   const htmlSchema = {
     ...defaultSchema,
     tagNames: [...(defaultSchema.tagNames ?? []), 'audio', 'video', 'source', 'track'],
@@ -225,6 +242,7 @@ export default function Markdown({ content, sessionId, onOpenPath }: Props) {
         rehypePlugins={[rehypeRaw, normalizeLinkTargets, [rehypeSanitize, htmlSchema]]}
         urlTransform={urlTransform}
         components={{
+          ...codeRenderers,
           audio({ src, children, node, autoPlay, controls, loop, muted, preload }) {
             const address = typeof src === 'string' ? src : ''
             const sources = mediaSources(children, node)
@@ -248,23 +266,6 @@ export default function Markdown({ content, sessionId, onOpenPath }: Props) {
               return <LocalHTMLMedia {...mediaProps} src={address || undefined} sources={sources} kind="video" sessionId={sessionId ?? ''} />
             }
             return <video {...mediaProps}>{sources.map((source) => <source key={source.src} src={source.src} type={source.type} />)}</video>
-          },
-
-          // 行内代码**永远**保持原样：正文里的 `internal/wire/wire.go:22:2` 这类
-          // 引用靠反引号包起来，把它们变成蓝色链接会同时破坏可复制性与语义。
-          // 只有真正的 `[]()` / `![]()` 语法才参与路径解析。
-          code({ className, children, node }) {
-            const text = String(children ?? '').replace(/\n$/, '')
-            // `c++` / `objective-c` / `f#` 这类语言名带非单词字符，`\w+` 会截断。
-            const match = /language-([\w+#.-]+)/.exec(className ?? '')
-            const isBlock = Boolean(node?.position) && (text.includes('\n') || Boolean(match))
-            if (!isBlock) {
-              return <code className={className}>{children}</code>
-            }
-            return <CodeBlock language={match?.[1] ?? ''} code={text} />
-          },
-          pre({ children }) {
-            return <>{children as ReactNode}</>
           },
           // 图片是工作区相对路径：浏览器无法直接解析（会拿 webview 的 base URL 去猜，
           // 必然 404），必须回读成 data URL 再渲染。
@@ -339,3 +340,5 @@ export default function Markdown({ content, sessionId, onOpenPath }: Props) {
     </div>
   )
 }
+
+export default memo(Markdown)

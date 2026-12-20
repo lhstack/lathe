@@ -8,6 +8,7 @@ import {
   SoundOutlined, VideoCameraOutlined,
 } from '@ant-design/icons'
 import { backend, type DirEntry, type DirListing } from '../api/backend'
+import { isWeb } from '../api/web'
 import { actionError } from '../lib/errors'
 import { previewKind } from '../lib/previewKind'
 import { formatBytes, formatRelativeTime } from '../types/chat'
@@ -28,6 +29,12 @@ const sorts = [
   { key: 'recent', label: '最近修改优先' },
   { key: 'size', label: '大文件优先' },
 ]
+const createActions = [
+  { key: 'create-directory', icon: <FolderAddOutlined />, label: '新建文件夹' },
+  { key: 'create-file', icon: <FileAddOutlined />, label: '新建文件' },
+] as const
+type Operation = 'move' | 'rename' | (typeof createActions)[number]['key']
+
 const byName = new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' })
 
 // 关闭或切换会话时卸载整个浏览器，避免把历史路径和异步读取结果带到下次打开。
@@ -41,7 +48,7 @@ function Browser({ sessionId, onReference }: Omit<Props, 'open'>) {
   const [{ history, cursor }, setHistory] = useState({ history: ['.'], cursor: 0 })
   const [selected, setSelected] = useState('')
   const [selectedPaths, setSelectedPaths] = useState<string[]>([])
-  const [operation, setOperation] = useState<'move' | 'rename' | 'create-file' | 'create-directory' | null>(null)
+  const [operation, setOperation] = useState<Operation | null>(null)
   const [operationValue, setOperationValue] = useState('')
   const [working, setWorking] = useState(false)
   const [expanded, setExpanded] = useState(false)
@@ -52,10 +59,14 @@ function Browser({ sessionId, onReference }: Omit<Props, 'open'>) {
   const [revision, setRevision] = useState(0)
   const [editingFile, setEditingFile] = useState<EditableTextFile | null>(null)
   const search = useRef<InputRef>(null)
+  const operationInput = useRef<InputRef>(null)
   const tree = useRef<HTMLDivElement>(null)
   const crumbs = useRef<HTMLElement>(null)
   const request = useRef(0)
   const current = listing?.path ?? '.'
+  const canCreate = !!listing && !loading && !working
+  const creating = operation === 'create-directory' || operation === 'create-file'
+  const canSubmit = creating ? canCreate && !!operationValue.trim() : !working && selectedPaths.length > 0
 
   const load = useCallback(async (path: string, position: number, refresh = false) => {
     const id = ++request.current
@@ -130,7 +141,8 @@ function Browser({ sessionId, onReference }: Omit<Props, 'open'>) {
   }
 
   function handleKeys(event: KeyboardEvent<HTMLDivElement>) {
-    if (event.nativeEvent.isComposing || loading) return
+    // Modal 经 Portal 渲染，确认新建时的 Enter 不应同时打开列表第一项。
+    if (event.nativeEvent.isComposing || loading || operation || editingFile) return
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f') {
       event.preventDefault()
       setExpanded(false)
@@ -143,7 +155,7 @@ function Browser({ sessionId, onReference }: Omit<Props, 'open'>) {
       return
     }
     const target = event.target as HTMLElement
-    if (target.tagName === 'INPUT') {
+    if (target === search.current?.input) {
       if (event.key === 'Escape' && query) {
         event.stopPropagation()
         setQuery('')
@@ -206,14 +218,27 @@ function Browser({ sessionId, onReference }: Omit<Props, 'open'>) {
     }
   }
 
-  function beginOperation(kind: 'move' | 'rename') {
-    if (!selectedPaths.length) return
+  async function revealEntry(path: string) {
+    try {
+      await backend.revealWorkspaceEntry(sessionId, path)
+    } catch (err) {
+      message.error(actionError('打开所在目录失败', err))
+    }
+  }
+
+  function beginOperation(kind: Operation) {
+    if (kind === 'move' || kind === 'rename') {
+      if (!selectedPaths.length) return
+      setOperationValue(kind === 'move' ? '.' : selectedPaths[0].split('/').pop() ?? '')
+    } else {
+      if (!canCreate) return
+      setOperationValue('')
+    }
     setOperation(kind)
-    setOperationValue(kind === 'move' ? '.' : selectedPaths[0].split('/').pop() ?? '')
   }
 
   async function applyOperation() {
-    if (!operation || (operation !== 'create-file' && operation !== 'create-directory' && !selectedPaths.length)) return
+    if (!operation || !canSubmit) return
     setWorking(true)
     try {
       if (operation === 'move') await backend.moveWorkspace(sessionId, selectedPaths, operationValue.trim() || '.')
@@ -224,6 +249,7 @@ function Browser({ sessionId, onReference }: Omit<Props, 'open'>) {
       message.success(successText)
       setOperation(null)
       setSelectedPaths([])
+      if (creating) setQuery('')
       await load(current, cursor, true)
     } catch (err) { message.error(actionError(operation === 'move' ? '移动失败' : operation === 'rename' ? '重命名失败' : operation === 'create-file' ? '新建文件失败' : '新建文件夹失败', err)) }
     finally { setWorking(false) }
@@ -271,6 +297,12 @@ function Browser({ sessionId, onReference }: Omit<Props, 'open'>) {
         <button className="icon-btn" title="后退" disabled={!cursor || loading} onClick={() => void load(history[cursor - 1], cursor - 1)}><ArrowLeftOutlined /></button>
         <button className="icon-btn" title="前进" disabled={cursor + 1 >= history.length || loading} onClick={() => void load(history[cursor + 1], cursor + 1)}><ArrowRightOutlined /></button>
         <button className="icon-btn" title="上级目录" disabled={!listing?.parent || loading} onClick={() => listing?.parent && void load(listing.parent, -1)}><ArrowUpOutlined /></button>
+        <div className="files-create" role="group" aria-label="在当前目录新建">
+          {createActions.map(({ key, icon, label }) => (
+            <button key={key} type="button" className="icon-btn" title={label} aria-label={label}
+              disabled={!canCreate} onClick={() => beginOperation(key)}>{icon}</button>
+          ))}
+        </div>
         <nav className="files-path" ref={crumbs} aria-label="目录路径">
           <button disabled={current === '.'} onClick={() => void load('.', -1)}><HomeOutlined /> 工作区</button>
           {parts.map((name, index) => (
@@ -291,13 +323,9 @@ function Browser({ sessionId, onReference }: Omit<Props, 'open'>) {
               <button className="icon-btn" title={sorts.find((item) => item.key === sort)?.label}><SortAscendingOutlined /></button>
             </Dropdown>
           </div>
-          <Dropdown trigger={['contextMenu']} menu={{ items: [
-            { key: 'create-file', icon: <FileAddOutlined />, label: '新建文件' },
-            { key: 'create-directory', icon: <FolderAddOutlined />, label: '新建文件夹' },
-          ], onClick: ({ key }) => {
-            setOperation(key as 'create-file' | 'create-directory')
-            setOperationValue('')
-          } }}>
+          <Dropdown trigger={['contextMenu']} disabled={!canCreate} menu={{
+            items: createActions.map(item => ({ ...item, onClick: () => beginOperation(item.key) })),
+          }}>
           <div className="files-tree" ref={tree} aria-busy={loading} onContextMenu={(event) => {
             if ((event.target as HTMLElement).closest('.files-row')) return
             event.preventDefault()
@@ -308,6 +336,7 @@ function Browser({ sessionId, onReference }: Omit<Props, 'open'>) {
             {entries.map((entry, index) => (
               <Dropdown key={entry.path} trigger={['contextMenu']} menu={{
                 items: [
+                  ...(!isWeb ? [{ key: 'reveal', icon: <FolderOpenOutlined />, label: '在系统中打开所在目录' }] : []),
                   { key: 'move', icon: <FolderOutlined />, label: `移动${selectedPaths.length > 1 ? ` ${selectedPaths.length} 项` : ''}` },
                   { key: 'rename', icon: <EditOutlined />, label: '重命名', disabled: selectedPaths.length > 1 },
                   { key: 'download', icon: <DownloadOutlined />, label: `下载${selectedPaths.length > 1 ? ` ${selectedPaths.length} 项` : ''}` },
@@ -315,6 +344,7 @@ function Browser({ sessionId, onReference }: Omit<Props, 'open'>) {
                   { key: 'delete', icon: <DeleteOutlined />, label: `删除${selectedPaths.length > 1 ? ` ${selectedPaths.length} 项` : ''}`, danger: true },
                 ],
                 onClick: ({ key }) => {
+                  if (key === 'reveal' && !isWeb) void revealEntry(entry.path)
                   if (key === 'move') beginOperation('move')
                   if (key === 'rename') beginOperation('rename')
                   if (key === 'download') void downloadSelection()
@@ -386,11 +416,14 @@ function Browser({ sessionId, onReference }: Omit<Props, 'open'>) {
         okText={operation === 'move' ? '移动' : operation === 'rename' ? '重命名' : '创建'}
         cancelText="取消"
         confirmLoading={working}
+        okButtonProps={{ disabled: !canSubmit }}
+        afterOpenChange={(visible) => { if (visible) operationInput.current?.focus() }}
         onCancel={() => setOperation(null)}
         onOk={() => void applyOperation()}
       >
         <p>{operation === 'move' ? '输入工作区内目标目录的相对路径（根目录填 .）：' : operation === 'rename' ? '输入新的文件名或目录名：' : operation === 'create-file' ? '在当前目录创建一个空文件：' : '在当前目录创建文件夹：'}</p>
-        <Input autoFocus value={operationValue} onChange={(event) => setOperationValue(event.target.value)} onPressEnter={() => void applyOperation()} />
+        <Input ref={operationInput} value={operationValue} onChange={(event) => setOperationValue(event.target.value)}
+          onPressEnter={(event) => { if (!event.nativeEvent.isComposing) void applyOperation() }} />
       </Modal>
     </div>
   )

@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test'
+import { expect, test, type Locator, type Page } from '@playwright/test'
 import type { ProviderView } from '../src/api/backend'
 
 declare global {
@@ -639,6 +639,86 @@ for (const transport of ['wails', 'web'] as const) {
     await expect.poll(reveal).toEqual([args, args, ['e2e-session', 'out/app.tar.gz'], ['e2e-session', 'movie.mp4'], ['e2e-session', 'out/lathe']])
     await expect(page.getByRole('dialog')).toHaveCount(0)
     expect(await page.evaluate(() => window.__e2eCalls.filter(c => c.method.startsWith('ReadWorkspace')).map(c => c.args))).toEqual([['e2e-session', 'out/lathe']])
+  })
+}
+
+async function expectPreviewImage(container: Locator) {
+  const image = container.locator('img.preview-image')
+  await expect(container.locator('.preview-actions')).toContainText('972 × 652')
+  await expect(image).toBeInViewport({ ratio: 0.99 })
+  await expect(container.locator('.preview-actions button')).toBeInViewport({ ratio: 0.99 })
+  await expect.poll(() => image.evaluate(async (node: HTMLImageElement) => {
+    await node.decode()
+    const rect = node.getBoundingClientRect()
+    const canvas = node.closest('.preview-canvas')!.getBoundingClientRect()
+    return rect.width > 100 && rect.height > 60 && rect.left >= canvas.left && rect.top >= canvas.top &&
+      rect.right <= canvas.right && rect.bottom <= canvas.bottom && document.documentElement.scrollWidth <= innerWidth
+  })).toBe(true)
+}
+
+for (const transport of ['wails', 'web'] as const) {
+  test(`image file preview fits the canvas and opens the large image (${transport})`, async ({ page }, testInfo) => {
+    const errors: string[] = []
+    page.on('pageerror', error => errors.push(error.message))
+    await openApp(page, { width: 1044, height: 613 }, transport)
+    const dataUrl = await page.evaluate(() => {
+      const canvas = document.createElement('canvas')
+      canvas.width = 972
+      canvas.height = 652
+      const context = canvas.getContext('2d')!
+      context.fillStyle = '#f09a17'
+      context.fillRect(0, 0, 972, 652)
+      context.fillStyle = '#009bd3'
+      context.fillRect(72, 72, 828, 508)
+      const dataUrl = canvas.toDataURL('image/png')
+      const api = window.__e2eHandlers
+      api.WorkspacePathInfo = async () => ({ exists: true, isDir: false, size: 16000 })
+      api.ReadWorkspaceBinary = async (_, path) => ({ path, size: 16000, mimeType: 'image/png', truncated: false, dataUrl })
+      const file = { path: '/workspace/photo.png', name: 'photo.png', isDir: false, size: 16000, modTime: Date.now() }
+      api.FileSystemList = async () => ({ path: '/workspace', parent: '', entries: [file], truncated: false })
+      api.FileSystemPreview = async () => ({ ...file, mimeType: 'image/png', truncated: false, dataUrl })
+      window.__e2eEmit('agent:delta', { sessionId: 'e2e-session', replace: true, content: '[布局回归图片](preview/layout.png)' })
+      return dataUrl
+    })
+    await page.locator('.md-path-link').filter({ hasText: '布局回归图片' }).click()
+    const dialog = page.getByRole('dialog')
+    await expectPreviewImage(dialog)
+    expect(await page.evaluate(() => window.__e2eCalls.filter(c => c.method === 'ReadWorkspaceBinary').map(c => c.args)))
+      .toEqual([['e2e-session', 'preview/layout.png']])
+    await dialog.screenshot({ path: testInfo.outputPath('preview.png'), animations: 'disabled' })
+    for (const size of [{ width: 844, height: 390 }, { width: 390, height: 844 }]) {
+      await page.setViewportSize(size)
+      await expectPreviewImage(dialog)
+    }
+    await dialog.getByRole('button', { name: /查看大图/ }).click()
+    const large = page.locator('.ant-image-preview-img')
+    await expect(large).toBeVisible()
+    await large.evaluate(async (node: HTMLImageElement) => node.decode())
+    expect(await large.getAttribute('src')).toBe(dataUrl)
+    await page.locator('.ant-image-preview-close').click()
+    await expect(large).toBeHidden()
+    await expectPreviewImage(dialog)
+    await dialog.locator('.ant-modal-close').click()
+    await expect(dialog).toBeHidden()
+
+    await page.locator('.composer input[type=file]').setInputFiles({
+      name: 'draft.png', mimeType: 'image/png', buffer: Buffer.from(dataUrl.split(',')[1], 'base64'),
+    })
+    await page.getByRole('button', { name: '预览 draft.png' }).click()
+    await expectPreviewImage(dialog)
+    await dialog.locator('.ant-modal-close').click()
+    await expect(dialog).toBeHidden()
+    await page.setViewportSize({ width: 1440, height: 650 })
+    await page.locator('.chat-head-actions .composer-icon-btn').first().click()
+    await page.locator('.files-row').filter({ hasText: 'image.png' }).click()
+    await expectPreviewImage(page.locator('.files-view'))
+    await page.locator('.ant-drawer-close').click()
+    await page.getByRole('button', { name: '文件', exact: true }).click()
+    await page.locator('tr[data-row-key="/workspace/photo.png"]').dblclick()
+    await expectPreviewImage(page.locator('.filesystem-preview'))
+    expect(await page.evaluate(() => window.__e2eCalls.filter(c => c.method === 'FileSystemPreview').map(c => c.args)))
+      .toEqual([['/workspace/photo.png']])
+    expect(errors).toEqual([])
   })
 }
 
@@ -1609,6 +1689,143 @@ test('file page shows one empty state and keeps directory read failures distinct
   await expect(page.locator('.filesystem-empty')).toHaveCount(0)
 })
 
+async function openWorkspaceDrawer(page: Page, transport: 'wails' | 'web') {
+  await openApp(page, { width: transport === 'wails' ? 1440 : 390, height: 844 }, transport)
+  await page.evaluate(() => {
+    const api = window.__e2eHandlers
+    const rows = new Map<string, { name: string; path: string; isDir: boolean }[]>([['.', []]])
+    const create = (parent: string, name: string, isDir: boolean) => {
+      const entries = rows.get(parent)!
+      if (entries.some(e => e.name === name)) throw new Error('名称已存在')
+      const path = parent === '.' ? name : `${parent}/${name}`
+      entries.push({ path, name, isDir })
+      if (isDir) rows.set(path, [])
+      return path
+    }
+    create('.', 'src', true)
+    create('src', '项目 资料', true)
+    create('src', '说明 文件.md', false)
+    api.BrowseDir = async (_, path) => ({
+      path, parent: path === '.' ? '' : String(path).split('/').slice(0, -1).join('/') || '.', truncated: false,
+      entries: rows.get(String(path))!.map(e => ({ ...e, editable: !e.isDir, size: 0, modTime: 1700000000000 })),
+    })
+    api.CreateWorkspaceDirectory = async (_, parent, name) => create(String(parent), String(name), true)
+    api.CreateWorkspaceFile = async (_, parent, name) => create(String(parent), String(name), false)
+    api.RevealWorkspaceEntry = async () => {}
+  })
+  await page.locator('.chat-head-actions .composer-icon-btn').first().click()
+  await expect(page.locator('.files-row')).toHaveText('src')
+}
+
+for (const transport of ['wails', 'web'] as const) {
+  test(`workspace icons create folders and files in the displayed directory (${transport})`, async ({ page }, testInfo) => {
+    const errors: string[] = []
+    page.on('pageerror', error => errors.push(error.message))
+    await openWorkspaceDrawer(page, transport)
+    const header = page.locator('.files-head')
+    const folder = header.getByRole('button', { name: '新建文件夹', exact: true })
+    const file = header.getByRole('button', { name: '新建文件', exact: true })
+    await expect(folder.locator('svg')).toBeVisible()
+    await expect(file.locator('svg')).toBeVisible()
+    await expect(header.locator('.files-create button')).toHaveText(['', ''])
+    await expect.poll(() => header.evaluate(el => {
+      const [dir, file] = Array.from(el.querySelectorAll('.files-create button'), b => b.getBoundingClientRect())
+      const path = el.querySelector('.files-path')!.getBoundingClientRect()
+      return dir.left >= 0 && dir.right <= file.left && file.right <= path.left && path.width >= 60 &&
+        Math.abs(dir.top - file.top) < 1 && el.scrollWidth <= el.clientWidth + 1 &&
+        el.getBoundingClientRect().right <= innerWidth + 1 && document.documentElement.scrollWidth <= innerWidth
+    })).toBe(true)
+    await header.screenshot({ path: testInfo.outputPath('workspace-header.png') })
+
+    const modal = page.locator('.ant-modal')
+    const input = modal.getByRole('textbox')
+    const submit = modal.locator('.ant-btn-primary')
+    const row = (name: string) => page.locator('.files-row').filter({ hasText: name })
+    const filter = page.locator('.files-search input')
+    await filter.fill('src')
+    await folder.click()
+    await expect(modal.locator('.ant-modal-title')).toHaveText('新建文件夹')
+    await expect(input).toBeFocused()
+    await expect(submit).toBeDisabled()
+    await input.fill('src')
+    await input.press('Enter')
+    await expect(page.locator('.ant-message-error')).toContainText('名称已存在')
+    await expect(input).toHaveValue('src')
+    await input.fill('新目录')
+    await input.press('Enter')
+    await expect(modal).toBeHidden()
+    await expect(row('新目录')).toBeVisible()
+    await expect(filter).toHaveValue('')
+    // 弹窗 Enter 不得同时打开第一行。选中子目录也不能把它当作新建的父目录。
+    await row('src').click()
+    await row('项目 资料').click({ modifiers: ['Control'] })
+    await expect(row('项目 资料')).toHaveClass(/multi-selected/)
+    await file.click()
+    await expect(modal.locator('.ant-modal-title')).toHaveText('新建文件')
+    await expect(input).toHaveValue('')
+    await input.fill('笔记.md')
+    await submit.click()
+    await expect(modal).toBeHidden()
+    await expect(row('笔记.md')).toBeVisible()
+    await folder.click()
+    await input.fill('文档')
+    await input.press('Enter')
+    await expect(modal).toBeHidden()
+    await expect(row('文档')).toBeVisible()
+    await expect(header.locator('.files-path button').last()).toHaveText('src')
+    await row('文档').click()
+    await expect(header.locator('.files-path button').last()).toHaveText('文档')
+    await expect(header.locator('.files-path button').last()).toBeInViewport({ ratio: 0.99 })
+    await page.locator('.files-tree').click({ button: 'right' })
+    await page.getByRole('menuitem', { name: /新建文件$/ }).click()
+    await expect(input).toHaveValue('')
+    await modal.locator('.ant-modal-footer button').first().click()
+    await expect(modal).toBeHidden()
+    expect(await page.evaluate(() => window.__e2eCalls.filter(c => c.method.startsWith('CreateWorkspace')))).toEqual([
+      { method: 'CreateWorkspaceDirectory', args: ['e2e-session', '.', 'src'] },
+      { method: 'CreateWorkspaceDirectory', args: ['e2e-session', '.', '新目录'] },
+      { method: 'CreateWorkspaceFile', args: ['e2e-session', 'src', '笔记.md'] },
+      { method: 'CreateWorkspaceDirectory', args: ['e2e-session', 'src', '文档'] },
+    ])
+    expect(errors).toEqual([])
+  })
+
+  test(`workspace reveal targets the clicked entry only on desktop (${transport})`, async ({ page }, testInfo) => {
+    const errors: string[] = []
+    page.on('pageerror', error => errors.push(error.message))
+    await openWorkspaceDrawer(page, transport)
+    await page.locator('.files-row').click()
+    const reveal = page.getByRole('menuitem', { name: '在系统中打开所在目录' })
+    const calls = () => page.evaluate(() => window.__e2eCalls.filter(c => c.method.startsWith('RevealWorkspace')))
+    const expected = []
+    for (const name of ['项目 资料', '说明 文件.md']) {
+      await page.locator('.files-row').filter({ hasText: name }).click({ button: 'right' })
+      await expect(page.getByRole('menuitem', { name: '重命名' })).toBeVisible()
+      if (transport === 'wails') {
+        await reveal.hover()
+        await expect(page.locator('.ant-dropdown').filter({ has: reveal })).toHaveCSS('opacity', '1')
+        await expect(reveal).toBeInViewport({ ratio: 0.99 })
+        if (name === '项目 资料') await page.screenshot({ path: testInfo.outputPath('workspace-menu.png'), animations: 'disabled' })
+        await reveal.click()
+        expected.push({ method: 'RevealWorkspaceEntry', args: ['e2e-session', `src/${name}`] })
+      } else {
+        await expect(reveal).toHaveCount(0)
+        await page.getByText('本会话文件', { exact: true }).click()
+      }
+      await expect(page.getByRole('menu')).toBeHidden()
+      await expect.poll(calls).toEqual(expected)
+      await expect(page.locator('.files-path button').last()).toHaveText('src')
+    }
+    if (transport === 'wails') {
+      await page.evaluate(() => { window.__e2eHandlers.RevealWorkspaceEntry = async () => { throw new Error('目录已移除') } })
+      await page.locator('.files-row').first().click({ button: 'right' })
+      await reveal.click()
+      await expect(page.locator('.ant-message-error')).toContainText('打开所在目录失败：目录已移除')
+    }
+    expect(errors).toEqual([])
+  })
+}
+
 test('session text editor saves, cancels, and refuses a stale revision', async ({ page }) => {
   await openApp(page)
   await page.locator('.chat-head-actions .composer-icon-btn').first().click()
@@ -2147,6 +2364,90 @@ for (const transport of ['wails', 'web'] as const) {
     await expect(page.locator('.composer textarea')).toHaveValue('图文')
     await expect(page.locator('.composer-draft-name')).toHaveText(['readme.md', 'notes.txt'])
     await expect(page.locator('.composer-draft img')).toHaveCount(1)
+    expect(errors).toEqual([])
+  })
+
+  test(`queue and shortcuts steer directly across search settings (${transport})`, async ({ page }) => {
+    const errors: string[] = []
+    page.on('pageerror', error => errors.push(error.message))
+    await page.setViewportSize({ width: 1440, height: 850 })
+    await page.goto(`/e2e/app.html?switchSessions&fourTurns=1&webSearch&transport=${transport}`)
+    await expect(page.locator('.msg-assistant')).toHaveCount(4)
+    const sessionId = 'second-session'
+    const target = { runId: 8, webSearch: true }
+    await page.evaluate(({ sessionId, target }) => {
+      const api = window.__e2eHandlers
+      const row = { localId: 'pending', content: '补充说明' }
+      const snapshot = { sessionId, running: true, activeUserSeq: 7, steeringTarget: target, queueRevision: 9, pending: 1 }
+      api.SessionRunState = async () => ({ ...snapshot, queued: [row] })
+      api.SteerQueuedMessageWithOptions = async () => {
+        window.__e2eEmit('agent:queued', { ...snapshot, queueRevision: 10, items: [{ ...row, steering: true }] })
+      }
+      api.SendTrackedMessageWithOptions = async (_, content, _reasoning, localId) => {
+        if (content !== '追加要求') return
+        window.__e2eEmit('agent:user', { ...row, sessionId, seq: 9, inTurnSeq: 7, messageId: 'queued-guide' })
+        window.__e2eEmit('agent:user', { sessionId, seq: 10, inTurnSeq: 7, messageId: 'direct-guide', localId, content })
+        window.__e2eEmit('agent:queued', { ...snapshot, queueRevision: 11, pending: 0, items: [] })
+      }
+    }, { sessionId, target })
+    await page.locator('.session-row-title').filter({ hasText: '另一段长对话' }).click()
+    await page.locator('.queue-head').click()
+    if (transport === 'web') await page.setViewportSize({ width: 390, height: 844 })
+    const steer = page.locator('.queue-steer')
+    const dialog = page.getByRole('dialog')
+    const calls = () => page.evaluate(() => window.__e2eCalls.filter(c => /^(SteerQueued|SendTracked)/.test(c.method)))
+    const input = page.locator('.composer textarea')
+    await input.fill('追加要求')
+    await steer.click()
+    await expect(steer).toBeDisabled()
+    await expect(steer).toContainText('待引导')
+    const search = page.getByRole('button', { name: '联网搜索', exact: true })
+    await expect(search).toHaveAttribute('aria-pressed', 'false')
+    await expect(dialog).toHaveCount(0)
+    await expect(input).toHaveValue('追加要求')
+    await input.press('Control+Enter')
+    await expect(input).toHaveValue('')
+    await expect(page.locator('.msg-steering .msg-user-bubble')).toHaveText(['补充说明', '追加要求'])
+    await expect(page.locator('.msg-assistant')).toHaveCount(4)
+    const reply = page.locator('.msg-assistant[data-turn="4"]')
+    await expect(reply.locator(':scope > :is(.md-body, .msg-steering)')).toHaveText([/第二个会话的最后一行/, '补充说明', '追加要求'])
+    await expect(reply.locator('.msg-steering .msg-turn')).toHaveCount(0)
+    await expect(reply.locator('.msg-role-line')).toHaveCount(1)
+    await expect(reply.locator('.msg-actions')).toHaveCount(0)
+    await expect(reply.locator('.caret')).toHaveCount(1)
+    expect(await reply.evaluate(el => {
+      const right = document.querySelector('.thread-inner > .msg-user .msg-user-bubble')!.getBoundingClientRect().right
+      return Array.from(el.querySelectorAll('.msg-steering .msg-user-bubble')).every(bubble =>
+        Math.abs(bubble.getBoundingClientRect().right - right) < 1 && bubble.getBoundingClientRect().right <= innerWidth)
+    })).toBe(true)
+    expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1)
+    await expect(dialog).toHaveCount(0)
+    expect(await calls()).toEqual([
+      { method: 'SteerQueuedMessageWithOptions', args: [sessionId, 'pending', target] },
+      { method: 'SendTrackedMessageWithOptions', args: [sessionId, '追加要求', '', expect.any(String), [],
+        { webSearch: false, steer: true, steerRunId: 8 }] },
+    ])
+
+    // 新回合未开搜索，旧快照不得覆盖执行 ID。输入框开启搜索仅影响普通排队。
+    await page.evaluate(sessionId => {
+      const next = { sessionId, running: true, activeUserSeq: 11, pending: 0 }
+      window.__e2eEmit('agent:queued', { ...next, queueRevision: 12, steeringTarget: { runId: 11, webSearch: false } })
+      window.__e2eEmit('agent:queued', { ...next, queueRevision: 10, steeringTarget: { runId: 8, webSearch: true } })
+    }, sessionId)
+    await search.click()
+    await expect(search).toHaveAttribute('aria-pressed', 'true')
+    await input.fill('继续当前任务')
+    await input.press('Meta+Enter')
+    await expect(input).toHaveValue('')
+    await expect(dialog).toHaveCount(0)
+    await input.fill('下一轮搜索')
+    await input.press('Enter')
+    await expect.poll(async () => (await calls()).slice(2)).toEqual([
+      { method: 'SendTrackedMessageWithOptions', args: [sessionId, '继续当前任务', '', expect.any(String), [],
+        { webSearch: true, steer: true, steerRunId: 11 }] },
+      { method: 'SendTrackedMessageWithOptions', args: [sessionId, '下一轮搜索', '', expect.any(String), [], { webSearch: true }] },
+    ])
+    await expect(search).toHaveAttribute('aria-pressed', 'true')
     expect(errors).toEqual([])
   })
 

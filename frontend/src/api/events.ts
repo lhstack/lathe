@@ -31,6 +31,8 @@ export interface SearchLink {
 
 export interface SearchRecord {
   id: string
+  /** 检索发起时本轮已有的引导数；更新与最终快照沿用。 */
+  segment?: number
   revision: number
   status: 'running' | 'ok' | 'error' | 'interrupted' | 'retried'
   steps?: { kind: 'search' | 'open_page' | 'find_in_page'; query?: string; url?: string }[]
@@ -60,6 +62,9 @@ export interface DeltaPayload {
 export interface UserPayload {
   /** 当前轮内的用户补充输入，不重置助手、审批或计时。 */
   inTurnSeq?: number
+  /** 只在引导落库时附带前一片段的已确认文字和落库时间。 */
+  preceding?: { content: string; reasoning: string }
+  createdAt?: number
   continuedSeq?: number
   sessionId: string
   /** 新版回执携带落库正文（仅附件时为空串）与附件元数据。 */
@@ -255,10 +260,17 @@ export interface CompactingPayload {
   finished: boolean
 }
 
+/** 同一轮首重做后 runId 不同。联网设置只代表此次执行，不能从会话开关推断。 */
+export interface SteeringTarget {
+  runId: number
+  webSearch: boolean
+}
+
 /** 消息已进入排队、开始执行或队列变化，等当前回合结束后执行。 */
 export interface QueuedPayload {
   /** 已落库的执行中轮首；仅占用执行槽或正在交接时为 0。 */
   activeUserSeq: number
+  steeringTarget?: SteeringTarget
   queueRevision: number
   running: boolean
   sessionId: string

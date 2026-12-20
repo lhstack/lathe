@@ -108,12 +108,14 @@ type runningSession struct {
 	// 先独占执行槽，轮首落库后才有序号。交接、压缩、清空时不能借用历史末轮。
 	activeUserSeq int64
 	// 最后一次模型输出和引导入队在同一把锁下交接。
-	sealed    bool
-	webSearch bool
-	done      chan struct{}
-	deleting  bool
-	searches  *searchTurn
-	cancel    context.CancelFunc
+	sealed bool
+	// 在占用执行槽时固定本轮授权，不能用会话的下一轮偏好代替。非对话操作没有引导目标。
+	target      events.SteeringTarget
+	searchModel *store.Model // 仅联网搜索模式下实际接收引导附件的模型。
+	done        chan struct{}
+	deleting    bool
+	searches    *searchTurn
+	cancel      context.CancelFunc
 	// cancels 记录本轮正在执行的工具调用，供界面按 callID 单独取消。
 	//
 	// 跟着回合走而不是放在 Service 全局：回合结束后旧 callID 必须立即失效，
@@ -336,7 +338,7 @@ func (s *Service) DeleteSession(ctx context.Context, sessionID string) error {
 		s.mu.Unlock()
 		return errors.New("会话正在执行或关闭，请先停止并等待结束再删除")
 	}
-	s.claimRunLocked(ctx, sessionID, nil)
+	s.claimRunLocked(ctx, sessionID, nil, nil)
 	s.sessions[sessionID].deleting = true
 	s.mu.Unlock()
 	defer s.finishRun(sessionID, context.WithoutCancel(ctx))
@@ -809,7 +811,7 @@ func (s *Service) Compact(ctx context.Context, sessionID string) (CompactResult,
 
 	// 压缩会重写历史，不能在模型正在写同一条会话时并发进行。
 	// 压缩期间发来的消息会入队等待；收尾必须走 finishRun 才能把队列排空。
-	runCtx, err := s.claimRunWithProgress(ctx, sessionID, &events.Compacting{
+	runCtx, err := s.claimRunWithOptions(ctx, sessionID, nil, &events.Compacting{
 		SessionID: sessionID, Manual: true, Sync: session.CompactionSync, StartedAt: time.Now().UnixMilli(),
 	})
 	if err != nil {
@@ -1011,7 +1013,8 @@ func (s *Service) SendTracked(ctx context.Context, sessionID, content, reasoning
 type TurnOptions struct {
 	ExpectedUserID string `json:"expectedUserId,omitempty"` // 重做前核对界面看到的末轮。
 	WebSearch      bool   `json:"webSearch"`
-	Steer          bool   `json:"steer,omitempty"` // 只在提交时使用，不传给后续回合。
+	Steer          bool   `json:"steer,omitempty"`      // 只在提交时使用，不传给后续回合。
+	SteerRunID     uint64 `json:"steerRunId,omitempty"` // 只向发起引导时的执行追加，避免交接后误投。
 }
 
 func (s *Service) SendWithOptions(ctx context.Context, sessionID, content, reasoning, localID string, files []Attachment, opts TurnOptions) error {
@@ -1026,6 +1029,9 @@ func (s *Service) send(ctx context.Context, sessionID, content, reasoning, local
 		return errors.New("消息内容不能为空")
 	}
 
+	if steer && opts.SteerRunID == 0 {
+		opts.SteerRunID = s.steeringRunID(sessionID)
+	}
 	session, err := s.store.GetSession(ctx, sessionID)
 	if err != nil {
 		return err
@@ -1037,15 +1043,18 @@ func (s *Service) send(ctx context.Context, sessionID, content, reasoning, local
 	if err := s.verifyReasoning(ctx, session.ProviderID, reasoning); err != nil {
 		return err
 	}
-	if err := s.verifyTurnOptions(ctx, session, opts); err != nil {
-		return err
-	}
 	if err := validateAttachments(files); err != nil {
 		return err
 	}
-
-	if err := s.checkSearchFiles(ctx, session, opts, files); err != nil {
-		return err
+	// 只有可能独立开一轮的消息才按草稿的搜索选项校验。引导在入队锁内
+	// 核对执行 ID 和实际模型，不受输入框里下一轮开关的影响。
+	if opts.SteerRunID == 0 {
+		if err := s.verifyTurnOptions(ctx, session, opts); err != nil {
+			return err
+		}
+		if err := s.checkSearchFiles(ctx, session, opts, files); err != nil {
+			return err
+		}
 	}
 	// 调用方未显式指定时，回落到会话级保存的推理级别。
 	if reasoning == "" {
@@ -1103,7 +1112,8 @@ type QueuedMessage struct {
 // enqueueOrClaim 在同一个临界区决定入队或登记新回合。入队时返回 nil。
 func (s *Service) enqueueOrClaim(ctx context.Context, sessionID string, message QueuedMessage) (context.Context, error) {
 	s.mu.Lock()
-	if run := s.sessions[sessionID]; s.closed.Load() || (run != nil && run.deleting && message.task == nil) {
+	run, busy := s.sessions[sessionID]
+	if s.closed.Load() || (run != nil && run.deleting && message.task == nil) {
 		s.mu.Unlock()
 		return nil, errors.New("会话正在删除或服务已关闭")
 	}
@@ -1112,17 +1122,22 @@ func (s *Service) enqueueOrClaim(ctx context.Context, sessionID string, message 
 		s.mu.Unlock()
 		return nil, nil
 	}
-	_, busy := s.sessions[sessionID]
+	if message.Options.SteerRunID != 0 {
+		if !message.Steer || run == nil || run.target.RunID != message.Options.SteerRunID {
+			s.mu.Unlock()
+			return nil, errSteeringTurnChanged
+		}
+		message.Options.SteerRunID = 0
+	}
 	if !busy && len(s.queue[sessionID]) == 0 {
-		runCtx := s.claimRunLocked(ctx, sessionID, nil)
-		s.sessions[sessionID].webSearch = message.Options.WebSearch
+		runCtx := s.claimRunLocked(ctx, sessionID, &message.Options, nil)
 		s.mu.Unlock()
 		return runCtx, nil
 	}
 	if !busy {
 		// 只有上一次任务交接失败才会留下空闲队列。下一次真实输入唤醒原队头，
 		// 不让新通知或用户草稿越过它，也不靠定时器重试。
-		s.claimRunLocked(ctx, sessionID, nil)
+		s.claimRunLocked(ctx, sessionID, nil, nil)
 		s.sessions[sessionID].continueSeq = s.queue[sessionID][0].continueSeq
 	}
 	if message.CreatedAt.IsZero() {
@@ -1162,10 +1177,14 @@ func (s *Service) queueSnapshotLocked(sessionID string) events.Queued {
 	items, tasks := s.queuedMessagesLocked(sessionID)
 	run := s.sessions[sessionID]
 	var seq int64
+	var target *events.SteeringTarget
 	if run != nil && !run.ended {
 		seq = run.activeUserSeq
+		if run.target.RunID != 0 && !run.stopped && !run.sealed {
+			target = new(run.target)
+		}
 	}
-	return events.Queued{SessionID: sessionID, ActiveUserSeq: seq, Items: items, Tasks: tasks, Pending: len(items),
+	return events.Queued{SessionID: sessionID, ActiveUserSeq: seq, SteeringTarget: target, Items: items, Tasks: tasks, Pending: len(items),
 		Running: run != nil && (!run.ended || len(s.queue[sessionID]) > 0), QueueRevision: s.queueRevision}
 }
 
@@ -1287,6 +1306,7 @@ func (s *Service) persistAndStart(ctx, runCtx context.Context, session store.Ses
 	}
 	s.setActiveInput(stored)
 	s.emitter.Emit(events.NameAgentUser, receipt)
+	s.emitQueue(sessionID, false)
 	userMessage, err := s.toSchemaMessage(stored)
 	if err != nil {
 		return err
@@ -1330,10 +1350,10 @@ func (s *Service) launch(runCtx context.Context, session store.Session, reasonin
 // 所有入口（发送、重新生成、压缩）都必须先过这一关：同一会话任何时候只有一轮在跑，
 // 否则历史会互相覆写。
 func (s *Service) claimRun(ctx context.Context, sessionID string) (context.Context, error) {
-	return s.claimRunWithProgress(ctx, sessionID, nil)
+	return s.claimRunWithOptions(ctx, sessionID, nil, nil)
 }
 
-func (s *Service) claimRunWithProgress(ctx context.Context, sessionID string, progress *events.Compacting) (context.Context, error) {
+func (s *Service) claimRunWithOptions(ctx context.Context, sessionID string, opts *TurnOptions, progress *events.Compacting) (context.Context, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed.Load() {
@@ -1342,14 +1362,18 @@ func (s *Service) claimRunWithProgress(ctx context.Context, sessionID string, pr
 	if _, busy := s.sessions[sessionID]; busy {
 		return nil, errors.New("这个会话上一轮还没结束，请等它完成或先停止")
 	}
-	return s.claimRunLocked(ctx, sessionID, progress), nil
+	return s.claimRunLocked(ctx, sessionID, opts, progress), nil
 }
 
 // 调用方已持有 s.mu 并确认执行槽可用。
-func (s *Service) claimRunLocked(ctx context.Context, sessionID string, progress *events.Compacting) context.Context {
+func (s *Service) claimRunLocked(ctx context.Context, sessionID string, opts *TurnOptions, progress *events.Compacting) context.Context {
 	runCtx, cancel := context.WithCancel(ctx)
 	s.queueRevision++
-	s.sessions[sessionID] = &runningSession{cancel: cancel, done: make(chan struct{}), cancels: agent.NewToolCancels(), compacting: progress}
+	run := &runningSession{cancel: cancel, done: make(chan struct{}), cancels: agent.NewToolCancels(), compacting: progress}
+	if opts != nil {
+		run.target = events.SteeringTarget{RunID: s.queueRevision, WebSearch: opts.WebSearch}
+	}
+	s.sessions[sessionID] = run
 	return runCtx
 }
 
@@ -1375,11 +1399,15 @@ func (s *Service) finishRun(sessionID string, base context.Context) {
 			if previous != nil {
 				next.continueSeq = previous.continueSeq
 			}
+			// 手动压缩期间没有可引导的回合。首条引导接手时，不能把搜索授权
+			// 不同的消息一同注入；从首个不匹配项起保留原序，逐条普通排队。
+			for i := 1; i < len(queue) && queue[i].Steer; i++ {
+				queue[i].Steer = queue[i-1].Steer && queue[i].Options.WebSearch == next.Options.WebSearch
+			}
 			queue[0] = QueuedMessage{}
 			s.queue[sessionID] = queue[1:]
-			runCtx = s.claimRunLocked(base, sessionID, nil)
+			runCtx = s.claimRunLocked(base, sessionID, &next.Options, nil)
 			s.sessions[sessionID].continueSeq = next.continueSeq
-			s.sessions[sessionID].webSearch = next.Options.WebSearch
 		}
 		s.mu.Unlock()
 		if previous != nil {
@@ -1416,6 +1444,11 @@ func (s *Service) finishRun(sessionID string, base context.Context) {
 // SteerQueued 将指定的等待项转为本轮引导，工具和审批继续执行。
 // 找不到对应消息时返回错误，不静默当成成功。
 func (s *Service) SteerQueued(ctx context.Context, sessionID, localID string) error {
+	return s.SteerQueuedWithOptions(ctx, sessionID, localID, events.SteeringTarget{})
+}
+
+// SteerQueuedWithOptions 只核对目标执行，搜索设置由该执行决定，不从客户端接收变更。
+func (s *Service) SteerQueuedWithOptions(ctx context.Context, sessionID, localID string, target events.SteeringTarget) error {
 	localID = strings.TrimSpace(localID)
 	if localID == "" {
 		return errors.New("这条排队消息缺少标识，无法引导")
@@ -1437,6 +1470,13 @@ func (s *Service) SteerQueued(ctx context.Context, sessionID, localID string) er
 		s.mu.Unlock()
 		// 已经开跑了或者根本不存在：两种情况都不该当成引导成功。
 		return errors.New("这条消息已经不在队列里（可能已开始执行）")
+	}
+	if target.RunID != 0 {
+		run := s.sessions[sessionID]
+		if run == nil || run.target.RunID != target.RunID {
+			s.mu.Unlock()
+			return errSteeringTurnChanged
+		}
 	}
 	if err := s.queueSteeringLocked(sessionID, queue[index], index); err != nil {
 		s.mu.Unlock()
@@ -1566,8 +1606,14 @@ func (s *Service) EditQueued(ctx context.Context, sessionID, localID, content st
 	if err != nil {
 		return err
 	}
-	if err := s.checkSearchFiles(ctx, session, TurnOptions{WebSearch: detail.WebSearch}, files); err != nil {
-		return err
+	var steerRunID uint64
+	if detail.Steering {
+		steerRunID = s.steeringRunID(sessionID)
+	}
+	if steerRunID == 0 {
+		if err := s.checkSearchFiles(ctx, session, TurnOptions{WebSearch: detail.WebSearch}, files); err != nil {
+			return err
+		}
 	}
 
 	s.mu.Lock()
@@ -1588,6 +1634,17 @@ func (s *Service) EditQueued(ctx context.Context, sessionID, localID, content st
 	// LocalID 是身份、CreatedAt 决定排队位置、Steer 是入队时的意图，
 	// 编辑正文不应顺手改掉这三样。
 	edited := queue[index]
+	run := s.sessions[sessionID]
+	if steerRunID != 0 && (!edited.Steer || run == nil || run.target.RunID != steerRunID) {
+		s.mu.Unlock()
+		return errSteeringTurnChanged
+	}
+	if edited.Steer && run != nil {
+		if err := run.validateSteeringFiles(files); err != nil {
+			s.mu.Unlock()
+			return err
+		}
+	}
 	edited.Content = content
 	edited.Files = files
 	s.queueRevision++
@@ -1619,6 +1676,7 @@ func (s *Service) QueuedDetail(sessionID, localID string) (events.QueuedItem, er
 			continue
 		}
 		item := events.QueuedItem{
+			Steering:  message.Steer,
 			WebSearch: message.Options.WebSearch,
 			LocalID:   message.LocalID,
 			Content:   message.Content,
@@ -1742,6 +1800,10 @@ func (s *Service) checkSearchFiles(ctx context.Context, session store.Session, o
 	if !creds.SearchOnly() {
 		return nil
 	}
+	return validateSearchFiles(m, files)
+}
+
+func validateSearchFiles(m store.Model, files []Attachment) error {
 	for _, f := range files {
 		if !config.HasCapability(m.Capabilities, attachments.KindOf(f.MimeType)) {
 			return errors.New("当前搜索模型不支持这种附件，请关闭联网搜索或切换模型")
@@ -1808,7 +1870,7 @@ func (s *Service) verifyTurnOptions(ctx context.Context, session store.Session, 
 
 func (s *Service) RegenerateWithOptions(ctx context.Context, sessionID string, opts TurnOptions) error {
 	// 先占用执行槽，再决定裁剪边界。准备期间的发送也必须有人接手。
-	runCtx, err := s.claimRun(ctx, sessionID)
+	runCtx, err := s.claimRunWithOptions(ctx, sessionID, &opts, nil)
 	if err != nil {
 		return err
 	}
@@ -1906,6 +1968,7 @@ func (s *Service) RegenerateWithOptions(ctx context.Context, sessionID string, o
 	}
 	s.invalidateTaskOrigin(sessionID, question.ID)
 	s.setActiveInput(question)
+	s.emitQueue(sessionID, false)
 	launched = true
 	s.launch(runCtx, session, session.Reasoning, "", history, question, opts, prepared)
 	return nil
@@ -1997,7 +2060,6 @@ func (s *Service) run(
 ) {
 	sessionID := session.ID
 	userSeq := input.Seq
-	steering := &steeringDelivery{service: s, id: sessionID}
 	var (
 		before        store.SessionSummary
 		summaryLoaded bool
@@ -2010,6 +2072,7 @@ func (s *Service) run(
 		last          store.Message
 		stopped       bool
 	)
+	steering := &steeringDelivery{service: s, id: sessionID, turn: &turn}
 	defer func() {
 		finalizeCtx := context.WithoutCancel(ctx)
 		stopped = s.takeStopped(sessionID)
@@ -2150,9 +2213,13 @@ func (s *Service) run(
 
 	if opts.WebSearch {
 		searches = &searchTurn{sessionID: sessionID, userSeq: userSeq, emitter: s.emitter}
+		steering.searches = searches
 		s.mu.Lock()
 		if run := s.sessions[sessionID]; run != nil {
 			run.searches = searches
+			if prepared.creds.SearchOnly() {
+				run.searchModel = &prepared.model
+			}
 		}
 		s.mu.Unlock()
 		ctx = provider.WithSearchObserver(ctx, searches.observe)

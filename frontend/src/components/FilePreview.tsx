@@ -384,6 +384,7 @@ export function PreviewModal({ path, onClose, onDownload, children, width = 860 
   return (
     <Modal
       open={Boolean(path)}
+      centered
       width={width}
       title={
         <div className="preview-modal-title">

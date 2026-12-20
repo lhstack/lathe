@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { App as AntApp, Modal, Tooltip } from 'antd'
 import {
   CaretDownOutlined,
@@ -41,6 +41,7 @@ import {
   type AttachmentView,
   type ChatItem,
   type MessageFeedback,
+  type SteeringInput,
   type ToolCallView,
   type ToolStatus,
 } from '../types/chat'
@@ -396,7 +397,7 @@ const TOOL_STATUS_TEXT: Record<ToolStatus, string> = {
 }
 
 /**
- * 工具调用组：把同一轮的全部工具卡收进一个可折叠区块。
+ * 工具调用组：把同一助手片段的工具卡收进一个可折叠区块。
  *
  * **总是默认收起**，只显示一行摘要（例如「12 次工具调用 · 2 个失败」）。
  * 理由与 PI-Desktop 一致：一次复杂任务的工具调用可达几十个，
@@ -470,7 +471,6 @@ function ToolGroup({
   )
 }
 
-/** 助手消息：思考 → 工具调用 → 正文 → 错误 → 操作条。 */
 function ActivityHeader({ label, summary, open, onToggle }: {
   label: string
   summary: string
@@ -510,9 +510,50 @@ function SearchGroup({ records }: { records: ChatItem['searches'] }) {
   )
 }
 
+type ReplySegment = Pick<ChatItem, 'content' | 'reasoning' | 'tools' | 'searches'> & {
+  input?: SteeringInput
+  cards?: TaskCard[]
+}
+
+// 分段只影响展示：工具以首次出现的位置切片，晚到的结果仍由同一 callId 回填。
+function replySegments(item: ChatItem, inputs?: SteeringInput[], cards?: TaskCard[]): ReplySegment[] {
+  if (!inputs?.length) return [{ content: item.content, reasoning: item.reasoning, tools: item.tools, searches: item.searches, cards }]
+  const segments: ReplySegment[] = [undefined, ...inputs].map((input, i) => {
+    const start = input?.before
+    const end = inputs[i]?.before
+    return {
+      input,
+      content: item.content.slice(start?.content, end?.content),
+      reasoning: item.reasoning.slice(start?.reasoning, end?.reasoning),
+      tools: item.tools.slice(start?.tools, end?.tools),
+    }
+  })
+  // 搜索统一落在最后一行助手消息上。按发起时的段号还原，旧事件沿用本地分界。
+  item.searches?.forEach((record, index) => {
+    const part = record.segment ?? inputs.findIndex(input => index < input.before.searches)
+    const segment = segments[part] ?? segments[inputs.length]
+    segment.searches ??= []
+    segment.searches.push(record)
+  })
+  for (const card of cards ?? []) {
+    // 启动时间与引导落库时间来自同一后端。不能按任务完成或投递时间移动卡片。
+    const part = inputs.findIndex(input => card.task.startedAt <= input.createdAt)
+    const segment = segments[part] ?? segments[inputs.length]
+    segment.cards ??= []
+    segment.cards.push(card)
+  }
+  return segments
+}
+
+function hasActivity(part: ReplySegment) {
+  return Boolean(part.content || part.reasoning || part.tools.length || part.searches?.length || part.cards?.length)
+}
+
 const AssistantMessage = memo(function AssistantMessage(props: {
   item: ChatItem
-  taskCards?: ReactNode
+  steering?: SteeringInput[]
+  taskCards?: TaskCard[]
+  renderTasks?: (cards: TaskCard[]) => ReactNode
   continuesWithTask: boolean
   index: number
   turn: number
@@ -528,33 +569,41 @@ const AssistantMessage = memo(function AssistantMessage(props: {
 }) {
   const { item, index, turn, branchSeq, isLastTurn, onRegenerate, onFeedback, onBranch, onDelete, onCancelTool, onOpenPath, sessionId } = props
   const toolDuration = totalToolDuration(item)
+  const segments = replySegments(item, props.steering, props.taskCards)
+  // 首次回复之前或连续两条引导之间没有输出时，不插空的助手标题。
+  const first = segments.find(hasActivity) ?? segments[0]
+  const header = (
+    <div className="msg-role-line">
+      <span className="msg-role">助手</span>
+      {turn > 0 ? <span className="msg-turn">第 {turn} 轮</span> : null}
+      {item.tools.length > 0 ? (
+        <span className="msg-turn">
+          {item.tools.length} 次工具调用{toolDuration ? ` · ${toolDuration}` : ''}
+        </span>
+      ) : null}
+      {item.promptTokens > 0 || item.completionTokens > 0 ? (
+        <span className="msg-turn">
+          {formatTokens(item.promptTokens)} 入 / {formatTokens(item.completionTokens)} 出
+        </span>
+      ) : null}
+    </div>
+  )
 
   return (
     <div className="msg-assistant" data-turn={turn} data-index={index}>
-      <div className="msg-role-line">
-        <span className="msg-role">助手</span>
-        {turn > 0 ? <span className="msg-turn">第 {turn} 轮</span> : null}
-        {item.tools.length > 0 ? (
-          <span className="msg-turn">
-            {item.tools.length} 次工具调用{toolDuration ? ` · ${toolDuration}` : ''}
-          </span>
-        ) : null}
-        {item.promptTokens > 0 || item.completionTokens > 0 ? (
-          <span className="msg-turn">
-            {formatTokens(item.promptTokens)} 入 / {formatTokens(item.completionTokens)} 出
-          </span>
-        ) : null}
-      </div>
-
-      {item.reasoning ? <Reasoning text={item.reasoning} /> : null}
-      <SearchGroup records={item.searches} />
-
-      {item.tools.length > 0 ? <ToolGroup item={item} onCancelTool={onCancelTool} /> : null}
-      {props.taskCards}
-
-      {item.content ? (
-        <Markdown content={item.content} sessionId={sessionId} onOpenPath={onOpenPath} />
-      ) : null}
+      {segments.map(part => (
+        <Fragment key={part.input?.id ?? 'initial'}>
+          {part.input && <SteeringBubble input={part.input} />}
+          {part === first ? header : hasActivity(part) ? (
+            <div className="msg-role-line"><span className="msg-role">助手</span></div>
+          ) : null}
+          {part.reasoning ? <Reasoning text={part.reasoning} /> : null}
+          <SearchGroup records={part.searches} />
+          {part.tools.length > 0 ? <ToolGroup item={part} onCancelTool={onCancelTool} /> : null}
+          {part.cards && props.renderTasks?.(part.cards)}
+          {part.content ? <Markdown content={part.content} sessionId={sessionId} onOpenPath={onOpenPath} /> : null}
+        </Fragment>
+      ))}
 
       {item.pending ? <span className="caret" /> : null}
 
@@ -689,16 +738,21 @@ function TaskMessage({ task, run, item, output, index, onDelete, sessionId, onOp
   )
 }
 
-function SteeringInputs({ inputs }: { inputs: ChatItem['steering'] }) {
-  return inputs?.map(input => (
-    <div className="msg-user msg-steering" key={input.id} aria-label="本轮引导">
+function UserContent({ item }: { item: Pick<ChatItem, 'attachments' | 'content'> }) {
+  return <>
+    <MessageAttachments items={item.attachments} />
+    {item.content ? <div className="msg-user-bubble">{item.content}</div> : null}
+  </>
+}
+
+function SteeringBubble({ input }: { input: SteeringInput }) {
+  return (
+    <div className="msg-user msg-steering">
       <div className="msg-user-stack">
-        <span className="msg-turn">引导</span>
-        <MessageAttachments items={input.attachments} />
-        {input.content ? <div className="msg-user-bubble">{input.content}</div> : null}
+        <UserContent item={input} />
       </div>
     </div>
-  ))
+  )
 }
 
 type ReadingAnchor = { node: Element; offset: number }
@@ -950,10 +1004,9 @@ function MessageList({
     <AssistantMessage
       key={replyKeys.get(relativeIndex) ?? item.id}
       item={item}
-      taskCards={<>
-        {byAssistant.has(relativeIndex) ? <TaskGroup cards={byAssistant.get(relativeIndex)} focus={subagentFocus} renderCard={taskRow} /> : null}
-        <SteeringInputs inputs={steering.get(item.turnUserSeq ?? 0)} />
-      </>}
+      steering={steering.get(item.turnUserSeq ?? 0)}
+      taskCards={byAssistant.get(relativeIndex)}
+      renderTasks={byAssistant.has(relativeIndex) ? cards => <TaskGroup cards={cards} focus={subagentFocus} renderCard={taskRow} /> : undefined}
       index={relativeIndex}
       turn={turnByIndex[relativeIndex]}
       continuesWithTask={items[relativeIndex + 1]?.role === 'task'}
@@ -1011,21 +1064,14 @@ function MessageList({
         </div>
       )}
       <div className="thread-inner" ref={rowsRef}>
-      {items.map((item, relativeIndex) => {
+      {items.flatMap((item, relativeIndex) => {
         if (item.role === 'system') return <div key={item.id} className="msg-system" data-index={relativeIndex}>{item.content}</div>
-        if (item.task) {
-          const card = standalone.get(relativeIndex)
-          if (item.steering?.length && !answered.has(item.seq)) return (
-            <div key={item.id}>{card ? taskRow(card) : null}<SteeringInputs inputs={item.steering} /></div>
-          )
-          return card ? taskRow(card) : null
-        }
-        if (item.role === 'user') return (
+        if (item.role === 'assistant') return assistant(item, relativeIndex)
+        const card = standalone.get(relativeIndex)
+        const input = item.task ? (card ? taskRow(card) : null) : (
           <div key={item.id} className="msg-user" data-index={relativeIndex}>
             <div className="msg-user-stack">
-              <MessageAttachments items={item.attachments} />
-              {item.content ? <div className="msg-user-bubble">{item.content}</div> : null}
-              {!answered.has(item.seq) ? <SteeringInputs inputs={item.steering} /> : null}
+              <UserContent item={item} />
               <SearchGroup records={item.searches} />
               {item.error ? <div className="msg-error">{item.error}</div> : null}
               {item.error || item.stopped || item.continued ? (
@@ -1046,7 +1092,9 @@ function MessageList({
             </div>
           </div>
         )
-        return assistant(item, relativeIndex)
+        // 任务从末尾转成轮首时仍须是同一层、同一个 key，不能用额外的父节点包裹。
+        if (answered.has(item.seq) || !item.steering?.length) return input
+        return [input, ...item.steering.map(guide => <SteeringBubble key={guide.id} input={guide} />)]
       }).concat(tail.map(card => taskRow(card)))}
       </div>
     </div>

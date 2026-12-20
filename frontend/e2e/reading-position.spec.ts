@@ -120,6 +120,53 @@ async function loadAllTurns(page: Page, thread: Locator) {
   await page.locator('.scroll-bottom').click()
 }
 
+for (const [transport, running, step] of [['wails', false, 18], ['web', true, 90]] as const) {
+  test(`${transport}: first wheel over a long code block in the second session preserves the reader`, async ({ page }) => {
+    const errors: string[] = []
+    page.on('pageerror', error => errors.push(error.message))
+    await page.setViewportSize({ width: 1280, height: 890 })
+    await page.goto(`/e2e/app.html?switchSessions&fourTurns=1&transport=${transport}${running ? '&running' : ''}`)
+    await expect(page.locator('.msg-assistant')).toHaveCount(4)
+    await page.evaluate(() => {
+      const api = window.__e2eHandlers
+      const list = api.ListMessagePage
+      api.ListMessagePage = async (...args) => {
+        const history = await list(...args) as { messages: { content: string }[] }
+        const lines = Array.from({ length: 74 }, (_, i) => `- **第 ${i} 项** ${'示例内容'.repeat(24)}`)
+        history.messages.at(-1)!.content = ['示例：', '', '```markdown', ...lines, '```'].join('\n')
+        return history
+      }
+    })
+    await page.locator('.session-row-title').filter({ hasText: '另一段长对话' }).click()
+    const thread = page.locator('.thread-virtual')
+    const reply = thread.locator('.msg-assistant[data-turn="4"]')
+    const code = reply.locator('.code-block code')
+    const gap = () => thread.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop)
+    await expect(code).toBeInViewport()
+    await expect.poll(gap).toBeLessThanOrEqual(1)
+    // WebKit 会在长代码块卸载时截短外层滚动范围。Chromium 也会丢掉被替换节点的横向位置。
+    await code.evaluate(el => { el.scrollLeft = 48 })
+    await thread.hover({ position: { x: 180, y: 200 } })
+    const reading = await trackPosition(code)
+    await page.mouse.wheel(0, -step)
+    await expect(page.locator('.scroll-bottom')).toBeVisible()
+    await expect.poll(gap).toBe(step)
+    if (running) {
+      await page.evaluate(() => window.__e2eEmit('agent:delta', { sessionId: 'second-session', userSeq: 7, content: '\n\n继续补充' }))
+      await expect(reply.getByText('继续补充', { exact: true })).toBeAttached()
+    }
+    const ys = await reading()
+    const offsets = ys.map(y => y - ys[0])
+    expect(Math.max(...offsets)).toBeLessThanOrEqual(step + 1)
+    expect(Math.min(...offsets)).toBeGreaterThanOrEqual(-1)
+    expect(offsets.at(-1)).toBeCloseTo(step, 0)
+    expect(await code.evaluate(el => el.scrollLeft)).toBe(48)
+    await page.locator('.scroll-bottom').click()
+    await expect.poll(gap).toBeLessThanOrEqual(1)
+    expect(errors).toEqual([])
+  })
+}
+
 for (const transport of ['wails', 'web'] as const) {
   test(`${transport}: clearing history while reading removes the jump-to-bottom button`, async ({ page }) => {
     const errors = await openChat(page, transport)

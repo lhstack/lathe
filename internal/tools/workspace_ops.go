@@ -20,6 +20,26 @@ type DownloadContent struct {
 	Data     string `json:"data"` // base64
 }
 
+// ResolveWorkspaceEntry 返回文件列表中条目的绝对路径，供系统文件管理器选中。
+// 与 Markdown 预览不同，不能定位工作区外的路径或打开工作区根的上级目录。
+func (b *Browser) ResolveWorkspaceEntry(raw string) (string, error) {
+	abs, err := b.workspace.resolve(raw)
+	if err != nil {
+		return "", err
+	}
+	rel, err := b.relOf(abs)
+	if err != nil {
+		return "", err
+	}
+	if rel == "." {
+		return "", fmt.Errorf("请选择工作区内的文件或文件夹")
+	}
+	if _, err := os.Lstat(abs); err != nil {
+		return "", fmt.Errorf("找不到文件或目录%s，或没有访问权限", quotePath(raw))
+	}
+	return abs, nil
+}
+
 // WriteText saves a workspace-relative text file only when its revision still matches.
 func (b *Browser) WriteText(rawPath, content, expectedRevision string) (string, error) {
 	abs, err := b.workspace.resolve(rawPath)

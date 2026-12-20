@@ -127,6 +127,35 @@ func TestWorkspaceCreateFileAndDirectoryStayInsideWorkspace(t *testing.T) {
 	}
 }
 
+func TestResolveWorkspaceEntryForFileManager(t *testing.T) {
+	root := t.TempDir()
+	browser := NewBrowser(root)
+	dir, err := browser.CreateDirectory(".", "代码 示例")
+	if err != nil {
+		t.Fatal(err)
+	}
+	file, err := browser.CreateFile(dir, "hello world.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 文件与目录都要把条目本身交给系统定位，而不是传它的上级目录。
+	for _, path := range []string{dir, file} {
+		if got, err := browser.ResolveWorkspaceEntry(path); err != nil || got != filepath.Join(root, path) {
+			t.Fatalf("resolve %q = %q, %v", path, got, err)
+		}
+	}
+	outside := t.TempDir()
+	invalid := []string{"", ".", dir + "/..", "..", outside, dir + "/missing"}
+	if err := os.Symlink(outside, filepath.Join(root, "external")); err == nil {
+		invalid = append(invalid, "external")
+	}
+	for _, path := range invalid {
+		if got, err := browser.ResolveWorkspaceEntry(path); err == nil || got != "" {
+			t.Fatalf("unexpected reveal target for %q: %q, %v", path, got, err)
+		}
+	}
+}
+
 func TestWorkspaceMoveRejectsMovingDirectoryInsideItself(t *testing.T) {
 	root := t.TempDir()
 	browser := NewBrowser(root)

@@ -241,7 +241,12 @@ func TestSteerDuringQueueHandoff(t *testing.T) {
 		if !service.IsRunning(session.ID) {
 			t.Error("queue head not reserved")
 		}
-		if err := service.SendTracked(ctx, session.ID, "second", "", "b", nil, true); err != nil {
+		state, _, _, _ := service.RunSnapshot(session.ID)
+		if state.ActiveUserSeq != 0 || state.SteeringTarget == nil || state.SteeringTarget.WebSearch {
+			t.Errorf("wrong target before user receipt: %+v", state)
+		}
+		// 本轮模型未声明联网能力。即使下一轮的开关为开，也只追加文本。
+		if err := service.SendWithOptions(ctx, session.ID, "second", "", "b", nil, TurnOptions{Steer: true, WebSearch: true}); err != nil {
 			t.Error(err)
 		}
 	}}
