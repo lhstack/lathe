@@ -4,7 +4,7 @@ services:
     container_name: lathe
     restart: always
     environment:
-      LATHE_WEB_TOKEN: token
+      LATHE_WEB_TOKEN: # 未设置时由 Web 服务随机生成；也可从宿主传入至少 16 个字符的令牌
       LATHE_WEB_ADDR: 0.0.0.0
       AGENT_DATA_DIR: /data #数据目录
       AGENT_WORK_DIR: /workdir #工作目录

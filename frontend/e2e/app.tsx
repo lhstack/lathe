@@ -6,7 +6,12 @@ import { ThemeProvider } from '../src/theme'
 import '../src/index.css'
 
 async function renderScreenshotApp() {
-  if (isWeb && new URLSearchParams(window.location.search).get('transport') === 'web') {
+  const params = new URLSearchParams(window.location.search)
+  if (params.has('readmeDemo')) {
+    const { installReadmeDemo } = await import('./readme-demo')
+    await installReadmeDemo()
+  }
+  if (isWeb && params.get('transport') === 'web') {
     await connectWeb('lathe-e2e-screenshot-token')
   }
   ReactDOM.createRoot(document.getElementById('root')!).render(

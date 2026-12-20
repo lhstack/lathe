@@ -4,7 +4,7 @@ import { isWeb, webApp } from './web'
 //
 // 字段名与 Go 侧 json tag 一一对应。
 
-import type { ApprovalPayload, AskPayload, CompactingPayload, QueuedItem, RetryPayload, SearchPayload, SearchRecord } from './events'
+import type { ApprovalPayload, AskPayload, CompactingPayload, QueuedItem, RetryPayload, SearchPayload, SearchRecord, SubagentRun, TaskNotice } from './events'
 
 export interface FileSystemEntry {
   name: string
@@ -226,12 +226,16 @@ export interface SubAgentView {
   providerId: string
   modelId: string
   instruction: string
+  allowBash: boolean
   createdAt: number
   updatedAt: number
 }
 
 /** 后台命令任务，与 internal/chat.BackgroundTaskView 一一对应。 */
 export interface BackgroundTaskView {
+  sessionId: string
+  originId: string
+  revision: number
   id: string
   command: string
   /**
@@ -241,7 +245,7 @@ export interface BackgroundTaskView {
    * 没有这个字段就无法解释「同一条命令，昨天能跑今天不行」。
    */
   shellId: string
-  status: string
+  status: 'running' | TaskNotice['status']
   exitCode: number
   startedAt: number
   finishedAt: number
@@ -338,6 +342,7 @@ export interface MessageToolCall {  id: string
 
 export interface Message {
   searches?: SearchRecord[]
+  task?: TaskNotice
   id: string
   sessionId: string
   seq: number
@@ -528,10 +533,13 @@ declare global {
           ): Promise<void>
           // 会话真实的后台执行与排队状态。
           SessionRunState(sessionId: string): Promise<{
+            activeUserSeq: number
             queueRevision: number
             running: boolean
             pending: number
             queued?: QueuedItem[]
+            tasks?: TaskNotice[]
+            subagents?: SubagentRun[]
             retries?: RetryPayload[]
             searches?: SearchPayload[]
             compacting?: CompactingPayload
@@ -542,7 +550,7 @@ declare global {
             approvals?: ApprovalPayload[]
             asks?: AskPayload[]
           }>
-          // 把队列里的某一条提到队头并打断当前回合（引导）。
+          // 将队列中的消息用作当前回合的引导。
           SteerQueuedMessage(sessionId: string, localId: string): Promise<void>
           MoveQueuedMessage(sessionId: string, localId: string, direction: -1 | 1): Promise<void>
           // 把一条尚未开始执行的排队消息撤单。
@@ -648,6 +656,7 @@ declare global {
 
           // 后台命令
           BackgroundTasks(sessionId: string): Promise<BackgroundTaskView[] | null>
+          StopSubagentTask(sessionId: string, taskId: string): Promise<void>
           StopBackgroundTask(sessionId: string, taskId: string): Promise<void>
 
           // interactive terminal
@@ -928,6 +937,8 @@ export const backend = {
 
   backgroundTasks: async (sessionId: string) =>
     (await app().BackgroundTasks(sessionId)) ?? [],
+  stopSubagentTask: (sessionId: string, taskId: string) =>
+    app().StopSubagentTask(sessionId, taskId),
   stopBackgroundTask: (sessionId: string, taskId: string) =>
     app().StopBackgroundTask(sessionId, taskId),
 

@@ -23,6 +23,7 @@ import (
 	"github.com/eino-contrib/jsonschema"
 
 	"lathe/internal/agent"
+	"lathe/internal/fileops"
 	"lathe/internal/shell"
 	"lathe/internal/tools/hashline"
 	"lathe/internal/winproc"
@@ -33,8 +34,7 @@ const (
 	maxReadBytes     = 60 * 1024
 	maxCommandRunes  = 60 * 1024
 	maxListEntries   = 500
-	defaultCmdTime   = 30 * time.Second
-	maxCmdTime       = 5 * time.Minute
+	defaultCmdTime   = shell.DefaultTimeoutSeconds * time.Second
 	maxPatchFileSize = 4 * 1024 * 1024
 )
 
@@ -95,8 +95,7 @@ type workspace struct {
 
 // resolve 把路径解析为绝对路径，并校验其位于工作区内。
 func (w *workspace) resolve(raw string) (string, error) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
+	if strings.TrimSpace(raw) == "" {
 		return "", errors.New("path 不能为空")
 	}
 	if w.root == "" {
@@ -562,14 +561,20 @@ func moveEditedFile(
 	if err != nil {
 		return "", err
 	}
-	// 目标解析到源文件本身时不能先写再删：那会把文件自己删掉。
-	if destPath == sourcePath {
-		return "", fmt.Errorf("MV 的目标%q解析到了源文件本身，这次调用会把文件删掉，请换一个目标路径", result.MovedTo)
+	// 同一文件可有多个路径（大小写不敏感卷、硬链接等）。不要先覆盖再删除。
+	src, err := os.Stat(sourcePath)
+	if err != nil {
+		return "", err
+	}
+	if dst, err := os.Stat(destPath); err == nil && os.SameFile(src, dst) {
+		return "", fmt.Errorf("MV 的目标%q解析到了源文件本身，请换一个目标路径", result.MovedTo)
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", err
 	}
 	if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
 		return "", err
 	}
-	if err := os.WriteFile(destPath, content, 0o644); err != nil {
+	if err := fileops.WriteNew(destPath, content, src.Mode().Perm()); err != nil {
 		return "", fmt.Errorf("写入目标%q失败：%w", result.MovedTo, err)
 	}
 	if err := os.Remove(sourcePath); err != nil {
@@ -705,14 +710,14 @@ func bashTool(w *workspace, defaultTimeout time.Duration, shellID string) agent.
 			"长跑命令（构建、开发服务器）请用 run_command_background，不要占着这一轮。" +
 			shell.Describe(shellID),
 		Policy: agent.PolicyExec,
-		Params: mustSchema(`{
+		Params: mustSchema(fmt.Sprintf(`{
 			"type": "object",
 			"properties": {
 				"command": {"type": "string", "description": "要执行的命令"},
-				"timeout_seconds": {"type": "integer", "description": "超时秒数，默认 60，允许 1 到 21600（6 小时）"}
+				"timeout_seconds": {"type": "integer", "description": "超时秒数，默认 %g，允许 %d 到 %d（6 小时）"}
 			},
 			"required": ["command"]
-		}`),
+		}`, defaultTimeout.Seconds(), shell.MinTimeoutSeconds, shell.MaxTimeoutSeconds)),
 		Run: func(ctx context.Context, arguments string) (string, error) {
 			var in struct {
 				Command        string `json:"command"`

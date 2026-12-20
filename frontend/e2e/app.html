@@ -168,10 +168,14 @@
         },
         ProtocolReasoningLevels: async () => ({ 'openai-chat': ['none', 'minimal', 'low', 'medium', 'high'] }),
         RuntimeInfo: async () => runtimeInfo,
-        SessionRunState: async (id) => ({
-          running: id === 'second-session' && new URLSearchParams(location.search).has('running'),
-          queueRevision: 0, pending: 0, queued: [], retries: [], compacting: null,
-        }),
+        SessionRunState: async (id) => {
+          const params = new URLSearchParams(location.search)
+          const running = id === 'second-session' && params.has('running')
+          const lastInput = params.has('splitTurn') ? 3
+            : params.has('unevenHistory') ? (params.has('fullPage') ? 99 : 35)
+            : messages.at(-2).seq
+          return { running, activeUserSeq: running ? lastInput : 0, queueRevision: 0, pending: 0, queued: [], retries: [], compacting: null }
+        },
         SessionUsage: async () => ({ promptTokens: 12000, completionTokens: 8000, cachedTokens: 0, cacheInputTokens: 0 }),
         UsageTotals: async () => ({ promptTokens: 12000, completionTokens: 8000, cachedTokens: 0, cacheInputTokens: 0 }),
         UsageBySession: async () => [{ sessionId: session.id, title: session.title, promptTokens: 12000, completionTokens: 8000, cacheInputTokens: 0, cachedTokens: 0, messages: messages.length, updatedAt: now }],

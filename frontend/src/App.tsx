@@ -1,3 +1,4 @@
+import { wheelScroll } from './lib/wheelScroll'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { App as AntApp, Button, Drawer, Input, Spin, Tooltip } from 'antd'
 import {
@@ -39,6 +40,7 @@ import UsagePanel from './pages/UsagePanel'
 import SettingsPage from './pages/SettingsPage'
 import FileSystemPage from './pages/FileSystemPage'
 import ContextPanel from './components/ContextPanel'
+import { useCommands } from './pages/useCommands'
 import SessionConfigPanel from './components/SessionConfigPanel'
 import DirectoryPicker from './components/DirectoryPicker'
 import CommandPalette from './components/CommandPalette'
@@ -52,7 +54,7 @@ import {
   type ChatContextState,
   type ViewKey,
 } from './types/chat'
-import { EVENT_DONE, EVENT_QUEUED, EVENT_USER, onEvent, type DonePayload, type QueuedPayload, type UserPayload } from './api/events'
+import { EVENT_DONE, EVENT_QUEUED, EVENT_TASK, EVENT_USER, onEvent, type DonePayload, type QueuedPayload, type TaskPayload, type UserPayload } from './api/events'
 
 /** 左侧图标轨道的入口，顺序即视觉顺序。 */
 const NAV_ITEMS: { key: ViewKey; icon: React.ReactNode }[] = [
@@ -196,6 +198,11 @@ export default function App() {
   const [drawer, setDrawer] = useState<'sessions' | 'context' | 'more' | null>(null)
   const compact = layout !== 'desktop'
   const phone = layout === 'phone'
+  const sidebarWheel = useRef<ReturnType<typeof wheelScroll> | null>(null)
+  const attachSidebar = useCallback((el: HTMLDivElement | null) => {
+    sidebarWheel.current?.dispose()
+    sidebarWheel.current = el ? wheelScroll(el, () => true) : null
+  }, [])
   const searchRef = useRef<HTMLInputElement | null>(null)
   const { message, modal } = AntApp.useApp()
 
@@ -283,6 +290,7 @@ export default function App() {
       setSessions((prev) => prev.map((s) => s.id === id && s.running !== running ? { ...s, running } : s))
     }
     const offUser = onEvent<UserPayload>(EVENT_USER, (payload) => updateRunning(payload.sessionId, true))
+    const offTask = onEvent<TaskPayload>(EVENT_TASK, (payload) => updateRunning(payload.sessionId, true))
     const offQueued = onEvent<QueuedPayload>(EVENT_QUEUED, (payload) => {
       if (payload.running != null) updateRunning(payload.sessionId, payload.running, payload.queueRevision)
     })
@@ -291,7 +299,7 @@ export default function App() {
       updateRunning(payload.sessionId, Boolean(payload.more), payload.queueRevision)
       void refreshSessions()
     })
-    return () => { offUser(); offQueued(); offDone() }
+    return () => { offUser(); offTask(); offQueued(); offDone() }
   }, [refreshSessions])
 
   const refreshProviders = useCallback(async () => {
@@ -399,6 +407,7 @@ export default function App() {
   }, [])
 
   const activeSession = sessions.find((s) => s.id === activeId) ?? null
+  const commands = useCommands(activeSession?.id ?? '')
   const workDir = activeSession?.workDir || runtime?.workDir || ''
 
   useEffect(() => {
@@ -823,7 +832,7 @@ export default function App() {
           />
         </div>
 
-        <div className="sidebar-body">
+        <div className="sidebar-body" ref={attachSidebar}>
           {!pinned.length && !workDirGroups.length && !archived.length && !other.length && !hits.length ? (
             <div className="sidebar-empty">
               {query ? '没有匹配的会话' : '还没有会话，点上方新建'}
@@ -844,7 +853,7 @@ export default function App() {
                 >
                   <span className="session-row-title">
                     {hit.sessionTitle || '未命名'}
-                    <span className="hit-role">{hit.role === 'user' ? '我' : '助手'}</span>
+                    <span className="hit-role">{hit.role === 'task' ? '任务通知' : hit.role === 'user' ? '我' : '助手'}</span>
                   </span>
                   <span className="hit-snippet">{hit.snippet}</span>
                 </button>
@@ -986,7 +995,14 @@ export default function App() {
       onToggle={toggleContextOpen}
     >
       {contextExpanded && activeSession ? (
-        <SessionConfigPanel session={activeSession} providers={providers} onChanged={handleSessionChanged} />
+        <SessionConfigPanel key={activeSession.id} commands={commands}
+          session={activeSession} providers={providers} onChanged={handleSessionChanged}
+          runningSubagents={context.subagents?.filter((run) => run.sessionId === activeSession.id)}
+          onOpenSubagent={(id) => {
+            context.openSubagent?.(id)
+            if (compact) closeDrawer()
+          }}
+        />
       ) : null}
     </ContextPanel>
   ) : null
@@ -1073,7 +1089,7 @@ export default function App() {
       {/* 主区：随视图切换 */}
       {view === 'chat' ? (
         activeSession ? (
-          <ChatPanel
+          <ChatPanel commands={commands}
             key={activeSession.id}
             session={activeSession}
             providers={providers}

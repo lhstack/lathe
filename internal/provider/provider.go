@@ -51,6 +51,8 @@ type Credentials struct {
 	Compaction bool
 	// Protocol 是 config.Protocols 中的请求协议。
 	Protocol string
+	// PromptCacheKey 供 OpenAI 两种协议按会话和用途复用提示词前缀。
+	PromptCacheKey string
 	// WebSearch 仅在本轮主模型请求中启用，不从模型能力自动推导。
 	WebSearch bool
 }
@@ -150,9 +152,13 @@ func newOpenAIChatModel(ctx context.Context, creds Credentials) (model.ToolCalli
 		BaseURL:         creds.BaseURL,
 		Model:           creds.ModelName,
 		ReasoningEffort: effort,
+		ExtraFields:     make(map[string]any),
+	}
+	if creds.PromptCacheKey != "" {
+		cfg.ExtraFields["prompt_cache_key"] = creds.PromptCacheKey
 	}
 	if creds.WebSearch {
-		cfg.ExtraFields = map[string]any{"web_search_options": map[string]any{}}
+		cfg.ExtraFields["web_search_options"] = map[string]any{}
 		cfg.HTTPClient = searchClient(config.ProtocolOpenAIChat, http.DefaultTransport)
 		if creds.Reasoning == config.ReasoningNone {
 			cfg.ReasoningEffort = ""
@@ -186,10 +192,11 @@ func newAnthropicModel(ctx context.Context, creds Credentials) (model.ToolCallin
 	}
 
 	cfg := &claudemodel.Config{
-		APIKey:         creds.APIKey,
-		Model:          creds.ModelName,
-		MaxTokens:      creds.OutputBudget(),
-		ThinkingConfig: anthropicThinkingConfig(level),
+		APIKey:           creds.APIKey,
+		Model:            creds.ModelName,
+		MaxTokens:        creds.OutputBudget(),
+		ThinkingConfig:   anthropicThinkingConfig(level),
+		AutoCacheControl: &claudemodel.CacheControl{TTL: claudemodel.CacheTTL5m},
 	}
 	if baseURL := anthropicBaseURL(creds.BaseURL); baseURL != "" {
 		cfg.BaseURL = &baseURL

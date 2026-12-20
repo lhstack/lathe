@@ -213,7 +213,7 @@ func TestEmptyTurnOutcomeSurvivesReload(t *testing.T) {
 		t.Fatal(err)
 	}
 	service.Stop(session.ID)
-	service.run(runCtx, session, "", "", nil, user.Seq, TurnOptions{})
+	service.run(runCtx, session, "", "", nil, user, TurnOptions{}, nil)
 	service.releaseRun(session.ID)
 	page, err := st.ListMessagesPage(ctx, session.ID, 0, 80)
 	if err != nil {

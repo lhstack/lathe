@@ -50,6 +50,7 @@ func TestResponseAudioInput(t *testing.T) {
 }
 
 func TestNativeSearchAcrossProviders(t *testing.T) {
+	const cacheKey = "lathe:chat:search-test"
 	const citation = `{"type":"url_citation","url":"https://example.org/a","title":"Site"}`
 	const block = `{"type":"web_search_tool_result","tool_use_id":"srv_1","content":[{"type":"web_search_result","title":"Candidate","url":"https://example.org/unused"}]}`
 	const claudeCitation = `{"type":"web_search_result_location","url":"https://example.org/a","title":"Site","cited_text":"test"}`
@@ -95,6 +96,22 @@ func TestNativeSearchAcrossProviders(t *testing.T) {
 					if !gjson.GetBytes(body, tc.key).Exists() {
 						t.Errorf("missing %s: %s", tc.key, body)
 					}
+					key := gjson.GetBytes(body, "prompt_cache_key")
+					if tc.protocol == config.ProtocolOpenAIChat || tc.protocol == config.ProtocolOpenAIResponses {
+						if key.String() != cacheKey {
+							t.Errorf("prompt_cache_key = %q, want %q", key.String(), cacheKey)
+						}
+					} else if key.Exists() {
+						t.Errorf("unexpected prompt_cache_key for %s", tc.protocol)
+					}
+					if tc.protocol == config.ProtocolAnthropic {
+						for _, path := range []string{"system.0", "tools.#(name==\"find\")", "messages.0.content.0"} {
+							control := gjson.GetBytes(body, path+".cache_control")
+							if control.Get("type").String() != "ephemeral" || control.Get("ttl").String() != "5m" {
+								t.Errorf("%s.cache_control = %s, want ephemeral/5m", path, control.Raw)
+							}
+						}
+					}
 					if tc.protocol != config.ProtocolOpenAIChat && !strings.Contains(string(body), `"name":"find"`) {
 						t.Errorf("missing local function: %s", body)
 					}
@@ -115,7 +132,7 @@ func TestNativeSearchAcrossProviders(t *testing.T) {
 					}
 				}))
 				defer server.Close()
-				creds := Credentials{BaseURL: server.URL, ModelName: "gateway", APIKey: "test", Protocol: tc.protocol, WebSearch: true}
+				creds := Credentials{BaseURL: server.URL, ModelName: "gateway", APIKey: "test", Protocol: tc.protocol, WebSearch: true, PromptCacheKey: cacheKey}
 				cm, err := NewChatModel(t.Context(), creds)
 				if err != nil {
 					t.Fatal(err)
@@ -126,7 +143,7 @@ func TestNativeSearchAcrossProviders(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				input := []*schema.Message{schema.UserMessage("query")}
+				input := []*schema.Message{schema.SystemMessage("Search for evidence."), schema.UserMessage("query")}
 				var text string
 				var snapshots []events.SearchRecord
 				ctx := WithSearchObserver(t.Context(), func(r events.SearchRecord) { snapshots = append(snapshots, r) })

@@ -63,7 +63,8 @@ func TestConversationAndSubAgentUseGlobalRetry(t *testing.T) {
 				if err := service.SetSessionSubAgents(ctx, session.ID, []string{def.ID}); err != nil {
 					t.Fatal(err)
 				}
-				for _, tool := range service.subAgentTools(ctx, session, settings.WorkDir, "", settings) {
+				target := taskTarget{service: service, sessionID: session.ID}
+				for _, tool := range service.subAgentTools(ctx, target, settings.WorkDir, "", settings) {
 					if tool.Name != "run_subagent" {
 						continue
 					}

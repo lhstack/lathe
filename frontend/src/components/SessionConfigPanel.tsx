@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
+import type { Commands } from '../pages/useCommands'
 import {
   App as AntApp,
   Button,
@@ -12,6 +13,8 @@ import {
   Typography,
 } from 'antd'
 import {
+  CaretRightOutlined,
+  LoadingOutlined,
   PlusOutlined,
   ReloadOutlined,
   RobotOutlined,
@@ -21,20 +24,22 @@ import {
 } from '@ant-design/icons'
 import {
   backend,
-  type BackgroundTaskView,
   type ProviderView,
   type Session,
   type SubAgentView,
 } from '../api/backend'
-import { formatDuration } from '../types/chat'
+import { formatDuration, type SubagentLink } from '../types/chat'
 import { actionError } from '../lib/errors'
 import { shellLabel } from './labels'
 
 const { Text } = Typography
 
 interface Props {
+  commands: Commands
   session: Session | null
   providers: ProviderView[]
+  runningSubagents?: SubagentLink[]
+  onOpenSubagent: (id: string) => void
   /** 子代理、压缩模型或后台任务变更后通知外层刷新会话。 */
   onChanged: () => void
 }
@@ -45,21 +50,32 @@ interface Props {
  * 单独成组件是因为这三块都要读写库或后端状态：放进纯展示的 ContextPanel
  * 会让那个组件变成有副作用的状态机，也难在切换会话时正确重置。
  */
-export default function SessionConfigPanel({ session, providers, onChanged }: Props) {
+export default function SessionConfigPanel({ session, commands, providers, onChanged, runningSubagents, onOpenSubagent }: Props) {
   const [agents, setAgents] = useState<SubAgentView[]>([])
   const [enabled, setEnabled] = useState<string[]>([])
   const [editing, setEditing] = useState<SubAgentView | null>(null)
   const [saving, setSaving] = useState(false)
-  const [tasks, setTasks] = useState<BackgroundTaskView[]>([])
+  const { tasks } = commands
   const { message } = AntApp.useApp()
 
   const sessionId = session?.id ?? ''
+  const [stopping, setStopping] = useState<ReadonlySet<string>>(new Set())
+  // 停止请求被接受并不代表已经退出，直到终态或切换会话才移除等待标记。
+  useEffect(() => {
+    setStopping(previous => {
+      if (!previous.size) return previous
+      const active = new Set([
+        ...(runningSubagents ?? []).map(run => run.id),
+      ])
+      const remaining = new Set([...previous].filter(id => active.has(id)))
+      return remaining.size === previous.size ? previous : remaining
+    })
+  }, [runningSubagents, sessionId])
 
   const load = useCallback(async () => {
     if (!sessionId) {
       setAgents([])
       setEnabled([])
-      setTasks([])
       return
     }
     try {
@@ -70,28 +86,12 @@ export default function SessionConfigPanel({ session, providers, onChanged }: Pr
       setAgents([])
       setEnabled([])
     }
-    try {
-      setTasks(await backend.backgroundTasks(sessionId))
-    } catch {
-      setTasks([])
-    }
   }, [sessionId])
 
   useEffect(() => {
     void load()
   }, [load])
 
-  // 后台命令是「跑着就不管」的东西，但没有轮询界面就永远停在打开那一刻。
-  useEffect(() => {
-    if (!sessionId) return
-    const timer = window.setInterval(() => {
-      void backend
-        .backgroundTasks(sessionId)
-        .then(setTasks)
-        .catch(() => {})
-    }, 3000)
-    return () => window.clearInterval(timer)
-  }, [sessionId])
 
   /** 勾选变化立即落库：勾选本身就表达「这一轮生效」，不该再点保存。 */
   const toggleAgent = async (id: string, checked: boolean) => {
@@ -158,17 +158,46 @@ export default function SessionConfigPanel({ session, providers, onChanged }: Pr
     }
   }
 
-  const stopTask = async (id: string) => {
+  const stopSubagent = async (id: string) => {
+    if (stopping.has(id)) return
+    setStopping(previous => new Set(previous).add(id))
     try {
-      await backend.stopBackgroundTask(sessionId, id)
-      setTasks(await backend.backgroundTasks(sessionId))
+      await backend.stopSubagentTask(sessionId, id)
     } catch (err) {
-      message.error(err instanceof Error ? err.message : '停止后台任务失败')
+      setStopping(previous => {
+        const next = new Set(previous)
+        next.delete(id)
+        return next
+      })
+      message.error(actionError('取消子代理失败', err))
     }
   }
 
   return (
     <>
+      {runningSubagents?.length ? (
+        <section className="context-section" aria-label="运行中的子代理">
+          <div className="context-head"><RobotOutlined /> 运行中的子代理 · {runningSubagents.length}</div>
+          <div className="subagent-links">
+            {runningSubagents.map((run) => (
+              <div key={run.id} className="subagent-link-row">
+                <button type="button" className="subagent-link" title={run.prompt}
+                  onClick={() => onOpenSubagent(run.id)}>
+                  <LoadingOutlined />
+                  <span><strong>{run.name}</strong><span>{run.prompt}</span></span>
+                  <CaretRightOutlined />
+                </button>
+                <Button type="text" danger size="small" className="subagent-cancel"
+                  aria-label={`取消子代理 ${run.name}`} title={`取消子代理：${run.prompt || run.name}`}
+                  disabled={stopping.has(run.id)} loading={stopping.has(run.id)}
+                  onClick={() => void stopSubagent(run.id)}>
+                  取消
+                </Button>
+              </div>
+            ))}
+          </div>
+        </section>
+      ) : null}
       <section className="context-section">
         <div className="context-head">
           <ScissorOutlined /> 压缩摘要
@@ -241,6 +270,7 @@ export default function SessionConfigPanel({ session, providers, onChanged }: Pr
                 providerId: providers[0]?.id ?? '',
                 modelId: providers[0]?.models?.[0]?.id ?? '',
                 instruction: '',
+                allowBash: false,
                 createdAt: 0,
                 updatedAt: 0,
               })
@@ -250,7 +280,7 @@ export default function SessionConfigPanel({ session, providers, onChanged }: Pr
           </Button>
         </div>
         <Text className="context-hint">
-          勾选后本轮才注册 list_subagents / run_subagent；子代理使用自己配置的模型。
+          勾选后可让助手调用子代理。后台运行结束后，结果会发回此会话，主模型将自动继续。
         </Text>
         {agents.length === 0 ? (
           <Empty
@@ -266,7 +296,7 @@ export default function SessionConfigPanel({ session, providers, onChanged }: Pr
                     checked={enabled.includes(agent.id)}
                     onChange={(event) => void toggleAgent(agent.id, event.target.checked)}
                   >
-                    <span className="session-config-agent-name">{agent.name}</span>
+                    <span className="session-config-agent-name">{agent.name}{agent.allowBash && ' · Bash'}</span>
                   </Checkbox>
                   <Button size="small" type="text" onClick={() => setEditing(agent)}>
                     编辑
@@ -288,14 +318,14 @@ export default function SessionConfigPanel({ session, providers, onChanged }: Pr
         <div className="context-head">
           <ThunderboltOutlined /> 后台任务
           <Tooltip title="刷新">
-            <button type="button" className="icon-btn" style={{ marginLeft: 'auto' }} onClick={() => void load()}>
+            <button type="button" className="icon-btn" aria-label="刷新后台任务" style={{ marginLeft: 'auto' }} onClick={commands.refresh}>
               <ReloadOutlined />
             </button>
           </Tooltip>
         </div>
         {tasks.length === 0 ? (
           <div className="context-hint">
-            没有后台命令。让助手用 run_command_background 启动的长任务会出现在这里。
+            暂无后台命令。命令结束后，结果会发回发起会话，主模型将自动继续。
           </div>
         ) : (
           <div className="bg-tasks">
@@ -305,8 +335,8 @@ export default function SessionConfigPanel({ session, providers, onChanged }: Pr
                   <span className="bg-task-command" title={task.command}>
                     {task.command}
                   </span>
-                  <span className={`tool-badge ${task.status === 'running' ? 'running' : 'ok'}`}>
-                    {task.status === 'running' ? '运行中' : `退出 ${task.exitCode}`}
+                  <span className={`tool-badge ${task.status === 'running' ? 'running' : task.status === 'success' ? 'ok' : task.status === 'stopped' ? 'cancelled' : 'error'}`}>
+                    {task.status === 'running' ? '运行中' : task.status === 'stopped' ? '已停止' : `退出 ${task.exitCode}`}
                   </span>
                 </div>
                 <div className="bg-task-meta">
@@ -323,7 +353,9 @@ export default function SessionConfigPanel({ session, providers, onChanged }: Pr
                       type="text"
                       danger
                       icon={<StopOutlined />}
-                      onClick={() => void stopTask(task.id)}
+                      disabled={commands.stopping.has(task.id)}
+                      loading={commands.stopping.has(task.id)}
+                      onClick={() => void commands.stop(task.id)}
                     >
                       停止
                     </Button>
@@ -409,6 +441,14 @@ function SubAgentEditor({
             label: m.label && m.label !== m.name ? `${m.label} (${m.name})` : m.name,
           }))}
         />
+        <div>
+          <Checkbox checked={form.allowBash} onChange={(e) => setForm({ ...form, allowBash: e.target.checked })}>
+            允许执行命令（Bash）
+          </Checkbox>
+          <div className="context-hint">
+            命令可以修改文件。使用此子代理的所有会话都会生效，按各会话的审批模式执行；全自动模式下不会询问。
+          </div>
+        </div>
         <Input.TextArea
           rows={5}
           placeholder="系统提示词：这个子代理的角色与输出要求。留空使用默认提示词。"

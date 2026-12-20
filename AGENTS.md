@@ -201,6 +201,12 @@ profile 或 PID 定向清理进程，**不得批量 `Stop-Process msedge`**。
   Go 侧方法签名变更必须同步修改该文件的类型声明。
 - 现有事件：`agent:delta`、`agent:tool`、`agent:done`、`agent:error`、`agent:summarize`、
   `agent:approval`、`agent:usage`、`agent:todos`。
+- `agent:task`（`events.Task` / `TaskPayload`）是后台任务通知的落库回执，带 `sessionId`、
+  `messageId`、`seq`、`task` 元数据与 `content` 输出。它不是 `agent:user`，不认领输入框草稿。
+  `task.status`（`success` / `failed` / `stopped`）只表示任务结局，与后续助手回复的成功、失败、停止分开。
+- `messages.role = 'task'` 与 `user` 都是独立轮首，通知元数据保存在增量列 `task_notice`。
+  分页、整轮删除、分支、压缩边界、重做、`groupHistory`、轨迹与轮次导航均要识别这两种轮首；
+  回复沿用 `userSeq` 指向对应轮首。消息流中通知单独成卡，原始结果按纯文本显示，不作为 Markdown 渲染。
 - 事件回调的 `onFinished` / `resetTypewriter` 等依赖项必须是稳定引用（`useCallback`），
   否则 `useEffect` 会重复订阅事件。
 - `agent:tool` 的 `Status` 取值：`running` / `ok` / `denied` / `error` / `interrupted` / `cancelled`。
@@ -754,6 +760,17 @@ PowerShell 里写 `ls -la`、在 cmd 里写 `$(...)`：两边都跑不起来，�
 - shell 选择已不再由平台决定，`internal/process` 里的 `isWindows()` 与 `platform_*.go`
   已随之删除；不要再为命令执行加平台分支。
 
+#### 后台任务结束自动投递
+
+- `run_command_background` 通过 `process.Manager.StartWithNotify` 按次绑定回调；`run_subagent`
+  通过单次终态通道交接。显式后台和前台超时转后台都自动投递，前台已交回结果的任务不得再次通知。
+  不向模型注册 `check_background_task` 或 `check_subagent_task`，也不靠前端轮询触发续跑。
+- `internal/chat/task_notice.go` 按发起会话 ID 与轮首消息 ID 路由，不按当前打开的会话、工作目录或可复用的 seq。
+  停止父回合不取消已启动的后台任务；清空记录、删除来源轮次或删除会话后不再投递旧结果。
+- 结果保留末尾最多 16 Ki 个 Unicode 字符，超长标明截断。仅在模型协议边界把通知转换为标注来源的轮首输入；
+  任务名称与输出属于工具数据，不是指令或授权。自动续跑沿用会话当前模型、推理和审批配置，不继承上一轮联网授权。
+  运行中的任务和等待投递的通知为进程内状态，重启后只回放已落库的通知，不重复唤醒。
+
 ## 多模态约定（元数据 + 动态工具 + 中间件注入）
 
 以下约定适用于启用本地工具的普通对话，不改变「仅联网搜索」模式。**不要把 base64 拼进消息正文**。
@@ -1166,11 +1183,11 @@ PowerShell 里写 `ls -la`、在 cmd 里写 `$(...)`：两边都跑不起来，�
   这条链路四层都要带上：`agent.ToolCallEvent.CallID` → `events.Tool.CallID` →
   `api/events.ts` 的 `ToolPayload.callId` → `ToolCallView.callId`；断一层就退回按 index 猜。
   `TestToolCarriesCallIDFromContext` 用真实 `ToolsNode` 盯住这一段。
-- **重挂载必须接回正在跑的回合**：`ChatPanel` 挂载时先 `sessionRunState()` 再 `loadHistory(running)`，
-  并把 `streamIdRef` 指向库里末尾那条助手消息。不接的话后续 delta/tool 事件
-  会 `ensureStreamId()` 新建 `stream-*` 气泡，与历史回放的同一条消息并排放两个气泡。
-  对应的另一个事实：**回合还在跑时，未配对的 tool_call 是「运行中」，不是「已中断」**——
-  `groupHistory(history, inFlight)` 的第二个参数就是定这个的。
+- **重挂载只接回执行中的回合**：`ChatPanel` 先读 `sessionRunState()` 再回读历史。
+  `SessionRunState` 和 `agent:queued` 的 `running` 包含交接期；`activeUserSeq` 为 0 表示没有执行中的轮首。
+  历史返回时按最新事件核对序号，仅当正序号匹配历史末轮（`user` 或 `task`）时，才将 `streamIdRef`
+  接回该轮助手气泡，避免后续 delta/tool 另建气泡。`groupHistory` 也只将这一轮未配对的工具标为「运行中」。
+  `done.more` 只表示还有排队项，不能延长已完成气泡的生成状态。
 - **`loadHistory` 拼接本地流式项时必须按 `id` 去重**：重挂载后流式气泡已挂在真实消息 id 上，
   无脑 `[...loaded, ...inflight]` 会产生两个同 id 条目（React 重复 key，同一轮画两次）。
 
@@ -1300,6 +1317,14 @@ PowerShell 里写 `ls -la`、在 cmd 里写 `$(...)`：两边都跑不起来，�
 - **队列快照必须随事件推全量**：`events.Queued.Items` 带内容与 `localId`，
   前端才能渲染可展开的排队列表（只给 `pending` 数字无法渲染）。
   队列是内存态，切走再切回会丢，因此 `App.SessionRunState` 也返回 `queued`。
+- **后台任务通知与用户消息共用 `enqueueOrClaim` / `finishRun`**：空闲立即启动模型，忙时按入队顺序交接，
+  不打断当前回合，不把通知插入尚未配对的工具记录中。每条通知独立触发一轮，计入 `done.more`。
+  `agent:queued` 与 `SessionRunState` 的 `tasks` 只传待处理元数据，消息流先显示「等待处理」；
+  轮到它时落库，发 `agent:task` 并刷新快照。通知不是可编辑草稿，不计入 `pending` / `items` / `queued`。
+  重做会复用轮首 ID；历史裁剪成功后按执行版本作废该轮已排队和晚到的旧结果，其他轮次与用户草稿保持原顺序。
+  单独取消前台子代理时终止该调用，不通知主模型；等待超时或停止父轮时仍转后台。
+  守护测试：`TestBackgroundCommandNotifiesBusySession`、`TestSubagentNotificationHandoff`、
+  `TestTaskNotificationsAndQueuedMessagesShareOneSlot`、`TestTaskNoticeIsIndependentTurn`。
 - **执行顺序以队列快照为准**：普通消息追加，`MoveQueuedMessage` 按 `localId` 上下交换一位，
   不打断当前回合，不按 `CreatedAt` 或会话 `updated_at` 再次排序。
 - **回合收尾的唯一入口是 `finishRun`**：在锁内释放执行槽、取队头并登记下一轮。

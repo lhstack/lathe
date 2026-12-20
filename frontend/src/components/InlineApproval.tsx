@@ -47,6 +47,7 @@ export default function InlineApproval({ request, onDecide }: Props) {
 
       <div className="approval-inline-body">
         <div className="approval-inline-desc">
+          {request.subagentName && <strong style={{ overflowWrap: 'anywhere' }}>子代理「{request.subagentName}」请求执行命令。 </strong>}
           {request.policy === 'exec'
             ? '该命令将以当前用户身份在你的机器上执行，请确认内容无误。'
             : '该操作会修改工作区内的文件，请确认路径与改动范围。'}
@@ -64,7 +65,7 @@ export default function InlineApproval({ request, onDecide }: Props) {
       </div>
 
       <div className="approval-inline-actions">
-        <Tooltip title="本会话内不再询问该工具">
+        <Tooltip title={request.subagentName ? '仅在本会话内允许此子代理使用该工具，不影响主助手或其他子代理' : '本会话内不再询问该工具'}>
           <button
             type="button"
             className="btn-ghost"

@@ -31,7 +31,7 @@ const (
 // 不做符号链接的越界判定：这里本来就是「任意路径只读」，再判越界没有意义，
 // 反而会让合法链接打不开。写操作仍走 workspace.resolve。
 func (b *Browser) resolvePreview(rawPath string) (string, error) {
-	raw := strings.TrimSpace(rawPath)
+	raw := rawPath
 	if raw == "" {
 		return "", errors.New("path is required")
 	}

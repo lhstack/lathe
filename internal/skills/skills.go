@@ -145,9 +145,6 @@ func parseFile(path, dirName, scope string) (*Skill, error) {
 	if strings.TrimSpace(body) == "" {
 		return nil, nil
 	}
-	if len([]rune(body)) > maxBodyRunes {
-		body = string([]rune(body)[:maxBodyRunes]) + "\n\n[技能内容过长，已截断]"
-	}
 	return &Skill{
 		Name:        strings.TrimSpace(name),
 		Description: strings.TrimSpace(description),

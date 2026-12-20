@@ -130,6 +130,15 @@ func (r *Registry) Servers() []string {
 	return names
 }
 
+// Probe 直接返回本次探测错误，超时等瞬态错误不依赖失败缓存。
+func (r *Registry) Probe(ctx context.Context, cfg ScopedConfig) ([]ToolInfo, error) {
+	tools, err := r.serverTools(ctx, cfg)
+	if err != nil {
+		r.recordFailure(cfg.Name, err)
+	}
+	return tools, err
+}
+
 // Tools 返回所有服务器的工具清单。
 //
 // 某台服务器连不上时只记录失败，其余服务器的工具照常返回；
@@ -137,9 +146,8 @@ func (r *Registry) Servers() []string {
 func (r *Registry) Tools(ctx context.Context) []ToolInfo {
 	var out []ToolInfo
 	for _, cfg := range r.configs {
-		items, err := r.serverTools(ctx, cfg)
+		items, err := r.Probe(ctx, cfg)
 		if err != nil {
-			r.recordFailure(cfg.Name, err)
 			continue
 		}
 		out = append(out, items...)
@@ -218,7 +226,7 @@ func (r *Registry) Call(ctx context.Context, server, tool, arguments string) (st
 	result, err := session.CallTool(callCtx, &mcp.CallToolParams{Name: tool, Arguments: args})
 	if err != nil {
 		// 调用出错通常意味着连接已坏，直接丢弃以便下次重连。
-		r.dropConnection(server)
+		r.onSessionError(server, session, callCtx, err)
 		return "", fmt.Errorf("调用 MCP 工具 %s 失败：%w", tool, err)
 	}
 	r.touch(server)
@@ -260,9 +268,11 @@ func (r *Registry) serverTools(ctx context.Context, cfg ScopedConfig) ([]ToolInf
 		return nil, err
 	}
 
-	result, err := session.ListTools(ctx, &mcp.ListToolsParams{})
+	listCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	result, err := session.ListTools(listCtx, &mcp.ListToolsParams{})
 	if err != nil {
-		r.dropConnection(cfg.Name)
+		r.onSessionError(cfg.Name, session, listCtx, err)
 		return nil, fmt.Errorf("列举 MCP 服务器「%s」的工具失败：%w", cfg.Name, err)
 	}
 
@@ -285,7 +295,10 @@ func (r *Registry) serverTools(ctx context.Context, cfg ScopedConfig) ([]ToolInf
 		})
 	}
 	r.mu.Lock()
-	r.tools[cfg.Name] = infos
+	if conn := r.conns[cfg.Name]; conn != nil && conn.session == session {
+		r.tools[cfg.Name] = infos
+		delete(r.failures, cfg.Name)
+	}
 	r.mu.Unlock()
 	return infos, nil
 }
@@ -426,10 +439,24 @@ func (r *Registry) touch(name string) {
 	}
 }
 
+// 用户取消或单请求超时不代表共享连接损坏。旧连接的迟到错误也不能关闭重连后的会话。
+func (r *Registry) onSessionError(name string, session *mcp.ClientSession, ctx context.Context, err error) {
+	if ctx.Err() != nil || errors.Is(err, context.Canceled) || isTimeout(err) {
+		return
+	}
+	r.dropIfCurrent(name, session)
+}
+
 // dropConnection 关闭并移除一台服务器的连接与工具缓存。
-func (r *Registry) dropConnection(name string) {
+func (r *Registry) dropConnection(name string) { r.dropIfCurrent(name, nil) }
+
+func (r *Registry) dropIfCurrent(name string, session *mcp.ClientSession) {
 	r.mu.Lock()
 	conn, ok := r.conns[name]
+	if session != nil && (!ok || conn.session != session) {
+		r.mu.Unlock()
+		return
+	}
 	delete(r.conns, name)
 	delete(r.tools, name)
 	r.mu.Unlock()
@@ -445,7 +472,7 @@ func (r *Registry) dropConnection(name string) {
 func (r *Registry) recordFailure(name string, err error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if isTimeout(err) {
+	if isTimeout(err) || errors.Is(err, context.Canceled) {
 		// 只清旧的缓存，不要盖上新的：旧的也已经过期了。
 		delete(r.failures, name)
 		return

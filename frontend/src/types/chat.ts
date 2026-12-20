@@ -1,7 +1,7 @@
 // 工具调用与消息的数据形状：与 internal/events 一一对应。
 //
 // 这里只做类型与纯函数，不依赖 React，方便在组件之间共享。
-import type { SearchRecord } from '../api/events'
+import type { CommandCard, SearchRecord, SubagentRun, TaskNotice, ToolPayload } from '../api/events'
 
 /** 工具调用状态，与后端 events.ToolStatus* 一致。 */
 export type ToolStatus = 'running' | 'ok' | 'denied' | 'error' | 'interrupted' | 'cancelled'
@@ -26,8 +26,33 @@ export interface ToolCallView {
   error: string
 }
 
+export function toolCallView(payload: ToolPayload): ToolCallView {
+  const status = payload.status
+  return {
+    callId: payload.callId ?? '', index: payload.index, name: payload.toolName,
+    arguments: payload.arguments ?? '', content: payload.content ?? '',
+    status: status === 'ok' || status === 'denied' || status === 'error' || status === 'interrupted' || status === 'cancelled'
+      ? status : 'running',
+    durationMs: payload.durationMs ?? 0, error: payload.error ?? '',
+  }
+}
+
 /** 消息角色。 */
-export type ChatRole = 'user' | 'assistant' | 'system'
+export type ChatRole = 'user' | 'task' | 'assistant' | 'system'
+
+export function isTurnInput(role: string): role is 'user' | 'task' {
+  return role === 'user' || role === 'task'
+}
+
+/** 展示轮次只按普通用户消息计数；后台续跑有独立执行边界，但沿用当前编号。 */
+export function startsDisplayTurn(role: string): role is 'user' {
+  return role === 'user'
+}
+
+export function taskLabel(task: TaskNotice | SubagentRun | CommandCard): string {
+  const label = 'kind' in task && task.kind === 'command' ? '后台命令' : '子代理'
+  return `${label}${{ running: '运行中', success: '已完成', failed: '执行失败', stopped: '已停止' }[task.status]}`
+}
 
 /** 用户对一条回复的评价。 */
 export type MessageFeedback = '' | 'good' | 'bad'
@@ -94,6 +119,11 @@ export interface ChatItem {
   /** 持久化消息的序号，0 表示尚未落库（流式占位）。 */
   seq: number
   role: ChatRole
+  task?: TaskNotice
+  /** 本轮工具批次之后追加的用户输入，按落库顺序展示。 */
+  steering?: { id: string; seq: number; content: string; attachments: AttachmentView[] }[]
+  /** 轮内工具边界及批量续跑的其余回执只属于本轮，不参与轮次编号。 */
+  taskResults?: { id: string; seq: number; task: TaskNotice; content: string; initial: boolean }[]
   content: string
   reasoning: string
   /** 已发生的工具调用，按发生顺序排列。 */
@@ -119,7 +149,7 @@ export interface ChatItem {
   /** 持久化用户消息序号；流式助手项据此锚定到其所属轮次。 */
   turnUserSeq?: number
   /**
-   * 本段后面还有下一轮（被引导打断后继续）。
+   * 本段后面还有下一轮排队输入。
    *
    * 有它时这一条只是「被打断的上一段」，不能标「已停止」也不能标「完成」，
    * 否则用户看到的就是「先完成了，然后又冒出回复」。
@@ -215,7 +245,9 @@ const TOOL_LABELS: Record<string, string> = {
   read_audio: '读取音频',
   read_attachment: '读取附件',
   run_command_background: '后台执行',
-  check_background_task: '查看后台任务',
+  run_subagent: '调用子代理',
+  list_subagents: '列出子代理',
+  stop_subagent_task: '停止子代理',
   list_background_tasks: '列出后台任务',
   stop_background_task: '停止后台任务',
 }
@@ -278,8 +310,13 @@ export interface TodoView {
   status: 'pending' | 'in_progress' | 'completed'
 }
 
+/** 右栏只需要运行中的任务入口，不随每个输出片段刷新整个应用。 */
+export type SubagentLink = Pick<SubagentRun, 'sessionId' | 'id' | 'name' | 'prompt'>
+
 /** 对话面板向框架层回报的实时状态，供右侧上下文面板与底部状态条使用。 */
 export interface ChatContextState {
+  subagents?: SubagentLink[]
+  openSubagent?: (id: string) => void
   todos: TodoView[]
   running: boolean
   /** 会话累计 token，均在未回报时为 0。 */
@@ -326,11 +363,11 @@ export function formatTokens(value: number): string {
   return scaleUnit(value, ['', 'k', 'M', 'B'], 1000)
 }
 
-/** 把消息列表按「用户消息」划分成轮次，返回每轮的起始下标。 */
+/** 导航仅定位到用户提问，不能跳到同一轮中的某次后台续跑。 */
 export function turnStarts(items: ChatItem[]): number[] {
   const starts: number[] = []
   items.forEach((item, index) => {
-    if (item.role === 'user') starts.push(index)
+    if (startsDisplayTurn(item.role)) starts.push(index)
   })
   return starts
 }
@@ -339,7 +376,7 @@ export function turnStarts(items: ChatItem[]): number[] {
 export function turnNumberOf(items: ChatItem[], index: number): number {
   let turn = 0
   for (let i = 0; i <= index && i < items.length; i += 1) {
-    if (items[i].role === 'user') turn += 1
+    if (startsDisplayTurn(items[i].role)) turn += 1
   }
   return turn
 }
@@ -357,6 +394,6 @@ export const TURN_STATUS_LABELS: Record<TurnStatus, string> = {
   completed: '完成',
   stopped: '已停止',
   error: '失败',
-  // 被引导/排队接力：这一段已结束，但整段对话还在继续。
+  // 排队接力：这一段已结束，但整段对话还在继续。
   continued: '已转到下一轮',
 }

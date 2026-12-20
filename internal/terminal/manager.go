@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	pty "github.com/aymanbagabas/go-pty"
 	"github.com/google/uuid"
@@ -29,19 +30,20 @@ type Snapshot struct {
 }
 
 type session struct {
-	mu       sync.Mutex
-	id       string
-	shellID  string
-	workDir  string
-	pty      pty.Pty
-	cmd      *pty.Cmd
-	readDone chan struct{}
-	done     chan struct{}
-	output   []byte
-	base     int64
-	offset   int64
-	exited   bool
-	exit     string
+	mu        sync.Mutex
+	id        string
+	shellID   string
+	workDir   string
+	pty       pty.Pty
+	cmd       *pty.Cmd
+	closeOnce sync.Once
+	readDone  chan struct{}
+	done      chan struct{}
+	output    []byte
+	base      int64
+	offset    int64
+	exited    bool
+	exit      string
 }
 
 // Manager owns interactive PTY processes and their bounded output buffers.
@@ -123,6 +125,10 @@ func (m *Manager) Start(configured, workDir string) (Snapshot, error) {
 		_ = terminal.Close()
 		return Snapshot{}, fmt.Errorf("启动交互式 shell 失败：%w", err)
 	}
+	// Unix 的子进程已有从端副本。宿主继续持有从端会使退出后的读取永远等不到 EOF。
+	if unix, ok := terminal.(interface{ Slave() *os.File }); ok {
+		_ = unix.Slave().Close()
+	}
 	s := &session{id: uuid.NewString(), shellID: option.ID, workDir: abs, pty: terminal, cmd: cmd, readDone: make(chan struct{}), done: make(chan struct{})}
 	m.mu.Lock()
 	if m.sessions == nil {
@@ -192,16 +198,21 @@ func (s *session) readOutput() {
 	}
 }
 
+func (s *session) closePTY() { s.closeOnce.Do(func() { _ = s.pty.Close() }) }
+
 func (s *session) wait() {
 	err := s.cmd.Wait()
-	<-s.readDone
+	select {
+	case <-s.readDone:
+	case <-time.After(300 * time.Millisecond):
+	}
+	s.closePTY()
 	s.mu.Lock()
 	s.exited = true
 	if err != nil {
 		s.exit = err.Error()
 	}
 	s.mu.Unlock()
-	_ = s.pty.Close()
 	close(s.done)
 }
 
@@ -281,7 +292,7 @@ func (m *Manager) Stop(id string) error {
 			return fmt.Errorf("停止终端失败：%w", err)
 		}
 	}
-	_ = s.pty.Close()
+	s.closePTY()
 	<-s.done
 	return nil
 }

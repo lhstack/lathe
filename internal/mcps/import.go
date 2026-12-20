@@ -52,6 +52,8 @@ func ImportJSON(dataDir, workDir string, scope Scope, raw string) ([]ImportResul
 	if err != nil {
 		return nil, err
 	}
+	configWrite.Lock()
+	defer configWrite.Unlock()
 	servers, err := readJSONServers(path)
 	if err != nil {
 		return nil, err

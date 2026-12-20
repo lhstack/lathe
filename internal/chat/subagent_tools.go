@@ -10,6 +10,7 @@ import (
 	"github.com/cloudwego/eino/schema"
 
 	"lathe/internal/agent"
+	"lathe/internal/events"
 	"lathe/internal/provider"
 	"lathe/internal/store"
 	"lathe/internal/subagent"
@@ -24,17 +25,17 @@ const (
 
 // subAgentTools 构造子代理的 list / run 工具。
 //
-// 两个工具的分工：
+// 启动相关工具的分工：
 //   - list_subagents 只列本会话启用的子代理（界面上勾选的那些），
 //     不让模型看到根本没启用的定义，避免它去调用一个用户明确没开的代理；
 //   - run_subagent 支持前台与后台两种模式，后台模式立即返回任务 id，
 //     与 run_command_background 的语义一致：不阻塞主会话。
-func (s *Service) subAgentTools(ctx context.Context, session store.Session, workDir, shellID string, settings store.Settings) []agent.Tool {
-	defs, err := s.enabledSubAgents(ctx, session.ID)
+func (s *Service) subAgentTools(ctx context.Context, target taskTarget, workDir, shellID string, settings store.Settings) []agent.Tool {
+	defs, err := s.enabledSubAgents(ctx, target.sessionID)
 	if err != nil {
 		// 列表读不出来不能静默当成「没有子代理」：那样模型会以为用户没配，
 		// 而实际上只是读取失败。
-		s.emitError(session.ID, err)
+		s.emitError(target.sessionID, err)
 		return nil
 	}
 	if len(defs) == 0 {
@@ -50,7 +51,11 @@ func (s *Service) subAgentTools(ctx context.Context, session store.Session, work
 			Run: func(_ context.Context, _ string) (string, error) {
 				var b strings.Builder
 				for _, def := range defs {
-					fmt.Fprintf(&b, "- %s：%s\n", def.Name, def.Description)
+					access := "只读"
+					if def.AllowBash {
+						access = "可执行 bash，遵循会话审批模式"
+					}
+					fmt.Fprintf(&b, "- %s（%s）：%s\n", def.Name, access, def.Description)
 				}
 				return b.String(), nil
 			},
@@ -58,7 +63,7 @@ func (s *Service) subAgentTools(ctx context.Context, session store.Session, work
 		{
 			Name: "run_subagent",
 			Description: "把一个任务交给子代理执行并取回结论。子代理有自己独立的模型与系统提示词，" +
-				"不共享主会话历史；background 为真时立即返回任务 id，由 check_subagent_task 回读结果。",
+				"不共享主会话历史；background 为真时立即返回任务 id。后台任务完成、失败或用户手动取消后会通知本会话，无需轮询或等待。",
 			Policy: agent.PolicyRead,
 			Params: mustSchema(`{
 				"type": "object",
@@ -66,7 +71,7 @@ func (s *Service) subAgentTools(ctx context.Context, session store.Session, work
 					"name": {"type": "string", "description": "子代理名称，取自 list_subagents"},
 					"prompt": {"type": "string", "description": "交给子代理的完整任务描述"},
 					"background": {"type": "boolean", "description": "为真则后台运行、立即返回任务 id"},
-					"wait_seconds": {"type": "integer", "description": "前台模式最多等待秒数，默认 60"}
+					"wait_seconds": {"type": "integer", "description": "前台等待秒数，默认 60、最多 300，超时自动转后台"}
 				},
 				"required": ["name", "prompt"]
 			}`),
@@ -89,67 +94,41 @@ func (s *Service) subAgentTools(ctx context.Context, session store.Session, work
 					return "", fmt.Errorf("交给子代理的任务描述不能为空")
 				}
 
-				run := func(runnerCtx context.Context) (string, error) {
-					return s.runSubAgent(runnerCtx, def, workDir, shellID, prompt, settings)
+				run := func(runnerCtx context.Context, progress *subagent.Progress) (string, error) {
+					return s.runSubAgent(runnerCtx, def, workDir, shellID, prompt, settings, progress)
 				}
-				task := s.subagents.Start(runCtx, def.Name, prompt, run)
-				if in.Background {
-					return fmt.Sprintf("子代理%s已在后台启动，任务 id：%s\n用 check_subagent_task 回读结果。",
-						quoteValue(def.Name), task.ID), nil
-				}
-
-				wait := defaultSubAgentWait
-				if in.WaitSeconds > 0 {
-					wait = time.Duration(in.WaitSeconds) * time.Second
-					if wait > maxSubAgentWait {
-						wait = maxSubAgentWait
+				progress, result := s.subagents.Start(runCtx, subagent.Request{
+					SessionID: target.sessionID, OriginID: target.originID, AgentName: def.Name, Prompt: prompt,
+				}, run, s.emitSubagent)
+				if !in.Background {
+					wait := defaultSubAgentWait
+					if in.WaitSeconds > 0 {
+						wait = time.Duration(min(in.WaitSeconds, int(maxSubAgentWait/time.Second))) * time.Second
+					}
+					timer := time.NewTimer(wait)
+					defer timer.Stop()
+					select {
+					case done := <-result:
+						return formatSubAgentTask(done), nil
+					case <-timer.C:
+					case <-runCtx.Done():
 					}
 				}
-				done, err := s.subagents.Wait(runCtx, task.ID, wait)
-				if err != nil {
-					return "", err
+				if agent.FinishToolCall(runCtx) {
+					// 子代理脱离了父 context，必须显式停止。终态通道有缓冲，不订阅即不发通知。
+					_ = s.subagents.Stop(progress.ID())
+					return "", runCtx.Err()
 				}
-				if done.Status == subagent.StatusRunning {
-					return fmt.Sprintf("子代理还在运行（任务 id：%s）。用 check_subagent_task 继续回读，"+
-						"不要假设它已经有结论。", done.ID), nil
-				}
-				return formatSubAgentTask(done), nil
-			},
-		},
-		{
-			Name:        "check_subagent_task",
-			Description: "回读一条子代理任务的状态与结论。wait_seconds 大于 0 时最多等待这么多秒。",
-			Policy:      agent.PolicyRead,
-			Params: mustSchema(`{
-				"type": "object",
-				"properties": {
-					"id": {"type": "string", "description": "run_subagent 返回的任务 id"},
-					"wait_seconds": {"type": "integer", "description": "最多等待秒数，默认 0"}
-				},
-				"required": ["id"]
-			}`),
-			Run: func(runCtx context.Context, arguments string) (string, error) {
-				var in struct {
-					ID          string `json:"id"`
-					WaitSeconds int    `json:"wait_seconds"`
-				}
-				if err := decodeToolArgs(arguments, &in); err != nil {
-					return "", err
-				}
-				if strings.TrimSpace(in.ID) == "" {
-					return "", fmt.Errorf("任务 id 不能为空")
-				}
-				wait := clampSeconds(in.WaitSeconds, 0, 60)
-				done, err := s.subagents.Wait(runCtx, in.ID, wait)
-				if err != nil {
-					return "", err
-				}
-				return formatSubAgentTask(done), nil
+				// 显式后台、前台等待超时或父轮停止，都只由这个接收者投递一次。
+				progress.Show()
+				go func() { target.subagent(<-result) }()
+				return fmt.Sprintf("子代理%s已在后台运行，任务 id：%s\n完成、失败或用户手动取消后会自动通知本会话。可以继续其他工作或结束本轮，不要轮询。",
+					quoteValue(def.Name), progress.ID()), nil
 			},
 		},
 		{
 			Name:        "stop_subagent_task",
-			Description: "终止一条子代理任务。",
+			Description: "终止当前会话中已转入后台的子代理任务。通过本工具停止不会另发取消通知。",
 			Policy:      agent.PolicyWrite,
 			Params: mustSchema(`{
 				"type": "object",
@@ -165,12 +144,110 @@ func (s *Service) subAgentTools(ctx context.Context, session store.Session, work
 				if err := decodeToolArgs(arguments, &in); err != nil {
 					return "", err
 				}
-				if err := s.subagents.Stop(in.ID); err != nil {
+				if err := s.stopBackgroundSubagent(target.sessionID, in.ID, false); err != nil {
 					return "", err
 				}
 				return fmt.Sprintf("已请求终止子代理任务 %s", in.ID), nil
 			},
 		},
+	}
+}
+
+// StopSubagentTask 只供用户手动取消。最终通知由后台任务原有的结果通道投递。
+func (s *Service) StopSubagentTask(ctx context.Context, sessionID, taskID string) error {
+	if _, err := s.store.GetSession(ctx, sessionID); err != nil {
+		return err
+	}
+	return s.stopBackgroundSubagent(sessionID, taskID, true)
+}
+
+func (s *Service) stopBackgroundSubagent(sessionID, taskID string, manual bool) error {
+	accepted, err := s.subagents.StopBackground(sessionID, strings.TrimSpace(taskID), manual)
+	if err == subagent.ErrNotFound {
+		return fmt.Errorf("当前会话中找不到这个后台子代理，请刷新任务列表")
+	}
+	if err != nil {
+		return fmt.Errorf("无法取消子代理：%w", err)
+	}
+	if !accepted {
+		return fmt.Errorf("这个子代理已经结束或正在取消，请刷新任务列表")
+	}
+	return nil
+}
+
+// SubagentRuns 仅供挂载时回填；后台子代理独立于主会话的 running 和队列版本。
+func (s *Service) SubagentRuns(sessionID string) []events.Subagent {
+	var views []events.Subagent
+	for _, progress := range s.subagents.Runs(sessionID) {
+		if view, visible := progress.Snapshot(); visible {
+			views = append(views, view)
+		}
+	}
+	return views
+}
+
+func (s *Service) emitSubagent(view events.Subagent) {
+	if !s.closed.Load() {
+		s.emitter.Emit(events.NameAgentSubagent, view)
+	}
+}
+
+func (s *Service) discardRun(progress *subagent.Progress) {
+	_ = s.subagents.Stop(progress.ID())
+	progress.Remove()
+}
+
+func (s *Service) clearTaskRuns(sessionID string) {
+	s.mu.Lock()
+	delete(s.taskVersions, sessionID)
+	commands := s.procs[sessionID]
+	delete(s.procs, sessionID)
+	s.mu.Unlock()
+	if commands != nil {
+		commands.StopAll()
+	}
+	for _, progress := range s.subagents.Runs(sessionID) {
+		s.discardRun(progress)
+	}
+}
+
+// 删除目标可以是轮内任一助手或工具消息。只检查当前会话已有任务的两个锚点，
+// 不用 seq 反推，不影响没有被删除的并行任务。
+func (s *Service) pruneSubagentRuns(ctx context.Context, sessionID string) {
+	s.mu.Lock()
+	commands := s.procs[sessionID]
+	s.mu.Unlock()
+	if commands != nil {
+		for _, task := range commands.List() {
+			if task.OriginID == "" || task.Status != "running" {
+				continue
+			}
+			ok, err := s.store.HasMessage(ctx, sessionID, task.OriginID)
+			if err != nil {
+				s.emitError(sessionID, err)
+				continue
+			}
+			if !ok {
+				commands.StopOrigin(task.OriginID)
+			}
+		}
+	}
+	for _, progress := range s.subagents.Runs(sessionID) {
+		origin, notice := progress.Anchors()
+		for _, id := range []string{origin, notice} {
+			if id == "" {
+				continue
+			}
+			exists, err := s.store.HasMessage(ctx, sessionID, id)
+			if err != nil {
+				s.emitError(sessionID, fmt.Errorf("核对后台子代理的来源失败：%w", err))
+				break
+			}
+			if !exists {
+				s.discardRun(progress)
+				break
+			}
+		}
 	}
 }
 
@@ -212,10 +289,8 @@ func findSubAgent(defs []store.SubAgent, name string) (store.SubAgent, bool) {
 }
 
 // runSubAgent 用子代理自己的供应商与模型跑一次任务，返回最终文本。
-//
-// 工具集只给只读内置工具：子代理拿不到审批通道，给它写类工具只会
-// 让它在没有人工确认的情况下改工作区。需要改文件时应当回到主会话。
-func (s *Service) runSubAgent(ctx context.Context, def store.SubAgent, workDir, shellID, prompt string, settings store.Settings) (string, error) {
+// 子代理默认只读；授权 Bash 后仍由 agent 的统一执行入口进行审批。
+func (s *Service) runSubAgent(ctx context.Context, def store.SubAgent, workDir, shellID, prompt string, settings store.Settings, progress *subagent.Progress) (string, error) {
 	if strings.TrimSpace(def.ProviderID) == "" || strings.TrimSpace(def.ModelID) == "" {
 		return "", fmt.Errorf("子代理%s还没有配置供应商与模型", quoteValue(def.Name))
 	}
@@ -223,7 +298,7 @@ func (s *Service) runSubAgent(ctx context.Context, def store.SubAgent, workDir, 
 	if err != nil {
 		return "", err
 	}
-	chatModel, err := provider.NewChatModel(ctx, creds)
+	chatModel, err := s.newSessionModel(ctx, creds, progress.SessionID(), "subagent")
 	if err != nil {
 		return "", err
 	}
@@ -234,11 +309,27 @@ func (s *Service) runSubAgent(ctx context.Context, def store.SubAgent, workDir, 
 	}
 
 	// 并行或后台子代理的重试不进入主会话抽屉，以免互相清空记录。
+	policy := requestRetryPolicy(settings)
+	policy.OnRetry = func(attempt, _ int, _ error, _ time.Duration) { progress.Retry(attempt) }
+	policy.OnRecovered = func() { progress.Retry(0) }
+	// 预览和正式流由同一迭代器按序处理，避免后一轮预览抢在前一轮正式流之前。
+	policy.OnPreview = func(streamCtx context.Context, chunk *schema.Message) {
+		_ = adk.SendEvent(streamCtx, &adk.AgentEvent{Action: &adk.AgentAction{CustomizedAction: streamPreview{chunk: chunk}}})
+	}
 	a, err := agent.Build(ctx, agent.Options{
-		Model:         provider.WithRetry(chatModel, requestRetryPolicy(settings)),
+		Model:         provider.WithRetry(chatModel, policy),
+		SummaryModel:  s.subAgentSummaryModel(creds, progress.ID(), policy),
+		ContextTokens: effectiveContextTokens(settings.ContextTokens, creds.ContextWindow),
 		Instruction:   instruction,
 		MaxIterations: settings.MaxIterations,
-		Tools:         readOnlyTools(workDir, shellID),
+		Tools:         subAgentBuiltins(workDir, shellID, def.AllowBash),
+		Approver:      s.subAgentApprover(progress.SessionID(), def),
+		OnToolStart: func(_ context.Context, call agent.ToolCallEvent) {
+			progress.Tool(toolStartSnapshot(progress.SessionID(), 0, call))
+		},
+		OnToolEnd: func(_ context.Context, call agent.ToolCallEvent) {
+			progress.Tool(toolEndSnapshot(progress.SessionID(), 0, call))
+		},
 	})
 	if err != nil {
 		return "", err
@@ -256,33 +347,21 @@ func (s *Service) runSubAgent(ctx context.Context, def store.SubAgent, workDir, 
 		if event.Err != nil {
 			return answer.String(), event.Err
 		}
+		if event.Action != nil {
+			if preview, ok := event.Action.CustomizedAction.(streamPreview); ok {
+				if preview.chunk == nil {
+					progress.ResolvePreview(false)
+				} else {
+					progress.Append(preview.chunk.Content, preview.chunk.ReasoningContent, true)
+				}
+				continue
+			}
+		}
 		if event.Output == nil || event.Output.MessageOutput == nil {
 			continue
 		}
-		variant := event.Output.MessageOutput
-		if variant.IsStreaming {
-			reader := variant.MessageStream
-			if reader == nil {
-				continue
-			}
-			reader.SetAutomaticClose()
-			for {
-				chunk, recvErr := reader.Recv()
-				if recvErr != nil {
-					reader.Close()
-					if endErr := endOfStream(recvErr); endErr != nil {
-						return answer.String(), endErr
-					}
-					break
-				}
-				if chunk != nil {
-					answer.WriteString(chunk.Content)
-				}
-			}
-			continue
-		}
-		if variant.Message != nil {
-			answer.WriteString(variant.Message.Content)
+		if err := consumeSubagentMessage(event.Output.MessageOutput, progress, &answer); err != nil {
+			return answer.String(), err
 		}
 	}
 
@@ -293,15 +372,63 @@ func (s *Service) runSubAgent(ctx context.Context, def store.SubAgent, workDir, 
 	return result, nil
 }
 
-// readOnlyTools 返回内置工具里的只读子集。
-//
-// shellID 必须一路传下来：子代理拿到的是与主会话同一套工具描述，
-// 少传一个空串会让它按平台默认方言写命令，而主会话用的是另一套。
-func readOnlyTools(workDir, shellID string) []agent.Tool {
+// 工具输出只进工具卡，不能拼进交回父会话的结论。正式流包含已预览的整段前缀，
+// 写结论时保留它，更新观测时跳过它。关闭重试时没有预览，直接显示正式流。
+func consumeSubagentMessage(variant *adk.MessageVariant, progress *subagent.Progress, answer *strings.Builder) error {
+	previewed := 0
+	if variant.Role == schema.Assistant {
+		previewed = progress.ResolvePreview(true)
+	}
+	consume := func(chunk *schema.Message) {
+		if chunk == nil || variant.Role != schema.Assistant {
+			return
+		}
+		answer.WriteString(chunk.Content)
+		if previewed > 0 {
+			previewed -= len(chunk.Content) + len(chunk.ReasoningContent)
+			return
+		}
+		progress.Append(chunk.Content, chunk.ReasoningContent, false)
+	}
+	if !variant.IsStreaming {
+		consume(variant.Message)
+		return nil
+	}
+	reader := variant.MessageStream
+	if reader == nil {
+		return fmt.Errorf("子代理的流式消息缺少输出流")
+	}
+	reader.SetAutomaticClose()
+	defer reader.Close()
+	for {
+		chunk, err := reader.Recv()
+		if err != nil {
+			return endOfStream(err)
+		}
+		consume(chunk)
+	}
+}
+
+// 后台任务可能跨回合。执行时取发起会话的审批模式，不能使用当前界面选中的会话。
+func (s *Service) subAgentApprover(sessionID string, def store.SubAgent) agent.Approver {
+	if !def.AllowBash {
+		return nil
+	}
+	return func(ctx context.Context, req agent.ApprovalRequest) (agent.Decision, error) {
+		session, err := s.store.GetSession(ctx, sessionID)
+		if err != nil {
+			return agent.Decision{}, fmt.Errorf("读取子代理审批模式失败: %w", err)
+		}
+		return s.approver.requestFor(ctx, sessionID, session.Approval, req, def.ID, def.Name)
+	}
+}
+
+// 复用主会话的工作目录和命令方言；不以 PolicyExec 放行其它命令工具。
+func subAgentBuiltins(workDir, shellID string, allowBash bool) []agent.Tool {
 	all := tools.Builtin(tools.BuiltinOptions{WorkDir: workDir, ShellID: shellID})
 	out := make([]agent.Tool, 0, len(all))
 	for _, item := range all {
-		if item.Policy == agent.PolicyRead {
+		if item.Policy == agent.PolicyRead || (allowBash && item.Name == "bash" && item.Policy == agent.PolicyExec) {
 			out = append(out, item)
 		}
 	}
@@ -319,19 +446,8 @@ func formatSubAgentTask(task subagent.Task) string {
 	case subagent.StatusFailed:
 		b.WriteString("失败原因：\n")
 		b.WriteString(task.Error)
-	default:
-		b.WriteString("任务仍在运行，稍后再回读。")
+	case subagent.StatusStopped:
+		b.WriteString("任务已停止。")
 	}
 	return b.String()
-}
-
-// clampSeconds 把秒数收敛到区间内。
-func clampSeconds(value, low, high int) time.Duration {
-	if value < low {
-		value = low
-	}
-	if value > high {
-		value = high
-	}
-	return time.Duration(value) * time.Second
 }

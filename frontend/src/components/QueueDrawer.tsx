@@ -19,7 +19,7 @@ interface Props {
   sessionId: string
   items: QueuedItem[]
   onMove: (item: QueuedItem, direction: -1 | 1) => Promise<void>
-  /** 点某一项的「引导」：把它提到队头并打断当前回合。 */
+  /** 转为本轮引导，等待当前工具完成。 */
   onSteer: (item: QueuedItem) => void
   /** 点某一项的「编辑」：打开编辑器原地改正文与附件。 */
   onEdit: (item: QueuedItem) => void
@@ -31,7 +31,7 @@ interface Props {
  * 排队消息抽屉。
  *
  * 默认收起，只显示一行「排队 N 条」；展开后铺平列出每一条，
- * 上移/下移只改变执行顺序；引导还会中断当前回合。
+ * 上移/下移只改变同类消息的顺序；引导在当前回合追加输入。
  *
  * 队列里的**每一条都是等待态**，包括队头：正在执行的那条不在这个列表里
  * （后端 finishRun 已经把它取走了）。因此每条都可以取消、编辑。
@@ -136,25 +136,22 @@ export default function QueueDrawer({ sessionId, items, onSteer, onEdit, onCance
                 </span>
                 <span className="queue-order">
                   <button type="button" className="msg-action" title="上移" aria-label="上移"
-                    disabled={moving || !item.localId || index === 0} onClick={() => void move(item, -1)}>
+                    disabled={moving || !item.localId || index === 0 || !!item.steering !== !!items[index - 1].steering} onClick={() => void move(item, -1)}>
                     <ArrowUpOutlined />
                   </button>
                   <button type="button" className="msg-action" title="下移" aria-label="下移"
-                    disabled={moving || !item.localId || index === items.length - 1} onClick={() => void move(item, 1)}>
+                    disabled={moving || !item.localId || index === items.length - 1 || !!item.steering !== !!items[index + 1].steering} onClick={() => void move(item, 1)}>
                     <ArrowDownOutlined />
                   </button>
                 </span>
-                {/*
-                 * 每一条都能「引导」：队头那条同样需要立刻打断当前回合。
-                 * （早前我误以为队头不需引导而只给 index>0 渲染，是错的。）
-                 */}
                 <button
                   type="button"
                   className="queue-steer"
-                  title="插到队头并打断当前回合"
+                  disabled={item.steering}
+                  title="当前工具完成后追加到本轮"
                   onClick={() => onSteer(item)}
                 >
-                  <ThunderboltOutlined /> 引导
+                  <ThunderboltOutlined /> {item.steering ? '待引导' : '引导'}
                 </button>
                 <button
                   type="button"

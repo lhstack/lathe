@@ -1,0 +1,30 @@
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { EVENT_SUBAGENT, onEvent, type SubagentPayload, type SubagentRun } from '../api/events'
+import type { SubagentLink } from '../types/chat'
+
+/** ChatPanel 按会话 ID 挂载。事件和挂载查询共用任务版本，不取决于主轮是否还在运行。 */
+export function useSubagentRuns(sessionId: string) {
+  const revisions = useRef(new Map<string, number>())
+  const [runs, setRuns] = useState(new Map<string, SubagentRun>())
+  const [links, setLinks] = useState<SubagentLink[]>([])
+  const receive = useCallback((next: SubagentPayload) => {
+    if (next.sessionId !== sessionId || (revisions.current.get(next.id) ?? 0) >= next.revision) return
+    // 删除标记只保留版本，不保留提示词或正文，防止晚到的旧查询复活卡片。
+    revisions.current.set(next.id, next.revision)
+    setRuns((current) => {
+      const updated = new Map(current)
+      if (next.removed) updated.delete(next.id)
+      else updated.set(next.id, next)
+      return updated
+    })
+    setLinks((current) => {
+      const found = current.some((link) => link.id === next.id)
+      if (next.removed || next.status !== 'running') return found ? current.filter((link) => link.id !== next.id) : current
+      if (found) return current
+      return [...current, { id: next.id, sessionId, name: next.name, prompt: next.prompt }]
+    })
+  }, [sessionId])
+
+  useEffect(() => onEvent<SubagentPayload>(EVENT_SUBAGENT, receive), [receive])
+  return { runs, links, receive }
+}

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -29,7 +30,7 @@ func newTestApp(t *testing.T) (*App, *store.Store) {
 		}
 	})
 
-	cfg := &config.Config{DataDir: t.TempDir(), WorkDir: t.TempDir()}
+	cfg := &config.Config{DataDir: t.TempDir(), WorkDir: t.TempDir(), DeviceIDPath: filepath.Join(t.TempDir(), ".lathe-device-id")}
 	app := NewApp(cfg, st)
 	app.ctx = ctx
 	app.AttachService(chat.NewService(st, app, cfg))

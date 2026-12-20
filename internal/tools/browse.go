@@ -69,7 +69,6 @@ type FileContent struct {
 
 // List 列出目录内容。rawPath 为空表示工作区根目录。
 func (b *Browser) List(rawPath string) (DirListing, error) {
-	rawPath = strings.TrimSpace(rawPath)
 	if rawPath == "" {
 		rawPath = "."
 	}
@@ -407,7 +406,6 @@ type RawFile struct {
 // 这个给 read_img/read_video/read_audio 用（它们要原始字节自己编码）。
 // 两者共用同一套 workspace 边界，越界路径一律报错。
 func (b *Browser) ReadRaw(rawPath string) (RawFile, error) {
-	rawPath = strings.TrimSpace(rawPath)
 	if rawPath == "" {
 		return RawFile{}, errors.New("path is required")
 	}

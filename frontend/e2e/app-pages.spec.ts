@@ -36,6 +36,277 @@ async function openApp(page: Page, viewport = { width: 1440, height: 1000 }, tra
   await expect(page.locator('.msg-assistant').first()).toBeVisible()
 }
 
+for (const transport of ['wails', 'web']) {
+  test(`${transport}: session handoff keeps the finished reply settled while a task starts`, async ({ page }) => {
+    await page.goto(`/e2e/app.html?switchSessions&fourTurns=1&transport=${transport}`)
+    await expect(page.locator('.msg-assistant')).toHaveCount(4)
+    await page.evaluate(() => {
+      const handlers = window.__e2eHandlers
+      const state = handlers.SessionRunState
+      handlers.SessionRunState = async (id) => id === 'second-session'
+        ? { running: true, activeUserSeq: 0, queueRevision: 5, pending: 0 }
+        : state(id)
+    })
+    await page.locator('.session-row-title').filter({ hasText: '另一段长对话' }).click()
+    const replies = page.locator('.msg-assistant[data-turn="4"]')
+    const previous = replies.first()
+    await expect(page.locator('.composer-actions .stop-btn').filter({ hasText: '停止' })).toBeVisible()
+    await expect(previous).toBeVisible()
+    await page.evaluate(() => {
+      const sessionId = 'second-session'
+      const task = { id: 'cmd-5', kind: 'command', name: 'test', status: 'ok', exitCode: 0, startedAt: 1000, finishedAt: 2000 }
+      window.__e2eEmit('agent:task', { sessionId, seq: 9, messageId: 'task-9', task, content: '任务结果' })
+      window.__e2eEmit('agent:queued', { sessionId, running: true, activeUserSeq: 9, pending: 0, queueRevision: 6 })
+      window.__e2eEmit('agent:delta', { sessionId, userSeq: 9, content: '正在分析' })
+    })
+    await expect(replies).toHaveCount(2)
+    const next = replies.nth(1)
+    await expect(next).toContainText('正在分析')
+    await page.evaluate(() => {
+      const sessionId = 'second-session'
+      window.__e2eEmit('agent:done', { sessionId, userSeq: 9, seq: 10, messageId: 'a10', content: '分析完成', queueRevision: 7 })
+      window.__e2eEmit('agent:queued', { sessionId, running: false, activeUserSeq: 0, pending: 0, queueRevision: 8 })
+    })
+    await expect(next).toContainText('分析完成')
+    await expect(previous.locator('.msg-actions')).toHaveCount(1)
+    await expect(previous.locator('.caret')).toHaveCount(0)
+  })
+
+  test(`${transport}: restoring an active task appends to its existing reply`, async ({ page }) => {
+    await page.goto(`/e2e/app.html?switchSessions&fourTurns=1&running&transport=${transport}`)
+    await expect(page.locator('.msg-assistant')).toHaveCount(4)
+    await page.evaluate(() => {
+      const api = window.__e2eHandlers
+      const list = api.ListMessagePage
+      api.ListMessagePage = async (...args) => {
+        const history = await list(...args) as { messages: Record<string, unknown>[] }
+        if (args[0] !== 'second-session') return history
+        const task = { id: 'restore-task', kind: 'command', status: 'ok', name: 'test', exitCode: 0, startedAt: 1000, finishedAt: 2000 }
+        history.messages = history.messages.map((row) => {
+          if (row.seq === 7) return { ...row, role: 'task', task, content: '任务已完成' }
+          if (row.seq === 8) return { ...row, content: '已记录的分析' }
+          return row
+        })
+        return history
+      }
+    })
+    await page.locator('.session-row-title').filter({ hasText: '另一段长对话' }).click()
+    const reply = page.locator('.msg-task + .msg-assistant[data-turn="3"]')
+    await expect(page.locator('.chat-turn-label')).toContainText('/ 3 轮')
+    await expect(page.locator('.msg-task')).toHaveCount(1)
+    await expect(reply.locator('.caret')).toHaveCount(1)
+    const turn = { sessionId: 'second-session', userSeq: 7 }
+    await page.evaluate((turn) => window.__e2eEmit('agent:delta', { ...turn, content: '，继续分析' }), turn)
+    await expect(reply).toHaveCount(1)
+    await expect(reply).toContainText('已记录的分析，继续分析')
+    await page.evaluate((turn) => window.__e2eEmit('agent:done', {
+      ...turn, queueRevision: 2, seq: 9, messageId: 'a9', content: '已记录的分析，继续分析。',
+    }), turn)
+    await expect(reply.locator('.msg-actions')).toHaveCount(1)
+    await expect(page.locator('.caret')).toHaveCount(0)
+    await expect(reply).toHaveCount(1)
+  })
+
+  test(`${transport}: background task notifications stay in their own conversation and start a separate reply`, async ({ page }, testInfo) => {
+    const errors: string[] = []
+    page.on('pageerror', (error) => errors.push(error.message))
+    await page.setViewportSize({ width: 1440, height: 900 })
+    await page.goto(`/e2e/app.html?switchSessions&fourTurns=1&transport=${transport}`)
+    await expect(page.locator('.msg-assistant')).toHaveCount(4)
+    const sessionId = 'e2e-session'
+    const task = { kind: 'command', id: 'cmd-1', name: 'npm run build', status: 'failed', exitCode: 7, startedAt: 1767225600000, finishedAt: 1767225603000 }
+    const notice = { sessionId, task, seq: 9, messageId: 'notice-9', content: 'build failed <b>literal</b>' }
+    await page.evaluate((notice) => {
+      window.__e2eEmit('agent:task', { ...notice, sessionId: 'second-session', content: 'another session' })
+      window.__e2eEmit('agent:queued', { sessionId: notice.sessionId, running: true, pending: 0, queueRevision: 2, tasks: [notice.task] })
+    }, notice)
+    const card = page.locator('.msg-task')
+    await expect(card).toHaveCount(1)
+    await expect(card).toContainText('等待处理')
+    await expect(page.locator('.queue-head')).toHaveCount(0)
+    await expect(page.locator('.session-row').filter({ hasText: '另一段长对话' }).locator('.session-state')).toHaveText('进行中')
+    await page.evaluate((notice) => {
+      const { sessionId, seq } = notice
+      window.__e2eEmit('agent:task', notice)
+      window.__e2eEmit('agent:queued', { sessionId, running: true, pending: 0, queueRevision: 3 })
+      window.__e2eEmit('agent:delta', { sessionId, userSeq: seq, content: '分析中' })
+    }, notice)
+    await expect(page.locator('.composer-actions .stop-btn').filter({ hasText: '停止' })).toBeVisible()
+    await expect(card).toHaveCount(1)
+    await expect(card).not.toContainText('等待处理')
+    await expect(card).toContainText('后台命令执行失败')
+    await expect(card).toContainText('退出码 7')
+    await expect(card.locator('pre')).toHaveCount(0)
+    await card.getByRole('button').click()
+    await expect(card.locator('pre')).toHaveText(notice.content)
+    await expect(card.locator('b')).toHaveCount(0)
+    await page.evaluate((sessionId) => {
+      window.__e2eEmit('agent:done', { sessionId, userSeq: 9, seq: 10, messageId: 'a10', content: '构建失败，已确认原因。', queueRevision: 4 })
+    }, sessionId)
+    await expect(page.locator('.msg-task + .msg-assistant')).toContainText('构建失败，已确认原因。')
+    await expect(page.locator('.msg-user')).toHaveCount(4)
+    await expect(page.locator('.chat-turn-label')).toContainText('/ 4 轮')
+    await expect(page.locator('.msg-assistant[data-turn="4"]')).toHaveCount(2)
+    await expect(page.locator('.composer-actions .stop-btn')).toHaveCount(0)
+    await page.locator('.thread-virtual').press('End')
+    await expect(page.locator('.msg-task + .msg-assistant')).toBeInViewport()
+    await checkLayout(page)
+    await page.screenshot({ path: testInfo.outputPath('task-notice.png') })
+
+    // 切走后从历史恢复通知：前后助手回复不能合并，也不能变成用户消息。
+    await page.evaluate(() => {
+      const handlers = window.__e2eHandlers
+      const list = handlers.ListMessagePage
+      handlers.ListMessagePage = async (...args) => {
+        const page = await list(...args) as { messages: Array<Record<string, unknown>> }
+        if (args[0] === 'second-session') {
+          const task = { kind: 'subagent', id: 'sub-2', name: 'reviewer', status: 'success', startedAt: 1000, finishedAt: 2000 }
+          page.messages.push({ ...page.messages[0], role: 'task', id: 'nt', seq: 9, task, content: '仅检查了两个文件' },
+            { ...page.messages[1], role: 'assistant', id: 'na', seq: 10, content: '审查结束。' })
+        }
+        return page
+      }
+    })
+    await page.locator('.session-row-title').filter({ hasText: '另一段长对话' }).click()
+    await expect(card).toHaveCount(1)
+    await expect(card).toContainText('子代理已完成')
+    await expect(card).toContainText('reviewer')
+    await expect(page.locator('.msg-assistant')).toHaveCount(5)
+    await expect(page.locator('.msg-task + .msg-assistant[data-turn="4"]')).toContainText('审查结束。')
+    await expect(page.locator('.chat-turn-label')).toContainText('/ 4 轮')
+    await card.getByRole('button').click()
+    await expect(card.locator('pre')).toHaveText('仅检查了两个文件')
+    expect(errors).toEqual([])
+  })
+}
+
+for (const transport of ['wails', 'web']) {
+  test(`${transport}: subagent output, waiting and failure share the same expanded card`, async ({ page }, testInfo) => {
+    const errors: string[] = []
+    page.on('pageerror', (error) => errors.push(error.message))
+    await page.setViewportSize({ width: 1440, height: 900 })
+    await page.goto(`/e2e/app.html?switchSessions&fourTurns=1&transport=${transport}`)
+    await expect(page.locator('.msg-assistant')).toHaveCount(4)
+    const sessionId = 'e2e-session'
+    const run = { sessionId, id: 'job-1', originId: 'message-7', name: 'test', prompt: '检查会话切换时的输出',
+      revision: 2, status: 'running', startedAt: Date.now() - 1500, content: '**第一段**', reasoning: '等待工具',
+      tools: [{ sessionId, callId: 'r', index: 0, toolName: 'read', arguments: '{"path":"main.go"}', status: 'running' }] }
+    await page.evaluate((run) => {
+      window.__e2eEmit('agent:subagent', run)
+      window.__e2eEmit('agent:subagent', { ...run, id: 'job-2', prompt: '并行任务', content: '另一项内容' })
+      window.__e2eEmit('agent:subagent', { ...run, id: 'job-3', sessionId: 'second-session', content: '跨会话' })
+    }, run)
+    const cards = page.locator('.msg-task')
+    const card = page.locator('[data-task-id="job-1"]')
+    await expect(cards).toHaveCount(2)
+    await expect(card).toContainText('正在调用 read')
+    await expect(card.locator('.subagent-transcript')).toHaveCount(0)
+    await expect(page.locator('.chat-turn-label')).toContainText('/ 4 轮')
+    await expect(page.locator('.composer-actions .stop-btn')).toHaveCount(0)
+    await page.locator('.chat-head').getByText('轨迹', { exact: true }).click()
+    await page.locator('.context-toggle-btn').click()
+    await expect(page.locator('.subagent-link')).toHaveCount(2)
+    await page.locator('.subagent-link').filter({ hasText: run.prompt }).click()
+    await expect(card.locator('.msg-task-head')).toBeInViewport({ ratio: 1 })
+    await expect(card.locator('.md-body strong')).toBeInViewport({ ratio: 1 })
+    await expect(card.locator('.md-body strong')).toHaveText('第一段')
+    await expect(card).not.toContainText('另一项内容')
+    await card.locator('.reasoning-toggle').click()
+    await card.locator('.tool-group-head').click()
+    await card.locator('.tool-head').click()
+    await expect(card.locator('.tool-cancel')).toHaveCount(0)
+    const node = await card.elementHandle()
+    const result = { ...run, tools: [{ ...run.tools[0], status: 'ok', content: '工具输出' }],
+      content: '**第一段**\n\n部分输出', reasoning: '已读取文件' }
+    await page.evaluate((run) => {
+      window.__e2eEmit('agent:subagent', { ...run, revision: 3, content: '应撤回' })
+      window.__e2eEmit('agent:subagent', { ...run, revision: 4, retry: 1 })
+      window.__e2eEmit('agent:subagent', { ...run, revision: 3, content: '乱序旧内容' })
+      window.__e2eEmit('agent:subagent', { ...run, id: 'job-2', revision: 5, removed: true })
+      window.__e2eEmit('agent:subagent', { ...run, id: 'job-2', revision: 4 })
+    }, result)
+    await expect(card).toContainText('第 1 次重试')
+    await expect(card.locator('.reasoning-body')).toHaveText('已读取文件')
+    await expect(card.locator('.tool-output')).toHaveText('工具输出')
+    await expect(card.locator('.md-body')).toContainText('部分输出')
+    await expect(cards).toHaveCount(1)
+    const task = { id: run.id, name: run.name, kind: 'subagent', startedAt: run.startedAt, status: 'failed', finishedAt: Date.now() }
+    await page.evaluate(({ task, result }) => {
+      window.__e2eEmit('agent:subagent', { ...result, status: task.status, finishedAt: task.finishedAt, revision: 5, error: '子代理请求失败' })
+      window.__e2eEmit('agent:queued', { sessionId: result.sessionId, queueRevision: 2, running: true, pending: 0, tasks: [task] })
+    }, { task, result })
+    await expect(cards).toHaveCount(1)
+    await expect(card).toContainText('等待处理')
+    await expect(card.locator('.msg-error')).toHaveText('子代理请求失败')
+    await expect(page.locator('.subagent-link')).toHaveCount(0)
+    await page.evaluate(({ task, sessionId }) => {
+      window.__e2eEmit('agent:task', { sessionId, task, messageId: 'task-9', seq: 9, content: '子代理请求失败' })
+      window.__e2eEmit('agent:queued', { sessionId, queueRevision: 3, running: true, pending: 0 })
+      window.__e2eEmit('agent:delta', { sessionId, userSeq: 9, content: '主助手继续' })
+      window.__e2eEmit('agent:done', { sessionId, queueRevision: 4, userSeq: 9, messageId: 'a10', seq: 10, content: '主助手继续' })
+    }, { task, sessionId })
+    await expect(card).not.toContainText('等待处理')
+    await expect(page.locator('.msg-task + .msg-assistant[data-turn="4"]')).toContainText('主助手继续')
+    await expect(page.locator('.chat-turn-label')).toContainText('/ 4 轮')
+    await expect(cards).toHaveCount(1)
+    await expect(card.getByText('子代理执行失败', { exact: true })).toHaveCount(1)
+    expect(await card.evaluate((current, old) => current === old, node)).toBe(true)
+    await expect(card.locator('.msg-task-head')).toHaveAttribute('aria-expanded', 'true')
+    await expect(card.locator('.tool-output')).toHaveText('工具输出')
+    await expect(card.locator('.reasoning-body')).toHaveText('已读取文件')
+    await expect(card.locator('.msg-error')).toHaveCount(1)
+    await expect(card.locator('.md-body')).not.toContainText('工具输出')
+    await expect(page.locator('.msg-assistant').last()).not.toContainText('部分输出')
+    await page.locator('.thread-virtual').press('End')
+    await expect(card.locator('.msg-error')).toBeInViewport({ ratio: 1 })
+    await expect(card.locator('.msg-task-meta')).toBeInViewport({ ratio: 1 })
+    await checkLayout(page)
+    await page.screenshot({ path: testInfo.outputPath('subagent-failure-in-place.png') })
+    expect(errors).toEqual([])
+  })
+
+  test(`${transport}: subagent snapshots recover on switch and never overwrite newer output`, async ({ page }) => {
+    const errors: string[] = []
+    page.on('pageerror', (error) => errors.push(error.message))
+    await page.setViewportSize({ width: 1440, height: 900 })
+    await page.goto(`/e2e/app.html?switchSessions&fourTurns=1&transport=${transport}`)
+    await expect(page.locator('.msg-assistant')).toHaveCount(4)
+    await page.evaluate(() => {
+      const handlers = window.__e2eHandlers
+      const state = handlers.SessionRunState
+      handlers.SessionRunState = async (sessionId) => {
+        const base = await state(sessionId) as object
+        if (sessionId !== 'second-session') return base
+        const run = { sessionId, id: 'restore', originId: 'second-message-7', name: 'reviewer', status: 'running',
+          startedAt: Date.now(), revision: 3, prompt: '恢复任务', content: '延迟的旧快照' }
+        window.__e2eEmit('agent:subagent', { ...run, content: '实时内容', revision: 5 })
+        return { ...base, subagents: [run, { ...run, id: 'other', content: '快照恢复的内容' }] }
+      }
+    })
+    await page.locator('.session-row-title').filter({ hasText: '另一段长对话' }).click()
+    const card = page.locator('[data-task-id="restore"]')
+    const other = page.locator('[data-task-id="other"]')
+    await expect(page.locator('.msg-task')).toHaveCount(2)
+    await card.locator('.msg-task-head').click()
+    await other.locator('.msg-task-head').click()
+    await expect(card.locator('.md-body')).toHaveText('实时内容')
+    await expect(other.locator('.md-body')).toHaveText('快照恢复的内容')
+    await page.locator('.session-row-title').filter({ hasText: 'E2E 会话' }).click()
+    await expect(page.locator('.msg-task')).toHaveCount(0)
+    await expect(page.locator('.msg-assistant')).toHaveCount(4)
+    await page.locator('.session-row-title').filter({ hasText: '另一段长对话' }).click()
+    await expect(page.locator('.msg-task')).toHaveCount(2)
+    await page.setViewportSize({ width: 390, height: 844 })
+    await page.getByRole('button', { name: '打开会话状态面板' }).click()
+    await page.locator('.subagent-link').first().click()
+    await expect(page.locator('.subagent-transcript')).toBeInViewport()
+    await expect(page.locator('.ant-drawer-content-wrapper:visible')).toHaveCount(0)
+    const overflow = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)
+    expect(overflow).toBeLessThanOrEqual(1)
+    expect(errors).toEqual([])
+  })
+}
+
 async function currentTurn(page: Page) {
   return page.locator('.chat-turn-label').evaluate((element) => Number(element.textContent?.match(/第 (\d+) \/ (\d+) 轮/)?.[1] ?? 0))
 }
@@ -232,6 +503,15 @@ async function scrollToHistoryStart(page: Page) {
   await thread.hover({ position: { x: 6, y: 10 } })
   await page.mouse.wheel(0, -await thread.evaluate(el => el.scrollHeight))
   await expect.poll(() => thread.evaluate(el => el.scrollTop)).toBeLessThanOrEqual(1)
+}
+
+// 「回到底部」在收到滚轮输入时就会出现。等本次位移走完，再记录阅读位置。
+async function wheelThreadUp(page: Page, pixels: number) {
+  const thread = page.locator('.thread-virtual')
+  await thread.hover()
+  const start = await thread.evaluate(el => el.scrollTop)
+  await page.mouse.wheel(0, -pixels)
+  await expect.poll(() => thread.evaluate(el => el.scrollTop)).toBeCloseTo(start - pixels, 0)
 }
 
 async function expectThreadBottom(page: Page) {
@@ -710,8 +990,7 @@ test('switching to an active session opens the end of its multi-screen live repl
   await expect(thread.locator('.caret')).toBeInViewport()
   await expect(thread.getByText('第二个会话的最后一行', { exact: true })).toBeInViewport()
   await expectThreadBottom(page)
-  await thread.hover()
-  await page.mouse.wheel(0, -250)
+  await wheelThreadUp(page, 250)
   const back = page.locator('.scroll-bottom')
   await expect(back).toHaveText('回到底部')
   const line = thread.getByText('第二个会话的最后一行', { exact: true })
@@ -826,8 +1105,7 @@ test('streaming follows reflow but waits for the reader to return to the bottom'
   await append('\n\n换行后继续', '换行后继续')
   await expectThreadBottom(page)
 
-  await thread.hover()
-  await page.mouse.wheel(0, -180)
+  await wheelThreadUp(page, 180)
   await expect(back).toBeVisible()
   const readingTop = await thread.evaluate((el) => el.scrollTop)
   await append('\n\n第一行\n\n第二行\n\n第三行', '第三行')
@@ -1298,6 +1576,11 @@ test('mobile expanded tool calls are capped and release scrolling to the convers
   expect(metrics.scrollHeight).toBeGreaterThan(metrics.height)
 
   const conversation = page.locator('.thread-virtual')
+  // 展开本身不退出跟随。先在工具组外上翻，给内层到底后的滚动接力留出距离。
+  await expectThreadBottom(page)
+  await expect(page.locator('.scroll-bottom')).toHaveCount(0)
+  await conversation.hover({ position: { x: 5, y: 60 } })
+  await page.mouse.wheel(0, -80)
   await expect.poll(() => conversation.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop)).toBeGreaterThan(60)
   await tools.evaluate((element) => { element.scrollTop = element.scrollHeight })
   await expect(tools).toBeInViewport({ ratio: 0.95 })
@@ -2061,6 +2344,21 @@ for (const transport of ['wails', 'web'] as const) {
       await expect(page.locator('.caret, .composer-actions .stop-btn')).toHaveCount(0)
     })
 
+    test('done with more pending during history load leaves the previous reply settled', async ({ page }) => {
+      await page.goto(`${fixture}&running&unevenHistory&holdHistory`)
+      await selectSecond(page)
+      await page.waitForFunction(() => window.__e2eCalls.some(c => c.method === 'ListMessagePage' && c.args[0] === 'second-session'))
+      await page.evaluate((turn) => {
+        window.__e2eEmit('agent:done', { ...turn, content: '交接前已完成', more: true, queueRevision: 2 })
+      }, second)
+      await expect(page.locator('.composer-actions .stop-btn').filter({ hasText: '停止' })).toBeVisible()
+      await page.evaluate(() => window.dispatchEvent(new Event('release-history')))
+      const reply = page.locator('.msg-assistant[data-turn="18"]')
+      await expect(reply).toContainText('交接前已完成')
+      await expect(reply.locator('.msg-actions')).toHaveCount(1)
+      await expect(reply.locator('.caret')).toHaveCount(0)
+    })
+
     test('done before the first live delta prevents a stale running tail', async ({ page }) => {
       await page.goto(`${fixture}&running&unevenHistory&holdHistory`)
       await selectSecond(page)
@@ -2128,12 +2426,14 @@ for (const transport of ['wails', 'web'] as const) {
       await selectSecond(page)
       await page.waitForFunction(() => Boolean(window.__releaseQueueRequest))
       await page.evaluate(() => window.__e2eEmit('agent:queued', {
-        sessionId: 'second-session', queueRevision: 3, running: true, pending: 1, items: [{ localId: 'q', content: '待取消' }],
+        sessionId: 'second-session', queueRevision: 3, running: true, activeUserSeq: 9, pending: 1, items: [{ localId: 'q', content: '待取消' }],
       }))
       await expect(page.locator('.queue-head')).toBeVisible()
       await page.evaluate(() => window.__releaseQueueRequest?.())
       await expect(page.locator('.thread-virtual')).toBeVisible()
       await expect(page.locator('.queue-head')).toBeVisible()
+      // 第 5 轮已开始，历史仍只包含前 4 轮。
+      await expect(page.locator('.msg-assistant[data-turn="4"] .msg-actions')).toHaveCount(1)
       await page.evaluate(() => {
         const sessionId = 'second-session'
         window.__e2eEmit('agent:user', { sessionId, seq: 300, messageId: 'u', content: '本轮' })
@@ -2310,11 +2610,10 @@ for (const transport of ['wails', 'web'] as const) {
       await page.goto(fixture)
       await expectThreadBottom(page)
       const thread = page.locator('.thread-virtual')
-      await thread.hover()
-      await page.mouse.wheel(0, -240)
+      await wheelThreadUp(page, 240)
       await expect(page.locator('.scroll-bottom')).toBeVisible()
-      await page.waitForFunction(() => (document.querySelector('.thread-virtual')?.scrollTop ?? 0) > 100)
       const top = await thread.evaluate((el) => el.scrollTop)
+      expect(top).toBeGreaterThan(100)
       await page.locator('.chat-head .ant-segmented').getByText('轨迹').click()
       await expect(page.locator('.trace-pane')).toBeVisible()
       await page.locator('.chat-head .ant-segmented').getByText('对话').click()
@@ -2389,6 +2688,8 @@ for (const transport of ['wails', 'web'] as const) {
     await expect(row.getByRole('link', { name: /气象公报/ })).toHaveAttribute('href', 'https://example.org/weather')
     await expect(row).toContainText('第 5 轮')
     await page.setViewportSize({ width: 390, height: 844 })
+    // resize 先改变视口，App 下一帧才移除桌面侧栏；此时行虽可见，却还不是手机布局。
+    await expect(page.locator('.app-shell')).toHaveClass(/\bno-sidebar\b/)
     await expect(row).toBeVisible()
     expect(await row.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
     expect(errors).toEqual([])
@@ -2407,7 +2708,7 @@ for (const transport of ['wails', 'web'] as const) {
         page.messages = page.messages.map((m) => m.seq === 8 && args[0] === 'e2e-session' ? { ...m, searches } : m)
         return page
       }
-      api.SessionRunState = async (id) => ({ running: id === 'second-session', queueRevision: 2, pending: 0,
+      api.SessionRunState = async (id) => ({ running: id === 'second-session', activeUserSeq: id === 'second-session' ? 7 : 0, queueRevision: 2, pending: 0,
         searches: id === 'second-session' ? [{ sessionId: id, userSeq: 7,
           search: { id: 'active', revision: 2, status: 'running', steps: [{ kind: 'search', query: '后台查询' }] } }] : [],
       })

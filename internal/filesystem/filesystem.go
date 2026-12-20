@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 
+	"lathe/internal/fileops"
 	"lathe/internal/textfile"
 	"lathe/internal/tools"
 )
@@ -322,12 +323,20 @@ func Move(rawPaths []string, rawDestination string) error {
 }
 
 func movePath(source, destination string) error {
-	if err := os.Rename(source, destination); err == nil {
-		return nil
+	if err := fileops.RenameNew(source, destination); !fileops.CrossDevice(err) {
+		return err
 	}
-	if err := copyEntry(source, destination); err != nil {
-		_ = os.RemoveAll(destination)
+	stage, err := os.MkdirTemp(filepath.Dir(destination), ".lathe-move-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(stage)
+	tmp := filepath.Join(stage, "entry")
+	if err := copyEntry(source, tmp); err != nil {
 		return fmt.Errorf("跨卷移动复制失败：%w", err)
+	}
+	if err := fileops.RenameNew(tmp, destination); err != nil {
+		return fmt.Errorf("提交跨卷移动失败：%w", err)
 	}
 	if err := os.RemoveAll(source); err != nil {
 		return fmt.Errorf("文件已复制到目标，但无法删除源文件：%w", err)

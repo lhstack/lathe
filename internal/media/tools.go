@@ -53,6 +53,7 @@ type AttachmentProvider interface {
 
 // Options 控制媒体工具的装配。
 type Options struct {
+	ValidateAudio func(string) error
 	// Loader 接收读到的模态内容，供中间件注入。
 	Loader *Loader
 	// Attachments 提供本轮消息里可读的附件。
@@ -211,8 +212,8 @@ func readMedia(
 			return "", fmt.Errorf("参数不是合法 JSON：%w", err)
 		}
 	}
-	path := strings.TrimSpace(in.Path)
-	if path == "" {
+	path := in.Path
+	if strings.TrimSpace(path) == "" {
 		return "", errors.New("path 不能为空：请给出工作区相对路径，或本轮消息里列出的附件路径")
 	}
 	if err := ctx.Err(); err != nil {
@@ -228,6 +229,11 @@ func readMedia(
 			"或直接在回答里说明你无法查看它。",
 			source.label, source.mimeType, toolNameOf(kind)), nil
 	}
+	if kind == KindAudio && opts.ValidateAudio != nil {
+		if err := opts.ValidateAudio(source.mimeType); err != nil {
+			return "", err
+		}
+	}
 	if source.size > maxBytes {
 		return fmt.Sprintf("%s 有 %.1f MB，超过 %d MB 上限，无法读入上下文。"+
 			"可以先用其他工具压缩或截取后再试。",
@@ -235,6 +241,9 @@ func readMedia(
 	}
 
 	data, err := source.load()
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
 	if err != nil {
 		// 读不出来不让它中断整轮：模型拿到原因后可以改用其他方式
 		// （例如让用户重新发送附件，或换一个路径）。
@@ -258,6 +267,10 @@ func readMedia(
 	part, err := DirectInput(kind, source.mimeType, encoded)
 	if err != nil {
 		return "", err
+	}
+	// 登记与单次取消建立明确的提交边界，避免显示已取消却仍注入到下一次请求。
+	if agent.FinishToolCall(ctx) || ctx.Err() != nil {
+		return "", ctx.Err()
 	}
 	if opts.Loader != nil {
 		opts.Loader.Record(callIDFrom(ctx), []schema.MessageInputPart{part})

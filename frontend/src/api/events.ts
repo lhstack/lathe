@@ -4,12 +4,16 @@ import type { MessageAttachment } from './backend'
 
 export const EVENT_DELTA = 'agent:delta'
 export const EVENT_USER = 'agent:user'
+export const EVENT_COMMAND = 'agent:command'
+export const EVENT_TASK = 'agent:task'
+export const EVENT_SUBAGENT = 'agent:subagent'
 export const EVENT_TOOL = 'agent:tool'
 export const EVENT_SEARCH = 'agent:search'
 export const EVENT_DONE = 'agent:done'
 export const EVENT_ERROR = 'agent:error'
 export const EVENT_SUMMARIZE = 'agent:summarize'
 export const EVENT_APPROVAL = 'agent:approval'
+export const EVENT_APPROVAL_CLOSED = 'agent:approval-closed'
 export const EVENT_USAGE = 'agent:usage'
 export const EVENT_TODOS = 'agent:todos'
 export const EVENT_ASK = 'agent:ask'
@@ -54,6 +58,8 @@ export interface DeltaPayload {
 }
 
 export interface UserPayload {
+  /** 当前轮内的用户补充输入，不重置助手、审批或计时。 */
+  inTurnSeq?: number
   continuedSeq?: number
   sessionId: string
   /** 新版回执携带落库正文（仅附件时为空串）与附件元数据。 */
@@ -70,6 +76,60 @@ export interface UserPayload {
    * 空值表示这条消息不是由前端输入框发出的（例如重新生成）。
    */
   localId?: string
+}
+
+export interface TaskNotice {
+  id: string
+  /** 发起任务的轮首消息 ID；旧通知不包含此字段。 */
+  originId?: string
+  kind: 'command' | 'subagent'
+  name: string
+  status: 'success' | 'failed' | 'stopped'
+  exitCode?: number
+  startedAt: number
+  finishedAt: number
+}
+
+export type CommandCard = Omit<TaskNotice, 'kind' | 'status'> & {
+  kind: 'command'
+  status: 'running' | TaskNotice['status']
+}
+
+interface SubagentIdentity {
+  sessionId: string
+  originId: string
+  id: string
+  revision: number
+}
+
+/** 仅供观测的累计快照。重试撤回时用整份新内容替换，不能追加到主对话。 */
+export interface SubagentRun extends SubagentIdentity {
+  removed?: false
+  name: string
+  prompt?: string
+  status: 'running' | TaskNotice['status']
+  startedAt: number
+  finishedAt?: number
+  content?: string
+  reasoning?: string
+  tools?: ToolPayload[]
+  omittedTools?: number
+  retry?: number
+  error?: string
+  messageId?: string
+}
+
+export type SubagentPayload = SubagentRun | (SubagentIdentity & { removed: true })
+
+/** 后台任务落库回执。只有独立续跑的首条通知启动一轮。 */
+export interface TaskPayload {
+  inTurnSeq?: number
+  sessionId: string
+  messageId: string
+  seq: number
+  continuedSeq?: number
+  task: TaskNotice
+  content: string
 }
 
 export interface ToolPayload {
@@ -117,7 +177,7 @@ export interface DonePayload {
   /**
    * 本轮结束后队列里还有下一条要执行。
    *
-   * 引导插队会先停当前回合，被停的回合会发一个 done；
+   * 普通队列交接会先发当前回合的 done；引导只追加输入，不结束本轮。
    * 若不带这个标志，前端会把整段结算掉（标「完成」、停止按钮消失、
    * streamId 清空），紧接着的 delta 又新建一个气泡——
    * 看起来就是「先完成了，然后又冒出回复」。
@@ -145,8 +205,14 @@ export interface SummarizePayload {
   summarizedUntil: number
 }
 
+export interface ApprovalClosedPayload {
+  sessionId: string
+  requestId: string
+}
+
 export interface ApprovalPayload {
   sessionId: string
+  subagentName?: string
   callId?: string
   requestId: string
   toolName: string
@@ -191,6 +257,8 @@ export interface CompactingPayload {
 
 /** 消息已进入排队、开始执行或队列变化，等当前回合结束后执行。 */
 export interface QueuedPayload {
+  /** 已落库的执行中轮首；仅占用执行槽或正在交接时为 0。 */
+  activeUserSeq: number
   queueRevision: number
   running: boolean
   sessionId: string
@@ -200,10 +268,12 @@ export interface QueuedPayload {
   steer: boolean
   /** 队列快照（按排队顺序）；为空表示队列已清空。 */
   items?: QueuedItem[]
+  tasks?: TaskNotice[]
 }
 
 /** 队列中的一条消息：尚未落库，只能用前端生成的占位 id 识别。 */
 export interface QueuedItem {
+  steering?: boolean
   webSearch?: boolean
   localId?: string
   content: string

@@ -1,6 +1,7 @@
 package hashline
 
 import (
+	"bytes"
 	"sort"
 	"strings"
 )
@@ -84,6 +85,10 @@ func ApplyEdit(
 	}
 
 	live := NormalizeFile(liveBytes)
+	// 展示时允许替换非法字节，编辑前必须验证编码和行尾可以无损往返。
+	if !bytes.Equal(EncodeBytes(live), liveBytes) {
+		return EditResult{}, newError("INVALID_ARGUMENT", "不能无损写回文件，请先确认编码并转换为统一换行的 UTF-8 或带 BOM 的 UTF-16")
+	}
 	liveTag := TagOfText(live.Text)
 	liveLines := SplitLines(live.Text)
 	trailingNewline := strings.HasSuffix(live.Text, "\n")
@@ -488,7 +493,7 @@ func positionStable(parsed *ParsedOps) bool {
 				continue
 			}
 			return false
-		case OpCut:
+		default: // REM、MV 和未来新操作均不可豁免版本检查。
 			return false
 		}
 	}

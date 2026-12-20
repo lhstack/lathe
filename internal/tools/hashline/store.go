@@ -188,6 +188,7 @@ func (s *Store) LatestMatchingText(sessionID, canonicalPath, text string) (Snaps
 	}
 	for _, snap := range history.versions {
 		if snap.Retained && snap.Text == text {
+			snap.SeenLines = copyLineSet(snap.SeenLines)
 			return snap, true
 		}
 	}
@@ -211,6 +212,7 @@ func (s *Store) LookupTag(sessionID, canonicalPath, tag string) (Snapshot, bool)
 	}
 	for _, snap := range history.versions {
 		if equalFoldASCII(snap.Tag, tag) {
+			snap.SeenLines = copyLineSet(snap.SeenLines)
 			return snap, true
 		}
 	}

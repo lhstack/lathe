@@ -26,7 +26,7 @@ import (
 // 结构演进只做「加列 / 加表」这类向后兼容的增量变更，
 // 由 ensureColumns 与 schema 里的 CREATE TABLE IF NOT EXISTS 共同保证旧库可用；
 // 需要破坏性重建时才升级版本号并在迁移里显式处理。
-const schemaVersion = 17
+const schemaVersion = 18
 
 // schema 是数据库表结构。
 //
@@ -113,6 +113,7 @@ CREATE TABLE IF NOT EXISTS messages (
 	tool_calls        TEXT NOT NULL DEFAULT '[]',
 	attachments       TEXT NOT NULL DEFAULT '[]',
 	searches          TEXT NOT NULL DEFAULT '[]',
+	task_notice       TEXT NOT NULL DEFAULT '',
 	feedback          TEXT NOT NULL DEFAULT '',
 	-- stopped 标记这条助手消息所属的回合是被用户主动停止的。
 	-- 它是数据库事实而不是界面状态：切会话后回合登记已消失，
@@ -132,7 +133,7 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 
 CREATE INDEX IF NOT EXISTS idx_messages_session_seq ON messages (session_id, seq);
-CREATE INDEX IF NOT EXISTS idx_messages_user_seq ON messages (session_id, seq) WHERE role = 'user';
+CREATE INDEX IF NOT EXISTS idx_messages_turn_seq ON messages (session_id, seq) WHERE role IN ('user', 'task');
 
 CREATE TABLE IF NOT EXISTS approvals (
 	id          TEXT PRIMARY KEY,
@@ -161,6 +162,7 @@ CREATE TABLE IF NOT EXISTS subagents (
 	provider_id TEXT NOT NULL DEFAULT '',
 	model_id    TEXT NOT NULL DEFAULT '',
 	instruction TEXT NOT NULL DEFAULT '',
+	allow_bash INTEGER NOT NULL DEFAULT 0,
 	created_at  INTEGER NOT NULL,
 	updated_at  INTEGER NOT NULL
 );
@@ -190,6 +192,8 @@ type columnAddition struct {
 var columnAdditions = []columnAddition{
 	{table: "models", column: "capabilities", def: "TEXT NOT NULL DEFAULT ''"},
 	{table: "messages", column: "searches", def: "TEXT NOT NULL DEFAULT '[]'"},
+	{table: "messages", column: "task_notice", def: "TEXT NOT NULL DEFAULT ''"},
+	{table: "subagents", column: "allow_bash", def: "INTEGER NOT NULL DEFAULT 0"},
 	{table: "messages", column: "attachments", def: "TEXT NOT NULL DEFAULT '[]'"},
 	// 旧库的供应商全部是 OpenAI 兼容协议，补列默认空串正好表示这一点。
 	{table: "providers", column: "protocol", def: "TEXT NOT NULL DEFAULT ''"},
@@ -279,13 +283,11 @@ func repairSummarizedBoundary(ctx context.Context, db *sql.DB, sessionID string,
 	if err != nil {
 		return err
 	}
-	if fixed <= 0 || fixed >= until {
-		// fixed >= until 说明连 prefix 内也找不到更早的轮次边界（整段只剩这一轮），
-		// 这种情况下没有可回退的位置，宁可不动。
+	if fixed >= until {
 		return nil
 	}
-	if _, err := tx.ExecContext(ctx,
-		`UPDATE sessions SET summarized_until = ? WHERE id = ?`, fixed, sessionID); err != nil {
+	// 第一轮中间的坏边界没有更早的合法位置：回放全部原文，不能同时保留重复摘要。
+	if _, err := tx.ExecContext(ctx, `UPDATE sessions SET summarized_until=?, summary=CASE WHEN ?=0 THEN '' ELSE summary END, context_used=0 WHERE id=?`, fixed, fixed, sessionID); err != nil {
 		return fmt.Errorf("store: repair summary boundary: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -309,7 +311,7 @@ func replayStartsAtUserTx(ctx context.Context, tx *sql.Tx, sessionID string, unt
 	if err != nil {
 		return false, fmt.Errorf("store: read first replayed message: %w", err)
 	}
-	return role == "user", nil
+	return isTurnStart(role), nil
 }
 
 // ensureColumns 把尚未存在的列补上。
@@ -499,6 +501,7 @@ type SubAgent struct {
 	ProviderID  string `json:"providerId"`
 	ModelID     string `json:"modelId"`
 	Instruction string `json:"instruction"`
+	AllowBash   bool   `json:"allowBash"`
 	CreatedAt   int64  `json:"createdAt"`
 	UpdatedAt   int64  `json:"updatedAt"`
 }
@@ -545,6 +548,15 @@ type storedToolCall struct {
 	Metadata *ToolReplay `json:"metadata,omitempty"`
 }
 
+// 只有独立续跑的首条通知是轮首；其余结果属于已有轮次，不能切开工具记录。
+const RoleTask = "task"
+// RoleSteer 是当前执行中的用户补充输入，不是下一次执行的轮首。
+const RoleSteer = "steer"
+
+const RoleTaskResult = "task_result"
+
+func isTurnStart(role string) bool { return role == "user" || role == RoleTask }
+
 // Message 是一条持久化的会话消息。
 type Message struct {
 	ID         string     `json:"id"`
@@ -570,6 +582,8 @@ type Message struct {
 	Attachments []Attachment `json:"attachments"`
 	// Searches 只供界面查看，不参与模型历史回放。
 	Searches []events.SearchRecord `json:"searches,omitempty"`
+	// Task 仅用于 role=task。输出放在 Content，元数据区分任务结局与后续模型回合的结局。
+	Task *events.TaskNotice `json:"task,omitempty"`
 	// Stopped 标记这条助手消息所属的回合是被用户主动停止的。
 	//
 	// 它随消息落库，回放时用户能看到「已停止」而不是「完成」；
@@ -1158,6 +1172,16 @@ func (s *Store) ListApprovals(ctx context.Context, sessionID string, limit int) 
 	return out, nil
 }
 
+// HasMessage 使用不可复用的消息 ID 判断发起任务的轮次是否还在，清空后 seq 可能重复。
+func (s *Store) HasMessage(ctx context.Context, sessionID, id string) (bool, error) {
+	var exists bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM messages WHERE session_id = ? AND id = ?)`, sessionID, id).Scan(&exists)
+	if err != nil {
+		return false, fmt.Errorf("store: check message: %w", err)
+	}
+	return exists, nil
+}
+
 // AppendMessage 追加一条消息并返回带序号的记录。
 func (s *Store) AppendMessage(ctx context.Context, msg Message) (Message, error) {
 	return s.AppendAfterTurn(ctx, msg, 0)
@@ -1165,25 +1189,44 @@ func (s *Store) AppendMessage(ctx context.Context, msg Message) (Message, error)
 
 // AppendAfterTurn 只在下一条提问确实落库时标记接续，避免撤单或准备失败留下假状态。
 func (s *Store) AppendAfterTurn(ctx context.Context, msg Message, continuedSeq int64) (Message, error) {
+	rows, err := s.AppendTurnBatch(ctx, []Message{msg}, continuedSeq)
+	if err != nil {
+		return Message{}, err
+	}
+	return rows[0], nil
+}
+
+// AppendTurnBatch 在同一事务提交一批连续的通知；任何一条写入失败都不能先确认队头。
+func (s *Store) AppendTurnBatch(ctx context.Context, messages []Message, continuedSeq int64) ([]Message, error) {
+	if len(messages) == 0 {
+		return nil, fmt.Errorf("store: empty message batch")
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return Message{}, fmt.Errorf("store: begin append message: %w", err)
+		return nil, fmt.Errorf("store: begin append message: %w", err)
 	}
 	defer tx.Rollback()
 
 	if continuedSeq > 0 {
-		if _, err := tx.ExecContext(ctx, `UPDATE messages SET continued = 1 WHERE session_id = ? AND seq = ?`, msg.SessionID, continuedSeq); err != nil {
-			return Message{}, fmt.Errorf("store: mark preceding turn continued: %w", err)
+		if _, err := tx.ExecContext(ctx, `UPDATE messages SET continued = 1 WHERE session_id = ? AND seq = ?`, messages[0].SessionID, continuedSeq); err != nil {
+			return nil, fmt.Errorf("store: mark preceding turn continued: %w", err)
 		}
 	}
-	stored, err := s.appendMessageTx(ctx, tx, msg)
-	if err != nil {
-		return Message{}, err
+	rows := make([]Message, 0, len(messages))
+	for _, msg := range messages {
+		if msg.SessionID != messages[0].SessionID {
+			return nil, fmt.Errorf("store: mixed session message batch")
+		}
+		stored, err := s.appendMessageTx(ctx, tx, msg)
+		if err != nil {
+			return nil, err
+		}
+		rows = append(rows, stored)
 	}
 	if err := tx.Commit(); err != nil {
-		return Message{}, fmt.Errorf("store: commit append message: %w", err)
+		return nil, fmt.Errorf("store: commit append message: %w", err)
 	}
-	return stored, nil
+	return rows, nil
 }
 
 // appendMessageTx 在事务内写入一条消息并更新会话时间戳。
@@ -1213,6 +1256,14 @@ func (s *Store) appendMessageTx(ctx context.Context, tx *sql.Tx, msg Message) (M
 		return Message{}, err
 	}
 
+	var notice string
+	if msg.Task != nil {
+		encoded, err := json.Marshal(msg.Task)
+		if err != nil {
+			return Message{}, fmt.Errorf("store: encode task notice: %w", err)
+		}
+		notice = string(encoded)
+	}
 	now := time.Now().UnixMilli()
 	if msg.CreatedAt == 0 {
 		msg.CreatedAt = now
@@ -1223,10 +1274,10 @@ func (s *Store) appendMessageTx(ctx context.Context, tx *sql.Tx, msg Message) (M
 	}
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO messages (id, session_id, seq, role, content, reasoning, tool_name, tool_call_id,
-		                       tool_calls, attachments, searches, feedback, stopped, continued, error, prompt_tokens, completion_tokens, cached_tokens, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		                       tool_calls, attachments, searches, task_notice, feedback, stopped, continued, error, prompt_tokens, completion_tokens, cached_tokens, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		msg.ID, msg.SessionID, msg.Seq, msg.Role, msg.Content, msg.Reasoning,
-		msg.ToolName, msg.ToolCallID, encodedToolCalls, encodedAttachments, searches, msg.Feedback, msg.Stopped, msg.Continued,
+		msg.ToolName, msg.ToolCallID, encodedToolCalls, encodedAttachments, searches, notice, msg.Feedback, msg.Stopped, msg.Continued,
 		msg.Error, msg.PromptTokens, msg.CompletionTokens, cached, msg.CreatedAt); err != nil {
 		return Message{}, fmt.Errorf("store: append message: %w", err)
 	}
@@ -1235,6 +1286,16 @@ func (s *Store) appendMessageTx(ctx context.Context, tx *sql.Tx, msg Message) (M
 		return Message{}, fmt.Errorf("store: touch session: %w", err)
 	}
 	return msg, nil
+}
+
+func decodeTaskNotice(raw string, msg *Message) error {
+	if raw == "" {
+		return nil
+	}
+	if err := json.Unmarshal([]byte(raw), &msg.Task); err != nil {
+		return fmt.Errorf("store: decode task notice: %w", err)
+	}
+	return nil
 }
 
 func encodeSearches(records []events.SearchRecord) (string, error) {
@@ -1349,12 +1410,13 @@ func (s *Store) ListMessages(ctx context.Context, sessionID string) ([]Message, 
 	return s.ListMessagesAfter(ctx, sessionID, 0)
 }
 
+// WithoutCacheReport 区分“没有上报缓存信息”与明确上报零命中。
+func (m Message) WithoutCacheReport() Message { m.cacheUnknown = true; return m }
+
 // ListMessagesAfter 只解码摘要边界之后需要回放的原文。
 func (s *Store) ListMessagesAfter(ctx context.Context, sessionID string, after int64) ([]Message, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, session_id, seq, role, content, reasoning, tool_name, tool_call_id, tool_calls,
-		        attachments, searches, feedback, stopped, continued, error, prompt_tokens, completion_tokens, COALESCE(cached_tokens, 0), created_at
-		 FROM messages WHERE session_id = ? AND seq > ? ORDER BY seq ASC`, sessionID, after)
+		`SELECT `+messageColumns+` FROM messages WHERE session_id = ? AND seq > ? ORDER BY seq ASC`, sessionID, after)
 	if err != nil {
 		return nil, fmt.Errorf("store: list messages: %w", err)
 	}
@@ -1362,8 +1424,8 @@ func (s *Store) ListMessagesAfter(ctx context.Context, sessionID string, after i
 	return scanMessageRows(rows)
 }
 
-// ListMessagesPage 读取游标之前最近的 turnLimit 轮，首次读取传 0。
-// 轮次边界、消息和更早轮数来自同一个快照，运行中追加的消息不会改变翻页位置。
+// ListMessagesPage 按普通用户消息分页，首次读取传 0。引导和后台续跑跟随最近一次提问，
+// 不改变删除、重做和压缩使用的执行边界。页边界、消息和更早轮数来自同一个快照。
 func (s *Store) ListMessagesPage(ctx context.Context, sessionID string, beforeSeq int64, turnLimit int) (MessagePage, error) {
 	if turnLimit <= 0 {
 		turnLimit = 10
@@ -1377,7 +1439,7 @@ func (s *Store) ListMessagesPage(ctx context.Context, sessionID string, beforeSe
 	end := int64(math.MaxInt64)
 	if beforeSeq > 0 {
 		end = beforeSeq - 1
-		// 旧版的游标可能指向工具结果或助手行。将它所在的一轮整体排除。
+		// 旧游标可能指向任务、工具结果或助手行。将它所在的展示轮整体排除。
 		// 已被删除的游标仍按原序号翻页，不能再跳过它前面的一轮。
 		var start int64
 		err := tx.QueryRowContext(ctx, `SELECT COALESCE((
@@ -1406,9 +1468,7 @@ func (s *Store) ListMessagesPage(ctx context.Context, sessionID string, beforeSe
 			return MessagePage{}, fmt.Errorf("store: find turn boundary: %w", err)
 		}
 	}
-	const columns = `id, session_id, seq, role, content, reasoning, tool_name, tool_call_id, tool_calls,
-	        attachments, searches, feedback, stopped, continued, error, prompt_tokens, completion_tokens, COALESCE(cached_tokens, 0) AS cached_tokens, created_at`
-	rows, err := tx.QueryContext(ctx, `SELECT `+columns+` FROM messages
+	rows, err := tx.QueryContext(ctx, `SELECT `+messageColumns+` FROM messages
 		WHERE session_id = ? AND seq BETWEEN ? AND ? ORDER BY seq ASC`, sessionID, start, end)
 	if err != nil {
 		return MessagePage{}, fmt.Errorf("store: list message page: %w", err)
@@ -1433,19 +1493,24 @@ func (s *Store) ListMessagesPage(ctx context.Context, sessionID string, beforeSe
 	}, nil
 }
 
+const messageColumns = `id, session_id, seq, role, content, reasoning, tool_name, tool_call_id, tool_calls,
+ attachments, searches, task_notice, feedback, stopped, continued, error, prompt_tokens, completion_tokens, cached_tokens, created_at`
+
 func scanMessageRows(rows *sql.Rows) ([]Message, error) {
 	var out []Message
 	for rows.Next() {
 		var (
-			msg                   Message
-			toolCall              string
-			attachments, searches string
+			msg                           Message
+			toolCall                      string
+			attachments, searches, notice string
 		)
+		var cached sql.NullInt64
 		if err := rows.Scan(&msg.ID, &msg.SessionID, &msg.Seq, &msg.Role, &msg.Content,
-			&msg.Reasoning, &msg.ToolName, &msg.ToolCallID, &toolCall, &attachments, &searches, &msg.Feedback,
-			&msg.Stopped, &msg.Continued, &msg.Error, &msg.PromptTokens, &msg.CompletionTokens, &msg.CachedTokens, &msg.CreatedAt); err != nil {
+			&msg.Reasoning, &msg.ToolName, &msg.ToolCallID, &toolCall, &attachments, &searches, &notice, &msg.Feedback,
+			&msg.Stopped, &msg.Continued, &msg.Error, &msg.PromptTokens, &msg.CompletionTokens, &cached, &msg.CreatedAt); err != nil {
 			return nil, fmt.Errorf("store: scan message: %w", err)
 		}
+		msg.CachedTokens, msg.cacheUnknown = cached.Int64, !cached.Valid
 		calls, err := decodeToolCalls(toolCall)
 		if err != nil {
 			return nil, err
@@ -1454,6 +1519,9 @@ func scanMessageRows(rows *sql.Rows) ([]Message, error) {
 			return nil, err
 		}
 		if err := decodeSearches(searches, &msg); err != nil {
+			return nil, err
+		}
+		if err := decodeTaskNotice(notice, &msg); err != nil {
 			return nil, err
 		}
 		msg.ToolCalls = calls
@@ -1562,11 +1630,11 @@ func turnBounds(ctx context.Context, tx *sql.Tx, sessionID, targetRole string, s
 		start, end int64
 		wrong      error
 	)
-	if targetRole == "user" {
+	if isTurnStart(targetRole) {
 		start = seq
 	} else {
 		if err := tx.QueryRowContext(ctx,
-			`SELECT COALESCE(MAX(seq), 0) FROM messages WHERE session_id = ? AND role = 'user' AND seq <= ?`,
+			`SELECT COALESCE(MAX(seq), 0) FROM messages WHERE session_id = ? AND role IN ('user', 'task') AND seq <= ?`,
 			sessionID, seq).Scan(&start); err != nil {
 			return 0, 0, fmt.Errorf("store: turn start: %w", err)
 		}
@@ -1580,7 +1648,7 @@ func turnBounds(ctx context.Context, tx *sql.Tx, sessionID, targetRole string, s
 		}
 	}
 	if err := tx.QueryRowContext(ctx,
-		`SELECT COALESCE(MIN(seq), 0) FROM messages WHERE session_id = ? AND role = 'user' AND seq > ?`,
+		`SELECT COALESCE(MIN(seq), 0) FROM messages WHERE session_id = ? AND role IN ('user', 'task') AND seq > ?`,
 		sessionID, seq).Scan(&end); err != nil {
 		return 0, 0, fmt.Errorf("store: turn end: %w", err)
 	}
@@ -1661,47 +1729,35 @@ func (s *Store) BranchSession(ctx context.Context, sourceID, newID, title string
 		return Session{}, err
 	}
 
-	rows, err := tx.QueryContext(ctx,
-		`SELECT id, seq, role, content, reasoning, tool_name, tool_call_id, tool_calls, searches, feedback,
-		        stopped, continued, error, prompt_tokens, completion_tokens, cached_tokens, created_at
-		 FROM messages WHERE session_id = ? AND seq <= ? ORDER BY seq ASC`, sourceID, untilSeq)
+	// 界面以助手消息的序号分支。额外取紧邻的工具结果，不跨入下一条非工具消息。
+	rows, err := tx.QueryContext(ctx, `SELECT `+messageColumns+` FROM messages
+ WHERE session_id=? AND seq < COALESCE((SELECT MIN(seq) FROM messages WHERE session_id=? AND seq>? AND role<>'tool'),9223372036854775807)
+ ORDER BY seq`, sourceID, sourceID, untilSeq)
 	if err != nil {
 		return Session{}, fmt.Errorf("store: list branch source messages: %w", err)
 	}
-	defer rows.Close()
-
-	var copies []Message
-	for rows.Next() {
-		var (
-			msg                Message
-			toolCall, searches string
-		)
-		var cached sql.NullInt64
-		if err := rows.Scan(&msg.ID, &msg.Seq, &msg.Role, &msg.Content, &msg.Reasoning,
-			&msg.ToolName, &msg.ToolCallID, &toolCall, &searches, &msg.Feedback, &msg.Stopped, &msg.Continued, &msg.Error,
-			&msg.PromptTokens, &msg.CompletionTokens, &cached, &msg.CreatedAt); err != nil {
-			return Session{}, fmt.Errorf("store: scan branch message: %w", err)
-		}
-		if err := decodeSearches(searches, &msg); err != nil {
-			return Session{}, err
-		}
-		msg.CachedTokens = cached.Int64
-		msg.cacheUnknown = !cached.Valid
+	copies, err := scanMessageRows(rows)
+	closeErr := rows.Close()
+	if err != nil {
+		return Session{}, err
+	}
+	if closeErr != nil {
+		return Session{}, fmt.Errorf("store: close branch messages: %w", closeErr)
+	}
+	inputIDs := make(map[string]string)
+	for i := range copies {
+		msg := &copies[i]
 		msg.SessionID = newID
-		msg.ToolCalls = nil
-		// 逐条解码而不是共享 JSON 文本：两者校验路径保持一致。
-		if msg.ToolCalls, err = decodeToolCalls(toolCall); err != nil {
-			return Session{}, err
+		msg.Seq = int64(i + 1)
+		if msg.Task != nil && msg.Task.OriginID != "" {
+			msg.Task.OriginID = inputIDs[msg.Task.OriginID]
 		}
-		msg.Seq = int64(len(copies) + 1)
-		// 复制出来的消息用新 ID，避免两个会话共享同一条消息的标识。
+		oldID := msg.ID
 		msg.ID = uuid.NewString()
-		copies = append(copies, msg)
+		if msg.Role == "user" || msg.Role == RoleTask {
+			inputIDs[oldID] = msg.ID
+		}
 	}
-	if err := rows.Err(); err != nil {
-		return Session{}, fmt.Errorf("store: iterate branch messages: %w", err)
-	}
-
 	for _, msg := range copies {
 		if _, err := s.appendMessageTx(ctx, tx, msg); err != nil {
 			return Session{}, err
@@ -1860,7 +1916,7 @@ func (s *Store) MarkSummarized(ctx context.Context, sessionID, summary string) (
 	if boundary < lastSeq {
 		var ended bool
 		err := tx.QueryRowContext(ctx, `SELECT role = 'assistant' AND (stopped <> 0 OR error <> '' OR continued <> 0)
-			FROM messages WHERE session_id = ? AND role <> 'tool' ORDER BY seq DESC LIMIT 1`, sessionID).Scan(&ended)
+			FROM messages WHERE session_id = ? AND role NOT IN ('tool', 'task_result') ORDER BY seq DESC LIMIT 1`, sessionID).Scan(&ended)
 		if err != nil && err != sql.ErrNoRows {
 			return 0, fmt.Errorf("store: read last turn outcome: %w", err)
 		}
@@ -1946,7 +2002,7 @@ func lastUserSeqTx(ctx context.Context, tx *sql.Tx, sessionID string, limit int6
 	// 求边界是压缩路径上的旁支，读不到就当作没有用户消息（后退到 0，
 	// 即整段回放），不把这一轮压缩整体弄失败。
 	_ = tx.QueryRowContext(ctx,
-		`SELECT COALESCE(MAX(seq), 0) FROM messages WHERE session_id = ? AND role = 'user' AND seq <= ?`,
+		`SELECT COALESCE(MAX(seq), 0) FROM messages WHERE session_id = ? AND role IN ('user', 'task') AND seq <= ?`,
 		sessionID, limit).Scan(&seq)
 	return seq
 }
@@ -1987,6 +2043,8 @@ func (s *Store) UpdateTitle(ctx context.Context, sessionID, title string) error 
 
 // SessionUsage 是会话累计的 token 用量。
 type SessionUsage struct {
+	SessionCount     int64 `json:"sessionCount"`
+	UsedSessionCount int64 `json:"usedSessionCount"`
 	PromptTokens     int64 `json:"promptTokens"`
 	CompletionTokens int64 `json:"completionTokens"`
 	CachedTokens     int64 `json:"cachedTokens"`
@@ -2012,8 +2070,9 @@ func (s *Store) UsageTotalsAll(ctx context.Context) (SessionUsage, error) {
 	if err := s.db.QueryRowContext(ctx,
 		`SELECT COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(completion_tokens), 0), COALESCE(SUM(cached_tokens), 0)
 		 , COALESCE(SUM(prompt_tokens) FILTER (WHERE cached_tokens IS NOT NULL), 0)
-		 FROM messages`).
-		Scan(&out.PromptTokens, &out.CompletionTokens, &out.CachedTokens, &out.CacheInputTokens); err != nil {
+		 , (SELECT COUNT(*) FROM sessions), COUNT(DISTINCT session_id) FILTER (WHERE prompt_tokens > 0 OR completion_tokens > 0)
+ FROM messages`).
+		Scan(&out.PromptTokens, &out.CompletionTokens, &out.CachedTokens, &out.CacheInputTokens, &out.SessionCount, &out.UsedSessionCount); err != nil {
 		return SessionUsage{}, fmt.Errorf("store: usage totals all: %w", err)
 	}
 	return out, nil
@@ -2097,7 +2156,7 @@ func (s *Store) DeleteSession(ctx context.Context, sessionID string) error {
 // SubAgent 按创建时间正序返回全部子代理定义。
 func (s *Store) ListSubAgents(ctx context.Context) ([]SubAgent, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, name, description, provider_id, model_id, instruction, created_at, updated_at
+		`SELECT id, name, description, provider_id, model_id, instruction, allow_bash, created_at, updated_at
 		 FROM subagents ORDER BY created_at ASC`)
 	if err != nil {
 		return nil, fmt.Errorf("store: list subagents: %w", err)
@@ -2108,7 +2167,7 @@ func (s *Store) ListSubAgents(ctx context.Context) ([]SubAgent, error) {
 	for rows.Next() {
 		var item SubAgent
 		if err := rows.Scan(&item.ID, &item.Name, &item.Description, &item.ProviderID,
-			&item.ModelID, &item.Instruction, &item.CreatedAt, &item.UpdatedAt); err != nil {
+			&item.ModelID, &item.Instruction, &item.AllowBash, &item.CreatedAt, &item.UpdatedAt); err != nil {
 			return nil, fmt.Errorf("store: scan subagent: %w", err)
 		}
 		out = append(out, item)
@@ -2123,9 +2182,9 @@ func (s *Store) ListSubAgents(ctx context.Context) ([]SubAgent, error) {
 func (s *Store) GetSubAgent(ctx context.Context, id string) (SubAgent, error) {
 	var item SubAgent
 	err := s.db.QueryRowContext(ctx,
-		`SELECT id, name, description, provider_id, model_id, instruction, created_at, updated_at
+		`SELECT id, name, description, provider_id, model_id, instruction, allow_bash, created_at, updated_at
 		 FROM subagents WHERE id = ?`, id).Scan(&item.ID, &item.Name, &item.Description,
-		&item.ProviderID, &item.ModelID, &item.Instruction, &item.CreatedAt, &item.UpdatedAt)
+		&item.ProviderID, &item.ModelID, &item.Instruction, &item.AllowBash, &item.CreatedAt, &item.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return SubAgent{}, fmt.Errorf("store: subagent %q: %w", id, ErrNotFound)
 	}
@@ -2141,9 +2200,9 @@ func (s *Store) CreateSubAgent(ctx context.Context, item SubAgent) (SubAgent, er
 	item.CreatedAt = now
 	item.UpdatedAt = now
 	if _, err := s.db.ExecContext(ctx,
-		`INSERT INTO subagents (id, name, description, provider_id, model_id, instruction, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		item.ID, item.Name, item.Description, item.ProviderID, item.ModelID, item.Instruction,
+		`INSERT INTO subagents (id, name, description, provider_id, model_id, instruction, allow_bash, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		item.ID, item.Name, item.Description, item.ProviderID, item.ModelID, item.Instruction, item.AllowBash,
 		item.CreatedAt, item.UpdatedAt); err != nil {
 		return SubAgent{}, fmt.Errorf("store: create subagent: %w", err)
 	}
@@ -2154,9 +2213,9 @@ func (s *Store) CreateSubAgent(ctx context.Context, item SubAgent) (SubAgent, er
 func (s *Store) UpdateSubAgent(ctx context.Context, item SubAgent) error {
 	res, err := s.db.ExecContext(ctx,
 		`UPDATE subagents SET name = ?, description = ?, provider_id = ?, model_id = ?,
-		                      instruction = ?, updated_at = ?
+		                      instruction = ?, allow_bash = ?, updated_at = ?
 		 WHERE id = ?`,
-		item.Name, item.Description, item.ProviderID, item.ModelID, item.Instruction,
+		item.Name, item.Description, item.ProviderID, item.ModelID, item.Instruction, item.AllowBash,
 		time.Now().UnixMilli(), item.ID)
 	if err != nil {
 		return fmt.Errorf("store: update subagent: %w", err)
@@ -2438,7 +2497,7 @@ func (s *Store) SetMessageStopped(ctx context.Context, messageID string, stopped
 // 不额外插入 assistant 消息，避免空内容进入下次请求的模型上下文。
 func (s *Store) SetEmptyTurnOutcome(ctx context.Context, sessionID string, userSeq int64, stopped, continued bool, failure string) error {
 	res, err := s.db.ExecContext(ctx, `UPDATE messages SET stopped = ?, continued = ?, error = ?, searches = '[]'
-		WHERE session_id = ? AND seq = ? AND role = 'user'`, stopped, continued, failure, sessionID, userSeq)
+		WHERE session_id = ? AND seq = ? AND role IN ('user', 'task')`, stopped, continued, failure, sessionID, userSeq)
 	if err != nil {
 		return fmt.Errorf("store: set empty turn outcome: %w", err)
 	}

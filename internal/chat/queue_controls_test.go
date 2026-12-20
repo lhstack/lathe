@@ -116,9 +116,11 @@ func TestDirectSteerAndReorderExecution(t *testing.T) {
 	if err := service.SendWithOptions(ctx, session.ID, "引导", "", "first", nil, TurnOptions{Steer: true}); err != nil {
 		t.Fatal(err)
 	}
-	first := bus.waitFor(t, events.NameAgentDone).(events.Done)
-	if !first.Stopped || !first.More || first.Error != "" {
-		t.Fatalf("unwanted first outcome: %+v", first)
+	if len(service.PendingInteractions(session.ID).Approvals) != 1 {
+		t.Fatal("引导不能取消审批")
+	}
+	if _, ok := bus.find(events.NameAgentDone); ok {
+		t.Fatal("引导不应提前结束回合")
 	}
 	deadline := time.Now().Add(6 * time.Second)
 	for time.Now().Before(deadline) {
@@ -135,6 +137,10 @@ func TestDirectSteerAndReorderExecution(t *testing.T) {
 		waitIdleSession(t, service, session.ID)
 		t.Fatal("queue did not drain")
 	}
+	first := bus.waitFor(t, events.NameAgentDone).(events.Done)
+	if first.Stopped || !first.More || first.Error != "" {
+		t.Fatalf("unwanted first outcome: %+v", first)
+	}
 	var ids, receipts, contents []string
 	bus.mu.Lock()
 	for _, e := range bus.events {
@@ -149,7 +155,7 @@ func TestDirectSteerAndReorderExecution(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, row := range rows {
-		if row.Role == "user" {
+		if row.Role == "user" || row.Role == "steer" {
 			contents = append(contents, row.Content)
 		}
 	}
@@ -198,8 +204,8 @@ func TestSteerSearchAndAttachmentOptions(t *testing.T) {
 	if err := service.SendWithOptions(ctx, session.ID, "", "", "audio", files, opts); err != nil {
 		t.Fatal(err)
 	}
-	if run.Err() == nil {
-		t.Fatal("valid steer did not interrupt")
+	if run.Err() != nil {
+		t.Fatal("valid steer cancelled the turn")
 	}
 	q := service.queue[session.ID]
 	if len(q) != 2 || q[0].LocalID != "audio" || !reflect.DeepEqual(q[0].Files, files) || q[0].Options != (TurnOptions{WebSearch: true}) || q[1].Options != (TurnOptions{}) {
@@ -249,11 +255,11 @@ func TestSteerDuringQueueHandoff(t *testing.T) {
 	}
 	var prompts []string
 	for _, r := range rows {
-		if r.Role == "user" {
+		if r.Role == "user" || r.Role == "steer" {
 			prompts = append(prompts, r.Content)
 		}
 	}
-	if !reflect.DeepEqual(prompts, []string{"first", "second"}) || !rows[0].Stopped || !rows[0].Continued {
+	if !reflect.DeepEqual(prompts, []string{"first", "second"}) || rows[0].Stopped || rows[0].Continued || rows[1].Role != "steer" {
 		t.Fatalf("handoff lost or reordered messages: %+v", rows)
 	}
 	if err, ok := bus.find(events.NameAgentError); ok {
@@ -325,7 +331,7 @@ func TestCancelLastQueuedDuringDone(t *testing.T) {
 		}
 	})
 	s.Stop(id)
-	s.run(run, session, "", "", nil, user.Seq, TurnOptions{})
+	s.run(run, session, "", "", nil, user, TurnOptions{}, nil)
 	s.finishRun(id, ctx)
 	rows, err := db.ListMessages(ctx, id)
 	if err != nil || len(rows) != 1 || rows[0].Continued || !rows[0].Stopped {

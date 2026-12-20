@@ -1,0 +1,60 @@
+package chat
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"fmt"
+	"strings"
+
+	"github.com/cloudwego/eino/components/model"
+
+	"lathe/internal/config"
+	"lathe/internal/provider"
+	"lathe/internal/store"
+)
+
+// 一轮固定同一份模型配置和已初始化的客户端。重做先准备成功再裁剪历史，
+// 避免删除回复后才发现设备文件无效，或校验、执行分别读取文件得到不同结果。
+type turnModel struct {
+	searchReady bool
+	creds       provider.Credentials
+	model       store.Model
+	client      model.ToolCallingChatModel
+}
+
+func (s *Service) prepareTurnModel(ctx context.Context, session store.Session, reasoning string, webSearch bool) (*turnModel, error) {
+	creds, selected, err := s.credentials(ctx, session.ProviderID, session.ModelID, reasoning)
+	if err != nil {
+		return nil, err
+	}
+	if webSearch && !config.HasCapability(selected.Capabilities, config.CapabilityWebSearch) {
+		return nil, fmt.Errorf("当前模型未声明联网搜索能力")
+	}
+	creds.WebSearch = webSearch
+	client, err := s.newSessionModel(ctx, creds, session.ID, "chat")
+	if err != nil {
+		return nil, err
+	}
+	return &turnModel{creds: creds, model: selected, client: client}, nil
+}
+
+// newSessionModel 在绑定工具和重试之前确定缓存键。离线模型和其他协议不依赖设备文件。
+func (s *Service) newSessionModel(ctx context.Context, creds provider.Credentials, sessionID, purpose string) (model.ToolCallingChatModel, error) {
+	protocol := config.Protocol(creds.Protocol)
+	if strings.TrimSpace(creds.ProviderName) != provider.MockProviderName &&
+		(protocol == config.ProtocolOpenAIChat || protocol == config.ProtocolOpenAIResponses) {
+		deviceID, err := s.cfg.DeviceID()
+		if err != nil {
+			return nil, fmt.Errorf("无法读取或创建设备标识，请检查用户主目录权限和 .lathe-device-id 文件：%w", err)
+		}
+		creds.PromptCacheKey = promptCacheKey(deviceID, sessionID, purpose)
+	}
+	return provider.NewChatModel(ctx, creds)
+}
+
+// 用途也参与摘要，避免不同用途发出相同的设备与会话指纹。最长的子代理键为 58 字符。
+func promptCacheKey(deviceID, sessionID, purpose string) string {
+	sum := sha256.Sum256([]byte(deviceID + "\x00" + purpose + "\x00" + sessionID))
+	return "lathe:" + purpose + ":" + base64.RawURLEncoding.EncodeToString(sum[:])
+}

@@ -828,6 +828,96 @@ body {
   text-align: center;
 }
 
+/* 后台命令和子代理主动投递的事件，不使用用户或助手气泡。 */
+.msg-task {
+  min-width: 0;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-sm);
+  background: var(--bg-panel);
+  color: var(--text-secondary);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.msg-task-head,
+.msg-task-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px 12px;
+  flex-wrap: wrap;
+  padding: 9px 12px;
+}
+.msg-task-head {
+  width: 100%;
+  color: inherit;
+  background: transparent;
+  border: none;
+  border-radius: inherit;
+  text-align: left;
+  font: inherit;
+}
+.msg-task-head:enabled { cursor: pointer; }
+.msg-task-head:enabled:hover { background: var(--bg-hover); }
+.msg-task-status { display: inline-flex; gap: 7px; align-items: center; font-weight: 500; }
+.msg-task.running .msg-task-status { color: var(--accent); }
+.msg-task.success .msg-task-status { color: var(--success); }
+.msg-task.failed .msg-task-status { color: var(--danger); }
+.msg-task.stopped .msg-task-status { color: var(--warning); }
+.msg-task-name {
+  flex: 1 1 96px;
+  min-width: 0;
+  color: var(--text-primary);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+.msg-task-detail { border-top: 1px solid var(--border-subtle); padding: 10px 12px 0; }
+.msg-task-detail > pre {
+  max-height: 320px;
+  overflow: auto;
+  margin: 8px 0 0;
+  padding: 10px;
+  background: var(--bg-root);
+  border-radius: var(--radius-xs);
+  white-space: pre-wrap;
+  color: var(--text-primary);
+  line-height: 1.6;
+}
+.msg-task-meta { padding-inline: 0; margin: 0 12px; font-size: 11px; }
+.msg-task-detail .msg-task-meta { margin: 0; }
+.msg-task-meta time { margin-right: auto; }
+
+.subagent-activity {
+  max-width: 45%;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.subagent-transcript {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  min-width: 0;
+  min-height: 0;
+  max-height: min(440px, 46vh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  overflow-anchor: none;
+  padding: 2px 6px 8px 0;
+  color: var(--text-primary);
+  font-size: 14px;
+}
+.subagent-transcript > * { flex: none; min-width: 0; }
+.subagent-prompt { display: flex; justify-content: flex-end; }
+.subagent-prompt .msg-user-bubble { max-width: var(--thread-bubble); }
+.subagent-detail > .msg-error {
+  margin: 6px 0 10px;
+  max-height: min(132px, 16vh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.subagent-detail .msg-task-meta { border-top: 1px solid var(--border-subtle); }
+.subagent-detail .msg-task-meta > span { min-width: 0; }
+
 /* 错误块：显式边框与底色，不与普通正文混淆。 */
 .msg-error {
   padding: 9px 12px;
@@ -1031,8 +1121,29 @@ body {
 
 /* 列向 flex 的子项默认允许收缩：不锁 flex-shrink，卡片会被压成十几像素高，
  * 既看不到内容又不会溢出，滚动条永远不会出现（实测 14 张卡各 17px）。 */
-.msg-tools > .tool-card {
+.msg-tools > .tool-card,
+.activity-items > .msg-task,
+.activity-items > .search-card {
   flex: none;
+}
+
+.activity-items[hidden] {
+  display: none;
+}
+
+.activity-summary {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
+  color: var(--text-muted);
+}
+
+.activity-group-head > .anticon {
+  flex: none;
+  font-size: 10px;
 }
 
 /* 卡片头部行：折叠按钮占满剩余宽度，右侧可挂取消按钮。
@@ -1132,7 +1243,8 @@ body {
   gap: 6px;
 }
 
-.tool-group-head {
+.tool-group-head,
+.activity-group-head {
   display: flex;
   align-items: center;
   gap: 6px;
@@ -1149,7 +1261,8 @@ body {
   cursor: pointer;
 }
 
-.tool-group-head:hover {
+.tool-group-head:hover,
+.activity-group-head:hover {
   color: var(--text-secondary);
   border-color: var(--border-default);
 }
@@ -3629,15 +3742,32 @@ button.dir-picker-crumb:hover {
   gap: 4px;
 }
 
+.session-config-agent-head .ant-checkbox-wrapper {
+  min-width: 0;
+  align-items: center;
+}
+
+.session-config-agent-head .ant-checkbox + span {
+  min-width: 0;
+  padding-inline: 8px 0;
+}
+
 .session-config-agent-name {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: 12px;
   font-family: var(--mono);
+  line-height: 20px;
 }
 
 .session-config-agent-head .ant-btn {
+  flex: none;
   padding-inline: 4px;
   height: 20px;
   font-size: 11px;
+  line-height: 1;
 }
 
 .session-config-agent-head .ant-btn:first-of-type {
@@ -3652,6 +3782,7 @@ button.dir-picker-crumb:hover {
   color: var(--text-muted);
 }
 
+.subagent-links,
 .bg-tasks {
   display: flex;
   flex-direction: column;
@@ -3663,6 +3794,46 @@ button.dir-picker-crumb:hover {
   overscroll-behavior: contain;
   min-height: 0;
 }
+
+.subagent-link-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  min-width: 0;
+}
+
+.subagent-link-row .subagent-cancel {
+  flex: none;
+  font-size: 12px;
+}
+
+.subagent-link {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-panel);
+  color: var(--accent);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+.subagent-link:hover { background: var(--bg-hover); }
+.subagent-link > span:nth-child(2) { flex: 1; min-width: 0; }
+.subagent-link strong,
+.subagent-link > span > span {
+  display: block;
+  color: var(--text-secondary);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.subagent-link strong { color: var(--text-primary); font-weight: 500; }
 
 .bg-task {
   padding: 6px 8px;
@@ -5689,6 +5860,11 @@ code.detail-value {
   .msg-tools {
     max-height: 84px;
     overscroll-behavior-y: auto;
+  }
+
+  /* 搜索结果和后台任务还有可展开的详情，不能只留两行工具标题的高度。 */
+  .msg-tools.activity-items {
+    max-height: min(322px, 46vh);
   }
 
   .empty-state > * { flex: none; }

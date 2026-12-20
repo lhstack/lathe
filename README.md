@@ -4,26 +4,36 @@ Lathe 是一个桌面 AI Agent 应用，面向在本地工作目录里阅读代�
 
 [开始使用](#开始使用) · [桌面版与 Web 版](#桌面版与-web-版) · [界面截图](#界面截图) · [从源码构建](#从源码构建)
 
-[![Lathe 对话页：会话、工具调用、待办清单和运行状态](docs/screenshots/desktop-chat-dark.webp)](docs/screenshots/desktop-chat-dark.webp)
+[![Lathe 对话页：后台命令结果、自动汇总和运行中的子代理](docs/screenshots/desktop-chat-dark.webp)](docs/screenshots/desktop-chat-dark.webp)
 
-*桌面布局 · 暗色主题。截图使用离线示例数据。*
+*桌面布局 · 暗色主题。后台测试完成后，结果自动送回发起会话，助手汇总输出；侧栏仍可查看运行中的子代理。*
 
 ## 功能
 
 - **会话与模型**：流式对话、推理内容展示、上下文压缩，以及 OpenAI Chat Completions 和 Anthropic Messages 协议接入。每个会话可独立选择供应商、模型和工作目录。
 - **工作区与命令**：浏览和预览文件、搜索、编辑，以及前台和后台命令。工具以当前用户权限运行；请只在信任的目录中使用，并按需要配置工具审批。
+- **后台任务与子代理**：在对话里查看后台命令和子代理的进度与输出。任务完成后自动把结果交回发起会话，供助手继续处理。
+- **联网搜索**：支持搜索的模型可按会话开启。搜索卡片和轨迹可查看供应商返回的查询步骤、候选页面与引用来源。
 - **扩展**：通过全局或项目级 MCP 和技能扩展 Agent 能力。
 - **历史与排查**：会话历史存于本机 SQLite；界面提供待办、审批记录、用量和模型请求重试详情。
 
 ## 界面截图
 
-以下截图覆盖对话、供应商、MCP、技能、任务与审批、用量、终端、文件和设置页面，并展示暗色与亮色主题。点击图片可查看原尺寸。
+以下截图覆盖后台任务、联网搜索、供应商、MCP、技能、任务与审批、用量、终端、文件和设置，并展示暗色与亮色主题。点击图片可查看原尺寸。
+
+### 联网搜索 · Web 版 · 1440 × 960
+
+展开搜索卡片可回看查询词、打开页面与页内查找步骤，并打开回答引用的来源。
+
+| 暗色 | 亮色 |
+| --- | --- |
+| <a href="docs/screenshots/web-search-dark.webp"><img src="docs/screenshots/web-search-dark.webp" alt="联网搜索卡片、步骤与引用来源·暗色" width="440"></a> | <a href="docs/screenshots/web-search-light.webp"><img src="docs/screenshots/web-search-light.webp" alt="联网搜索卡片、步骤与引用来源·亮色" width="440"></a> |
 
 ### 桌面布局 · 1600 × 1000
 
 | 页面 | 暗色 | 亮色 |
 | --- | --- | --- |
-| 对话 | <a href="docs/screenshots/desktop-chat-dark.webp"><img src="docs/screenshots/desktop-chat-dark.webp" alt="桌面对话页·暗色" width="440"></a> | <a href="docs/screenshots/desktop-chat-light.webp"><img src="docs/screenshots/desktop-chat-light.webp" alt="桌面对话页·亮色" width="440"></a> |
+| 对话（后台任务） | <a href="docs/screenshots/desktop-chat-dark.webp"><img src="docs/screenshots/desktop-chat-dark.webp" alt="桌面对话页与后台任务回执·暗色" width="440"></a> | <a href="docs/screenshots/desktop-chat-light.webp"><img src="docs/screenshots/desktop-chat-light.webp" alt="桌面对话页与后台任务回执·亮色" width="440"></a> |
 | 供应商 | <a href="docs/screenshots/desktop-providers-dark.webp"><img src="docs/screenshots/desktop-providers-dark.webp" alt="桌面供应商页·暗色" width="440"></a> | <a href="docs/screenshots/desktop-providers-light.webp"><img src="docs/screenshots/desktop-providers-light.webp" alt="桌面供应商页·亮色" width="440"></a> |
 | MCP（全局） | <a href="docs/screenshots/desktop-mcp-dark.webp"><img src="docs/screenshots/desktop-mcp-dark.webp" alt="桌面 MCP 页·暗色" width="440"></a> | <a href="docs/screenshots/desktop-mcp-light.webp"><img src="docs/screenshots/desktop-mcp-light.webp" alt="桌面 MCP 页·亮色" width="440"></a> |
 | 技能（全局） | <a href="docs/screenshots/desktop-skills-dark.webp"><img src="docs/screenshots/desktop-skills-dark.webp" alt="桌面技能页·暗色" width="440"></a> | <a href="docs/screenshots/desktop-skills-light.webp"><img src="docs/screenshots/desktop-skills-light.webp" alt="桌面技能页·亮色" width="440"></a> |
@@ -63,7 +73,10 @@ Lathe 是一个桌面 AI Agent 应用，面向在本地工作目录里阅读代�
 | 文件 | <a href="docs/screenshots/mobile-files-dark.webp"><img src="docs/screenshots/mobile-files-dark.webp" alt="手机文件页·暗色" width="240"></a> | <a href="docs/screenshots/mobile-files-light.webp"><img src="docs/screenshots/mobile-files-light.webp" alt="手机文件页·亮色" width="240"></a> |
 | 设置 | <a href="docs/screenshots/mobile-settings-dark.webp"><img src="docs/screenshots/mobile-settings-dark.webp" alt="手机设置页·暗色" width="240"></a> | <a href="docs/screenshots/mobile-settings-light.webp"><img src="docs/screenshots/mobile-settings-light.webp" alt="手机设置页·亮色" width="240"></a> |
 
-所有图片均来自真实 React 页面，数据通过离线内存夹具提供；Web 版截图还会经过前端 Web 令牌认证与 HTTP API 的隔离模拟。不连接真实数据库、供应商或凭据。
+所有截图均来自应用的 React 页面，后台任务和搜索内容使用离线演示数据。Web 版截图通过隔离的模拟 HTTP API 渲染，不连接真实数据库或供应商，也不使用真实凭据。
+
+如需重拍，准备好 `cwebp` 和 Playwright Chromium 后，在仓库根目录运行 `node frontend/scripts/capture-readme-screenshots.mjs`。也可用 `PLAYWRIGHT_CHROMIUM_EXECUTABLE` 指定本机 Chromium 或 Chrome。
+
 ## 桌面版与 Web 版
 
 桌面发行包包括 macOS arm64 / amd64 `.dmg`（将 `Lathe.app` 拖到镜像中的「Applications」快捷方式完成安装）与 Windows amd64 / arm64 便携 `.zip`。Web 包分为 Windows amd64 / arm64 `.zip`、Linux amd64 / arm64 `.tar.gz` 和 macOS arm64 / amd64 `.tar.gz`。安装桌面包后从应用启动；Web 包解压后，在终端运行其中的 `lathe`（Windows 为 `lathe.exe`），再打开终端打印的本机地址。

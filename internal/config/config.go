@@ -322,6 +322,8 @@ func AttachmentLimit(kind string) int64 {
 type Config struct {
 	// DataDir 存放 SQLite 数据库与 transcript 文件。
 	DataDir string
+	// DeviceIDPath 按本机系统用户定位，不随 AGENT_DATA_DIR 或会话库迁移。
+	DeviceIDPath string
 	// WorkDir 是内置工具解析相对路径与执行命令的基准目录。
 	WorkDir string
 	// WorkDirSource 标记默认工作目录来自应用默认值或启动环境变量。
@@ -352,5 +354,10 @@ func Load() (*Config, error) {
 	} else {
 		workDirSource = "env"
 	}
-	return &Config{DataDir: dataDir, WorkDir: workDir, WorkDirSource: workDirSource}, nil
+	return &Config{
+		DataDir:       dataDir,
+		DeviceIDPath:  filepath.Join(base, ".lathe-device-id"),
+		WorkDir:       workDir,
+		WorkDirSource: workDirSource,
+	}, nil
 }

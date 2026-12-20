@@ -108,7 +108,17 @@ func responseAudio(audio *schema.MessageInputAudio) (map[string]string, error) {
 	if audio == nil || audio.Base64Data == nil || *audio.Base64Data == "" {
 		return nil, fmt.Errorf("Responses 音频缺少内联数据")
 	}
-	mime, _, _ := strings.Cut(audio.MIMEType, ";")
+	mime, err := responseAudioMIME(audio.MIMEType)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]string{"type": "input_audio", "audio_url": "data:" + mime + ";base64," + *audio.Base64Data}, nil
+}
+
+func ValidateResponseAudio(mime string) error { _, err := responseAudioMIME(mime); return err }
+
+func responseAudioMIME(raw string) (string, error) {
+	mime, _, _ := strings.Cut(raw, ";")
 	mime = strings.ToLower(strings.TrimSpace(mime))
 	switch mime {
 	case "audio/x-wav":
@@ -119,9 +129,9 @@ func responseAudio(audio *schema.MessageInputAudio) (map[string]string, error) {
 		mime = "audio/mpeg"
 	case "audio/mpeg", "audio/wav", "audio/mp4", "audio/ogg", "audio/webm":
 	default:
-		return nil, fmt.Errorf("Responses 不支持音频格式 %q，请使用 MP3、WAV、M4A、Ogg 或 WebM", mime)
+		return "", fmt.Errorf("Responses 不支持音频格式 %q，请使用 MP3、WAV、M4A、Ogg 或 WebM", mime)
 	}
-	return map[string]string{"type": "input_audio", "audio_url": "data:" + mime + ";base64," + *audio.Base64Data}, nil
+	return mime, nil
 }
 
 func responseImageURL(part schema.MessageInputPart) (string, error) {

@@ -87,7 +87,12 @@ func (s *Service) MCPStatus(ctx context.Context, workDir string, retry bool) (MC
 		if retry {
 			conn.registry.Retry()
 		}
-		for _, info := range conn.registry.Tools(probeCtx) {
+		infos, probeErr := conn.registry.Probe(probeCtx, conn.config)
+		if probeErr != nil {
+			status.Failures[conn.config.Name] = probeErr.Error()
+			continue
+		}
+		for _, info := range infos {
 			status.Tools = append(status.Tools, MCPToolView{
 				Server:      info.Server,
 				Name:        info.Name,
@@ -95,9 +100,7 @@ func (s *Service) MCPStatus(ctx context.Context, workDir string, retry bool) (MC
 				Description: info.Description,
 			})
 		}
-		for name, failure := range conn.registry.Errors() {
-			status.Failures[name] = failure.Error()
-		}
+
 	}
 	return status, nil
 }

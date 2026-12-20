@@ -26,7 +26,14 @@ func TestAnthropicSummaryBudgetAndFailure(t *testing.T) {
 			bus := newEventBus()
 			s.emitter = bus
 			var chats, summaries atomic.Int32
-			failed := mode == "truncated" || mode == "empty-limit" || mode == "rejected" || mode == "turn-end"
+			wantErr := ""
+			switch mode {
+			case "truncated", "empty-limit", "turn-end":
+				wantErr = "stop_reason=max_tokens"
+			case "rejected":
+				wantErr = "http_400 max_tokens"
+			}
+			failed := wantErr != ""
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				var body struct {
 					Stream    bool            `json:"stream"`
@@ -102,7 +109,7 @@ func TestAnthropicSummaryBudgetAndFailure(t *testing.T) {
 				settings.RetryMax, settings.RetryDelayMs = 1, 1
 			}
 			if mode == "empty-limit" {
-				// 已返回 stop_reason，不应当作连接中断重发整个摘要请求。
+				// 没有正文也要按输出超限重试，每次都应记录 max_tokens，而不是空流中断。
 				settings.RetryMax, settings.RetryDelayMs = 2, 1
 			}
 			if err := s.SaveSettings(ctx, settings); err != nil {
@@ -147,7 +154,7 @@ func TestAnthropicSummaryBudgetAndFailure(t *testing.T) {
 				}
 			}
 			wantRetries := 0
-			if mode == "rejected" {
+			if failed {
 				wantRetries = settings.RetryMax
 			}
 			if got := len(s.SessionRetries(id)); got != wantRetries {
@@ -183,18 +190,11 @@ func TestAnthropicSummaryBudgetAndFailure(t *testing.T) {
 					}
 				case "retry":
 					retries++
-					if entry.Err != "http_400 max_tokens" || entry.Attempt != retries {
+					if entry.Err != wantErr || entry.Attempt != retries {
 						t.Errorf("bad retry: %+v", entry)
 					}
 				case "after", "failed":
 					results++
-					wantErr := ""
-					switch mode {
-					case "truncated", "empty-limit", "turn-end":
-						wantErr = "stop_reason=max_tokens"
-					case "rejected":
-						wantErr = "http_400 max_tokens"
-					}
 					if (entry.Phase == "failed") != failed || entry.Err != wantErr || entry.Attempt != int(wantAttempts) ||
 						entry.Model != "deepseek-flash" || entry.Protocol != "anthropic" || entry.Stream == nil || *entry.Stream != (mode != "sync") ||
 						entry.MaxTokens != 32768 || entry.ConfiguredMaxTokens != 32768 {

@@ -49,7 +49,10 @@ func TestBackgroundToolDescriptionNamesShell(t *testing.T) {
 
 	bashDesc := toolDescription(t, workDir, "", "bash")
 	var backgroundDesc string
-	for _, item := range BackgroundTools(workDir, "", manager) {
+	for _, item := range BackgroundTools(workDir, "", manager, nil) {
+		if item.Name == "check_background_task" || strings.Contains(item.Description, "check_background_task") {
+			t.Fatalf("不应再注册或提示轮询工具：%s", item.Name)
+		}
 		if item.Name == "run_command_background" {
 			backgroundDesc = item.Description
 		}
@@ -135,7 +138,7 @@ func TestStopBackgroundTaskKeepsSessionAlive(t *testing.T) {
 	if err != nil || before.Status != process.StatusOK {
 		t.Fatalf("wait: %+v err=%v", before, err)
 	}
-	tools := BackgroundTools(dir, choice.ID, manager)
+	tools := BackgroundTools(dir, choice.ID, manager, nil)
 	run := func(name, args string) (string, error) {
 		t.Helper()
 		for _, item := range tools {
@@ -157,7 +160,7 @@ func TestStopBackgroundTaskKeepsSessionAlive(t *testing.T) {
 		t.Fatalf("无效 ID 应当报错，实际 %v", err)
 	}
 	manager.StopAll()
-	out, err := run("check_background_task", args)
+	out, err := run("list_background_tasks", "{}")
 	if ctx.Err() != nil || err != nil || !strings.Contains(out, "completed") {
 		t.Fatalf("后续工具调用失败: %q err=%v ctx=%v", out, err, ctx.Err())
 	}
@@ -168,7 +171,7 @@ func TestStopBackgroundTaskKeepsSessionAlive(t *testing.T) {
 
 // TestBackgroundToolsWithoutManagerIsEmpty 验证没管理器时不注册工具。
 func TestBackgroundToolsWithoutManagerIsEmpty(t *testing.T) {
-	if tools := BackgroundTools(t.TempDir(), "", nil); len(tools) != 0 {
+	if tools := BackgroundTools(t.TempDir(), "", nil, nil); len(tools) != 0 {
 		t.Fatalf("没有 Manager 时不应注册工具，got=%d", len(tools))
 	}
 }

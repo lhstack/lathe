@@ -172,8 +172,8 @@ func testResponsesCompactionFailure(t *testing.T, stop, synchronous bool) {
 			http.Error(w, "bad request", http.StatusBadRequest)
 			return
 		}
-		if strings.Contains(string(body.Input), "精简交接摘要") != (attempt > 1) {
-			t.Errorf("wrong summary instruction on attempt %d", attempt)
+		if input := string(body.Input); strings.Count(input, "精简交接摘要") != 1 || strings.Contains(input, "4096 个字符") != (attempt == 1) {
+			t.Errorf("wrong summary instruction or target on attempt %d", attempt)
 		}
 		if synchronous {
 			w.Header().Set("Content-Type", "application/json")
@@ -294,6 +294,7 @@ data: {"type":"message_stop"}
 func TestResponsesCompactionRetryProgress(t *testing.T) {
 	ctx := t.Context()
 	s, db, _, modelID := newTestService(t)
+	deviceID := testDeviceID(t, s)
 	id := newSession(t, db, modelID).ID
 	bus := newEventBus()
 	s.emitter = bus
@@ -301,9 +302,10 @@ func TestResponsesCompactionRetryProgress(t *testing.T) {
 	finish := make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
-			Stream bool              `json:"stream"`
-			Input  json.RawMessage   `json:"input"`
-			Tools  []json.RawMessage `json:"tools"`
+			Stream   bool              `json:"stream"`
+			Input    json.RawMessage   `json:"input"`
+			Tools    []json.RawMessage `json:"tools"`
+			CacheKey string            `json:"prompt_cache_key"`
 		}
 		if r.URL.Path != "/responses" || json.NewDecoder(r.Body).Decode(&body) != nil || !body.Stream {
 			t.Error("unexpected request")
@@ -312,18 +314,24 @@ func TestResponsesCompactionRetryProgress(t *testing.T) {
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		if len(body.Tools) > 0 {
+			if body.CacheKey != promptCacheKey(deviceID, id, "chat") {
+				t.Errorf("unexpected chat cache key: %q", body.CacheKey)
+			}
 			io.WriteString(w, `data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}]}}`+"\n\n")
 			return
 		}
 		attempt := int(calls.Add(1))
+		if body.CacheKey != promptCacheKey(deviceID, id, "summary") {
+			t.Errorf("summary attempt %d: unexpected cache key %q", attempt, body.CacheKey)
+		}
 		if !strings.Contains(string(body.Input), "secret-history") || strings.Contains(string(body.Input), "pending question") {
 			t.Error("wrong summary input")
 		}
 		if attempt <= 3 && !strings.Contains(string(body.Input), []string{"4096 个字符", "2048 个字符", "1024 个字符"}[attempt-1]) {
 			t.Errorf("attempt %d did not shorten the summary target", attempt)
 		}
-		if strings.Count(string(body.Input), "精简交接摘要") != min(attempt-1, 1) || strings.Contains(string(body.Input), "未完成的摘要") {
-			t.Errorf("attempt %d must use a single concise instruction only after truncation", attempt)
+		if strings.Count(string(body.Input), "精简交接摘要") != 1 || strings.Contains(string(body.Input), "未完成的摘要") {
+			t.Errorf("attempt %d must use a single handoff instruction without partial output", attempt)
 		}
 		p := s.SessionCompaction(id)
 		if p == nil || p.Attempt != attempt || p.WaitingRetry || p.Runes != 0 || p.ReasoningRunes != 0 || p.AttemptStartedAt < p.StartedAt {

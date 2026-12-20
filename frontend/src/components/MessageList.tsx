@@ -1,4 +1,4 @@
-import { memo, useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { App as AntApp, Modal, Tooltip } from 'antd'
 import {
   CaretDownOutlined,
@@ -13,20 +13,29 @@ import {
   DeleteOutlined,
   LikeFilled,
   LikeOutlined,
+  LoadingOutlined,
   RedoOutlined,
+  RobotOutlined,
 } from '@ant-design/icons'
+import { wheelScroll } from '../lib/wheelScroll'
 import Markdown from './Markdown'
-import SearchCard from './SearchCard'
+import SearchCard, { SEARCH_STATUS } from './SearchCard'
 import MessageAttachments from './MessageAttachments'
 import ToolCard from './ToolCard'
 import { copyImage } from './AttachmentContextMenu'
 import { backend } from '../api/backend'
-import { actionError } from '../lib/errors'
+import type { CommandCard, SubagentRun, TaskNotice } from '../api/events'
+import type { Commands } from '../pages/useCommands'
+import { actionError, humanizeError } from '../lib/errors'
 import { kindOf } from '../lib/images'
 import {
   formatDuration,
   formatRelativeTime,
   formatTokens,
+  isTurnInput,
+  startsDisplayTurn,
+  taskLabel,
+  toolCallView,
   TURN_STATUS_LABELS,
   turnStatus,
   type AttachmentView,
@@ -38,6 +47,10 @@ import {
 
 interface Props {
   items: ChatItem[]
+  commands?: Commands
+  pendingTasks?: TaskNotice[]
+  subagents?: ReadonlyMap<string, SubagentRun>
+  subagentFocus?: { id: string }
   earlierTurns?: number
   hasOlderMessages?: boolean
   loadingOlderMessages?: boolean
@@ -75,12 +88,48 @@ interface Props {
 }
 
 /** 思考内容：默认折叠，与 Codex 一致，避免占据过多版面。 */
+const innerScrollSelector = '.msg-tools, .search-detail, .reasoning-body, .subagent-transcript, .subagent-detail > .msg-error, pre'
+
+function* innerScrollers(target: Element, thread: HTMLElement) {
+  let node = target.closest<HTMLElement>(innerScrollSelector)
+  while (node && thread.contains(node)) {
+    yield node
+    node = node.parentElement?.closest<HTMLElement>(innerScrollSelector) ?? null
+  }
+}
+
+function restoreTogglePosition(head: HTMLButtonElement, top: number, thread: HTMLElement, reading: boolean) {
+  // 内层只处理自身可见范围。跟随时对话外层只能由置底逻辑定位。
+  const boxes = [...innerScrollers(head, thread)]
+  if (reading) boxes.push(thread)
+  if (!boxes.length) return
+  // 工具标题与取消按钮同在一行，其他标题的下一项就是详情。
+  const row = head.closest('.tool-head-row') ?? head
+  const body = head.getAttribute('aria-expanded') === 'true' ? row.nextElementSibling : null
+  const detail = body?.getBoundingClientRect()
+  // 列表按实际首行（含边框）计算，不能把默认展开的错误详情也算进来。
+  const card = body?.matches('.msg-tools') ? body.firstElementChild : null
+  const title = card?.querySelector('.tool-head-row, .tool-group-head, .msg-task-head')
+  const lineHeight = card instanceof HTMLElement && title
+    ? title.getBoundingClientRect().height + (card.offsetHeight - card.clientHeight)
+    : 32
+  const firstLine = detail ? Math.min(detail.bottom, detail.top + lineHeight) - head.getBoundingClientRect().top : 0
+  // 先在工具组/子代理内露出详情首行；外层只补仍被裁掉的部分。
+  for (const box of boxes) {
+    if (box.scrollHeight <= box.clientHeight) continue
+    const bottom = box.getBoundingClientRect().top + box.clientTop + box.clientHeight
+    if (firstLine > 0) top = Math.min(top, bottom - firstLine)
+    const shift = head.getBoundingClientRect().top - top
+    if (Math.abs(shift) > 0.5) box.scrollTop += firstLine > 0 && shift > 0 ? Math.ceil(shift) : shift
+  }
+}
+
 function Reasoning({ text }: { text: string }) {
   const [open, setOpen] = useState(false)
   const lines = text.split('\n').length
   return (
     <div className="reasoning">
-      <button type="button" className="reasoning-toggle" onClick={() => setOpen((v) => !v)}>
+      <button type="button" className="reasoning-toggle" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
         {open ? (
           <CaretDownOutlined style={{ fontSize: 10 }} />
         ) : (
@@ -221,8 +270,15 @@ function totalToolDuration(item: ChatItem): string {
  * 只在轮次结束后出现：流式输出期间任何操作都会与正在写入的消息打架。
  * 分支只允许在最后一轮上使用——中间轮分支出来的会话缺后续上下文。
  */
+// 执行接力不一定进入新的展示轮；只有下一条普通提问才会换号。
+function statusText(item: ChatItem, continuesWithTask: boolean) {
+  const status = turnStatus(item)
+  return status === 'continued' && continuesWithTask ? '已接续后台任务' : TURN_STATUS_LABELS[status]
+}
+
 function AssistantActions({
   item,
+  continuesWithTask,
   turn,
   branchSeq,
   isLastTurn,
@@ -232,6 +288,7 @@ function AssistantActions({
   onDelete,
 }: {
   item: ChatItem
+  continuesWithTask: boolean
   turn: number
   branchSeq: number
   isLastTurn: boolean
@@ -252,7 +309,7 @@ function AssistantActions({
          * 于是同一个气泡上同时出现「完成」和工具卡片的「运行中」。
          */}
         <span className={`turn-status ${item.pending ? 'running' : status}`}>
-          {item.pending ? '执行中' : TURN_STATUS_LABELS[status]}
+          {item.pending ? '执行中' : statusText(item, continuesWithTask)}
         </span>
         {duration ? <span className="msg-actions-duration">{`用时 ${duration}`}</span> : null}
         {item.createdAt ? (
@@ -353,7 +410,7 @@ function ToolGroup({
   item,
   onCancelTool,
 }: {
-  item: ChatItem
+  item: Pick<ChatItem, 'tools'>
   onCancelTool?: Props['onCancelTool']
 }) {
   const [open, setOpen] = useState(false)
@@ -373,6 +430,7 @@ function ToolGroup({
       <button
         type="button"
         className="tool-group-head"
+        aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
         title={open ? '收起工具调用' : '展开工具调用'}
       >
@@ -401,7 +459,7 @@ function ToolGroup({
         <div className="msg-tools">
           {item.tools.map((tool) => (
             <ToolCard
-              key={`${item.id}-tool-${tool.callId || tool.index}`}
+              key={tool.callId ? `call-${tool.callId}` : `index-${tool.index}`}
               tool={tool}
               onCancel={onCancelTool}
             />
@@ -413,8 +471,49 @@ function ToolGroup({
 }
 
 /** 助手消息：思考 → 工具调用 → 正文 → 错误 → 操作条。 */
+function ActivityHeader({ label, summary, open, onToggle }: {
+  label: string
+  summary: string
+  open: boolean
+  onToggle: () => void
+}) {
+  return (
+    <button type="button" className="activity-group-head" aria-expanded={open} onClick={onToggle} title={`${label} · ${summary}`}>
+      {open ? <CaretDownOutlined /> : <CaretRightOutlined />}
+      <span className="tool-group-title">{label}</span>
+      <span className="activity-summary">{summary}</span>
+    </button>
+  )
+}
+
+function SearchGroup({ records }: { records: ChatItem['searches'] }) {
+  const [open, setOpen] = useState(false)
+  if (!records?.length) return null
+  if (records.length === 1) return <SearchCard key={records[0].id} record={records[0]} />
+  const citations = records.reduce((sum, record) => sum + (record.citations?.length ?? 0), 0)
+  const summary: string[] = []
+  if (citations) summary.push(`${citations} 条引用`)
+  if (records.every(record => record.status === 'ok')) summary.push('全部完成')
+  else {
+    for (const status of ['running', 'error', 'interrupted', 'retried', 'ok'] as const) {
+      const count = records.filter(record => record.status === status).length
+      if (count) summary.push(`${count} 次${SEARCH_STATUS[status]}`)
+    }
+  }
+  return (
+    <div className="tool-group search-group">
+      <ActivityHeader label={`${records.length} 次联网搜索`} summary={summary.join(' · ')} open={open} onToggle={() => setOpen(!open)} />
+      {open && <div className="msg-tools activity-items">
+        {records.map(record => <SearchCard key={record.id} record={record} />)}
+      </div>}
+    </div>
+  )
+}
+
 const AssistantMessage = memo(function AssistantMessage(props: {
   item: ChatItem
+  taskCards?: ReactNode
+  continuesWithTask: boolean
   index: number
   turn: number
   branchSeq: number
@@ -448,9 +547,10 @@ const AssistantMessage = memo(function AssistantMessage(props: {
       </div>
 
       {item.reasoning ? <Reasoning text={item.reasoning} /> : null}
-      {item.searches?.map((record) => <SearchCard key={record.id} record={record} />)}
+      <SearchGroup records={item.searches} />
 
       {item.tools.length > 0 ? <ToolGroup item={item} onCancelTool={onCancelTool} /> : null}
+      {props.taskCards}
 
       {item.content ? (
         <Markdown content={item.content} sessionId={sessionId} onOpenPath={onOpenPath} />
@@ -463,6 +563,7 @@ const AssistantMessage = memo(function AssistantMessage(props: {
       {!item.pending ? (
         <AssistantActions
           item={item}
+          continuesWithTask={props.continuesWithTask}
           turn={turn}
           branchSeq={branchSeq}
           isLastTurn={isLastTurn}
@@ -476,32 +577,168 @@ const AssistantMessage = memo(function AssistantMessage(props: {
   )
 })
 
+function RunElapsed({ startedAt }: { startedAt: number }) {
+  const [now, setNow] = useState(Date.now)
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 1000)
+    return () => window.clearInterval(timer)
+  }, [])
+  return <span>{Math.max(0, Math.floor((now - startedAt) / 1000))}s</span>
+}
+
+/** 只渲染子代理自己的对话内容，不嵌套主会话的导航、消息操作和取消按钮。 */
+function SubagentTranscript({ run, sessionId, onOpenPath }: {
+  run: SubagentRun
+  sessionId?: string
+  onOpenPath?: Props['onOpenPath']
+}) {
+  const body = useRef<HTMLDivElement>(null)
+  const follow = useRef(true)
+  const tools = useMemo(() => run.tools?.map(toolCallView) ?? [], [run.tools])
+  useLayoutEffect(() => {
+    const el = body.current
+    if (el && follow.current) el.scrollTop = el.scrollHeight
+  }, [run])
+  return (
+    <div className="subagent-transcript" ref={body} onScroll={(event) => {
+      const el = event.currentTarget
+      follow.current = el.scrollHeight - el.clientHeight - el.scrollTop <= 2
+    }} onClickCapture={(event) => {
+      if (event.target instanceof Element && event.target.closest('.tool-group-head, .tool-head, .reasoning-toggle')) follow.current = false
+    }}>
+      {run.prompt ? <div className="subagent-prompt"><div className="msg-user-bubble">{run.prompt}</div></div> : null}
+      <div className="msg-role-line"><span className="msg-role"><RobotOutlined /> {run.name}</span></div>
+      {run.reasoning ? <Reasoning text={run.reasoning} /> : null}
+      {run.omittedTools ? <span>已省略更早的 {run.omittedTools} 次工具调用</span> : null}
+      {tools.length ? <ToolGroup item={{ tools }} /> : null}
+      {run.content ? <Markdown content={run.content} sessionId={sessionId} onOpenPath={onOpenPath} /> : null}
+      {run.status === 'running' && !run.content && !tools.length && !run.retry ? <span>等待子代理输出…</span> : null}
+    </div>
+  )
+}
+
+/** 同一个任务从执行到落库共用同一张卡。仅有历史通知时，原始结果仍按纯文本展示。 */
+function TaskMessage({ task, run, item, output, index, onDelete, sessionId, onOpenPath, focus, onLocate, commands, waiting }: {
+  task: TaskCard['task']
+  commands?: Commands
+  waiting?: boolean
+  run?: SubagentRun
+  item?: ChatItem
+  output?: string
+  index?: number
+  onDelete?: Props['onDelete']
+  sessionId?: string
+  onOpenPath?: Props['onOpenPath']
+  focus?: Props['subagentFocus']
+  onLocate: (card: HTMLElement) => void
+}) {
+  const [open, setOpen] = useState(false)
+  const card = useRef<HTMLElement>(null)
+  const located = useRef<Props['subagentFocus']>(undefined)
+  useLayoutEffect(() => {
+    if (!focus || focus === located.current || !card.current) return
+    // 先展开再定位，避免按折叠行的旧高度滚动，结果只看得到卡头。
+    if (!open) return setOpen(true)
+    located.current = focus
+    onLocate(card.current)
+  }, [focus, open, onLocate])
+  const running = task.status === 'running'
+  const pending = waiting && !running
+  const command = 'kind' in task && task.kind === 'command'
+  const expandable = Boolean(item || run || output !== undefined)
+  const activeTool = run?.tools?.find((tool) => tool.status === 'running')
+  const detail = run?.retry ? `第 ${run.retry} 次重试` : activeTool ? `正在调用 ${activeTool.toolName}` : run?.content ? '正在输出' : ''
+  const duration = task.finishedAt ? formatDuration(task.finishedAt - task.startedAt) : ''
+  return (
+    <section ref={card} className={`msg-task ${task.status}`} data-index={index} data-task-id={task.id}
+      aria-label={command ? '后台任务通知' : '子代理任务'}>
+      <button className="msg-task-head" type="button" disabled={!expandable} aria-expanded={open} onClick={() => setOpen(!open)}>
+        <span className="msg-task-status">
+          {command ? <CodeOutlined /> : running ? <LoadingOutlined /> : <RobotOutlined />}
+          {taskLabel(task)}
+        </span>
+        <span className="msg-task-name" title={run?.prompt || task.name}>{task.name}</span>
+        {running && detail ? <span className="subagent-activity">{detail}</span> : null}
+        {pending ? <span>等待处理</span> : null}
+        {command && !running && task.exitCode != null && task.status !== 'stopped' ? <span>退出码 {task.exitCode}</span> : null}
+        {running ? <RunElapsed startedAt={task.startedAt} /> : duration ? <span>{duration}</span> : null}
+        {expandable ? (open ? <CaretDownOutlined /> : <CaretRightOutlined />) : null}
+      </button>
+      {open && expandable ? (
+        <div className={`msg-task-detail${run ? ' subagent-detail' : ''}`}>
+          {run ? <SubagentTranscript run={run} sessionId={sessionId} onOpenPath={onOpenPath} /> : (
+            <><div>{task.name}</div><pre>{(item?.content ?? output) || '（无输出）'}</pre></>
+          )}
+          {run?.error ? <div className="msg-error">{humanizeError(run.error, '子代理执行失败')}</div> : null}
+          <div className="msg-task-meta">
+            {command && running && commands ? <button type="button" className="msg-action danger"
+              disabled={commands.stopping.has(task.id)} onClick={() => void commands.stop(task.id)}>
+              {commands.stopping.has(task.id) ? '正在取消' : '取消后台命令'}
+            </button> : null}
+            <span>任务 ID：{task.id}</span>
+            {task.finishedAt ? <time>{new Date(task.finishedAt).toLocaleString('zh-CN')}</time> : null}
+            <MessageTextActions text={item?.content ?? output ?? run?.content ?? ''} />
+            {item && onDelete ? <button type="button" className="msg-action danger" title="删除通知与这一轮回复" onClick={() => onDelete(item)}><DeleteOutlined /></button> : null}
+          </div>
+        </div>
+      ) : null}
+      <SearchGroup records={item?.searches} />
+      {item?.error ? <div className="msg-error">处理通知失败：{item.error}</div> : null}
+      {item?.stopped ? <div className="msg-task-meta">已停止处理通知</div> : null}
+    </section>
+  )
+}
+
+function SteeringInputs({ inputs }: { inputs: ChatItem['steering'] }) {
+  return inputs?.map(input => (
+    <div className="msg-user msg-steering" key={input.id} aria-label="本轮引导">
+      <div className="msg-user-stack">
+        <span className="msg-turn">引导</span>
+        <MessageAttachments items={input.attachments} />
+        {input.content ? <div className="msg-user-bubble">{input.content}</div> : null}
+      </div>
+    </div>
+  ))
+}
+
+type ReadingAnchor = { node: Element; offset: number }
+type ThreadPosition = { mode: 'bottom' } | { mode: 'reading'; anchor: ReadingAnchor | null }
+
 // 历史按轮分页。已加载的消息始终按实际高度排版，滚动途中不替换占位或补偿行高。
 function MessageList({
-  items, onRegenerate, onFeedback, onBranch, onDelete, onCancelTool, onOpenPath, sessionId,
+  items, commands, pendingTasks, subagents, subagentFocus, onRegenerate, onFeedback, onBranch, onDelete, onCancelTool, onOpenPath, sessionId,
   onScrollReady, onCurrentTurnChange, onAtBottomChange, pinned = true, earlierTurns = 0,
   hasOlderMessages = false, loadingOlderMessages = false, onLoadOlder,
 }: Props) {
   const rowsRef = useRef<HTMLDivElement>(null)
-  const firstRow = useRef<{ node: HTMLElement; offset: number } | null>(null)
   const visibleScrollerRef = useRef<HTMLElement | null>(null)
   const visibleTurnFrameRef = useRef<number | null>(null)
-  // 内容变高时旧 scrollTop 暂时不在底部，并不表示用户上翻了。
-  const following = useRef(pinned)
+  // 只有用户滚动、显式定位或父级的置底指令能切换模式，布局改变不能替读者做决定。
+  const position = useRef<ThreadPosition>(pinned ? { mode: 'bottom' } : { mode: 'reading', anchor: null })
+  const [toggle, setToggle] = useState<{ head: HTMLButtonElement; top: number } | null>(null)
+  const wheelRef = useRef<ReturnType<typeof wheelScroll> | null>(null)
   const lastTop = useRef(0)
   const lastBottom = useRef(0)
   // 下滚时记录这一手势要到达的底部；派发 scroll 前，下一段正文可能已经提交。
   const downTarget = useRef<number | null>(null)
+  const downGestureAt = useRef(0)
   const dragging = useRef(false)
   const touchY = useRef<number | null>(null)
   // 靠近末尾时多轮可能共用同一个最大 scrollTop，点击的轮次应优先于上一轮露出的尾部。
   const selectedIndex = useRef<number | null>(null)
-  const setFollowing = useCallback((next: boolean) => {
+  const rememberPosition = useCallback((el: HTMLElement) => {
+    lastTop.current = el.scrollTop
+    lastBottom.current = el.scrollHeight - el.clientHeight
+    if (position.current.mode === 'reading') position.current.anchor = readingAnchor(el, rowsRef.current)
+  }, [])
+  const setFollowing = useCallback((next: boolean, notify = true) => {
     downTarget.current = null
-    if (following.current === next) return
-    following.current = next
-    onAtBottomChange?.(next)
-  }, [onAtBottomChange])
+    if (next === (position.current.mode === 'bottom')) return
+    position.current = next ? { mode: 'bottom' } : { mode: 'reading', anchor: null }
+    const el = visibleScrollerRef.current
+    if (el && !next) rememberPosition(el)
+    if (notify) onAtBottomChange?.(next)
+  }, [onAtBottomChange, rememberPosition])
   const { branchSeq, lastTurnIndex, turnByIndex } = useMemo(() => indexTurns(items, earlierTurns), [items, earlierTurns])
   const turnByIndexRef = useRef(turnByIndex)
   turnByIndexRef.current = turnByIndex
@@ -515,76 +752,133 @@ function MessageList({
     const viewportBottom = viewportTop + scroller.clientHeight
     const selected = selectedIndex.current
     if (selected !== null && scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 4) {
-      const target = scroller.querySelector<HTMLElement>(`.msg-user[data-index="${selected}"]`)
+      const target = turnAnchor(rowsRef.current, selected)
       if (target && target.getBoundingClientRect().bottom > viewportTop) {
         onCurrentTurnChangeRef.current?.(turnByIndexRef.current[selected])
         return
       }
     }
     selectedIndex.current = null
-    // 行按 DOM 顺序纵向排列。滚动时只需二分查找首个底边进入视口的气泡。
-    const rows = rowsRef.current?.children
-    if (!rows) return
-    let low = 0, high = rows.length
-    while (low < high) {
-      const mid = (low + high) >>> 1
-      if (rows[mid].getBoundingClientRect().bottom <= viewportTop) low = mid + 1
-      else high = mid
-    }
-    if (low === rows.length || rows[low].getBoundingClientRect().top >= viewportBottom) return
-    const turn = turnByIndexRef.current[low]
+    const row = firstVisibleChild(rowsRef.current, viewportTop)
+    if (!row || row.getBoundingClientRect().top >= viewportBottom) return
+    // 内嵌通知不占独立行，DOM 行号不再等于原始消息下标。
+    const index = row.getAttribute('data-index')
+    if (index === null) return
+    const turn = turnByIndexRef.current[Number(index)]
     if (turn > 0) onCurrentTurnChangeRef.current?.(turn)
   }, [])
-  // 跟随是读者的选择；只有主动上翻或导航能暂停，不能从程序滚动推断用户意图。
-  const alignBottom = useCallback(() => {
+  // React 提交和异步重排共用一个入口。比较内容坐标，滚轮和尾部追加都不会被算成上方增量。
+  const reconcilePosition = useCallback(() => {
     const el = visibleScrollerRef.current
-    if (!following.current || !el?.clientHeight) return
+    if (!el?.clientHeight) return
     const max = el.scrollHeight - el.clientHeight
-    if (max - el.scrollTop > 1) el.scrollTop = max
+    // 滚动条拖拽可能先于 scroll 事件生效。不要把真实上滚当成一次正文增长。
+    if (dragging.current && el.scrollTop < Math.min(lastTop.current, max)) {
+      setFollowing(false)
+      rememberPosition(el)
+      return
+    }
+    const current = position.current
+    if (current.mode === 'bottom') {
+      if (max - el.scrollTop > 1) el.scrollTop = max
+      lastTop.current = el.scrollTop
+      lastBottom.current = max
+      return
+    }
+    // 浏览器可能已滚动但尚未派发 scroll。为下滚手势保留当时的目标。
+    if (el.scrollTop === lastTop.current) lastBottom.current = max
+    const anchor = current.anchor
+    if (!anchor || !el.contains(anchor.node)) {
+      current.anchor = readingAnchor(el, rowsRef.current)
+      return
+    }
+    const delta = contentOffset(el, anchor.node) - anchor.offset
+    if (Math.abs(delta) < 0.5) return
+    // 高度缩短时浏览器可能已把 scrollTop 限制在新的底部，不再重复扣掉这段距离。
+    const before = el.scrollTop === max ? Math.max(lastTop.current, max) : el.scrollTop
+    el.scrollTop = before + delta
+    const moved = el.scrollTop - before
+    if (downTarget.current !== null) downTarget.current += moved
+    // 留下亚像素余量，连续小幅重排也不会累积误差。到达物理边界时重新取点。
+    if (Math.abs(moved - delta) > 1) current.anchor = readingAnchor(el, rowsRef.current)
+    else anchor.offset += moved
     lastTop.current = el.scrollTop
-  }, [])
+    lastBottom.current = max
+  }, [rememberPosition, setFollowing])
   const scheduleVisibleTurnRefresh = useCallback(() => {
     if (visibleTurnFrameRef.current !== null) return
     visibleTurnFrameRef.current = window.requestAnimationFrame(() => {
       visibleTurnFrameRef.current = null
-      alignBottom()
+      reconcilePosition()
       refreshVisibleTurn()
     })
-  }, [alignBottom, refreshVisibleTurn])
+  }, [reconcilePosition, refreshVisibleTurn])
   const handleScroll = useCallback(() => {
     const el = visibleScrollerRef.current
     if (!el) return
     const top = el.scrollTop
     const max = el.scrollHeight - el.clientHeight
-    if (dragging.current && top < Math.min(lastTop.current, max) - 1) setFollowing(false)
-    else if (top > lastTop.current && (downTarget.current !== null || dragging.current)) {
-      const target = Math.min(downTarget.current ?? max, max)
-      if (top >= target - 2) setFollowing(true)
+    const downGesture = downTarget.current !== null && (performance.now() - downGestureAt.current <= 200 || wheelRef.current?.active())
+    if (dragging.current && top < Math.min(lastTop.current, max)) setFollowing(false)
+    else if (top > lastTop.current && (downGesture || dragging.current)) {
+      // 到达手势开始时的底部即可；布局缩短或接近底部本身不能恢复跟随。
+      const target = downGesture ? downTarget.current! : max
+      if (top >= target - 0.5) setFollowing(true)
     }
-    lastTop.current = top
-    lastBottom.current = max
+    if (top !== lastTop.current) rememberPosition(el)
     scheduleVisibleTurnRefresh()
-  }, [scheduleVisibleTurnRefresh, setFollowing])
+  }, [rememberPosition, scheduleVisibleTurnRefresh, setFollowing])
   const scrollTo = useCallback((index: number, align: 'start' | 'end' = 'start') => {
     const el = visibleScrollerRef.current
     if (!el || index < 0) return
+    wheelRef.current?.cancel()
     selectedIndex.current = align === 'start' ? index : null
     setFollowing(align === 'end')
     if (align === 'end') {
-      alignBottom()
+      reconcilePosition()
       return
     }
-    const target = rowsRef.current?.children[index]
+    const target = turnAnchor(rowsRef.current, index)
     if (!target) return
     el.scrollTop = Math.floor(el.scrollTop + target.getBoundingClientRect().top - el.getBoundingClientRect().top - el.clientTop)
-    lastTop.current = el.scrollTop
+    rememberPosition(el)
     scheduleVisibleTurnRefresh()
-  }, [alignBottom, scheduleVisibleTurnRefresh, setFollowing])
+  }, [reconcilePosition, rememberPosition, scheduleVisibleTurnRefresh, setFollowing])
   useLayoutEffect(() => { onScrollReady?.(scrollTo) }, [onScrollReady, scrollTo])
   const observerRef = useRef<ResizeObserver | null>(null)
-  const handleScrollEnd = useCallback(() => { downTarget.current = null }, [])
+  const handleScrollInput = useCallback((target: EventTarget, down: boolean) => {
+    const el = visibleScrollerRef.current
+    // 弹窗的事件也会沿 React 树冒泡；工具区和代码块内的滚动优先交给内层。
+    if (!el || !(target instanceof Element) || !el.contains(target)) return false
+    // pre 等内层滚到边界后，外面还可能包着一个禁止滚动传递的工具组。
+    for (const inner of innerScrollers(target, el)) {
+      const max = inner.scrollHeight - inner.clientHeight
+      if (max <= 0) continue
+      if (down ? inner.scrollTop < max - 1 : inner.scrollTop > 0) return false
+      if (getComputedStyle(inner).overscrollBehaviorY !== 'auto') return false
+    }
+    if (!down) {
+      if (position.current.mode === 'reading' || el.scrollHeight > el.clientHeight) setFollowing(false)
+    } else if (position.current.mode === 'reading') {
+      // 合成线程可能已滚到上一帧的底部，主线程在收到 wheel 前又提交了一段回复。
+      const bottom = el.scrollHeight - el.clientHeight
+      const reachedPrevious = el.scrollTop > lastTop.current && lastBottom.current > lastTop.current
+        && Math.abs(lastBottom.current - el.scrollTop) <= 0.5
+      if (bottom - el.scrollTop <= 0.5 || reachedPrevious) setFollowing(true)
+      else {
+        downTarget.current = bottom
+        downGestureAt.current = performance.now()
+      }
+    }
+    return true
+  }, [setFollowing])
+  const handleScrollEnd = useCallback(() => {
+    if (!wheelRef.current?.active()) downTarget.current = null
+  }, [])
   const handleScrollerRef = useCallback((next: HTMLDivElement | null) => {
     if (visibleScrollerRef.current === next) return
+    wheelRef.current?.dispose()
+    wheelRef.current = null
     visibleScrollerRef.current?.removeEventListener('scroll', handleScroll)
     visibleScrollerRef.current?.removeEventListener('scrollend', handleScrollEnd)
     observerRef.current?.disconnect()
@@ -593,71 +887,76 @@ function MessageList({
     visibleScrollerRef.current = next
     dragging.current = false
     downTarget.current = null
+    if (position.current.mode === 'reading') position.current.anchor = null
     if (!next) return
-    lastTop.current = next.scrollTop
-    lastBottom.current = next.scrollHeight - next.clientHeight
+    wheelRef.current = wheelScroll(next, handleScrollInput)
+    rememberPosition(next)
     next.addEventListener('scrollend', handleScrollEnd)
     next.addEventListener('scroll', handleScroll, { passive: true })
     const observer = new ResizeObserver(() => {
-      // 正文增长时更新阅读位置对应的底部。若浏览器已先滚动，保留滚动前的值直到 scroll 派发。
-      if (next.scrollTop === lastTop.current) lastBottom.current = next.scrollHeight - next.clientHeight
-      alignBottom()
+      reconcilePosition()
       scheduleVisibleTurnRefresh()
     })
     observerRef.current = observer
     observer.observe(next)
     if (rowsRef.current) observer.observe(rowsRef.current, { box: 'border-box' })
     scheduleVisibleTurnRefresh()
-  }, [alignBottom, handleScroll, handleScrollEnd, scheduleVisibleTurnRefresh])
+  }, [reconcilePosition, rememberPosition, handleScroll, handleScrollInput, handleScrollEnd, scheduleVisibleTurnRefresh])
   useLayoutEffect(() => {
-    following.current = pinned
-  }, [pinned])
+    if (pinned !== (position.current.mode === 'bottom')) setFollowing(pinned, false)
+  }, [pinned, setFollowing])
   const firstId = items[0]?.id
   useLayoutEffect(() => {
-    const el = visibleScrollerRef.current
-    const node = rowsRef.current?.firstElementChild
-    const previous = firstRow.current
-    if (!el || !(node instanceof HTMLElement)) {
-      firstRow.current = null
-      return
-    }
-    // 只在前插时按原首行的位移补偿一次。offsetTop 不含用户在请求期间的滚动，
-    // 也不含尾部同时新增的文字；最后一页移除「加载更早消息」的高度一并计入。
-    if (!following.current && previous && previous.node !== node && el.contains(previous.node)) {
-      el.scrollTop += previous.node.offsetTop - previous.offset
-      lastTop.current = el.scrollTop
-      downTarget.current = null
-      selectedIndex.current = null
-    }
-    firstRow.current = { node, offset: node.offsetTop }
+    selectedIndex.current = null
     scheduleVisibleTurnRefresh()
   }, [firstId, hasOlderMessages, scheduleVisibleTurnRefresh])
-  useLayoutEffect(alignBottom, [items, pinned, alignBottom])
-  const handleScrollInput = (target: EventTarget, down: boolean) => {
+  const locateTask = useCallback((card: HTMLElement) => {
     const el = visibleScrollerRef.current
-    // 弹窗的事件也会沿 React 树冒泡；工具区和代码块内的滚动优先交给内层。
-    if (!el || !(target instanceof Element) || !el.contains(target)) return
-    const inner = target.closest('.msg-tools, .search-detail, pre')
-    if (inner && (down ? inner.scrollTop + inner.clientHeight < inner.scrollHeight - 1 : inner.scrollTop > 0)) return
-    if (!down) {
-      if (el.scrollHeight > el.clientHeight) setFollowing(false)
-    } else if (!following.current) {
-      // 合成线程可能已滚到上一帧的底部，主线程在收到 wheel 前又提交了一段回复。
-      const bottom = el.scrollHeight - el.clientHeight
-      const reachedPrevious = el.scrollTop > lastTop.current && lastBottom.current > lastTop.current
-        && Math.abs(lastBottom.current - el.scrollTop) <= 2
-      if (bottom - el.scrollTop <= 2 || reachedPrevious) setFollowing(true)
-      else downTarget.current = bottom
+    if (!el) return
+    selectedIndex.current = null
+    setFollowing(false)
+    wheelRef.current?.cancel()
+    const group = card.closest<HTMLElement>('.task-group .activity-items')
+    if (group) group.scrollTop += card.getBoundingClientRect().top - group.getBoundingClientRect().top - group.clientTop
+    el.scrollTop += card.getBoundingClientRect().top - el.getBoundingClientRect().top - el.clientTop - 12
+    rememberPosition(el)
+    scheduleVisibleTurnRefresh()
+  }, [rememberPosition, scheduleVisibleTurnRefresh, setFollowing])
+  // 展开不切换模式。阅读中让主动点击的标题优先，随后从新位置继续阅读。
+  useLayoutEffect(() => {
+    const el = visibleScrollerRef.current
+    if (toggle) {
+      setToggle(null)
+      if (el?.contains(toggle.head)) {
+        const reading = position.current.mode === 'reading'
+        restoreTogglePosition(toggle.head, toggle.top, el, reading)
+        if (reading) rememberPosition(el)
+        scheduleVisibleTurnRefresh()
+      }
     }
-  }
+    reconcilePosition()
+  }, [items, commands?.tasks, pendingTasks, subagents, pinned, hasOlderMessages, toggle, rememberPosition, reconcilePosition, scheduleVisibleTurnRefresh])
   if (items.length === 0) return null
 
+  const { replyKeys, byAssistant, standalone, tail } = groupTaskCards(items, pendingTasks, subagents, commands)
+  const taskRow = ({ task, item, output, index, waiting }: TaskCard, visible = true) => (
+    <TaskMessage commands={commands} waiting={waiting} key={`task-${task.id}`} task={task} run={subagents?.get(task.id)} item={item} output={output} index={index}
+      sessionId={sessionId} onOpenPath={onOpenPath} onDelete={onDelete} onLocate={locateTask}
+      focus={visible && subagentFocus?.id === task.id ? subagentFocus : undefined} />
+  )
+  const steering = new Map(items.filter(item => item.steering?.length).map(item => [item.seq, item.steering]))
+  const answered = new Set(items.filter(item => item.role === 'assistant').map(item => item.turnUserSeq))
   const assistant = (item: ChatItem, relativeIndex: number) => (
     <AssistantMessage
-      key={item.id}
+      key={replyKeys.get(relativeIndex) ?? item.id}
       item={item}
+      taskCards={<>
+        {byAssistant.has(relativeIndex) ? <TaskGroup cards={byAssistant.get(relativeIndex)} focus={subagentFocus} renderCard={taskRow} /> : null}
+        <SteeringInputs inputs={steering.get(item.turnUserSeq ?? 0)} />
+      </>}
       index={relativeIndex}
       turn={turnByIndex[relativeIndex]}
+      continuesWithTask={items[relativeIndex + 1]?.role === 'task'}
       branchSeq={branchSeq[relativeIndex]}
       isLastTurn={lastTurnIndex >= 0 && relativeIndex > lastTurnIndex}
       onRegenerate={onRegenerate}
@@ -674,16 +973,11 @@ function MessageList({
       ref={handleScrollerRef}
       tabIndex={0}
       className="thread-virtual"
-      onClickCapture={(event) => {
-        // 手动展开工具或思考过程时保留阅读位置，让新增内容从点击处往下展开。
-        const head = event.target instanceof Element && event.target.closest('.tool-group-head, .tool-head, .reasoning-toggle')
-        const el = visibleScrollerRef.current
-        if (!head || !el) return
-        setFollowing(false)
-        window.requestAnimationFrame(() => {
-          if (visibleScrollerRef.current !== el || !el.contains(head) || following.current) return
-          if (el.scrollHeight - el.clientHeight - el.scrollTop <= 1) setFollowing(true)
-        })
+      onClick={(event) => {
+        if (!(event.target instanceof Element)) return
+        const head = event.target.closest<HTMLButtonElement>('.tool-group-head, .activity-group-head, .tool-head, .reasoning-toggle, .msg-task-head')
+        if (!head || head.disabled || !event.currentTarget.contains(head)) return
+        setToggle({ head, top: head.getBoundingClientRect().top })
       }}
       onPointerDownCapture={(event) => { dragging.current = event.pointerType === 'mouse' }}
       onPointerUpCapture={() => { dragging.current = false }}
@@ -698,6 +992,7 @@ function MessageList({
       }}
       onKeyDownCapture={(event) => {
         // End 是明确的回底命令。上一次翻页动画的 scrollend 可能晚于这次按键到达。
+        if (event.key === ' ' && event.target instanceof Element && event.target.closest('button')) return
         if (event.key === 'End' && !event.shiftKey && event.target === visibleScrollerRef.current) {
           event.preventDefault()
           scrollTo(items.length - 1, 'end')
@@ -706,9 +1001,6 @@ function MessageList({
         } else if (['End', 'PageDown', 'ArrowDown', ' '].includes(event.key)) {
           handleScrollInput(event.target, true)
         }
-      }}
-      onWheelCapture={(event) => {
-        if (event.deltaY && !event.ctrlKey) handleScrollInput(event.target, event.deltaY > 0)
       }}
     >
       {hasOlderMessages && (
@@ -721,15 +1013,23 @@ function MessageList({
       <div className="thread-inner" ref={rowsRef}>
       {items.map((item, relativeIndex) => {
         if (item.role === 'system') return <div key={item.id} className="msg-system" data-index={relativeIndex}>{item.content}</div>
+        if (item.task) {
+          const card = standalone.get(relativeIndex)
+          if (item.steering?.length && !answered.has(item.seq)) return (
+            <div key={item.id}>{card ? taskRow(card) : null}<SteeringInputs inputs={item.steering} /></div>
+          )
+          return card ? taskRow(card) : null
+        }
         if (item.role === 'user') return (
           <div key={item.id} className="msg-user" data-index={relativeIndex}>
             <div className="msg-user-stack">
               <MessageAttachments items={item.attachments} />
               {item.content ? <div className="msg-user-bubble">{item.content}</div> : null}
-              {item.searches?.map((record) => <SearchCard key={record.id} record={record} />)}
+              {!answered.has(item.seq) ? <SteeringInputs inputs={item.steering} /> : null}
+              <SearchGroup records={item.searches} />
               {item.error ? <div className="msg-error">{item.error}</div> : null}
               {item.error || item.stopped || item.continued ? (
-                <span className={`turn-status ${turnStatus(item)}`}>{TURN_STATUS_LABELS[turnStatus(item)]}</span>
+                <span className={`turn-status ${turnStatus(item)}`}>{statusText(item, items[relativeIndex + 1]?.role === 'task')}</span>
               ) : null}
               <div className="msg-user-actions">
                 {item.createdAt ? <span className="msg-actions-time">{formatRelativeTime(item.createdAt)}</span> : null}
@@ -747,27 +1047,163 @@ function MessageList({
           </div>
         )
         return assistant(item, relativeIndex)
-      })}
+      }).concat(tail.map(card => taskRow(card)))}
       </div>
     </div>
   )
 }
 
 export default memo(MessageList)
+
+// 滚动时只二分已排版的行和正文块，不遍历整段历史。工具等内层滚动区作为整体定位。
+function firstVisibleChild(parent: Element | null, top: number): Element | null {
+  if (!parent) return null
+  const children = parent.children
+  let low = 0, high = children.length
+  while (low < high) {
+    const mid = (low + high) >>> 1
+    if (children[mid].getBoundingClientRect().bottom <= top) low = mid + 1
+    else high = mid
+  }
+  return children.item(low)
+}
+
+function readingAnchor(el: HTMLElement, rows: HTMLElement | null): ReadingAnchor | null {
+  if (!el.clientHeight) return null
+  const top = el.getBoundingClientRect().top + el.clientTop
+  const row = firstVisibleChild(rows, top)
+  if (!row) return null
+  let node = row
+  if (row.classList.contains('msg-assistant')) {
+    const section = firstVisibleChild(row, top)
+    if (section) node = section
+    if (node.classList.contains('md-body')) node = firstVisibleChild(node, top) ?? node
+  }
+  return { node, offset: contentOffset(el, node) }
+}
+
+function contentOffset(el: HTMLElement, node: Element) {
+  return el.scrollTop + node.getBoundingClientRect().top - el.getBoundingClientRect().top - el.clientTop
+}
+
+// 同一展示轮可能有多段回复，导航只定位用户提问，不能用重复的回复编号定位。
+function turnAnchor(rows: HTMLElement | null, index: number) {
+  return rows?.querySelector<HTMLElement>(`:scope > [data-index="${index}"]`)
+}
+
+type TaskCard = { task: TaskNotice | SubagentRun | CommandCard; waiting?: boolean; item?: ChatItem; output?: string; index?: number; owner?: string }
+
+function TaskGroup({ cards, focus, renderCard }: {
+  cards?: TaskCard[]
+  focus?: Props['subagentFocus']
+  renderCard: (card: TaskCard, visible: boolean) => ReactNode
+}) {
+  const [open, setOpen] = useState(false)
+  const target = focus && cards?.some(card => card.task.id === focus.id) ? focus : undefined
+  useLayoutEffect(() => {
+    if (target) setOpen(true)
+  }, [target])
+  if (!cards?.length) return null
+  const grouped = cards.length > 1
+  const visible = !grouped || open
+  // 保留同一层的卡片节点。先显示组再把定位请求交给卡片，避免用隐藏时的坐标滚动。
+  return (
+    <div className={grouped ? 'tool-group task-group' : undefined}>
+      {grouped && <ActivityHeader label={`${cards.length} 个后台任务`} summary={taskGroupSummary(cards)}
+        open={open} onToggle={() => setOpen(!open)} />}
+      <div className={grouped ? 'msg-tools activity-items' : undefined} hidden={!visible}>
+        {cards.map(card => renderCard(card, visible))}
+      </div>
+    </div>
+  )
+}
+
+function taskGroupSummary(cards: TaskCard[]) {
+  const counts = { running: 0, success: 0, failed: 0, stopped: 0 }
+  let retrying: SubagentRun | undefined
+  for (const { task } of cards) {
+    counts[task.status]++
+    if (!('kind' in task) && task.status === 'running' && task.retry) retrying = task
+  }
+  if (counts.success === cards.length) return '全部完成'
+  const parts: string[] = []
+  if (counts.failed) parts.push(`${counts.failed} 个失败`)
+  if (counts.stopped) parts.push(`${counts.stopped} 个已停止`)
+  if (counts.success) parts.push(`${counts.success} 个完成`)
+  if (counts.running && (!retrying || counts.running > 1)) parts.push(`${counts.running} 个运行中`)
+  if (retrying) parts.push(`${retrying.name} 第 ${retrying.retry} 次重试`)
+  return parts.join(' · ')
+}
+
+function groupTaskCards(items: ChatItem[], pending: Props['pendingTasks'], runs: Props['subagents'], commands: Props['commands']) {
+  const inputIds = new Map<number, string>()
+  const replyKeys = new Map<number, string>()
+  const toolGroups = new Map<string, number>()
+  const receivers = new Map<string, number>()
+  const cards = new Map<string, TaskCard>()
+  // 同一任务的状态以落库回执、等待通知、实时快照的顺序为准。
+  runs?.forEach((run) => {
+    if (!run.messageId) cards.set(run.id, { task: run })
+  })
+  const origins = new Set(items.filter(item => isTurnInput(item.role)).map(item => item.id))
+  for (const snap of commands?.tasks ?? []) {
+    if (!origins.has(snap.originId)) continue
+    cards.set(snap.id, { task: { ...snap, name: snap.command, kind: 'command' }, output: snap.output })
+  }
+  for (const task of pending ?? []) cards.set(task.id, { task, waiting: true, output: cards.get(task.id)?.output })
+  items.forEach((item, index) => {
+    if (item.task) cards.set(item.task.id, { task: item.task, item, index })
+    for (const result of item.taskResults ?? []) {
+      cards.set(result.task.id, { task: result.task, output: result.content, owner: item.id })
+    }
+    if (isTurnInput(item.role) && item.seq > 0) inputIds.set(item.seq, item.id)
+    if (item.role !== 'assistant' || !item.turnUserSeq) return
+    const origin = inputIds.get(item.turnUserSeq)
+    if (!origin) return
+    // 同一轮流式占位换成正式消息 ID 时，保持已展开的任务和工具节点。
+    receivers.set(origin, index)
+    replyKeys.set(index, `reply-${origin}`)
+    if (item.tools.length) toolGroups.set(origin, index)
+  })
+
+  // 来源轮未加载时，轮内结果仍有明确的接收轮，不能按相邻卡片推断。
+  const byAssistant = new Map<number, TaskCard[]>()
+  const standalone = new Map<number, TaskCard>()
+  const tail: TaskCard[] = []
+  for (const card of cards.values()) {
+    const origin = card.task.originId
+    const group = (origin ? toolGroups.get(origin) : undefined) ?? (card.owner ? receivers.get(card.owner) : undefined)
+    if (group === undefined) {
+      // 旧记录、已删除或尚未分页加载的来源都不能按相邻轮次猜测。
+      if (card.index === undefined) tail.push(card)
+      else standalone.set(card.index, card)
+      continue
+    }
+    const groupCards = byAssistant.get(group) ?? []
+    groupCards.push(card)
+    byAssistant.set(group, groupCards)
+  }
+  // 并行任务完成顺序可能与启动顺序相反，交接时不应交换卡片。
+  for (const group of byAssistant.values()) {
+    group.sort((a, b) => a.task.startedAt - b.task.startedAt || a.task.id.localeCompare(b.task.id))
+  }
+  return { replyKeys, byAssistant, standalone, tail }
+}
 /** 从后往前记录本轮最后一条已落库消息，避免每个气泡重复扫描历史。 */
 function indexTurns(items: ChatItem[], earlierTurns: number) {
 	const branchSeq: number[] = new Array(items.length)
 	const turnByIndex: number[] = new Array(items.length)
 	let turn = earlierTurns
 	for (let i = 0; i < items.length; i += 1) {
-		if (items[i].role === 'user') turn += 1
+		if (startsDisplayTurn(items[i].role)) turn += 1
 		turnByIndex[i] = turn
 	}
+	// 分支和重做仍按执行分段，不能把同号的后台回复视为同一段。
 	let lastTurnIndex = -1
 	let seq = 0
 	for (let i = items.length - 1; i >= 0; i -= 1) {
 		const item = items[i]
-		if (item.role === 'user') {
+		if (isTurnInput(item.role)) {
 			if (lastTurnIndex < 0) lastTurnIndex = i
 			seq = 0
 			continue

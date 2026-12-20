@@ -62,7 +62,7 @@ func newTestService(t *testing.T) (*Service, *store.Store, *recordingEmitter, st
 	}
 
 	emitter := &recordingEmitter{}
-	cfg := &config.Config{DataDir: t.TempDir()}
+	cfg := &config.Config{DataDir: t.TempDir(), DeviceIDPath: filepath.Join(t.TempDir(), ".lathe-device-id")}
 	return NewService(st, emitter, cfg), st, emitter, model.ID
 }
 
@@ -89,7 +89,7 @@ func TestRunEmitsDoneWhenTranscriptFails(t *testing.T) {
 	}
 	service.cfg.DataDir = badDataPath
 
-	service.run(ctx, session, "", session.Title, nil, 0, TurnOptions{})
+	service.run(ctx, session, "", session.Title, nil, store.Message{}, TurnOptions{}, nil)
 
 	var doneEvents []events.Done
 	for index, name := range emitter.names {
@@ -1236,7 +1236,7 @@ func TestQueueingKeepsMessagesInsteadOfFailing(t *testing.T) {
 	}
 }
 
-// TestSteerPutsMessageAtFront 验证引导插队：先停当前回合、排在队头。
+// TestSteerPutsMessageAtFront 验证引导排在普通消息前，但不停止当前回合。
 func TestSteerPutsMessageAtFront(t *testing.T) {
 	ctx := context.Background()
 	service, st, _, modelID := newTestService(t)
@@ -1266,8 +1266,8 @@ func TestSteerPutsMessageAtFront(t *testing.T) {
 	if queue[0].Content != "改成这个" {
 		t.Fatalf("queue head = %q, want steer message first", queue[0].Content)
 	}
-	if !stopped {
-		t.Fatal("steer should mark the running turn as stopped")
+	if stopped || !queue[0].Steer {
+		t.Fatal("steer must keep the current turn running")
 	}
 }
 

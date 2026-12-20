@@ -687,9 +687,12 @@ func (a *App) QueuedMessageDetail(sessionID, localID string) (events.QueuedItem,
 // 前端在切换会话时会把面板整体卸载重建，本地 running 会归 false；
 // 重新挂载后必须能问到这里，否则会出现「界面空闲、后端仍在跑」。
 type SessionRunState struct {
-	Searches      []events.Search `json:"searches,omitempty"`
-	QueueRevision uint64          `json:"queueRevision"`
-	Running       bool            `json:"running"`
+	ActiveUserSeq int64               `json:"activeUserSeq"`
+	Subagents     []events.Subagent   `json:"subagents,omitempty"`
+	Searches      []events.Search     `json:"searches,omitempty"`
+	Tasks         []events.TaskNotice `json:"tasks,omitempty"`
+	QueueRevision uint64              `json:"queueRevision"`
+	Running       bool                `json:"running"`
 	// Pending 是排队中的消息条数。
 	Pending int `json:"pending"`
 	// Queued 是排队消息的快照，供界面渲染可展开的队列列表。
@@ -707,7 +710,10 @@ func (a *App) SessionRunState(sessionID string) (SessionRunState, error) {
 	id := strings.TrimSpace(sessionID)
 	snapshot, compacting, retries, searches := service.RunSnapshot(id)
 	return SessionRunState{
+		ActiveUserSeq: snapshot.ActiveUserSeq,
+		Subagents:     service.SubagentRuns(id),
 		Searches:      searches,
+		Tasks:         snapshot.Tasks,
 		QueueRevision: snapshot.QueueRevision,
 		Running:       snapshot.Running,
 		Pending:       snapshot.Pending,
@@ -959,6 +965,15 @@ func (a *App) BackgroundTasks(sessionID string) ([]chat.BackgroundTaskView, erro
 		return nil, err
 	}
 	return service.BackgroundTasks(a.ctx, sessionID)
+}
+
+// StopSubagentTask 取消本会话中一项已转入后台的子代理任务。
+func (a *App) StopSubagentTask(sessionID, taskID string) error {
+	service, err := a.chatService()
+	if err != nil {
+		return err
+	}
+	return service.StopSubagentTask(a.ctx, sessionID, taskID)
 }
 
 // StopBackgroundTask 终止一条后台命令。

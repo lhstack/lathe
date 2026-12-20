@@ -1,7 +1,6 @@
 package agent
 
 import (
-	"errors"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -30,20 +29,15 @@ func TestSummaryBudgetKeepsPairingAndOriginalHistory(t *testing.T) {
 func TestSummaryBudgetFinalDocument(t *testing.T) {
 	system := schema.SystemMessage("system")
 	history := []*schema.Message{system, schema.UserMessage("question")}
-	for _, n := range []int{16, 4095, 4096, 4097} {
+	for _, n := range []int{16, 4095, 4096, 4097, 16384} {
 		text := strings.Repeat("界", n-1) + "✅"
 		result, err := summaryFinalizer("transcript.md")(t.Context(), history, schema.AssistantMessage(text, nil))
-		if n > 4096 {
-			if !errors.Is(err, ErrSummaryTooLong) || result != nil {
-				t.Fatal("oversize handoff must not be committed")
-			}
-			continue
-		}
-		if err != nil || len(result) != 2 || result[0] != system || result[1].Role != schema.User || !strings.Contains(result[1].Content, text) || utf8.RuneCountInString(result[1].Content) > 4096 {
+		if err != nil || len(result) != 2 || result[0] != system || result[1].Role != schema.User {
 			t.Fatalf("invalid handoff for length %d: %v", n, err)
 		}
-		if n == 16 && !strings.Contains(result[1].Content, "transcript.md") {
-			t.Fatal("missing transcript reference")
+		doc := result[1].Content
+		if !strings.HasSuffix(doc, text+"\n\n完整对话记录：transcript.md"+handoffEnd) || strings.Index(doc, text) <= 0 {
+			t.Fatalf("lost framework preamble, body or transcript for %d runes", n)
 		}
 	}
 }

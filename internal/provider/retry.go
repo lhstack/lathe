@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"strings"
 	"time"
 
 	"github.com/cloudwego/eino/components/model"
@@ -32,6 +33,8 @@ type RetryPolicy struct {
 	OnPreview func(context.Context, *schema.Message)
 	// CheckOutput 可在重试窗口内拒绝不合格的生成结果。同步传完整消息，流式逐块传入。
 	CheckOutput func(*schema.Message) error
+	// 摘要终态也必须在成功通知和重试窗口关闭之前检查。
+	CheckComplete func() error
 	// 摘要需要区分「未产生正文就耗尽预算」和空流断开，前者由摘要层校验完成标记。
 	PreserveOutputLimit bool
 }
@@ -72,6 +75,11 @@ func (m *retryableModel) Generate(
 		out, err := m.inner.Generate(ctx, input, opts...)
 		if err == nil && out != nil && m.policy.CheckOutput != nil && replayableText(out) {
 			err = m.policy.CheckOutput(out)
+		}
+		if err == nil && m.policy.CheckComplete != nil {
+			err = m.policy.CheckComplete()
+		} else if err == nil {
+			err = checkFinish(out)
 		}
 		if err == nil {
 			m.recovered(attempt)
@@ -168,6 +176,11 @@ func (m *retryableModel) openStream(ctx context.Context, input []*schema.Message
 			}
 			flush()
 			if errors.Is(err, io.EOF) {
+				if m.policy.CheckComplete != nil {
+					if err := m.policy.CheckComplete(); err != nil {
+						return nil, err
+					}
+				}
 				return schema.StreamReaderFromArray(prefix), nil
 			}
 			// 最后一次尝试仍需把部分正文和原始错误一起交给调用方。
@@ -182,6 +195,15 @@ func (m *retryableModel) openStream(ctx context.Context, input []*schema.Message
 		if chunk == nil {
 			continue
 		}
+		if m.policy.CheckComplete == nil {
+			if err := checkFinish(chunk); err != nil {
+				reader.Close()
+				return nil, err
+			}
+		} else if !replayableText(chunk) {
+			reader.Close()
+			return nil, errors.New("摘要包含非文本工具或媒体输出")
+		}
 		if m.policy.CheckOutput != nil && replayableText(chunk) {
 			if err := m.policy.CheckOutput(chunk); err != nil {
 				reader.Close()
@@ -192,7 +214,7 @@ func (m *retryableModel) openStream(ctx context.Context, input []*schema.Message
 			seen = true
 		}
 		if hasModelStreamOutput(chunk) {
-			if m.policy.Max <= 0 || !replayableText(chunk) {
+			if (m.policy.Max <= 0 && m.policy.CheckComplete == nil) || !replayableText(chunk) {
 				flush()
 				return prependStream(append(prefix, chunk), reader), nil
 			}
@@ -227,12 +249,27 @@ func prependStream(prefix []*schema.Message, reader *schema.StreamReader[*schema
 		}
 		for {
 			msg, err := reader.Recv()
+			if err == nil {
+				err = checkFinish(msg)
+			}
 			if errors.Is(err, io.EOF) || writer.Send(msg, err) || err != nil {
 				return
 			}
 		}
 	}()
 	return output
+}
+
+var ErrOutputLimit = errors.New("模型达到输出上限（length/max_tokens），回复不完整，请调高最大输出或缩短任务")
+
+func checkFinish(msg *schema.Message) error {
+	if msg != nil && msg.ResponseMeta != nil {
+		switch strings.ToLower(msg.ResponseMeta.FinishReason) {
+		case "length", "max_tokens":
+			return ErrOutputLimit
+		}
+	}
+	return nil
 }
 
 func replayableText(chunk *schema.Message) bool {

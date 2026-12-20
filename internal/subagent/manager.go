@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
+	"lathe/internal/events"
 )
 
 // 状态取值。
@@ -19,6 +21,7 @@ const (
 	StatusRunning = "running"
 	StatusOK      = "success"
 	StatusFailed  = "failed"
+	StatusStopped = "stopped"
 )
 
 // maxTasks 是同时保留的历史任务上限。
@@ -29,6 +32,7 @@ var ErrNotFound = errors.New("subagent: task not found")
 
 // Task 是一次子代理执行的快照。
 type Task struct {
+	ManualStop bool   `json:"-"` // 仅在手动取消赢得终态时用于通知会话。
 	ID         string `json:"id"`
 	AgentName  string `json:"agentName"`
 	Prompt     string `json:"prompt"`
@@ -40,10 +44,12 @@ type Task struct {
 }
 
 type task struct {
-	mu     sync.Mutex
-	task   Task
-	done   chan struct{}
-	cancel context.CancelFunc
+	mu         sync.Mutex
+	task       Task
+	cancel     context.CancelFunc
+	stopping   bool
+	manualStop bool
+	progress   *Progress
 }
 
 func (t *task) snapshot() Task {
@@ -52,8 +58,14 @@ func (t *task) snapshot() Task {
 	return t.task
 }
 
+// Request 的路由在启动前固定，不能使用工作目录或可复用的消息序号。
+type Request struct {
+	SessionID, OriginID string
+	AgentName, Prompt   string
+}
+
 // Runner 执行一次子代理调用并返回最终文本。
-type Runner func(ctx context.Context) (string, error)
+type Runner func(context.Context, *Progress) (string, error)
 
 // Manager 管理子代理任务。
 type Manager struct {
@@ -67,50 +79,62 @@ func NewManager() *Manager {
 	return &Manager{tasks: make(map[string]*task)}
 }
 
-// Start 在后台启动子代理，立即返回任务快照。
+// Start 返回任务观测句柄和仅投递一次的终态。前台等待和超时转后台共用同一个接收端，
+// 哪怕任务很快结束且已被历史列表淘汰，调用方仍能收到结果。
 //
 // ctx 使用 WithoutCancel：主会话被停止或结束不会连带杀掉子代理，
 // 子代理的结论仍然可以被后续轮次取回。需要终止时走 Stop。
-func (m *Manager) Start(ctx context.Context, agentName, prompt string, run Runner) Task {
+func (m *Manager) Start(ctx context.Context, req Request, run Runner, publish func(events.Subagent)) (*Progress, <-chan Task) {
 	runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	t := &task{
 		task: Task{
 			ID:        uuid.NewString(),
-			AgentName: agentName,
-			Prompt:    prompt,
+			AgentName: req.AgentName,
+			Prompt:    req.Prompt,
 			Status:    StatusRunning,
 			StartedAt: time.Now().UnixMilli(),
 		},
-		done:   make(chan struct{}),
 		cancel: cancel,
 	}
 
+	t.progress = newProgress(req, t.task, publish)
 	m.mu.Lock()
 	m.tasks[t.task.ID] = t
 	m.order = append(m.order, t.task.ID)
-	m.evictLocked()
 	m.mu.Unlock()
 
+	result := make(chan Task, 1)
 	go func() {
-		defer close(t.done)
-		result, err := run(runCtx)
+		defer cancel()
+		answer, err := run(runCtx, t.progress)
 		t.mu.Lock()
-		defer t.mu.Unlock()
 		t.task.FinishedAt = time.Now().UnixMilli()
-		if err != nil {
+		switch {
+		case runCtx.Err() != nil:
+			t.task.Status = StatusStopped
+			t.task.ManualStop = t.manualStop
+		case err != nil:
 			t.task.Status = StatusFailed
 			t.task.Error = err.Error()
-			return
+		default:
+			t.task.Status = StatusOK
+			t.task.Result = answer
 		}
-		t.task.Status = StatusOK
-		t.task.Result = result
+		finished := t.task
+		t.mu.Unlock()
+		t.progress.finish(finished)
+		result <- finished
+		close(result)
+		m.trimHistory()
 	}()
 
-	return t.snapshot()
+	return t.progress, result
 }
 
-// evictLocked 淘汰超出上限的已完成任务。
-func (m *Manager) evictLocked() {
+// trimHistory 只淘汰已完成任务；并行任务集中结束后也要回收，发事件时不能持有管理器锁。
+func (m *Manager) trimHistory() {
+	m.mu.Lock()
+	var expired []*Progress
 	for len(m.order) > maxTasks {
 		removed := false
 		for i, id := range m.order {
@@ -126,15 +150,34 @@ func (m *Manager) evictLocked() {
 			if running {
 				continue
 			}
+			expired = append(expired, item.progress)
 			delete(m.tasks, id)
 			m.order = append(m.order[:i], m.order[i+1:]...)
 			removed = true
 			break
 		}
 		if !removed {
-			return
+			break
 		}
 	}
+	m.mu.Unlock()
+	for _, progress := range expired {
+		progress.Remove()
+	}
+}
+
+// Runs 只返回发起会话的任务，包含还在前台等待、可能稍后转后台的任务。
+func (m *Manager) Runs(sessionID string) []*Progress {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var runs []*Progress
+	for _, id := range m.order {
+		p := m.tasks[id].progress
+		if p.sessionID == sessionID {
+			runs = append(runs, p)
+		}
+	}
+	return runs
 }
 
 func (m *Manager) get(id string) (*task, error) {
@@ -152,24 +195,6 @@ func (m *Manager) Snapshot(id string) (Task, error) {
 	item, err := m.get(id)
 	if err != nil {
 		return Task{}, err
-	}
-	return item.snapshot(), nil
-}
-
-// Wait 最多等待 timeout，之后返回当前状态（未完成不是错误）。
-func (m *Manager) Wait(ctx context.Context, id string, timeout time.Duration) (Task, error) {
-	item, err := m.get(id)
-	if err != nil {
-		return Task{}, err
-	}
-	if timeout > 0 {
-		timer := time.NewTimer(timeout)
-		defer timer.Stop()
-		select {
-		case <-item.done:
-		case <-timer.C:
-		case <-ctx.Done():
-		}
 	}
 	return item.snapshot(), nil
 }
@@ -198,8 +223,36 @@ func (m *Manager) Stop(id string) error {
 	if err != nil {
 		return err
 	}
-	item.cancel()
+	item.stop(false)
 	return nil
+}
+
+// StopBackground 只允许发起会话操作已转入后台、未移除的任务。
+func (m *Manager) StopBackground(sessionID, id string, manual bool) (bool, error) {
+	item, err := m.get(id)
+	if err != nil {
+		return false, err
+	}
+	if sessionID == "" || item.progress.SessionID() != sessionID {
+		return false, ErrNotFound
+	}
+	if _, visible := item.progress.Snapshot(); !visible {
+		return false, ErrNotFound
+	}
+	return item.stop(manual), nil
+}
+
+// 取消与发布终态共用任务锁；重复请求不能覆盖首次取消的来源。
+func (t *task) stop(manual bool) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.task.Status != StatusRunning || t.stopping {
+		return false
+	}
+	t.stopping = true
+	t.manualStop = manual
+	t.cancel()
+	return true
 }
 
 // StopAll 终止全部任务，供退出时清理。
@@ -211,6 +264,6 @@ func (m *Manager) StopAll() {
 	}
 	m.mu.Unlock()
 	for _, item := range items {
-		item.cancel()
+		item.stop(false)
 	}
 }

@@ -96,8 +96,12 @@ func TestImageTriggersSummaryWithoutSendingImage(t *testing.T) {
 	if !sawStatus || len(previous.UserInputMultiContent) != 2 || previous.Content != "" {
 		t.Fatal("missing text or mutated original")
 	}
-	if len(after.Messages) != 4 || !strings.Contains(after.Messages[0].Content, "摘要") || after.Messages[1].ResponseMeta != nil || after.Messages[2].ToolCallID != "new" || after.Messages[3].ToolCallID != "other" {
+	if len(after.Messages) != 4 || !strings.HasSuffix(after.Messages[0].Content, resumeInstruction) || after.Messages[1].ResponseMeta != nil || after.Messages[2].ToolCallID != "new" || after.Messages[3].ToolCallID != "other" {
 		t.Fatalf("missing tool batch after summary: %+v", after.Messages)
+	}
+	clean := withoutResumeInstruction(after)
+	if !strings.Contains(clean.Messages[0].Content, "摘要") || strings.Contains(clean.Messages[0].Content, resumeInstruction) || !strings.HasSuffix(after.Messages[0].Content, resumeInstruction) {
+		t.Fatal("resume must be removed without changing the preceding request")
 	}
 }
 
@@ -120,6 +124,64 @@ func TestSummaryDeadlineIncludesSetupAndPartialStream(t *testing.T) {
 	})
 }
 
+type handoffTestModel struct{ fakeModel }
+
+func (*handoffTestModel) Generate(context.Context, []*schema.Message, ...model.Option) (*schema.Message, error) {
+	return schema.AssistantMessage("已完成第一步", nil), nil
+}
+
+func TestMidTurnSummaryStopsBeforeResume(t *testing.T) {
+	for _, mode := range []string{"save-error", "stop-after-save"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, stop := context.WithCancel(t.Context())
+			defer stop()
+			call := schema.AssistantMessage("", []schema.ToolCall{{ID: "step-1"}})
+			call.ResponseMeta = &schema.ResponseMeta{Usage: &schema.TokenUsage{TotalTokens: 9600}}
+			result := schema.ToolMessage("完成", "step-1")
+			state := &adk.ChatModelAgentState{Messages: []*schema.Message{schema.UserMessage("分两步执行"), call, result}}
+			saveErr := errors.New("save failed")
+			var saves int
+			opts := Options{ContextTokens: 10000, SummaryModel: &handoffTestModel{}}
+			opts.OnSummarized = func(_ context.Context, doc string) error {
+				saves++
+				if !strings.HasSuffix(doc, "已完成第一步"+handoffEnd) || strings.Contains(doc, resumeInstruction) {
+					t.Error("persistence must receive only the handoff")
+				}
+				if mode == "save-error" {
+					return saveErr
+				}
+				return nil
+			}
+			opts.OnSummaryFinished = func(_ int, err error) {
+				if mode == "stop-after-save" && err == nil {
+					stop()
+				}
+			}
+			// 与 Build 一致：Eino 只生成候选摘要，由 automaticSummary 预检后提交一次。
+			candidate := opts
+			candidate.OnSummarized = nil
+			base, err := newSummarizeHandler(ctx, candidate, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			h, err := automaticSummary(base, opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, next, err := h.BeforeModelRewriteState(ctx, state, nil)
+			if saves != 1 || next != nil || len(state.Messages) != 3 || state.Messages[2] != result {
+				t.Fatalf("must stop without replacing tool history: saves=%d, err=%v", saves, err)
+			}
+			if mode == "save-error" && (!errors.Is(err, ErrAutoSummary) || !errors.Is(err, saveErr)) {
+				t.Fatalf("missing persistence error: %v", err)
+			}
+			if mode == "stop-after-save" && !errors.Is(err, context.Canceled) {
+				t.Fatalf("missing turn cancellation: %v", err)
+			}
+		})
+	}
+}
+
 func TestAutoSummaryGuardsAndPreservesPrompt(t *testing.T) {
 	ctx := t.Context()
 	previous := ReplayedSummary("旧摘要")
@@ -134,8 +196,13 @@ func TestAutoSummaryGuardsAndPreservesPrompt(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, after, err := h.BeforeModelRewriteState(ctx, state, nil)
-	if err != nil || len(after.Messages) != 2 || after.Messages[1] != question {
-		t.Fatalf("pending question lost: %+v, %v", after, err)
+	if err != nil || len(after.Messages) != 2 || after.Messages[0].Content != "新摘要" || after.Messages[1] != question {
+		t.Fatalf("pending question lost or overridden: %+v, %v", after, err)
+	}
+	cancelled, stop := context.WithCancel(ctx)
+	stop()
+	if _, next, err := h.BeforeModelRewriteState(cancelled, state, nil); !errors.Is(err, context.Canceled) || next != nil {
+		t.Fatal("stopped turn must not resume")
 	}
 	input := summaryHistory(state.Messages)
 	if input[0].Role != schema.System || input[1].Role != schema.User || input[1].Content != "旧摘要" || previous.Role != schema.System {

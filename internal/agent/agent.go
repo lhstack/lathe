@@ -245,7 +245,10 @@ func Build(ctx context.Context, opts Options) (adk.Agent, error) {
 	if err != nil {
 		return nil, err
 	}
-	summarizeHandler, err := newSummarizeHandler(ctx, opts, true)
+	// 自动压缩还要拼回待发问题和媒体，不能在 Eino 生成候选摘要时提前持久化。
+ candidate:=opts
+ candidate.OnSummarized=nil
+ summarizeHandler, err := newSummarizeHandler(ctx, candidate, true)
 	if err != nil {
 		return nil, err
 	}
@@ -507,11 +510,23 @@ func (i *invokableTool) InvokableRun(parentCtx context.Context, argumentsInJSON 
 // errToolCancelled 只用于标识界面发起的单次取消，不直接传给模型。
 var errToolCancelled = errors.New("agent: tool call cancelled by user")
 
+type toolUnregisterKey struct{}
+
+// FinishToolCall 在将任务移交给独立后台执行前关闭单次取消窗口。
+// 注销与 Cancel 共用登记表锁；已被接受的取消必须在移交前生效。停止整轮不算单次取消。
+func FinishToolCall(ctx context.Context) (cancelled bool) {
+	if unregister, ok := ctx.Value(toolUnregisterKey{}).(func()); ok {
+		unregister()
+	}
+	return context.Cause(ctx) == errToolCancelled
+}
+
 // invoke 在同一个可取消区间内执行审批与工具，返回前注销调用。
 func (i *invokableTool) invoke(ctx context.Context, cancel context.CancelCauseFunc, event *ToolCallEvent) (string, error) {
 	if i.cancels != nil && event.CallID != "" {
-		unregister := i.cancels.Register(event.CallID, func() { cancel(errToolCancelled) })
+		unregister := sync.OnceFunc(i.cancels.Register(event.CallID, func() { cancel(errToolCancelled) }))
 		defer unregister()
+		ctx = context.WithValue(ctx, toolUnregisterKey{}, unregister)
 	}
 	if i.onStart != nil {
 		i.onStart(ctx, *event)

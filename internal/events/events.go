@@ -5,16 +5,20 @@ package events
 
 // 事件名，与前端订阅保持一一对应。
 const (
-	NameAgentDelta     = "agent:delta"
-	NameAgentUser      = "agent:user"
-	NameAgentTool      = "agent:tool"
-	NameAgentSearch    = "agent:search"
-	NameAgentDone      = "agent:done"
-	NameAgentError     = "agent:error"
-	NameAgentSummarize = "agent:summarize"
-	NameAgentApproval  = "agent:approval"
-	NameAgentUsage     = "agent:usage"
-	NameAgentTodos     = "agent:todos"
+	NameAgentDelta          = "agent:delta"
+	NameAgentUser           = "agent:user"
+	NameAgentCommand        = "agent:command"
+	NameAgentTask           = "agent:task"
+	NameAgentSubagent       = "agent:subagent"
+	NameAgentTool           = "agent:tool"
+	NameAgentSearch         = "agent:search"
+	NameAgentDone           = "agent:done"
+	NameAgentError          = "agent:error"
+	NameAgentSummarize      = "agent:summarize"
+	NameAgentApproval       = "agent:approval"
+	NameAgentApprovalClosed = "agent:approval-closed"
+	NameAgentUsage          = "agent:usage"
+	NameAgentTodos          = "agent:todos"
 	// NameAgentAsk 是一次带选项的提问，等待用户选择后才继续。
 	NameAgentAsk = "agent:ask"
 	// NameAgentCompacting 表示压缩已开始（自动或手动），供界面展示进度。
@@ -102,6 +106,8 @@ type Delta struct {
 // 前端发出消息时只能先放一个本地占位项（无真实 id/seq），
 // 没有这个回执就无法写库操作（评价、删除、分支）并为「还没落库」误拒。
 type User struct {
+	// 非零时是当前轮内的真实用户引导，不是下一轮轮首。
+	InTurnSeq int64 `json:"inTurnSeq,omitempty"`
 	// ContinuedSeq 非零表示前一轮已与本条提问一起成功提交接续标记。
 	ContinuedSeq int64  `json:"continuedSeq,omitempty"`
 	SessionID    string `json:"sessionId"`
@@ -125,6 +131,67 @@ type UserAttachment struct {
 	MimeType string `json:"mimeType"`
 	Path     string `json:"path"`
 	Bytes    int64  `json:"bytes"`
+}
+
+// TaskNotice 是一条后台任务终态。排队快照只带元数据，落库后的 Task 才带输出。
+type TaskNotice struct {
+	ID         string `json:"id"`
+	OriginID   string `json:"originId,omitempty"` // 发起任务的轮首消息 ID，仅供界面定位
+	Kind       string `json:"kind"`               // command | subagent
+	Name       string `json:"name"`               // 命令或子代理名称
+	Status     string `json:"status"`             // success | failed | stopped
+	ExitCode   *int   `json:"exitCode,omitempty"`
+	StartedAt  int64  `json:"startedAt"`
+	FinishedAt int64  `json:"finishedAt"`
+}
+
+// Subagent 是后台子代理的有界累计快照，不是主会话消息。按 ID 和 Revision 整份替换，
+// 因而重试撤回、切换会话时晚到的查询以及并发工具的乱序事件不需要重放增量。
+type Subagent struct {
+	SessionID    string `json:"sessionId"`
+	OriginID     string `json:"originId"`
+	ID           string `json:"id"`
+	Revision     uint64 `json:"revision"`
+	Name         string `json:"name"`
+	Prompt       string `json:"prompt,omitempty"`
+	Status       string `json:"status"` // running | success | failed | stopped
+	StartedAt    int64  `json:"startedAt"`
+	FinishedAt   int64  `json:"finishedAt,omitempty"`
+	Content      string `json:"content,omitempty"`
+	Reasoning    string `json:"reasoning,omitempty"`
+	Tools        []Tool `json:"tools,omitempty"`
+	OmittedTools int    `json:"omittedTools,omitempty"`
+	Retry        int    `json:"retry,omitempty"`
+	Error        string `json:"error,omitempty"`
+	MessageID    string `json:"messageId,omitempty"` // 已落库时只在对应通知行显示
+	Removed      bool   `json:"removed,omitempty"`
+}
+
+// Task 标识已落库、即将由主模型处理的通知，与用户输入回执分开。
+// Command 为进程内快照，不是任务结果回执，不会触发模型请求。
+type Command struct {
+	SessionID  string `json:"sessionId"`
+	OriginID   string `json:"originId"`
+	Revision   uint64 `json:"revision"`
+	ID         string `json:"id"`
+	Command    string `json:"command"`
+	ShellID    string `json:"shellId"`
+	Status     string `json:"status"`
+	ExitCode   int    `json:"exitCode"`
+	StartedAt  int64  `json:"startedAt"`
+	FinishedAt int64  `json:"finishedAt"`
+	Output     string `json:"output"`
+}
+
+type Task struct {
+	// InTurnSeq 非零时只更新指定轮次内的结果，不创建新的输入和助手占位。
+	InTurnSeq    int64      `json:"inTurnSeq,omitempty"`
+	SessionID    string     `json:"sessionId"`
+	MessageID    string     `json:"messageId"`
+	Seq          int64      `json:"seq"`
+	ContinuedSeq int64      `json:"continuedSeq,omitempty"`
+	Task         TaskNotice `json:"task"`
+	Content      string     `json:"content"`
 }
 
 // Tool 是一次工具调用的状态快照。
@@ -187,7 +254,7 @@ type Done struct {
 	Stopped bool `json:"stopped,omitempty"`
 	// More 表示本轮结束后队列里还有下一条要接着执行。
 	//
-	// 引导插队会先停当前回合，被停的回合会发一个 done；
+	// 只有普通排队消息或尚未投递的后台结果才会接力；引导不发中间 done。
 	// 若不带这个标志，前端会把整个回合结算掉（气泡标「完成」、停止按钮消失、
 	// streamId 清空），紧接着下一条的 delta 又新建一个气泡——
 	// 用户看到的就是「先完成了，然后又冒出回复」。
@@ -202,22 +269,27 @@ type Done struct {
 
 // Queued 报告排队状态变化（含消息入队、开始执行、清空）。
 type Queued struct {
+	// ActiveUserSeq 为 0 表示尚无执行中的轮首，即使交接期间 Running 为真。
+	ActiveUserSeq int64  `json:"activeUserSeq"`
 	QueueRevision uint64 `json:"queueRevision"`
 	Running       bool   `json:"running"`
 	SessionID     string `json:"sessionId"`
 	// Pending 是当前会话等待执行的消息总数。
 	Pending int `json:"pending"`
-	// Steer 为真表示本条是「引导」：它会先停掉正在执行的回合再执行。
+	// Steer 为真表示事件来自引导入队，不是停止指令。
 	Steer bool `json:"steer"`
 	// Items 是队列的快照（按排队顺序，不含执行中的消息）。
 	//
 	// 前端要在输入区上方展示可展开的排队列表，就需要看到每条的内容，
 	// 只给一个数字无法渲染。队列是内存态，跨挂载会丢，因此每次变化都推全量快照。
+	// Tasks 是当前轮结束后待处理的通知，不是可编辑的用户草稿。
+	Tasks []TaskNotice `json:"tasks,omitempty"`
 	Items []QueuedItem `json:"items,omitempty"`
 }
 
 // QueuedItem 是队列中的一条消息快照。
 type QueuedItem struct {
+	Steering  bool `json:"steering,omitempty"`
 	WebSearch bool `json:"webSearch,omitempty"`
 	// LocalID 是前端发送时生成的占位 id，用于把列表项与气泡对应起来。
 	// 队列里存的都是尚未落库的消息，因此这里就是它的唯一身份。
@@ -324,9 +396,16 @@ type Ask struct {
 	Options   []string `json:"options,omitempty"`
 }
 
+// ApprovalClosed 按请求而非模型生成的调用 ID 撤下已裁决或取消的审批。
+type ApprovalClosed struct {
+	SessionID string `json:"sessionId"`
+	RequestID string `json:"requestId"`
+}
+
 // Approval 请求用户裁决一次工具调用。
 type Approval struct {
-	SessionID string `json:"sessionId"`
+	SessionID    string `json:"sessionId"`
+	SubagentName string `json:"subagentName,omitempty"`
 	// CallID 用于单独取消工具时移除对应的审批。
 	CallID string `json:"callId,omitempty"`
 	// RequestID 用于把裁决回传给后端，不允许前端自行生成。

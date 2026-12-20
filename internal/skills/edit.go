@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"strings"
 	"unicode"
+
+	"lathe/internal/fileops"
 )
 
 // maxNameRunes 限制技能目录名长度。
@@ -71,7 +73,10 @@ func Save(dataDir, workDir, scope, name, description, body string) error {
 		return errors.New("技能正文不能为空：空技能不会有任何效果")
 	}
 
-	target := filepath.Join(dir, name)
+	target, err := skillTarget(dir, name)
+	if err != nil {
+		return err
+	}
 	if err := os.MkdirAll(target, 0o755); err != nil {
 		return fmt.Errorf("创建技能目录 %s 失败：%w", target, err)
 	}
@@ -87,7 +92,7 @@ func Save(dataDir, workDir, scope, name, description, body string) error {
 	b.WriteString("\n")
 
 	path := filepath.Join(target, FileName)
-	if err := os.WriteFile(path, []byte(b.String()), 0o644); err != nil {
+	if err := fileops.Replace(path, []byte(b.String()), 0o600); err != nil {
 		return fmt.Errorf("写入技能 %s 失败：%w", path, err)
 	}
 	return nil
@@ -108,7 +113,10 @@ func Delete(dataDir, workDir, scope, name string) error {
 		return err
 	}
 
-	target := filepath.Join(dir, name)
+	target, err := skillTarget(dir, name)
+	if err != nil {
+		return err
+	}
 	path := filepath.Join(target, FileName)
 	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("%s 不是技能目录：里面没有 %s", target, FileName)
@@ -119,4 +127,32 @@ func Delete(dataDir, workDir, scope, name string) error {
 		return fmt.Errorf("删除技能目录 %s 失败：%w", target, err)
 	}
 	return nil
+}
+
+// skillTarget 从当前作用域重新解析逻辑名。不接受前端路径，也不把逻辑名当成已有目录的身份。
+func skillTarget(dir, name string) (string, error) {
+	items, err := loadDir(dir, "")
+	if err != nil {
+		return "", err
+	}
+	var target string
+	for _, item := range items {
+		if item.Name != name {
+			continue
+		}
+		if target != "" {
+			return "", fmt.Errorf("有多个同名技能 %s，请先检查目录", name)
+		}
+		target = filepath.Dir(item.Path)
+	}
+	if target != "" {
+		return target, nil
+	}
+	target = filepath.Join(dir, name)
+	if _, err := os.Lstat(target); err == nil {
+		return "", fmt.Errorf("目录 %s 已存在且不是此技能，拒绝覆盖或删除", target)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	return target, nil
 }

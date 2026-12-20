@@ -17,6 +17,7 @@ import {
 import { backend, type Message, type ProviderView, type Session } from '../api/backend'
 import {
   EVENT_APPROVAL,
+  EVENT_APPROVAL_CLOSED,
   EVENT_ASK,
   EVENT_COMPACTING,
   EVENT_DELTA,
@@ -27,11 +28,13 @@ import {
   EVENT_RETRY_OK,
   EVENT_SEARCH,
   EVENT_SUMMARIZE,
+  EVENT_TASK,
   EVENT_TODOS,
   EVENT_TOOL,
   EVENT_USAGE,
   EVENT_USER,
   onEvent,
+  type ApprovalClosedPayload,
   type ApprovalPayload,
   type AskPayload,
   type CompactingPayload,
@@ -43,6 +46,8 @@ import {
   type RetryPayload,
   type SearchPayload,
   type SummarizePayload,
+  type TaskNotice,
+  type TaskPayload,
   type TodoItem as TodoPayloadItem,
   type TodosPayload,
   type ToolPayload,
@@ -51,6 +56,8 @@ import {
 } from '../api/events'
 import { isWeb } from '../api/web'
 import MessageList from '../components/MessageList'
+import type { Commands } from './useCommands'
+import { useSubagentRuns } from './useSubagentRuns'
 import FilePreview, { desktopLinkPreview, type WorkspacePreview } from '../components/FilePreview'
 import ModelPicker, { type PickerSection } from '../components/ModelPicker'
 import SessionFiles from '../components/SessionFiles'
@@ -73,7 +80,7 @@ import { actionError, humanizeError } from '../lib/errors'
 import { draftToAttachment } from '../lib/images'
 import { DraftAttachments } from '../components/AttachmentPreview'
 import { useAttachmentInput } from '../components/useAttachmentInput'
-import { CANCELLED_TOOL_RESULT, DENIED_TOOL_RESULT, INTERRUPTED_TOOL_RESULT, TOOL_FAILURE_RESULT, turnStarts } from '../types/chat'
+import { CANCELLED_TOOL_RESULT, DENIED_TOOL_RESULT, INTERRUPTED_TOOL_RESULT, TOOL_FAILURE_RESULT, isTurnInput, toolCallView, turnStarts } from '../types/chat'
 import type {
   AttachmentDraft,
   AttachmentView,
@@ -85,6 +92,7 @@ import type {
 } from '../types/chat'
 
 interface Props {
+  commands: Commands
   session: Session
   providers: ProviderView[]
   /** 协议 → 可选推理级别。档位跟着供应商协议走，不是全局一份枚举。 */
@@ -180,7 +188,7 @@ function settleTurn(items: ChatItem[], { payload, id, elapsed, at, stopped }: Co
   if (!payload.messageId && payload.userSeq) {
     // 断流预览已被撤回，最后一次尝试在首字前失败。结局属于提问。
     return items.filter((item) => !(item.id === id && item.id.startsWith('stream-')))
-      .map((item) => item.role === 'user' && item.seq === payload.userSeq
+      .map((item) => isTurnInput(item.role) && item.seq === payload.userSeq
         ? { ...item, error, stopped, pending: false, searches: payload.searches } : item)
   }
   const existing = items.find((item) => item.id === id || item.id === payload.messageId)
@@ -202,6 +210,7 @@ function settleTurn(items: ChatItem[], { payload, id, elapsed, at, stopped }: Co
 
 /** 单会话对话面板：订阅 agent:* 事件做流式渲染。 */
 export default function ChatPanel({
+  commands,
   session,
   providers,
   protocolLevels,
@@ -252,6 +261,9 @@ export default function ChatPanel({
   // 待裁决的审批：并行工具调用会同时产生多个，必须全部保留。
   // 单槽 state 会被后到的覆盖，第一个永远收不到裁决 → 它所在分支被收尾成「已中断」。
   const [approvals, setApprovals] = useState<ApprovalPayload[]>([])
+  // 只在快照或裁决 RPC 在途期间记录请求，避免旧响应复活已关闭的审批。
+  const restoringApprovals = useRef<Set<string> | null>(null)
+  const decidingApprovals = useRef(new Set<string>())
   // 模型发起的带选项提问：可能同时存在多个，按 requestId 区分。
   // 单槽 state 会让后到的 agent:ask 直接覆盖前一个，用户只能回答最后一个，
   // 而其余几个会让对应的 run_subagent/ask_user 永远阻塞。
@@ -281,6 +293,7 @@ export default function ChatPanel({
   const [pending, setPending] = useState(0)
   // 排队消息的快照：展开的抽屉直接渲染它，顺序即后端执行顺序。
   const [queued, setQueued] = useState<QueuedItem[]>([])
+  const [pendingTasks, setPendingTasks] = useState<TaskNotice[]>([])
   // 本轮已发生的重试记录：成功（retry-ok）后立即清空，
   // 因为抽屉的语义是「当前这一轮」，不是历史累积。
   // null 表示尚未收到快照或事件；[] 表示明确已清空，不能被迟到的快照复活。
@@ -320,6 +333,13 @@ export default function ChatPanel({
   const { message, modal } = AntApp.useApp()
 
   const sessionId = session.id
+  const { runs: subagents, links: subagentLinks, receive: receiveSubagent } = useSubagentRuns(sessionId)
+  const [subagentFocus, setSubagentFocus] = useState<{ id: string }>()
+  const openSubagent = useCallback((id: string) => {
+    setTab('chat')
+    setPinned(false)
+    setSubagentFocus({ id })
+  }, [])
   const activeProvider = providers.find((item) => item.id === session.providerId)
   const activeModel = activeProvider?.models?.find((item) => item.id === session.modelId)
   const searchAvailable = activeModel?.capabilities?.split(',').includes('web_search') ?? false
@@ -399,7 +419,7 @@ export default function ChatPanel({
   /**
    * 回读最新的历史窗口并重建消息流；更早消息由滚动到顶时分页补载。
    */
-  const loadHistory = useCallback(async (inFlight = false): Promise<ChatItem[]> => {
+  const loadHistory = useCallback(async (): Promise<ChatItem[]> => {
     const request = historyRequestRef.current.begin()
     // 刷新历史会废弃正在进行的旧页请求；必须同时复位它的门闩，
     // 否则旧请求的 finally 因 request 过期而不能替新状态清理。
@@ -419,10 +439,13 @@ export default function ChatPanel({
         history = [...page.messages, ...history]
       }
       if (!historyRequestRef.current.isCurrent(request)) return []
+      // 历史请求期间可能已经交接。只给仍与历史末轮匹配的执行恢复流式状态。
+      const currentSeq = runEndedRef.current ? 0 : activeTurnUserSeqRef.current
+      const activeUserSeq = currentSeq > 0 && [...history].reverse().find((msg) => isTurnInput(msg.role))?.seq === currentSeq
+        ? currentSeq : 0
       // 在途页面可能早于 done 取数。对同一快照重放收尾，保留工具并补齐整轮正文。
-      const stillRunning = inFlight && !runEndedRef.current
       const completions = historyCompletions.current
-      const loaded = completions.reduce(settleTurn, groupHistory(history, stillRunning))
+      const loaded = completions.reduce(settleTurn, groupHistory(history, activeUserSeq))
       const completedIds = new Set(completions.map(({ payload }) => payload.messageId))
       const lastSeq = history[history.length - 1]?.seq ?? 0
       setHistoryState((previous) => {
@@ -435,19 +458,15 @@ export default function ChatPanel({
           const results = live.tools.filter((tool) => tool.status !== 'running')
           return { ...item, tools: mergeToolSnapshots(item.tools, results) }
         }) : loaded
-        if (stillRunning) {
+        const tailIndex = loaded.length - 1
+        const persisted = loaded[tailIndex]
+        if (activeUserSeq > 0 && persisted?.role === 'assistant' && persisted.turnUserSeq === activeUserSeq) {
           // 历史请求可能与实时 delta 并发：库里已出现刚 flush 的 assistant，
           // 但前端 stream-* 气泡还在继续累积。合并成同一项，避免切会话时偶现拆成两条。
-          const tailIndex = loaded.length - 1
-          const persisted = loaded[tailIndex]
-          const persistedTurnUserSeq = persisted?.role === 'assistant'
-            ? persisted.turnUserSeq
-            : [...loaded].reverse().find((item) => item.role === 'user')?.seq
-          const live = [...previous.items].reverse().find((item) =>
-            item.role === 'assistant' && item.pending &&
-            (!persistedTurnUserSeq || item.turnUserSeq === persistedTurnUserSeq),
+          const live = previous.items.find((item) =>
+            item.role === 'assistant' && item.pending && item.turnUserSeq === activeUserSeq,
           )
-          if (live?.id.startsWith('stream-') && persisted?.role === 'assistant') {
+          if (live?.id.startsWith('stream-')) {
             const content = live.content.startsWith(persisted.content)
               ? live.content
               : persisted.content.startsWith(live.content)
@@ -478,6 +497,11 @@ export default function ChatPanel({
             }
           }
         }
+        const liveInputs = new Map(previous.items.filter(item => item.steering?.length).map(item => [item.id, item.steering!]))
+        if (liveInputs.size) reconciled = reconciled.map(item => {
+          const incoming = liveInputs.get(item.id)?.filter(input => input.seq > lastSeq)
+          return incoming?.length ? addSteering(item, incoming) : item
+        })
         const loadedIds = new Set(reconciled.map((item) => item.id))
         const extra = previous.items.filter((item) => !loadedIds.has(item.id) && (
           item.pending || item.id.startsWith('stream-') || (!knownAtStart.has(item.id) && item.seq > lastSeq)
@@ -639,6 +663,7 @@ export default function ChatPanel({
     setRunning(false)
     setPending(0)
     setQueued([])
+    setPendingTasks([])
     pendingUserIdsRef.current = []
     pendingUserDraftsRef.current.clear()
     setCompacting(undefined)
@@ -648,14 +673,15 @@ export default function ChatPanel({
     setTurnCursor(0)
     setAsks([])
     setApprovals([])
+    decidingApprovals.current.clear()
     // 先问运行状态再回读历史：回合可能仍在跑（例如卡在审批），
     // 这时未配对的工具调用要画成「运行中」而不是「已中断」。
     void (async () => {
       runEndedRef.current = false
-      let runningNow = false
       try {
         const state = await backend.sessionRunState(sessionId)
         if (!active) return
+        state.subagents?.forEach(receiveSubagent)
         setRetries((current) => {
           const snapshot = state.retries ?? []
           if (!current) return snapshot
@@ -665,8 +691,10 @@ export default function ChatPanel({
           return [...snapshot.filter((item) => item.attempt < first.attempt), ...current]
         })
         setCompacting((live) => live === undefined ? state.compacting ?? null : live)
-        runningNow = state.running && !state.compacting?.manual && !runEndedRef.current
-        if (runningNow && (state.queueRevision ?? 0) >= queueRevision.current) {
+        const runningNow = state.running && !state.compacting?.manual && !runEndedRef.current
+        // running 也包含排队交接。晚到的快照不能覆盖已收到的新轮首或结束事件。
+        if (runningNow && state.activeUserSeq > 0 && (state.queueRevision ?? 0) >= queueRevision.current) {
+          activeTurnUserSeqRef.current = Math.max(activeTurnUserSeqRef.current, state.activeUserSeq)
           state.searches?.forEach(applySearch)
         }
         if ((state.queueRevision ?? 0) > queueRevision.current) {
@@ -674,33 +702,22 @@ export default function ChatPanel({
           queueRevision.current = state.queueRevision ?? 0
           setPending(state.pending)
           setQueued(state.queued ?? [])
-        } else {
-          runningNow = !runEndedRef.current && !state.compacting?.manual
+          setPendingTasks(state.tasks ?? [])
         }
-      } catch {
-        // 查不到就按空闲处理：宁可不显示停止按钮，也不要凭空报错。
+      } catch (err) {
+        if (active) message.error(actionError('读取会话运行状态失败', err))
       }
       if (!active) return
-      const loaded = await loadHistory(runningNow)
-      if (!active || !runningNow || runEndedRef.current || streamIdRef.current) return
-      // 回合还在跑：把流式气泡接回已有的回合气泡。
-      //
-      // 不接的话，后续 delta / tool 事件会 ensureStreamId() 新建一个
-      // `stream-*` 气泡，而历史里那一条助手消息已经画了同一轮，
-      // 于是同一轮出现两个气泡——其中一个永远停在「已中断」。
-      // 末尾项必定是助手消息（库以 user 开头、后续都是它的输出）。
+      const loaded = await loadHistory()
+      const activeUserSeq = activeTurnUserSeqRef.current
+      if (!active || activeUserSeq <= 0 || runEndedRef.current || streamIdRef.current) return
+      // 仅接回执行中的那条回复；下一轮还没落库时，历史末尾仍是已完成的上一轮。
       const tail = loaded[loaded.length - 1]
-      const lastUser = [...loaded].reverse().find((item) => item.role === 'user')
-      const activeUserSeq = tail?.role === 'assistant' ? tail.turnUserSeq || lastUser?.seq : lastUser?.seq
-      if (activeTurnUserSeqRef.current > (activeUserSeq ?? 0)) return
-      activeTurnUserSeqRef.current = activeUserSeq ?? 0
-      if (!tail || tail.role !== 'assistant' || tail.continued || tail.stopped || tail.error) return
+      if (tail?.role !== 'assistant' || tail.turnUserSeq !== activeUserSeq || tail.continued || tail.stopped || tail.error) return
       streamIdRef.current = tail.id
-      if (activeUserSeq) {
-        streamIdsByUserSeqRef.current.set(activeUserSeq, tail.id)
-        turnStartedAtByUserSeqRef.current.set(activeUserSeq, Date.now())
-      }
+      streamIdsByUserSeqRef.current.set(activeUserSeq, tail.id)
       turnStartedAtRef.current = Date.now()
+      turnStartedAtByUserSeqRef.current.set(activeUserSeq, turnStartedAtRef.current)
       setItems((prev) =>
         prev.map((it) => (it.id === tail.id ? { ...it, pending: true } : it)),
       )
@@ -709,20 +726,26 @@ export default function ChatPanel({
     void loadTodos()
     // 审批与提问同样只在后端内存里，切回来必须查回去：
     // 否则回合仍在阻塞，界面上却既没卡片也无法推进。
+    const closed = new Set<string>()
+    restoringApprovals.current = closed
     void backend
       .pendingInteractions(sessionId)
       .then((value) => {
-        // 全部回填：并行工具调用可能同时挂起多个审批，
-        // 只取第一个会让其余永远收不到裁决。
-        setApprovals(value.approvals ?? [])
+        if (!active) return
+        const pending = (value.approvals ?? []).filter(item => !closed.has(item.requestId))
+        const ids = new Set(pending.map(item => item.requestId))
+        setApprovals(live => [...pending, ...live.filter(item => !ids.has(item.requestId))])
         setAsks(value.asks ?? [])
       })
-      .catch(() => {})
+      .catch((err: unknown) => {
+        if (active) message.error(actionError('读取待审批和提问失败', err))
+      })
+      .finally(() => { if (active) restoringApprovals.current = null })
     return () => {
       active = false
       historyRequestRef.current.invalidate()
     }
-  }, [applySearch, loadHistory, loadUsage, loadTodos, resetTypewriter, sessionId])
+  }, [applySearch, loadHistory, loadUsage, loadTodos, message, receiveSubagent, resetTypewriter, sessionId])
 
   // 事件只在当前会话内生效。
   useEffect(() => {
@@ -770,8 +793,19 @@ export default function ChatPanel({
       }
     })
 
-    const offUser = onEvent<UserPayload>(EVENT_USER, (payload) => {
+    const receiveInput = (payload: UserPayload, task?: TaskNotice) => {
       if (!isCurrent(payload.sessionId)) return
+      if (payload.inTurnSeq) {
+        // 引导不创建轮首，也不接管当前流、计时器或挂起的交互。
+        if (payload.localId) {
+          pendingUserIdsRef.current = pendingUserIdsRef.current.filter(id => id !== payload.localId)
+          pendingUserDraftsRef.current.delete(payload.localId)
+        }
+        const input = { id: payload.messageId, seq: payload.seq, content: payload.content ?? '', attachments: payload.attachments ?? [] }
+        setItems(prev => prev.map(item => isTurnInput(item.role) && item.seq === payload.inTurnSeq
+          ? addSteering(item, [input]) : item))
+        return
+      }
       liveRunRef.current = true
       runEndedRef.current = false
       turnStartedAtRef.current = Date.now()
@@ -785,6 +819,8 @@ export default function ChatPanel({
       // 按后端回传的占位 id 配对：引导插队会改变落库顺序，
       // 按到达顺序认领会把真实 id/seq 贴到错的用户气泡上。
       if (payload.seq <= 0) return
+      const role = task ? 'task' : 'user'
+      if (task) setPendingTasks((prev) => prev.filter((item) => item.id !== task.id))
       const localId = payload.localId || (payload.content === undefined ? pendingUserIdsRef.current[0] : undefined)
       const draft = payload.content !== undefined
         ? { content: payload.content, attachments: payload.attachments ?? [] }
@@ -797,18 +833,19 @@ export default function ChatPanel({
         const existing = prev.find((item) => item.id === localId || item.id === payload.messageId)
         if (!draft && !existing) return prev
         const confirmed: ChatItem = existing
-          ? { ...existing, id: payload.messageId, seq: payload.seq, role: 'user', pending: false }
+          ? { ...existing, id: payload.messageId, seq: payload.seq, role, task, pending: false }
           : {
               id: payload.messageId,
               seq: payload.seq,
-              role: 'user',
+              role,
+              task,
               content: draft!.content,
               reasoning: '',
               tools: [],
               attachments: draft!.attachments,
               pending: false,
               error: '',
-              createdAt: Date.now(),
+              createdAt: task?.finishedAt ?? Date.now(),
               promptTokens: 0,
               completionTokens: 0,
               feedback: '',
@@ -822,6 +859,26 @@ export default function ChatPanel({
         return insertBySeq(payload.continuedSeq ? rest.map((item) => item.seq === payload.continuedSeq
           ? { ...item, continued: true } : item) : rest, confirmed)
       })
+    }
+    const offUser = onEvent<UserPayload>(EVENT_USER, (payload) => receiveInput(payload))
+    const offTask = onEvent<TaskPayload>(EVENT_TASK, (payload) => {
+      if (!payload.inTurnSeq) return receiveInput(payload, payload.task)
+      if (!isCurrent(payload.sessionId)) return
+      // 轮内通知不是轮首：不得清除流式气泡、重试、计时器或认领用户草稿。
+      setPendingTasks(prev => prev.filter(item => item.id !== payload.task.id))
+      setItems(prev => {
+        const index = prev.findIndex(item => isTurnInput(item.role) && item.seq === payload.inTurnSeq)
+        if (index < 0) return prev
+        const owner = prev[index]
+        const results = owner.taskResults ?? []
+        if (results.some(result => result.id === payload.messageId)) return prev
+        const next = prev.slice()
+        // 同批续跑的其余通知先于任何助手片段，属于重做时必须保留的轮首输入。
+        const initial = owner.role === 'task' && !prev.some(item => item.role === 'assistant' && item.turnUserSeq === owner.seq)
+        const receipt = { id: payload.messageId, seq: payload.seq, task: payload.task, content: payload.content, initial }
+        next[index] = { ...owner, taskResults: [...results, receipt].sort((a, b) => a.seq - b.seq) }
+        return next
+      })
     })
 
     const offSearch = onEvent<SearchPayload>(EVENT_SEARCH, (payload) => {
@@ -834,19 +891,10 @@ export default function ChatPanel({
 
     const offTool = onEvent<ToolPayload>(EVENT_TOOL, (payload) => {
       if (!isCurrent(payload.sessionId)) return
-      const next: ToolCallView = {
-        callId: payload.callId ?? '',
-        index: payload.index,
-        name: payload.toolName,
-        arguments: payload.arguments ?? '',
-        content: payload.content ?? '',
-        status: normalizeToolStatus(payload.status),
-        durationMs: payload.durationMs ?? 0,
-        error: payload.error ?? '',
-      }
+      const next = toolCallView(payload)
       if (next.callId && (next.status === 'cancelled' || next.status === 'interrupted')) {
         // 只撤掉这个调用挂起的交互，保留并行工具的审批和提问。
-        setApprovals((prev) => prev.filter((item) => item.callId !== next.callId))
+        setApprovals((prev) => prev.filter((item) => item.subagentName || item.callId !== next.callId))
         setAsks((prev) => prev.filter((item) => item.callId !== next.callId))
       }
       // 工具可能先于正文到达。按用户消息序号建/取所属气泡，避免跨回合共用流指针。
@@ -906,6 +954,8 @@ export default function ChatPanel({
       if (streamIdRef.current === id) streamIdRef.current = ''
       turnStartedAtRef.current = 0
       stoppedRef.current = false
+      // more 只表示队列非空，不能把刚结束的轮次重新挂到在途历史上。
+      activeTurnUserSeqRef.current = 0
       if (payload.more) {
         setRunning(true)
         // 队列里还有下一轮：保持「执行中」，下一轮由自己的 userSeq 建立流式气泡。
@@ -913,7 +963,6 @@ export default function ChatPanel({
         onFinished(payload.title)
         return
       }
-      activeTurnUserSeqRef.current = 0
       setRunning(false)
       setCompacting(null)
       onFinished(payload.title)
@@ -1049,12 +1098,21 @@ export default function ChatPanel({
       queueRevision.current = revision
       setPending(payload.pending)
       setQueued(payload.items ?? [])
+      setPendingTasks(payload.tasks ?? [])
       if (payload.running != null) {
         liveRunRef.current = true
         runEndedRef.current = !payload.running
         setRunning(payload.running)
         if (!payload.running) activeTurnUserSeqRef.current = 0
+        else if (payload.activeUserSeq != null) activeTurnUserSeqRef.current = payload.activeUserSeq
       }
+    })
+
+    const offApprovalClosed = onEvent<ApprovalClosedPayload>(EVENT_APPROVAL_CLOSED, ({ sessionId, requestId }) => {
+      if (!isCurrent(sessionId)) return
+      restoringApprovals.current?.add(requestId)
+      decidingApprovals.current.delete(requestId)
+      setApprovals(prev => prev.filter(item => item.requestId !== requestId))
     })
 
     const offApproval = onEvent<ApprovalPayload>(EVENT_APPROVAL, (payload) => {
@@ -1084,6 +1142,7 @@ export default function ChatPanel({
     return () => {
       offDelta()
       offUser()
+      offTask()
       offSearch()
       offTool()
       offDone()
@@ -1095,6 +1154,7 @@ export default function ChatPanel({
       offRetryOK()
       offAsk()
       offApproval()
+      offApprovalClosed()
       offUsage()
       offTodos()
     }
@@ -1122,13 +1182,17 @@ export default function ChatPanel({
   /** 回传审批裁决；裁决一个少一个，失败则把它放回列表。 */
   const handleDecide = useCallback(
     (request: ApprovalPayload, approved: boolean, alwaysAllow: boolean, reason: string) => {
-      setApprovals((prev) => prev.filter((item) => item.requestId !== request.requestId))
+      const { requestId } = request
+      restoringApprovals.current?.add(requestId)
+      decidingApprovals.current.add(requestId)
+      setApprovals(prev => prev.filter(item => item.requestId !== requestId))
       void backend
-        .resolveApproval(request.requestId, approved, alwaysAllow, reason)
+        .resolveApproval(requestId, approved, alwaysAllow, reason)
+        .then(() => { decidingApprovals.current.delete(requestId) })
         .catch((err: unknown) => {
-          setApprovals((prev) =>
-            prev.some((item) => item.requestId === request.requestId) ? prev : [...prev, request],
-          )
+          if (decidingApprovals.current.delete(requestId)) {
+            setApprovals(prev => prev.some(item => item.requestId === requestId) ? prev : [...prev, request])
+          }
           message.error(actionError('提交审批结果失败', err))
         })
     },
@@ -1238,7 +1302,7 @@ export default function ChatPanel({
     }
   }, [sessionId, message])
 
-  /** 把队列里的某一条提到队头并打断当前回合（引导）。 */
+  /** 将等待项转为本轮引导，不取消当前工具。 */
   const handleSteerQueued = useCallback(
     async (item: QueuedItem) => {
       if (!item.localId) {
@@ -1247,7 +1311,7 @@ export default function ChatPanel({
       }
       try {
         await backend.steerQueuedMessage(sessionId, item.localId)
-        message.success('已插入引导，正在切换方向')
+        message.success('已加入引导，当前工具完成后追加')
       } catch (err) {
         message.error(actionError('插入引导失败', err))
       }
@@ -1322,13 +1386,8 @@ export default function ChatPanel({
     }
     resetTypewriter(id || undefined)
     setRunning(false)
-    // 后端停止会一并释放挂起的审批与提问，但它们的卡片只活在前端 state 里。
-    // 不在这里清掉，界面会留着一张永远无法推进的卡：点下去只会拿到
-    // 「审批请求已失效」，而行又不会再跑——看起来就是「点了没反应」。
-    //
-    // 清空放在发请求之前：界面的「已停止」是用户的意图，不应该因为 RPC
-    // 失败而留在「运行中 + 审批卡」的旧画面上。失败已经由下面的提示告知。
-    setApprovals([])
+    // 停止主回合不会停止后台子代理；其审批只能由对应的请求关闭事件撤下。
+    setApprovals(prev => prev.filter(item => item.subagentName))
     setAsks([])
     setRetries([])
 
@@ -1392,7 +1451,7 @@ export default function ChatPanel({
           setHistoryPhase('ready')
           setLoadingOlderMessages(false)
           // 清空 RPC 返回前，后端可能已接手在此期间入队的消息。
-          void loadHistory(Boolean(activeTurnUserSeqRef.current))
+          void loadHistory()
           // 待办清单随历史一起清掉（后端已删，这里同步本地）：
           setTodos([])
           setTurnCursor(0)
@@ -1405,17 +1464,18 @@ export default function ChatPanel({
     })
   }, [running, sessionId, message, modal, onSessionChanged, loadHistory])
 
-  // 导航和重新生成共用轮次索引，输入草稿不需要重新扫描历史。
+  // 导航按用户提问计数；重做只替换最后一次执行的输出（可能是后台续跑）。
   const turns = useMemo(() => turnStarts(items), [items])
-  const lastUser = turns[turns.length - 1] ?? -1
-  const question = items[lastUser]
-  const canRegenerate = question && (lastUser < items.length - 1 || question.stopped || question.continued || Boolean(question.error))
+  const lastInput = useMemo(() => {
+    for (let i = items.length - 1; i >= 0; i--) {
+      if (isTurnInput(items[i].role)) return i
+    }
+    return -1
+  }, [items])
+  const question = items[lastInput]
+  const canRegenerate = question && (lastInput < items.length - 1 || question.stopped || question.continued || Boolean(question.error))
 
-  /**
-   * 重新生成：后端删掉上一轮输出后重跑，前端丢弃最后一条用户消息之后的所有项。
-   *
-   * 工具结果可能占了多行 item，因此按最后一条用户消息为界截断，而不是只删一条。
-   */
+  /** 按执行入口截断，保留同一展示轮中更早的回复。 */
   const handleRegenerate = useCallback(async () => {
     if (running) return
     if (!canRegenerate) {
@@ -1433,20 +1493,27 @@ export default function ChatPanel({
     turnStartedAtByUserSeqRef.current.clear()
     activeTurnUserSeqRef.current = question.seq
     resetTypewriter()
-    setItems((prev) => [...prev.slice(0, lastUser), { ...prev[lastUser], searches: undefined, stopped: false, continued: false, error: '' }])
+    setItems((prev) => [...prev.slice(0, lastInput), {
+      ...prev[lastInput], steering: undefined, taskResults: prev[lastInput].taskResults?.filter(result => result.initial),
+      searches: undefined, stopped: false, continued: false, error: '',
+    }])
     // 重跑是新一轮：耗时与停止标记都必须重置，否则会沿用上一轮的旧值。
     turnStartedAtRef.current = Date.now()
     stoppedRef.current = false
     try {
       await backend.regenerateMessage(sessionId, webSearch, question.id)
     } catch (err) {
-      setRunning(false)
-      turnStartedAtRef.current = 0
+      // 准备失败后队列可能已接手另一轮，不能把它一起停掉。
+      if (activeTurnUserSeqRef.current === question.seq) {
+        activeTurnUserSeqRef.current = 0
+        setRunning(false)
+        turnStartedAtRef.current = 0
+      }
       // 后端拒绝时把历史重新拉一遍，避免界面与存储不一致。
       void loadHistory()
       message.error(actionError('重新生成失败', err))
     }
-  }, [running, canRegenerate, lastUser, question, sessionId, message, resetTypewriter, loadHistory, webSearch])
+  }, [running, canRegenerate, lastInput, question, sessionId, message, resetTypewriter, loadHistory, webSearch])
 
   /** 记录用户对一条回复的评价；同一评价再点一次视为撤销。 */
   const handleFeedback = useCallback(
@@ -1680,13 +1747,15 @@ export default function ChatPanel({
   useEffect(() => {
     if (!onContext) return
     onContext({
+      subagents: subagentLinks,
+      openSubagent,
       todos,
       running,
       promptTokens: usage?.totalPromptTokens ?? 0,
       completionTokens: usage?.totalCompletionTokens ?? 0,
       contextUsed: streamContext ?? usage?.contextUsed ?? session.contextUsed,
     })
-  }, [onContext, todos, running, usage, streamContext, session.contextUsed])
+  }, [onContext, subagentLinks, openSubagent, todos, running, usage, streamContext, session.contextUsed])
 
   /** 跳到指定轮：滚到该轮用户消息的位置，切换回对话视图。 */
   const jumpToTurn = useCallback(async (turn: number) => {
@@ -1839,6 +1908,10 @@ export default function ChatPanel({
           ) : (
             <MessageList
               items={items}
+              commands={commands}
+              pendingTasks={pendingTasks}
+              subagents={subagents}
+              subagentFocus={subagentFocus}
               earlierTurns={earlierTurns}
               hasOlderMessages={hasOlderMessages}
               loadingOlderMessages={loadingOlderMessages}
@@ -1871,7 +1944,7 @@ export default function ChatPanel({
             loadingOlderMessages={loadingOlderMessages} onLoadOlder={loadOlderMessages} />
         )}
       </div>
-      {tab === 'chat' && !pinned ? (
+      {tab === 'chat' && items.length > 0 && !pinned ? (
         <button type="button" className="scroll-bottom" title="回到底部" onClick={scrollToBottom}>
           <ArrowDownOutlined /> {hasNewContent ? '有新内容' : '回到底部'}
         </button>
@@ -2109,20 +2182,39 @@ function toolStatusOfResult(content: string): ToolStatus {
   return 'ok'
 }
 
+function addSteering(owner: ChatItem, inputs: NonNullable<ChatItem['steering']>): ChatItem {
+  const unique = new Map(owner.steering?.map(input => [input.id, input]))
+  for (const input of inputs) unique.set(input.id, input)
+  return { ...owner, steering: [...unique.values()].sort((a, b) => a.seq - b.seq) }
+}
+
 /** 把持久化消息组装成界面项：一轮模型输出只占一个气泡，工具结果按 id 回填。 */
-function groupHistory(history: Message[], inFlight = false): ChatItem[] {
+function groupHistory(history: Message[], activeUserSeq = 0): ChatItem[] {
   const items: ChatItem[] = []
   let turnUserSeq = 0
-  const activeUserSeq = inFlight ? [...history].reverse().find((msg) => msg.role === 'user')?.seq ?? 0 : null
   // toolCallId → 该调用在 items 中的落点，用于回填工具结果。
   const pending = new Map<string, { itemIndex: number; toolIndex: number }>()
   // 当前轮助手气泡在 items 中的下标；-1 表示还没有。
   // 一轮会落多行（助手发起调用 → 工具结果 → 助手最终回答），
   // 它们必须合成一个气泡，否则删除时看起来只删掉了一段。
   let bubbleIndex = -1
+  let inputIndex = -1
 
   for (const msg of history) {
-    if (msg.role === 'user') {
+    if (msg.role === 'steer' && inputIndex >= 0) {
+      const owner = items[inputIndex]
+      owner.steering ??= []
+      owner.steering.push({ id: msg.id, seq: msg.seq, content: msg.content, attachments: msg.attachments ?? [] })
+      continue
+    }
+    if (msg.role === 'task_result' && msg.task && inputIndex >= 0) {
+      const owner = items[inputIndex]
+      owner.taskResults ??= []
+      owner.taskResults.push({ id: msg.id, seq: msg.seq, task: msg.task, content: msg.content, initial: owner.role === 'task' && bubbleIndex < 0 })
+      continue
+    }
+    if (isTurnInput(msg.role)) {
+      inputIndex = items.length
       bubbleIndex = -1
       pending.clear()
       turnUserSeq = msg.seq
@@ -2130,7 +2222,8 @@ function groupHistory(history: Message[], inFlight = false): ChatItem[] {
         id: msg.id,
         seq: msg.seq,
         searches: msg.searches,
-        role: 'user',
+        role: msg.role,
+        task: msg.task,
         content: msg.content,
         reasoning: '',
         tools: [],
@@ -2230,7 +2323,7 @@ function groupHistory(history: Message[], inFlight = false): ChatItem[] {
         // 未配对上就保持「已中断」。
         // 回合仍在跑（重挂载撞上审批挂起）时它还没拿到结果，
         // 必须显示「运行中」——否则用户会看到「失败」而误以为工具挂了。
-        status: (turnUserSeq === activeUserSeq ? 'running' : 'interrupted') as ToolStatus,
+        status: (activeUserSeq > 0 && turnUserSeq === activeUserSeq ? 'running' : 'interrupted') as ToolStatus,
         durationMs: 0,
         error: '',
       }
@@ -2317,20 +2410,6 @@ function normalizeTodoStatus(status: string): 'pending' | 'in_progress' | 'compl
     return status
   }
   return 'pending'
-}
-
-/** 后端工具状态是字符串，归一化成界面联合类型。 */
-function normalizeToolStatus(status: string): ToolStatus {
-  if (
-    status === 'ok' ||
-    status === 'denied' ||
-    status === 'error' ||
-    status === 'interrupted' ||
-    status === 'cancelled'
-  ) {
-    return status
-  }
-  return 'running'
 }
 
 /** 后端评价字段是字符串，只接受 good / bad，其余一律按未评价处理。 */

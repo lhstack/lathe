@@ -38,12 +38,14 @@ type approvalRequester struct {
 
 // pendingApproval 是一次挂起请求的上下文，裁决后用于写审计记录。
 type pendingApproval struct {
-	sessionID string
-	callID    string
-	toolName  string
-	policy    string
-	arguments string
-	reply     chan agent.Decision
+	sessionID    string
+	callID       string
+	toolName     string
+	subagentName string
+	policy       string
+	arguments    string
+	reply        chan agent.Decision
+	resolving    bool
 }
 
 // pendingApprovals 返回某个会话全部挂起中的审批请求，按发起顺序。
@@ -69,12 +71,13 @@ func (r *approvalRequester) pendingApprovals(sessionID string) []events.Approval
 	for _, id := range ids {
 		entry := r.pending[id]
 		out = append(out, events.Approval{
-			SessionID: sessionID,
-			RequestID: id,
-			CallID:    entry.callID,
-			ToolName:  entry.toolName,
-			Arguments: entry.arguments,
-			Policy:    entry.policy,
+			SessionID:    sessionID,
+			RequestID:    id,
+			CallID:       entry.callID,
+			ToolName:     entry.toolName,
+			SubagentName: entry.subagentName,
+			Arguments:    entry.arguments,
+			Policy:       entry.policy,
 		})
 	}
 	return out
@@ -107,6 +110,12 @@ func (r *approvalRequester) forgetSession(sessionID string) {
 	prefix := sessionID + "\x00"
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	for id, entry := range r.pending {
+		if entry.sessionID == sessionID {
+			delete(r.pending, id)
+			close(entry.reply)
+		}
+	}
 	for key := range r.alwaysAllow {
 		if strings.HasPrefix(key, prefix) {
 			delete(r.alwaysAllow, key)
@@ -140,12 +149,30 @@ func (r *approvalRequester) request(
 	sessionID, mode string,
 	req agent.ApprovalRequest,
 ) (agent.Decision, error) {
+	return r.requestFor(ctx, sessionID, mode, req, "", "")
+}
+
+func (r *approvalRequester) requestFor(
+	ctx context.Context, sessionID, mode string, req agent.ApprovalRequest, subagentID, subagentName string,
+) (agent.Decision, error) {
+	if err := ctx.Err(); err != nil {
+		return agent.Decision{}, err
+	}
 	if !shouldAsk(mode, req.Policy) {
 		return agent.Decision{Approved: true}, nil
 	}
 
+	// 总是允许只授予当前调用方。名称可编辑，授权键使用定义 ID。
+	key := allowKey(sessionID, req.ToolName)
+	if subagentID != "" {
+		key += "\x00subagent\x00" + subagentID
+	}
 	r.mu.Lock()
-	if _, ok := r.alwaysAllow[allowKey(sessionID, req.ToolName)]; ok {
+	if err := ctx.Err(); err != nil {
+		r.mu.Unlock()
+		return agent.Decision{}, err
+	}
+	if _, ok := r.alwaysAllow[key]; ok {
 		r.mu.Unlock()
 		return agent.Decision{Approved: true}, nil
 	}
@@ -153,12 +180,13 @@ func (r *approvalRequester) request(
 	requestID := "approval-" + uuid.NewString()
 	reply := make(chan agent.Decision, 1)
 	r.pending[requestID] = &pendingApproval{
-		sessionID: sessionID,
-		callID:    callID,
-		toolName:  req.ToolName,
-		policy:    req.Policy,
-		arguments: req.Arguments,
-		reply:     reply,
+		sessionID:    sessionID,
+		callID:       callID,
+		toolName:     req.ToolName,
+		subagentName: subagentName,
+		policy:       req.Policy,
+		arguments:    req.Arguments,
+		reply:        reply,
 	}
 	r.mu.Unlock()
 
@@ -166,15 +194,20 @@ func (r *approvalRequester) request(
 		r.mu.Lock()
 		delete(r.pending, requestID)
 		r.mu.Unlock()
+		// 主助手的工具状态由 agent:tool 收尾；子代理的调用 ID 可能与主助手重复。
+		if subagentID != "" {
+			r.emitter.Emit(events.NameAgentApprovalClosed, events.ApprovalClosed{SessionID: sessionID, RequestID: requestID})
+		}
 	}()
 
 	r.emitter.Emit(events.NameAgentApproval, events.Approval{
-		SessionID: sessionID,
-		RequestID: requestID,
-		CallID:    callID,
-		ToolName:  req.ToolName,
-		Arguments: req.Arguments,
-		Policy:    req.Policy,
+		SubagentName: subagentName,
+		SessionID:    sessionID,
+		RequestID:    requestID,
+		CallID:       callID,
+		ToolName:     req.ToolName,
+		Arguments:    req.Arguments,
+		Policy:       req.Policy,
 	})
 
 	select {
@@ -182,9 +215,14 @@ func (r *approvalRequester) request(
 		if !ok {
 			return agent.Decision{}, errors.New("chat: approval channel closed")
 		}
+		if err := ctx.Err(); err != nil {
+			return agent.Decision{}, err
+		}
 		if decision.Approved && decision.AlwaysAllow {
 			r.mu.Lock()
-			r.alwaysAllow[allowKey(sessionID, req.ToolName)] = struct{}{}
+			if ctx.Err() == nil {
+				r.alwaysAllow[key] = struct{}{}
+			}
 			r.mu.Unlock()
 		}
 		return decision, nil
@@ -197,20 +235,13 @@ func (r *approvalRequester) request(
 func (r *approvalRequester) resolve(ctx context.Context, requestID string, decision agent.Decision) error {
 	r.mu.Lock()
 	entry, ok := r.pending[requestID]
-	if ok {
-		// 先摘除再投递：重复裁决会在这里直接失败，不会写两条审计。
-		delete(r.pending, requestID)
+	if !ok || entry.resolving {
+		r.mu.Unlock()
+		return errors.New("这次审批已经失效或正在提交，请刷新后重试")
 	}
+	entry.resolving = true
 	r.mu.Unlock()
-	if !ok {
-		// 直接进 UI 的文案：卡片可能是陈状态（这一轮刚被停止/结束）。
-		// 不用内部诊断口吻（chat: ... not found），否则用户看到的是英文误差。
-		return fmt.Errorf("这次审批已经失效了（本轮可能已被停止或已结束），请刷新后重试")
-	}
-
-	// 通道带缓冲且只写一次，不会阻塞。
-	entry.reply <- decision
-
+	// 审计写入期间不能持有全局审批锁，取消、退出和其他会话仍然可以推进。
 	record := store.ApprovalRecord{
 		ID:          "appr-" + uuid.NewString(),
 		SessionID:   entry.sessionID,
@@ -222,9 +253,18 @@ func (r *approvalRequester) resolve(ctx context.Context, requestID string, decis
 		AlwaysAllow: decision.AlwaysAllow,
 		Reason:      strings.TrimSpace(decision.Reason),
 	}
-	if err := r.store.AppendApproval(ctx, record); err != nil {
+	err := r.store.AppendApproval(ctx, record)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err != nil {
+		entry.resolving = false
 		return fmt.Errorf("chat: record approval: %w", err)
 	}
+	if r.pending[requestID] != entry {
+		return errors.New("审批期间任务已结束，未放行工具")
+	}
+	delete(r.pending, requestID)
+	entry.reply <- decision
 	return nil
 }
 

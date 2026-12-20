@@ -1031,8 +1031,26 @@ func TestQueuedTurnStatusSurvivesReload(t *testing.T) {
 				if err := service.SteerQueued(ctx, session.ID, "queued"); err != nil {
 					t.Fatal(err)
 				}
-			} else if err := service.ResolveApproval(ctx, approval.RequestID, false, false, "不用执行"); err != nil {
+				if pending := service.PendingInteractions(session.ID).Approvals; len(pending) != 1 || pending[0].RequestID != approval.RequestID {
+					t.Fatal("引导使原审批失效")
+				}
+			}
+			if err := service.ResolveApproval(ctx, approval.RequestID, false, false, "不用执行"); err != nil {
 				t.Fatal(err)
+			}
+			if steer {
+				// 离线模型可能对新输入再次请求审批，仍须用户独立裁决。
+				deadline := time.Now().Add(5 * time.Second)
+				for service.IsRunning(session.ID) && time.Now().Before(deadline) {
+					for _, a := range service.PendingInteractions(session.ID).Approvals {
+						if a.RequestID != approval.RequestID {
+							if err := service.ResolveApproval(ctx, a.RequestID, false, false, "第二次独立裁决"); err != nil {
+								t.Fatal(err)
+							}
+						}
+					}
+					time.Sleep(5 * time.Millisecond)
+				}
 			}
 			done := bus.waitFor(t, events.NameAgentDone).(events.Done)
 			// 下一轮可能停在审批；等它取走队列项再结束，避免后台 goroutine 持有测试库。
@@ -1048,7 +1066,7 @@ func TestQueuedTurnStatusSurvivesReload(t *testing.T) {
 			if last, ok := bus.last(events.NameAgentUser); !ok || last.(events.User).Seq <= done.UserSeq {
 				t.Fatal("下一轮没有真正启动")
 			}
-			if !done.More || done.Stopped != steer || done.Error != "" || done.MessageID == "" || done.Seq <= done.UserSeq {
+			if done.More == steer || done.Stopped || done.Error != "" || done.MessageID == "" || done.Seq <= done.UserSeq {
 				t.Fatalf("done: %+v", done)
 			}
 			page, err := st.ListMessagesPage(ctx, session.ID, 0, 80)
@@ -1077,7 +1095,13 @@ func TestQueuedTurnStatusSurvivesReload(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(rows) == 0 || !rows[len(rows)-1].Continued || rows[len(rows)-1].Stopped != steer {
+			last := len(rows) - 1
+			if steer {
+				if last < 4 || rows[2].Role != "tool" || len(rows[1].ToolCalls) != 1 || rows[2].ToolCallID != rows[1].ToolCalls[0].ID || rows[3].Role != "steer" || rows[3].Content != "接续" {
+					t.Fatalf("分支内须先有完整工具结果，再有引导: %+v", rows)
+				}
+			}
+			if last < 0 || rows[last].Role != "assistant" || rows[last].Seq != done.Seq || rows[last].Continued != done.More || rows[last].Stopped {
 				t.Fatalf("branch: %+v", rows)
 			}
 		})

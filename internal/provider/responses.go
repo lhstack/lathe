@@ -20,13 +20,14 @@ import (
 
 // responsesModel 只在供应商边界转换消息。历史由宿主管理，不引用上次 response_id。
 type responsesModel struct {
-	api        responses.ResponseService
-	name       string
-	effort     string
-	maxTokens  int
-	tools      []*schema.ToolInfo
-	webSearch  bool
-	compaction bool
+	api            responses.ResponseService
+	name           string
+	effort         string
+	maxTokens      int
+	tools          []*schema.ToolInfo
+	webSearch      bool
+	compaction     bool
+	promptCacheKey string
 }
 
 var _ model.ToolCallingChatModel = (*responsesModel)(nil)
@@ -41,7 +42,8 @@ func newResponsesModel(creds Credentials) *responsesModel {
 		api: responses.NewResponseService(option.WithBaseURL(base+"/"), option.WithAPIKey(creds.APIKey),
 			option.WithHTTPClient(http.DefaultClient), option.WithMaxRetries(0)),
 		webSearch: creds.WebSearch, name: creds.ModelName, effort: creds.Reasoning, maxTokens: creds.MaxOutputTokens,
-		compaction: creds.Compaction,
+		compaction:     creds.Compaction,
+		promptCacheKey: creds.PromptCacheKey,
 	}
 }
 
@@ -77,6 +79,9 @@ func (m *responsesModel) request(messages []*schema.Message, opts []model.Option
 	}
 	if len(options.Stop) > 0 {
 		return req, fmt.Errorf("provider: Responses 不支持 stop")
+	}
+	if m.promptCacheKey != "" {
+		req.PromptCacheKey = param.NewOpt(m.promptCacheKey)
 	}
 	if m.effort != "" {
 		req.Reasoning.Effort = shared.ReasoningEffort(m.effort)

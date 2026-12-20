@@ -13,7 +13,13 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
+
+	"lathe/internal/fileops"
 )
+
+// 管理页和会话内工具共用同一读改写临界区，避免路径别名绕开互斥。
+var configWrite sync.Mutex
 
 // ScopePath 返回某个作用域下用于写回配置的 JSON 文件路径。
 func ScopePath(dataDir, workDir string, scope Scope) (string, error) {
@@ -50,6 +56,8 @@ func SaveServer(dataDir, workDir string, scope Scope, cfg ServerConfig) error {
 		return err
 	}
 
+	configWrite.Lock()
+	defer configWrite.Unlock()
 	servers, err := readJSONServers(path)
 	if err != nil {
 		return err
@@ -80,6 +88,8 @@ func DeleteServer(dataDir, workDir string, scope Scope, name string) error {
 		return errors.New("服务器名不能为空")
 	}
 
+	configWrite.Lock()
+	defer configWrite.Unlock()
 	servers, err := readJSONServers(path)
 	if err != nil {
 		return err
@@ -137,7 +147,7 @@ func writeJSONServers(path string, servers map[string]jsonServer) error {
 		return fmt.Errorf("序列化 MCP 配置失败：%w", err)
 	}
 	raw = append(raw, '\n')
-	if err := os.WriteFile(path, raw, 0o644); err != nil {
+	if err := fileops.Replace(path, raw, 0o600); err != nil {
 		return fmt.Errorf("写入 MCP 配置 %s 失败：%w", path, err)
 	}
 	return nil

@@ -7,6 +7,10 @@ import type { SearchRecord } from '../api/events'
 import { SEARCH_STATUS, SearchDetail, searchSummary } from './SearchCard'
 import {
   formatDuration,
+  isTurnInput,
+  startsDisplayTurn,
+  turnStarts,
+  taskLabel,
   summarizeToolArguments,
   toolLabel,
   type ChatItem,
@@ -129,7 +133,7 @@ function TracePanel({ items, earlierTurns = 0, hasOlderMessages = false, loading
                   ) : (
                     <CaretRightOutlined style={{ fontSize: 10 }} />
                   )}
-                  <span className="trace-turn">第 {row.turn} 轮</span>
+                  <span className="trace-turn">{row.turn > 0 ? `第 ${row.turn} 轮` : ''}</span>
                   <span className="trace-kind">
                     {row.title}
                   </span>
@@ -171,16 +175,16 @@ function buildRows(items: ChatItem[], earlierTurns: number): TraceRow[] {
 
   let turn = earlierTurns
   items.forEach((item) => {
-    if (item.role === 'user') {
-      turn += 1
+    if (startsDisplayTurn(item.role)) turn += 1
+    if (isTurnInput(item.role)) {
       rows.push({
         key: `${item.id}-request`,
         turn,
         kind: 'request',
-        title: '用户提问',
-        subtitle: firstLine(item.content),
-        status: 'ok',
-        durationMs: 0,
+        title: item.task ? taskLabel(item.task) : '用户提问',
+        subtitle: firstLine(item.task?.name ?? item.content),
+        status: item.task?.status ?? 'ok',
+        durationMs: item.task ? item.task.finishedAt - item.task.startedAt : 0,
         detail: item.content,
         diff: false,
       })
@@ -221,7 +225,7 @@ function buildRows(items: ChatItem[], earlierTurns: number): TraceRow[] {
         search,
       })
     })
-    if (item.role === 'user') return
+    if (isTurnInput(item.role)) return
 
     item.tools.forEach((tool) => {
       rows.push(toolRow(turn, item.id, tool))
@@ -271,13 +275,7 @@ function firstLine(text: string): string {
   return line.length > 80 ? `${line.slice(0, 80)}…` : line
 }
 
-/** 供父组件在头部展示轮次跳转用：返回每一轮的起始 id 与序号。 */
-export function traceTurnAnchors(items: ChatItem[]): { turn: number; index: number }[] {
-  const anchors: { turn: number; index: number }[] = []
-  items.forEach((item, index) => {
-    if (item.role === 'user') {
-      anchors.push({ turn: anchors.length + 1, index })
-    }
-  })
-  return anchors
+/** 轨迹与对话共用提问锚点和分页偏移。 */
+export function traceTurnAnchors(items: ChatItem[], earlierTurns = 0): { turn: number; index: number }[] {
+  return turnStarts(items).map((index, i) => ({ turn: earlierTurns + i + 1, index }))
 }

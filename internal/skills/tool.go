@@ -54,6 +54,9 @@ func Tool(items []Skill) agent.Tool {
 			if !ok {
 				return "", fmt.Errorf("没有名为「%s」的技能，可用的技能见系统提示里的清单", name)
 			}
+			if body := []rune(skill.Body); len(body) > maxBodyRunes {
+				return string(body[:maxBodyRunes]) + "\n\n[技能内容过长，已截断]", nil
+			}
 			return skill.Body, nil
 		},
 	}

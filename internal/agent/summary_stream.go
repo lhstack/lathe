@@ -59,6 +59,8 @@ func (m *SummaryModel) Generate(ctx context.Context, input []*schema.Message, op
 type SummaryProgress struct {
 	Runes, ReasoningRunes int
 	last                  time.Time
+	finish                string
+	hasBody               bool
 }
 
 // Add 返回本块正文以及是否需要推送进度。首个正文块不受上一条思考进度节流影响。
@@ -80,6 +82,10 @@ func (p *SummaryProgress) Add(chunk *schema.Message) (string, bool) {
 	if parts.Len() > 0 {
 		body = parts.String()
 	}
+	if meta := chunk.ResponseMeta; meta != nil && meta.FinishReason != "" {
+		p.finish = meta.FinishReason
+	}
+	p.hasBody = p.hasBody || strings.TrimSpace(body) != ""
 	firstBody := p.Runes == 0 && body != ""
 	p.Runes += utf8.RuneCountInString(body)
 	p.ReasoningRunes += utf8.RuneCountInString(chunk.ReasoningContent)
@@ -90,11 +96,8 @@ func (p *SummaryProgress) Add(chunk *schema.Message) (string, bool) {
 	return body, false
 }
 
-// CheckLimit 在探读阶段与最终消费阶段都生效。无正文的完成标记仍由最终消费处理。
-func (p *SummaryProgress) CheckLimit(chunk *schema.Message) error {
-	if p.Runes > MaxSummaryRunes {
-		return ErrSummaryTooLong
-	}
+// CheckOutputLimit 只识别供应商报告的截断。无正文的完成标记仍由最终消费处理。
+func (p *SummaryProgress) CheckOutputLimit(chunk *schema.Message) error {
 	if p.Runes > 0 && chunk.ResponseMeta != nil {
 		switch strings.ToLower(chunk.ResponseMeta.FinishReason) {
 		case "max_tokens", "length":
@@ -116,7 +119,6 @@ func (m *SummaryModel) generate(ctx context.Context, input []*schema.Message, op
 
 	// 中间件只使用正文。按块汇总，不保留思考内容，也不把摘要混进对话 delta。
 	var text strings.Builder
-	var finish string
 	var progress SummaryProgress
 	for {
 		if err := ctx.Err(); err != nil {
@@ -132,11 +134,8 @@ func (m *SummaryModel) generate(ctx context.Context, input []*schema.Message, op
 		if chunk == nil {
 			continue
 		}
-		if meta := chunk.ResponseMeta; meta != nil && meta.FinishReason != "" {
-			finish = meta.FinishReason
-		}
 		body, report := progress.Add(chunk)
-		if err := progress.CheckLimit(chunk); err != nil {
+		if err := progress.CheckOutputLimit(chunk); err != nil {
 			return nil, err
 		}
 		text.WriteString(body)
@@ -147,21 +146,28 @@ func (m *SummaryModel) generate(ctx context.Context, input []*schema.Message, op
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	// 部分 SDK 将网关提前断开也表示成 EOF。不能将残缺正文当成有效摘要。
-	switch strings.ToLower(finish) {
-	case "stop", "end_turn", "stop_sequence":
-	case "max_tokens", "length":
-		return nil, ErrSummaryOutputLimit
-	case "":
-		return nil, fmt.Errorf("摘要缺少完成标记：%w", io.ErrUnexpectedEOF)
-	default:
-		return nil, fmt.Errorf("摘要生成未正常完成：%s", finish)
-	}
-	if strings.TrimSpace(text.String()) == "" {
-		return nil, errors.New("摘要模型没有返回正文")
+	if err := progress.Validate(); err != nil {
+		return nil, err
 	}
 	if m.OnProgress != nil {
 		m.OnProgress(progress.Runes, progress.ReasoningRunes)
 	}
 	return schema.AssistantMessage(text.String(), nil), nil
+}
+
+func (p *SummaryProgress) Validate() error {
+	// 部分 SDK 将网关提前断开也表示成 EOF。不能将残缺正文当成有效摘要。
+	switch strings.ToLower(p.finish) {
+	case "stop", "end_turn", "stop_sequence":
+	case "max_tokens", "length":
+		return ErrSummaryOutputLimit
+	case "":
+		return fmt.Errorf("摘要缺少完成标记：%w", io.ErrUnexpectedEOF)
+	default:
+		return fmt.Errorf("摘要生成未正常完成：%s", p.finish)
+	}
+	if !p.hasBody {
+		return errors.New("摘要模型没有返回正文")
+	}
+	return nil
 }

@@ -49,9 +49,6 @@ func (s *Service) logSummaryResult(entry reqlog.Entry, err error) {
 
 // 摘要被截断和网关拒绝预算需要不同的处理，后者不能建议盲目调高上限。
 func modelErrorHint(err error) string {
-	if errors.Is(err, agent.ErrSummaryTooLong) {
-		return agent.ErrSummaryTooLong.Error()
-	}
 	if errors.Is(err, agent.ErrSummaryOutputLimit) {
 		return agent.ErrSummaryOutputLimit.Error()
 	}
@@ -80,8 +77,6 @@ func requestErrorCode(err error) string {
 		return "canceled"
 	case errors.Is(err, context.DeadlineExceeded):
 		return "timeout"
-	case errors.Is(err, agent.ErrSummaryTooLong):
-		return "summary_too_long"
 	case errors.Is(err, agent.ErrSummaryOutputLimit):
 		return "stop_reason=max_tokens"
 	case errors.Is(err, provider.ErrResponsesOutputLimit):

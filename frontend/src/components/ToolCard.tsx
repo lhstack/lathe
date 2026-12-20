@@ -98,7 +98,7 @@ export default function ToolCard({ tool, onCancel }: Props) {
         浏览器会把它拆到外面，点击行为也变得不可预料。
       */}
       <div className="tool-head-row">
-        <button type="button" className="tool-head" onClick={() => setOpen((v) => !v)}>
+        <button type="button" className="tool-head" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
           {open ? <CaretDownOutlined style={{ fontSize: 10 }} /> : <CaretRightOutlined style={{ fontSize: 10 }} />}
           <span className="tool-name">{tool.name}</span>
           <span className="tool-arg">
