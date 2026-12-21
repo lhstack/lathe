@@ -321,16 +321,13 @@ func (s *Service) GetSession(ctx context.Context, sessionID string) (store.Sessi
 
 // SetSessionModel 切换会话使用的供应商、模型与推理级别。
 //
-// 推理级别的合法取值取决于供应商协议（Anthropic 没有 minimal、多了 xhigh/max），
-// 所以必须先读到供应商再校验，不能用一个全局枚举提前拦下。
+// 只校验这次明确选择的档位，不因切换模型或编辑预设重写其他会话。
 func (s *Service) SetSessionModel(ctx context.Context, sessionID, providerID, modelID, reasoning string) error {
 	if _, err := s.store.GetSession(ctx, sessionID); err != nil {
 		return err
 	}
-	if err := s.verifySelection(ctx, providerID, modelID); err != nil {
-		return err
-	}
-	if err := s.verifyReasoning(ctx, providerID, reasoning); err != nil {
+	reasoning = strings.TrimSpace(reasoning)
+	if err := s.verifySelection(ctx, providerID, modelID, reasoning); err != nil {
 		return err
 	}
 	return s.store.SetSessionModel(ctx, sessionID, providerID, modelID, reasoning)
@@ -543,7 +540,7 @@ func (s *Service) SetSessionCompactionModel(ctx context.Context, sessionID, prov
 		return fmt.Errorf("压缩模型必须同时指定供应商与模型，或两者都留空表示跟随会话模型")
 	}
 	if providerID != "" {
-		if err := s.verifySelection(ctx, providerID, modelID); err != nil {
+		if err := s.verifySelection(ctx, providerID, modelID, ""); err != nil {
 			return err
 		}
 	}
@@ -568,7 +565,7 @@ func (s *Service) SaveSubAgent(ctx context.Context, item store.SubAgent) (store.
 	if item.ProviderID == "" || item.ModelID == "" {
 		return store.SubAgent{}, fmt.Errorf("子代理必须指定供应商与模型")
 	}
-	if err := s.verifySelection(ctx, item.ProviderID, item.ModelID); err != nil {
+	if err := s.verifySelection(ctx, item.ProviderID, item.ModelID, ""); err != nil {
 		return store.SubAgent{}, err
 	}
 	if strings.TrimSpace(item.ID) == "" {
@@ -1049,11 +1046,8 @@ func (s *Service) send(ctx context.Context, sessionID, content, reasoning, local
 	if err != nil {
 		return err
 	}
-	if err := s.verifySelection(ctx, session.ProviderID, session.ModelID); err != nil {
-		return err
-	}
-	// 推理级别的合法取值跟着供应商协议走，因此校验放在拿到会话与供应商之后。
-	if err := s.verifyReasoning(ctx, session.ProviderID, reasoning); err != nil {
+	reasoning = strings.TrimSpace(reasoning)
+	if err := s.verifySelection(ctx, session.ProviderID, session.ModelID, reasoning); err != nil {
 		return err
 	}
 	if err := validateAttachments(files); err != nil {
@@ -1903,7 +1897,7 @@ func (s *Service) RegenerateWithOptions(ctx context.Context, sessionID string, o
 	if err != nil {
 		return err
 	}
-	if err := s.verifySelection(ctx, session.ProviderID, session.ModelID); err != nil {
+	if err := s.verifySelection(ctx, session.ProviderID, session.ModelID, ""); err != nil {
 		return err
 	}
 
@@ -3427,8 +3421,8 @@ func (s *Service) credentials(ctx context.Context, providerID, modelID, reasonin
 	return provider.FromStore(p, m, reasoning), m, nil
 }
 
-// verifySelection 校验供应商与模型的组合是否存在且互相匹配。
-func (s *Service) verifySelection(ctx context.Context, providerID, modelID string) error {
+// verifySelection 校验模型归属及本次显式指定的推理档位。
+func (s *Service) verifySelection(ctx context.Context, providerID, modelID, reasoning string) error {
 	if strings.TrimSpace(providerID) == "" {
 		return errors.New("这个会话还没有选择供应商，请在顶部选择模型")
 	}
@@ -3446,34 +3440,7 @@ func (s *Service) verifySelection(ctx context.Context, providerID, modelID strin
 	if m.ProviderID != p.ID {
 		return fmt.Errorf("模型%s不属于供应商%s，请重新选择模型", quoteValue(modelID), quoteValue(providerID))
 	}
-	return nil
-}
-
-// verifyReasoning 按供应商协议校验推理级别。
-//
-// 空值合法（表示跟随默认）。非法值直接报错并列出该协议的可选值，
-// 不做「不认识就当默认」的降级：那会让用户以为选中的档位生效了。
-func (s *Service) verifyReasoning(ctx context.Context, providerID, reasoning string) error {
-	level := strings.TrimSpace(reasoning)
-	if level == "" {
-		return nil
-	}
-	protocol, err := s.providerProtocol(ctx, providerID)
-	if err != nil {
-		return err
-	}
-	return validateReasoningLevel(protocol, level)
-}
-
-func validateReasoningLevel(protocol, level string) error {
-	if level == "" {
-		return nil
-	}
-	if config.IsValidReasoningFor(protocol, level) {
-		return nil
-	}
-	return fmt.Errorf("推理级别%s不适用于当前供应商，可选：%s",
-		quoteValue(level), strings.Join(config.ReasoningLevelsFor(protocol), " / "))
+	return s.validateModelReasoning(ctx, p.Protocol, m.Name, reasoning)
 }
 
 // 普通发送不按模态或扩展名拒收；排队、引导和编辑都要在改变队列前检查数据和大小。

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { App as AntApp, Popover, Select, Typography } from 'antd'
 import { DownOutlined, ThunderboltOutlined } from '@ant-design/icons'
-import { backend, type ProviderView, type Session } from '../api/backend'
+import { backend, type ProviderModel, type ProviderView, type Session } from '../api/backend'
 import { actionError } from '../lib/errors'
 import {
   APPROVAL_LABELS,
@@ -15,8 +15,6 @@ const { Text } = Typography
 interface Props {
   sessionId: string
   providers: ProviderView[]
-  /** 协议 → 可选推理级别。当前供应商的档位从这里取。 */
-  protocolLevels: Record<string, string[]>
   /** 会话的审批模式。 */
   approval: string
   disabled: boolean
@@ -56,7 +54,6 @@ function triggerLabel(providerName: string, modelLabel: string): string {
 export default function ModelPicker({
   sessionId,
   providers,
-  protocolLevels,
   approval,
   disabled,
   onSessionChanged,
@@ -102,15 +99,11 @@ export default function ModelPicker({
 
   const currentProvider = providers.find((p) => p.id === effectiveProviderId)
   const models = currentProvider?.models ?? []
-  // 推理档位由协议决定：Anthropic 没有 minimal，多了 xhigh/max。
   const protocol = currentProvider?.protocol ?? 'openai-chat'
-  const levels = protocolLevels[protocol] ?? protocolLevels['openai-chat'] ?? []
 
-  const effectiveModelId = useMemo(() => {
-    if (!session) return undefined
-    if (models.some((m) => m.id === session.modelId)) return session.modelId
-    return models[0]?.id
-  }, [models, session])
+  const currentModel = session ? models.find(m => m.id === session.modelId) ?? models[0] : undefined
+  const effectiveModelId = currentModel?.id
+  const levels = currentModel?.reasoningLevels ?? []
 
   const apply = async (providerId: string, modelId: string, reasoning: string) => {
     setSaving(true)
@@ -119,29 +112,17 @@ export default function ModelPicker({
       setSession((prev) => (prev ? { ...prev, providerId, modelId, reasoning } : prev))
       onSessionChanged()
     } catch (err) {
-      /*
-       * 回写失败有两种典型原因：
-       *   1. 旧会话的推理档位在新协议下不存在（如 minimal → Anthropic）；
-       *   2. 供应商/模型已被删除。
-       * 第一种必须显式降级后重试：否则界面显示着回落后的模型，库里却还是空引用，
-       * 发送时后端按空引用拒绝——这就是「回显正确但提示未选择模型」。
-       */
-      if (reasoning !== '') {
-        try {
-          await backend.setSessionModel(sessionId, providerId, modelId, '')
-          setSession((prev) => (prev ? { ...prev, providerId, modelId, reasoning: '' } : prev))
-          onSessionChanged()
-          return
-        } catch (retryErr) {
-          message.error(actionError('切换模型失败', retryErr))
-          return
-        }
-      }
-      // 没有任何可降级的空间：必须把错误说出来，不能静默留下空引用。
       message.error(actionError('切换模型失败', err))
     } finally {
       setSaving(false)
     }
+  }
+
+  // 同一协议下的两个模型也可能支持不同的档位。只在换模型时清除不兼容的覆盖值，
+  // 不把保存失败当作档位不兼容，也不因查看旧会话而重写它的配置。
+  const switchModel = (providerId: string, model: ProviderModel | undefined) => {
+    const previous = session?.reasoning ?? ''
+    void apply(providerId, model?.id ?? '', model?.reasoningLevels.includes(previous) ? previous : '')
   }
 
   /**
@@ -163,30 +144,25 @@ export default function ModelPicker({
     }
     if (healOnceRef.current) return
     healOnceRef.current = true
-    void apply(providerId, modelId, session.reasoning)
-    // apply 每次渲染都是新引用，只依赖真正会变的取值。
+    switchModel(providerId, currentModel)
+    // switchModel 每次渲染都是新引用，只依赖真正会变的取值。
     // saving 必须入依赖：它从 true 回落到 false 时要重跑，否则
     // 「挂载时正好在保存」会让这次回写被永久跳过——界面显示回落模型、
     // 库里仍是空引用，发送时报「未选择模型」。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [session, effectiveProviderId, effectiveModelId, saving])
+  }, [session, effectiveProviderId, effectiveModelId, currentModel, saving])
 
   const handleProviderChange = (providerId: string) => {
     const next = providers.find((p) => p.id === providerId)
-    const modelId = next?.models?.[0]?.id ?? ''
-    // 换了协议后旧档位可能不存在（如 anthropic 没有 minimal），
-    // 不兼容时跟随新模型的默认值，避免强制下发不受支持的 none。
-    const nextLevels = protocolLevels[next?.protocol ?? 'openai-chat'] ?? []
-    const current = session?.reasoning ?? ''
-    const reasoning = nextLevels.includes(current) ? current : ''
-    void apply(providerId, modelId, reasoning)
+    switchModel(providerId, next?.models?.[0])
   }
 
   if (!session) {
     return null
   }
 
-  const currentModel = models.find((m) => m.id === effectiveModelId)
+  const invalidReasoning = !!session.reasoning && !levels.includes(session.reasoning)
+  const invalidDefault = !session.reasoning && !!currentModel?.reasoning && !levels.includes(currentModel.reasoning)
   const currentModelLabel = currentModel
     ? currentModel.label && currentModel.label !== currentModel.name
       ? currentModel.label
@@ -217,9 +193,7 @@ export default function ModelPicker({
           value={effectiveModelId}
           disabled={saving || models.length === 0}
           placeholder={models.length === 0 ? '该供应商没有模型' : '选择模型'}
-          onChange={(modelId) =>
-            void apply(effectiveProviderId ?? '', modelId, session.reasoning)
-          }
+          onChange={(modelId) => switchModel(effectiveProviderId ?? '', models.find(m => m.id === modelId))}
           options={models.map((m) => ({
             value: m.id,
             label: m.label && m.label !== m.name ? `${m.label} (${m.name})` : m.name,
@@ -232,8 +206,12 @@ export default function ModelPicker({
         <Select
           style={{ width: '100%' }}
           size="small"
-          value={session.reasoning}
-          disabled={saving}
+          aria-label="会话推理级别"
+          virtual={false}
+          value={invalidReasoning ? undefined : session.reasoning}
+          placeholder="原档位已不可用"
+          status={invalidReasoning ? 'error' : invalidDefault ? 'warning' : undefined}
+          disabled={saving || !currentModel}
           onChange={(reasoning) =>
             void apply(effectiveProviderId ?? '', effectiveModelId ?? '', reasoning)
           }
@@ -243,7 +221,9 @@ export default function ModelPicker({
           }))}
         />
         <Text style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-          {reasoningHint(protocol, session.reasoning) || REASONING_HINTS[session.reasoning] || ''}
+          {invalidReasoning ? '请重新选择推理级别或跟随默认。'
+            : invalidDefault ? '模型默认档位已不可用，请在供应商页修改或在此选择其他档位。'
+            : reasoningHint(protocol, session.reasoning) || REASONING_HINTS[session.reasoning] || ''}
         </Text>
       </div>
 
@@ -287,7 +267,7 @@ export default function ModelPicker({
           {blocked ? '未配置模型' : triggerLabel(currentProvider?.name ?? '', currentModelLabel)}
         </span>
         <span className="model-trigger-sep">·</span>
-        <span>{reasoningLabel(session.reasoning)}</span>
+        <span>{invalidReasoning ? '档位不可用' : reasoningLabel(session.reasoning)}</span>
         <span className="model-trigger-sep">·</span>
         <span>{APPROVAL_LABELS[approval] ?? '逐次确认'}</span>
         <DownOutlined style={{ fontSize: 9, opacity: 0.7 }} />

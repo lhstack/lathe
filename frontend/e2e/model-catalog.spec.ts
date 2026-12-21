@@ -105,7 +105,7 @@ for (const [layout, width] of [['desktop', 1280], ['phone', 390]] as const) {
     await batch.click()
     const ids = [first.modelId, 'gpt-10', 'gpt-11', 'gpt-12']
     await expect(dialog.locator('.model-delete-list code')).toHaveText(ids)
-    await expect(dialog).toContainText('删除不可撤销，不影响已有模型和会话')
+    await expect(dialog).toContainText('删除不可撤销，不会删除已有模型和会话。可选推理档位将按剩余预设重新匹配。')
     await dialog.screenshot({ path: testInfo.outputPath(`confirm-${layout}.png`), animations: 'disabled' })
     await dialog.getByRole('button', { name: /取\s*消/ }).click()
     await expect(dialog).toBeHidden()

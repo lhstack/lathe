@@ -2,6 +2,8 @@ package main
 
 import (
 	"errors"
+	"slices"
+	"strings"
 	"testing"
 
 	"lathe/internal/config"
@@ -127,5 +129,130 @@ func TestDeleteModelCapabilityPresetsOnlyAffectsNewImports(t *testing.T) {
 		} else if model.Capabilities != config.DefaultCapabilities || model.ContextWindow != config.DefaultContextTokens || model.MaxOutputTokens != 0 {
 			t.Fatalf("deleted preset still matched: %+v", model)
 		}
+	}
+}
+
+func TestProviderModelLevelsFollowCurrentCatalogWithoutReimport(t *testing.T) {
+	app, st := newTestApp(t)
+	const protocol = config.ProtocolOpenAIResponses
+	p, err := app.CreateProvider("Gateway", "", "fixture", "GW/DEEPSEEK-V4.1-latest", protocol)
+	if err != nil || len(p.Models) != 1 || !slices.Equal(p.Models[0].ReasoningLevels, []string{"low", "high", "max"}) {
+		t.Fatalf("model created through alias: %+v, %v", p, err)
+	}
+	manual, err := app.CreateModel(p.ID, "GW/GLM-5.3-FLASHX-latest", "gpt-6.3-astra", 123000, 0, []string{"text"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	models, err := app.SyncModels(p.ID, []string{"mimo-v2.6-pro", "custom", "gpt-6.3-astra-healthcare"})
+	if err != nil || len(models) != 5 {
+		t.Fatalf("import was restricted: %+v, %v", models, err)
+	}
+	check := func(name string, want []string) {
+		t.Helper()
+		views, err := app.ListProviders()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range views[0].Models {
+			if m.Name == name {
+				if m.ReasoningLevels == nil || !slices.Equal(m.ReasoningLevels, want) || m.Reasoning != "" {
+					t.Fatalf("%s: got %+v, want levels %v and no default", name, m, want)
+				}
+				return
+			}
+		}
+		t.Fatalf("model %s missing", name)
+	}
+	check("mimo-v2.6-pro", []string{})
+	check("custom", config.ReasoningLevelsFor(protocol))
+	check("gpt-6.3-astra-healthcare", config.ReasoningLevelsFor(protocol))
+	check(manual.Name, []string{"low", "high", "max"})
+	preset := store.ModelCapabilityPreset{ModelID: "glm-5.3-flashx", Label: "编辑预设", ContextWindow: 64000,
+		Capabilities: "text", ReasoningLevels: "Persistent， high, HIGH, minimal, no_think"}
+	if err := app.UpdateModelCapabilityPreset(preset); err != nil {
+		t.Fatal(err)
+	}
+	check(manual.Name, []string{"minimal", "high", "persistent"})
+	if err := app.UpdateProvider(p.ID, p.Name, p.BaseURL, "", config.ProtocolAnthropic); err != nil {
+		t.Fatal(err)
+	}
+	check(manual.Name, []string{"high"})
+	preset.ReasoningLevels = "persistent"
+	if err := app.UpdateModelCapabilityPreset(preset); err != nil {
+		t.Fatal(err)
+	}
+	check(manual.Name, []string{})
+	if err := app.DeleteModelCapabilityPresets([]string{preset.ModelID}); err != nil {
+		t.Fatal(err)
+	}
+	check(manual.Name, []string{"low", "high", "max"}) // 回到较短的 glm-5.3-flash 预设。
+	if saved, err := st.GetModel(t.Context(), manual.ID); err != nil || saved != manual {
+		t.Fatalf("catalog changed saved model: %+v, %v", saved, err)
+	}
+}
+
+func TestInitialProviderModelDoesNotSelectUnsupportedNone(t *testing.T) {
+	app, _ := newTestApp(t)
+	for _, tc := range []struct{ model, want string }{
+		{"glm-5.3", ""}, {"mimo-v2.6-pro", ""}, {"hy4", ""},
+		{"gpt-5.6", config.ReasoningNone}, {"custom", config.ReasoningNone},
+	} {
+		view, err := app.CreateProvider(tc.model, "", "fixture", tc.model, config.ProtocolOpenAIChat)
+		if err != nil || len(view.Models) != 1 || view.Models[0].Reasoning != tc.want {
+			t.Fatalf("%s: initial model = %+v, want reasoning %q, err=%v", tc.model, view.Models, tc.want, err)
+		}
+	}
+}
+
+func TestReasoningSelectionChecksCatalogAtSaveTime(t *testing.T) {
+	app, st := newTestApp(t)
+	p, err := app.CreateProvider("Gateway", "", "fixture", "glm-5.3", config.ProtocolOpenAIResponses)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := p.Models[0]
+	session, err := app.CreateSession("", t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(level string, allowed bool) {
+		t.Helper()
+		for action, err := range map[string]error{
+			"model":   app.UpdateModel(m.ID, "custom", 64000, 0, level, []string{"text"}),
+			"session": app.SetSessionModel(session.ID, p.ID, m.ID, level),
+			"default": app.SaveDefaultSessionModel(store.DefaultSessionModel{ModelID: m.ID, Reasoning: level}),
+		} {
+			if (err == nil) != allowed || err != nil && !strings.Contains(err.Error(), "推理级别") {
+				t.Fatalf("%s level=%q allowed=%v, err=%v", action, level, allowed, err)
+			}
+		}
+	}
+	check("high", true)
+	check("medium", false)
+	check("persistent", false)
+	preset := store.ModelCapabilityPreset{ModelID: m.Name, Label: m.Label,
+		ContextWindow: 64000, Capabilities: "text", ReasoningLevels: "persistent"}
+	if err := app.UpdateModelCapabilityPreset(preset); err != nil {
+		t.Fatal(err)
+	}
+	check("high", false)
+	if _, err := app.CreateSession("", t.TempDir()); err == nil || !strings.Contains(err.Error(), "设置") {
+		t.Fatalf("stale session preference accepted: %v", err)
+	}
+	if got, err := app.GetSession(session.ID); err != nil || got.Reasoning != "high" {
+		t.Fatalf("existing session was rewritten: %+v, %v", got, err)
+	}
+	if got, err := st.GetModel(t.Context(), m.ID); err != nil || got.Reasoning != "high" {
+		t.Fatalf("existing default was rewritten: %+v, %v", got, err)
+	}
+	check("persistent", true)
+	preset.ReasoningLevels = ""
+	if err := app.UpdateModelCapabilityPreset(preset); err != nil {
+		t.Fatal(err)
+	}
+	check("persistent", false)
+	check("", true)
+	if created, err := app.CreateSession("", t.TempDir()); err != nil || created.ModelID != m.ID || created.Reasoning != "" {
+		t.Fatalf("empty preset should allow following defaults: %+v, %v", created, err)
 	}
 }

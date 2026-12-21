@@ -51,7 +51,7 @@ export interface TerminalSnapshot {
   exitText?: string
 }
 
-export interface ProviderModel {
+interface StoredModel {
   id: string
   providerId: string
   name: string
@@ -63,6 +63,11 @@ export interface ProviderModel {
   /** 模型能力，逗号分隔（text,image,video,audio,web_search）。 */
   capabilities: string
   createdAt: number
+}
+
+export interface ProviderModel extends StoredModel {
+  /** 供应商视图按模型预设和协议计算的可选档位；空数组表示只可跟随默认。 */
+  reasoningLevels: string[]
 }
 
 export interface ModelCapabilityPreset {
@@ -504,7 +509,7 @@ declare global {
           DeleteProvider(providerId: string): Promise<void>
           ClearProviderKey(providerId: string): Promise<void>
           TestProvider(providerId: string): Promise<string[] | null>
-          SyncModels(providerId: string, modelNames: string[]): Promise<ProviderModel[] | null>
+          SyncModels(providerId: string, modelNames: string[]): Promise<StoredModel[] | null>
           ListModelCapabilityPresets(): Promise<ModelCapabilityPreset[] | null>
           UpdateModelCapabilityPreset(preset: ModelCapabilityPreset): Promise<void>
           DeleteModelCapabilityPresets(modelIds: string[]): Promise<void>
@@ -515,7 +520,7 @@ declare global {
             contextWindow: number,
             maxOutputTokens: number,
             capabilities: string[],
-          ): Promise<ProviderModel>
+          ): Promise<StoredModel>
           UpdateModel(
             modelId: string,
             label: string,

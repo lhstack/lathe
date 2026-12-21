@@ -443,7 +443,8 @@ profile 或 PID 定向清理进程，**不得批量 `Stop-Process msedge`**。
 - `TestProvider` 调 `GET {baseURL}/models` 探测可用模型，`SyncModels` 把结果写入数据库（已存在的跳过）。
 - 「模型能力库」是独立导航页（含手机「更多」和 Ctrl+K），可按名称、模型 ID、别名做中英文不区分大小写的包含搜索，并分页、编辑预设。
 - SQLite `model_capability_catalog` 随应用初始化，用户编辑优先于内置预设。`SyncModels` 按模型 ID 不区分大小写匹配：精确 ID 优先，其次用远端 ID 包含的最长预设 ID 或别名；不改写远端 ID，也不覆盖已有 `models`。
-  命中预设只预填预算及当前协议可用的能力；支持的推理档位只作记录，不自动指定默认档。
+  导入不受推理档位限制，命中预设只预填预算及当前协议可用的能力，不自动指定默认档。
+  编辑或删除预设后刷新供应商视图，已有模型的可选推理档位随之重新匹配，无需重新导入，不回写模型或历史会话。
 
 - 供应商页（`pages/ProvidersPage.tsx`）是独立导航项，不是设置页的一节，布局是**可展开的列表**（不是左右两栏）：
   - 第一层 `.provider-row`：行首箭头 + 供应商名 + 模型数徒标 + Base URL host + 密钥状态；
@@ -1133,12 +1134,14 @@ Web 附件 RPC 另设 320 MiB 的整请求上限（包含 Base64、JSON 和正�
 
 ## 推理级别约定
 
-- 推理级别共五档，由 `config.ReasoningLevels()` 提供：`none | minimal | low | medium | high`；
-  空串表示「不指定，跟随供应商默认」。白名单校验统一走 `config.IsValidReasoningLevel`。
-- `provider.toReasoningEffort` 校验后**原样透传**给 `openai.ReasoningEffortLevel`，不做 switch 或映射，
-  也不按厂商分支：服务端不接受该级别时由服务端返回错误并原样上报，**禁止静默降级到邻近档位**。
-- 底层无枚举校验（`libs/acl/openai` 的 `ReasoningEffortLevel` 是 string 别名，`go-openai` 直接写进
-  `reasoning_effort` 字段），因此 `none` / `minimal` 能走到线上；这属于协议内取值，不算加分支。
+- `config.ReasoningLevelsFor(protocol)` 定义协议档位。`chat.ModelReasoningLevels` 用远端模型 ID（不是显示名）复用能力库匹配规则：
+  命中预设时按协议顺序取两者交集，不把 `no_think` 映射成 `none`；未命中时保留协议全集。
+  空串始终表示跟随默认；预设档位为空或没有交集时只能跟随默认。
+- 供应商模型编辑、会话选择器和新会话默认模型统一读取 `ProviderModelView.reasoningLevels`，不得用协议全集替代空数组。
+  切换模型时保留兼容档位，否则跟随默认；原配置失效时提示重选，不因查看而改写，也不在保存失败后用空档位重试。
+- 保存模型、切换会话、保存或应用新会话默认模型及发送时，后端按当前预设校验显式档位。
+  OpenAI Chat 的 `provider.toReasoningEffort` 校验后原样透传，不按厂商映射；供应商返回的错误必须上报，禁止静默降级。
+  `persistent` 仅属于 Responses 协议，空闲时需当前模型支持且选中该模式才展示持续推理卡片；运行时以实际回合状态为准。
 - 前端展示统一用 `frontend/src/components/labels.ts` 的 `REASONING_LABELS` / `REASONING_HINTS`，
   不得直接渲染裸枚举值。
 

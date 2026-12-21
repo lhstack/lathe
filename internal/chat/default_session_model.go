@@ -24,7 +24,7 @@ func (s *Service) SaveDefaultSessionModel(ctx context.Context, in store.DefaultS
 	return s.store.SaveDefaultSessionModel(ctx, in)
 }
 
-// 保存和创建会话都校验：模型、供应商或协议可能在设置保存之后发生变化。
+// 保存和创建会话都校验：模型、供应商、协议或能力预设可能在设置保存之后发生变化。
 func (s *Service) resolveDefaultSessionModel(ctx context.Context, in store.DefaultSessionModel) (store.Session, error) {
 	invalid := errors.New("新会话的默认模型或供应商已不可用，请在「设置 → 新建会话的默认模型」重新选择")
 	model, err := s.store.GetModel(ctx, in.ModelID)
@@ -41,7 +41,7 @@ func (s *Service) resolveDefaultSessionModel(ctx context.Context, in store.Defau
 		}
 		return store.Session{}, err
 	}
-	if err := validateReasoningLevel(protocol, in.Reasoning); err != nil {
+	if err := s.validateModelReasoning(ctx, protocol, model.Name, in.Reasoning); err != nil {
 		return store.Session{}, fmt.Errorf("请在「设置 → 新建会话的默认模型」检查推理级别：%w", err)
 	}
 	return store.Session{ProviderID: model.ProviderID, ModelID: model.ID, Reasoning: in.Reasoning}, nil

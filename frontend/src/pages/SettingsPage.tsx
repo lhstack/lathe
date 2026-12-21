@@ -130,10 +130,16 @@ export default function SettingsPage({ onChanged }: Props) {
   }
 
   const modelGroups = providers.filter(provider => provider.models?.length)
-  const selectedProvider = modelGroups.find(provider => provider.models?.some(model => model.id === defaultModel.modelId))
+  const groupFor = (id: string) => modelGroups.find(provider => provider.models?.some(model => model.id === id))
+  const selectedProvider = groupFor(defaultModel.modelId)
   const selectedModel = selectedProvider?.models?.find(model => model.id === defaultModel.modelId)
+  const changeDefaultModel = (modelId: string) => {
+    const next = groupFor(modelId)?.models?.find(model => model.id === modelId)
+    const { reasoning } = defaultModel
+    setDefaultModel({ modelId, reasoning: next?.reasoningLevels.includes(reasoning) ? reasoning : '' })
+  }
   const missingModel = !!defaultModel.modelId && !selectedModel
-  const modelLevels = selectedProvider ? levels[selectedProvider.protocol] ?? [] : []
+  const modelLevels = selectedModel?.reasoningLevels ?? []
   const invalidReasoning = !!selectedModel && !!defaultModel.reasoning && !modelLevels.includes(defaultModel.reasoning)
   const modelChanged = !!savedModel && (savedModel.modelId !== defaultModel.modelId || savedModel.reasoning !== defaultModel.reasoning)
   const saveModel = async () => {
@@ -249,7 +255,7 @@ export default function SettingsPage({ onChanged }: Props) {
               status={missingModel ? 'error' : undefined}
               value={defaultModel.modelId}
               labelRender={({ label }) => selectedModel ? `${selectedProvider?.name} / ${label}` : label}
-              onChange={(modelId: string) => setDefaultModel({ modelId, reasoning: '' })}
+              onChange={changeDefaultModel}
               options={[
                 { value: '', label: AUTO_MODEL_LABEL, searchText: AUTO_MODEL_LABEL },
                 ...(missingModel ? [{ value: defaultModel.modelId, label: '已不可用的模型', disabled: true }] : []),
@@ -268,21 +274,21 @@ export default function SettingsPage({ onChanged }: Props) {
             <div className="settings-model-actions">
               <Select
                 aria-label="新会话推理级别"
-                value={defaultModel.reasoning}
+                value={invalidReasoning ? undefined : defaultModel.reasoning}
+                placeholder="当前档位不可用"
                 status={invalidReasoning ? 'error' : undefined}
                 disabled={!selectedModel || savingModel}
                 onChange={(reasoning: string) => setDefaultModel(prev => ({ ...prev, reasoning }))}
                 options={[
                   { value: '', label: '跟随模型设置' },
-                  ...(invalidReasoning ? [{ value: defaultModel.reasoning, label: '当前档位不可用', disabled: true }] : []),
-                  ...modelLevels.filter(Boolean).map(level => ({ value: level, label: REASONING_LABELS[level] ?? level })),
+                  ...modelLevels.map(level => ({ value: level, label: REASONING_LABELS[level] ?? level })),
                 ]}
               />
               <Button type="primary" loading={savingModel} disabled={!modelChanged || missingModel || invalidReasoning}
                 onClick={() => void saveModel()}>保存</Button>
             </div>
             {missingModel ? <div className="settings-card-desc" role="alert">原默认模型已不可用。请选择其他模型或恢复自动选择，再新建会话。</div>
-              : invalidReasoning ? <div className="settings-card-desc" role="alert">原推理级别不适用于该供应商，请重新选择。</div>
+              : invalidReasoning ? <div className="settings-card-desc" role="alert">原推理级别不适用于当前模型，请重新选择。</div>
               : modelGroups.length === 0 ? <div className="settings-hint">还没有可用模型，请先在「供应商」页添加。</div> : null}
           </section>
 
@@ -484,8 +490,7 @@ export default function SettingsPage({ onChanged }: Props) {
           <section className="settings-card">
             <div className="settings-card-head">协议、推理级别与审批档位</div>
             <div className="settings-card-desc">
-              三张枚举表都由后端定义，界面只做展示；对话页顶部可逐会话切换。
-              推理档位按协议分组：Anthropic 没有 minimal，多了 xhigh/max。
+              以下列出各协议的推理档位。具体模型的可选档位还会根据模型能力库筛选。
             </div>
             {Object.entries(PROTOCOL_LABELS).map(([protocol, label]) => (
               <div key={protocol} className="settings-enum">

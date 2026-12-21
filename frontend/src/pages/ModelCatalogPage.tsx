@@ -19,7 +19,7 @@ const webSearchOptions = [
 const list = (value: string) => value.split(',').filter(Boolean)
 const searchable = (value: string) => value.normalize('NFKC').toLowerCase()
 
-export default function ModelCatalogPage() {
+export default function ModelCatalogPage({ onChanged }: { onChanged: () => void }) {
   const { modal, message } = AntApp.useApp()
   const [presets, setPresets] = useState<ModelCapabilityPreset[]>([])
   const [query, setQuery] = useState('')
@@ -36,6 +36,7 @@ export default function ModelCatalogPage() {
     setLoading(true)
     setError('')
     setRevision((n) => n + 1)
+    onChanged()
   }
   useEffect(() => {
     let active = true
@@ -81,7 +82,7 @@ export default function ModelCatalogPage() {
           <div className="model-delete-list catalog-delete-list">
             {targets.map((p) => <div key={p.modelId}>{p.label} <code>{p.modelId}</code></div>)}
           </div>
-          删除不可撤销，不影响已有模型和会话。
+          删除不可撤销，不会删除已有模型和会话。可选推理档位将按剩余预设重新匹配。
         </>
       ),
       okText: '确认删除',
@@ -93,6 +94,7 @@ export default function ModelCatalogPage() {
           await backend.deleteModelCapabilityPresets([...ids])
           setPresets((previous) => previous.filter((p) => !ids.has(p.modelId)))
           choose(targets, false)
+          onChanged()
           message.success(`已删除 ${targets.length} 条模型预设`)
         } catch (err) {
           message.error(actionError('删除模型预设失败', err))
@@ -106,7 +108,7 @@ export default function ModelCatalogPage() {
       <header className="page-head">
         <div>
           <h1 id="model-catalog-title" className="page-title">模型能力库</h1>
-          <div className="page-sub">预设仅用于导入新模型，不影响已有模型。</div>
+          <div className="page-sub">导入时预填模型能力，选择推理级别时按预设和协议筛选。</div>
         </div>
         <Button className="catalog-action" size="small" icon={<ReloadOutlined />} loading={loading} onClick={refresh}>刷新</Button>
       </header>
@@ -153,7 +155,7 @@ export default function ModelCatalogPage() {
                       {parseCapabilities(preset.capabilities).map((c) => <Tag key={c}>{CAPABILITY_LABELS[c] ?? c}</Tag>)}
                       {preset.webSearchProtocol && <Tag color="blue" title={PROTOCOL_LABELS[preset.webSearchProtocol]}>联网搜索</Tag>}
                     </div>
-                    {preset.reasoningLevels && <small>推理档位：{list(preset.reasoningLevels).map(level => reasoningLabels[level] ?? level).join(' / ')}</small>}
+                    <small>推理档位：{list(preset.reasoningLevels).map(level => reasoningLabels[level] ?? level).join(' / ') || '仅跟随默认'}</small>
                   </div>
                   <div className="model-preset-actions">
                     <Button className="catalog-action catalog-edit" size="small" icon={<EditOutlined />} aria-label={`编辑 ${preset.label}`}
@@ -236,7 +238,7 @@ function PresetEditor({ preset, onClose, onSaved }: {
         <Form.Item name="modalities" label="输入模态" extra="文本始终启用。音频和视频目前只在 Responses 协议下自动预填。">
           <Select mode="multiple" options={modalities.map((value) => ({ value, label: CAPABILITY_LABELS[value], disabled: value === 'text' }))} />
         </Form.Item>
-        <Form.Item name="reasoning" label="支持的推理档位" extra="仅记录可用档位；导入时不指定默认档位。">
+        <Form.Item name="reasoning" label="支持的推理档位" extra="选择推理级别时只列出协议也支持的档位。留空则只能跟随默认，不影响模型导入。">
           <Select mode="multiple" virtual={false} optionFilterProp="label" options={reasoningOptions} />
         </Form.Item>
         <Form.Item name="webSearchProtocol" label="联网搜索协议">

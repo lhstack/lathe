@@ -1,4 +1,4 @@
--- 应用预设，不是厂商上限。只用于新导入模型，绝不更新用户的 models。
+-- 应用预设用于新模型导入和推理档位选择，不代表厂商上限，不改写用户的 models。
 CREATE TABLE IF NOT EXISTS model_capability_catalog (
     model_id          TEXT NOT NULL PRIMARY KEY COLLATE NOCASE,
     label             TEXT NOT NULL,

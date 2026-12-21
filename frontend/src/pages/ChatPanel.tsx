@@ -99,8 +99,6 @@ interface Props {
   commands: Commands
   session: Session
   providers: ProviderView[]
-  /** 协议 → 可选推理级别。档位跟着供应商协议走，不是全局一份枚举。 */
-  protocolLevels: Record<string, string[]>
   onFinished: (title?: string) => void
   pendingWebSearch?: boolean
   onWebSearchChange: (sessionId: string, enabled: boolean) => void
@@ -221,7 +219,6 @@ export default function ChatPanel({
   commands,
   session,
   providers,
-  protocolLevels,
   onFinished,
   pendingWebSearch,
   onWebSearchChange,
@@ -356,6 +353,7 @@ export default function ChatPanel({
   const activeModel = activeProvider?.models?.find((item) => item.id === session.modelId)
   // 运行时按主回合的真实模式展示，空闲时才读取下一轮选择（含模型默认值）。
   const persistentMode = running ? Boolean(persistent) : activeProvider?.protocol === 'openai-responses'
+    && activeModel?.reasoningLevels.includes('persistent')
     && (session.reasoning || activeModel?.reasoning) === 'persistent'
   const searchAvailable = activeModel?.capabilities?.split(',').includes('web_search') ?? false
   const searchOnly = activeProvider?.protocol === 'openai-chat' ||
@@ -1887,7 +1885,6 @@ export default function ChatPanel({
           <ModelPicker
             sessionId={sessionId}
             providers={providers}
-            protocolLevels={protocolLevels}
             approval={session.approval}
             disabled={running}
             onSessionChanged={onSessionChanged}

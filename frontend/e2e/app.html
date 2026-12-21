@@ -19,6 +19,7 @@
       const model = {
         id: 'model-1', providerId: 'provider-1', name: 'e2e-model', label: 'E2E Model',
         contextWindow: 64000, maxOutputTokens: 0, reasoning: 'medium', capabilities: 'text,image', createdAt: now,
+        reasoningLevels: ['none', 'minimal', 'low', 'medium', 'high'],
       }
       if (new URLSearchParams(location.search).has('webSearch')) model.capabilities += ',web_search'
       let providers = [{
@@ -27,7 +28,7 @@
       }]
       if (new URLSearchParams(location.search).has('defaultSessionModel')) {
         providers.push({ ...providers[0], id: 'p2', name: 'Anthropic 测试供应商', protocol: 'anthropic', models: [
-          { ...model, id: 'test-claude-id', providerId: 'p2', name: 'claude-test-model', label: 'Claude 测试' },
+          { ...model, id: 'test-claude-id', providerId: 'p2', name: 'claude-test-model', label: 'Claude 测试', reasoningLevels: ['none', 'low', 'medium', 'high'] },
         ] })
       }
       const sessions = [session]
@@ -327,7 +328,7 @@
         ListModelCapabilityPresets: async () => [],
         CreateModel: async (providerId, name, label, contextWindow, maxOutputTokens, capabilities) => {
           const created = { id: `model-${Date.now()}`, providerId, name, label, contextWindow, maxOutputTokens, reasoning: '', capabilities: capabilities.join(','), createdAt: Date.now() }
-          providers = providers.map((item) => item.id === providerId ? { ...item, models: [...(item.models || []), created] } : item)
+          providers = providers.map((item) => item.id === providerId ? { ...item, models: [...(item.models || []), { ...created, reasoningLevels: model.reasoningLevels }] } : item)
           return created
         },
         RegenerateMessageWithOptions: async () => {},
@@ -366,7 +367,8 @@
       if (new URLSearchParams(location.search).has('persistent')) {
         providers[0].protocol = 'openai-responses'
         model.reasoning = 'persistent'
-        handlers.ProtocolReasoningLevels = async () => ({ 'openai-responses': ['', 'medium', 'persistent'] })
+        model.reasoningLevels = ['medium', 'persistent']
+        handlers.ProtocolReasoningLevels = async () => ({ 'openai-responses': ['none', 'low', 'medium', 'high', 'persistent'] })
         handlers.SetSessionModel = async (id, providerId, modelId, reasoning) => {
           Object.assign(sessions.find(s => s.id === id), { providerId, modelId, reasoning })
         }

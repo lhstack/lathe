@@ -169,7 +169,7 @@ function AppShell() {
   const creating = useRef(false)
   const [creatingDir, setCreatingDir] = useState<string | null>(null)
   const [providers, setProviders] = useState<ProviderView[]>([])
-  const [protocolLevels, setProtocolLevels] = useState<Record<string, string[]>>({})
+  const providersRequest = useRef(0)
   const [activeId, setActiveId] = useState('')
   const liveStatus = useRef(new Map<string, { request: number; running: boolean; revision: number }>())
   const savedSearch = useRef(new Map<string, { request: number; enabled: boolean }>())
@@ -311,9 +311,12 @@ function AppShell() {
   }, [refreshSessions])
 
   const refreshProviders = useCallback(async () => {
+    const request = ++providersRequest.current
     try {
-      setProviders(await backend.listProviders())
+      const list = await backend.listProviders()
+      if (request === providersRequest.current) setProviders(list)
     } catch (err) {
+      if (request !== providersRequest.current) return
       message.error(actionError('加载供应商失败', err))
     }
   }, [message])
@@ -330,15 +333,14 @@ function AppShell() {
     }
   }, [message])
 
-  // 首次启动：拉取供应商、会话、推理级别与运行期参数。
+  // 供应商视图中已包含各模型的可选推理级别。
   useEffect(() => {
     let cancelled = false
     const bootstrap = async () => {
       try {
-        const [providersData, sessionsData, levelData, info] = await Promise.all([
+        const [providersData, sessionsData, info] = await Promise.all([
           backend.listProviders(),
           backend.listSessions(),
-          backend.protocolReasoningLevels(),
           backend.runtimeInfo(''),
         ])
         if (cancelled) return
@@ -352,7 +354,6 @@ function AppShell() {
         }
         setProjects(mergeSessions(saved, sessionsData))
         setSessions(sessionsData)
-        setProtocolLevels(levelData)
         setRuntime(info)
         setActiveId(sessionsData[0]?.id ?? '')
         // 没有任何供应商时直接进供应商页，避免用户对着空界面无从下手。
@@ -1101,7 +1102,6 @@ function AppShell() {
             key={activeSession.id}
             session={activeSession}
             providers={providers}
-            protocolLevels={protocolLevels}
             onFinished={handleFinished}
             pendingWebSearch={pendingWebSearch[activeSession.id]}
             onWebSearchChange={handleWebSearchChange}
@@ -1156,7 +1156,7 @@ function AppShell() {
           }}
         />
       ) : view === 'model-catalog' ? (
-        <ModelCatalogPage />
+        <ModelCatalogPage onChanged={refreshProviders} />
       ) : view === 'mcp' ? (
         <MCPServersPage />
       ) : view === 'skills' ? (

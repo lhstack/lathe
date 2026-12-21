@@ -166,7 +166,13 @@ type ProviderView struct {
 	Protocol      string                  `json:"protocol"`
 	HasAPIKey     bool                    `json:"hasAPIKey"`
 	APIKeyPreview string                  `json:"apiKeyPreview"`
-	Models        []store.Model           `json:"models"`
+	Models        []ProviderModelView     `json:"models"`
+}
+
+// ProviderModelView 的档位随当前能力库和供应商协议计算，不属于持久化模型字段。
+type ProviderModelView struct {
+	store.Model
+	ReasoningLevels []string `json:"reasoningLevels"`
 }
 
 // ListProviders 返回供应商及其模型列表。
@@ -179,26 +185,36 @@ func (a *App) ListProviders() ([]ProviderView, error) {
 	if err != nil {
 		return nil, err
 	}
-
+	presets, err := a.store.ListModelCapabilityPresets(a.ctx)
+	if err != nil {
+		return nil, err
+	}
 	views := make([]ProviderView, 0, len(providers))
 	for _, p := range providers {
-		view := ProviderView{
-			ID:            p.ID,
-			Name:          p.Name,
-			BaseURL:       p.BaseURL,
-			Protocol:      config.Protocol(p.Protocol),
-			Responses:     p.Responses,
-			HasAPIKey:     strings.TrimSpace(p.APIKey) != "",
-			APIKeyPreview: maskKey(p.APIKey),
-		}
-		for _, m := range models {
-			if m.ProviderID == p.ID {
-				view.Models = append(view.Models, m)
-			}
-		}
-		views = append(views, view)
+		views = append(views, providerView(p, models, presets))
 	}
 	return views, nil
+}
+
+func providerView(p store.Provider, models []store.Model, presets []store.ModelCapabilityPreset) ProviderView {
+	view := ProviderView{
+		ID:            p.ID,
+		Name:          p.Name,
+		BaseURL:       p.BaseURL,
+		Protocol:      config.Protocol(p.Protocol),
+		Responses:     p.Responses,
+		HasAPIKey:     strings.TrimSpace(p.APIKey) != "",
+		APIKeyPreview: maskKey(p.APIKey),
+	}
+	for _, m := range models {
+		if m.ProviderID == p.ID {
+			view.Models = append(view.Models, ProviderModelView{
+				Model:           m,
+				ReasoningLevels: chat.ModelReasoningLevels(view.Protocol, m.Name, presets),
+			})
+		}
+	}
+	return view
 }
 
 // CreateProvider 新建供应商，模型的登记交给调用方另行添加。
@@ -246,6 +262,15 @@ func (a *App) CreateProviderWithOptions(name, baseURL, apiKey, modelName, protoc
 			return ProviderView{}, err
 		}
 	}
+	modelName = strings.TrimSpace(modelName)
+	var presets []store.ModelCapabilityPreset
+	if modelName != "" || isMock {
+		var err error
+		presets, err = a.store.ListModelCapabilityPresets(a.ctx)
+		if err != nil {
+			return ProviderView{}, err
+		}
+	}
 	p, err := a.store.CreateProvider(a.ctx, store.Provider{
 		Responses: opts,
 		ID:        uuid.NewString(),
@@ -258,7 +283,6 @@ func (a *App) CreateProviderWithOptions(name, baseURL, apiKey, modelName, protoc
 		return ProviderView{}, err
 	}
 
-	modelName = strings.TrimSpace(modelName)
 	var modelNames []string
 	switch {
 	case isMock:
@@ -281,7 +305,7 @@ func (a *App) CreateProviderWithOptions(name, baseURL, apiKey, modelName, protoc
 			Label:         name,
 			ContextWindow: config.DefaultContextTokens,
 			Capabilities:  config.DefaultCapabilities,
-			Reasoning:     defaultReasoningFor(protocol),
+			Reasoning:     chat.InitialModelReasoning(protocol, name, presets),
 		})
 		if err != nil {
 			return ProviderView{}, err
@@ -289,26 +313,7 @@ func (a *App) CreateProviderWithOptions(name, baseURL, apiKey, modelName, protoc
 		created = append(created, model)
 	}
 
-	return ProviderView{
-		ID:            p.ID,
-		Name:          p.Name,
-		BaseURL:       p.BaseURL,
-		Protocol:      p.Protocol,
-		Responses:     p.Responses,
-		HasAPIKey:     strings.TrimSpace(p.APIKey) != "",
-		APIKeyPreview: maskKey(p.APIKey),
-		Models:        created,
-	}, nil
-}
-
-// defaultReasoningFor 返回新登记模型的默认推理级别。
-//
-// Gemini 和 Responses 的部分模型不支持 none，留空跟随模型默认。
-func defaultReasoningFor(protocol string) string {
-	if protocol == config.ProtocolGemini || protocol == config.ProtocolOpenAIResponses {
-		return ""
-	}
-	return config.ReasoningNone
+	return providerView(p, created, presets), nil
 }
 
 // UpdateProvider 更新供应商。apiKey 为空表示保留原凭据。
@@ -436,20 +441,16 @@ func (a *App) CreateModel(
 
 // UpdateModel 调整模型的显示名、上下文窗口、输出预算、默认推理级别与输入能力。
 //
-// 推理级别按模型所属供应商的协议校验：Anthropic 没有 minimal，却有 xhigh/max。
+// 可选档位由供应商协议和当前模型能力预设共同决定。
 func (a *App) UpdateModel(
 	modelID, label string,
 	contextWindow, maxOutputTokens int,
 	reasoning string,
 	capabilities []string,
 ) error {
-	protocol, err := a.protocolOfModel(modelID)
+	service, err := a.chatService()
 	if err != nil {
 		return err
-	}
-	if !config.IsValidReasoningFor(protocol, reasoning) {
-		return fmt.Errorf("app: 推理级别%q不适用于%s协议，可选：%s",
-			reasoning, config.Protocol(protocol), strings.Join(config.ReasoningLevelsFor(protocol), "|"))
 	}
 	if contextWindow <= 0 {
 		contextWindow = config.DefaultContextTokens
@@ -461,7 +462,7 @@ func (a *App) UpdateModel(
 	if err != nil {
 		return err
 	}
-	return a.store.UpdateModel(a.ctx, store.Model{
+	return service.UpdateModel(a.ctx, store.Model{
 		ID:              modelID,
 		Label:           strings.TrimSpace(label),
 		ContextWindow:   contextWindow,
@@ -479,19 +480,6 @@ func validateMaxOutputTokens(value int) error {
 		return fmt.Errorf("最大输出 tokens 必须在 0 到 %d 之间，0 表示不指定", config.MaxOutputTokensLimit)
 	}
 	return nil
-}
-
-// protocolOfModel 查出模型所属供应商的协议。
-func (a *App) protocolOfModel(modelID string) (string, error) {
-	m, err := a.store.GetModel(a.ctx, modelID)
-	if err != nil {
-		return "", err
-	}
-	p, err := a.store.GetProvider(a.ctx, m.ProviderID)
-	if err != nil {
-		return "", err
-	}
-	return config.Protocol(p.Protocol), nil
 }
 
 // DeleteModel 删除模型。
@@ -1046,10 +1034,8 @@ func (a *App) Protocols() []string {
 	return config.Protocols()
 }
 
-// ProtocolReasoningLevels 返回「协议 → 可选推理级别」。
-//
-// 推理档位由协议决定（Anthropic 没有 minimal，有 xhigh/max），
-// 界面需要一次拿全才能把选择器开对，不用按供应商逐个请求。
+// ProtocolReasoningLevels 返回设置页展示的协议档位全集。
+// 具体模型的选择器使用 ProviderModelView.ReasoningLevels，不直接使用协议全集。
 func (a *App) ProtocolReasoningLevels() map[string][]string {
 	return config.ProtocolReasoningLevels()
 }

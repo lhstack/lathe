@@ -81,14 +81,14 @@ for (const [mode, width] of [['wails', 1440], ['web', 390]] as const) {
       const providers = await api.ListProviders() as ProviderView[]
       api.ListProviders = async () => providers
       api.CreateProviderWithOptions = async (name, _url, _key, _model, protocol, options) => {
-        const row = { ...providers[0], name: String(name), id: 'new', protocol: String(protocol), responses: options as ResponsesOptions }
+        const models = [{ ...providers[0].models![0], providerId: 'new', reasoning: '', reasoningLevels: ['low', 'persistent'] }]
+        const row = { ...providers[0], name: String(name), id: 'new', models, protocol: String(protocol), responses: options as ResponsesOptions }
         providers.push(row)
         return row
       }
       api.UpdateProviderWithOptions = async (id, _name, _url, _key, _protocol, options) => {
         providers.find(p => p.id === id)!.responses = options as ResponsesOptions
       }
-      api.ProtocolReasoningLevels = async () => ({ 'openai-responses': ['low', 'persistent'] })
       const usage = { promptTokens: 5000, completionTokens: 1000, cachedTokens: 2500, cacheInputTokens: 5000,
         cacheWriteTokens: 450, cacheWrite30m: 150, cacheWrite12h: 300, webSearchRequests: 3 }
       api.UsageTotals = async () => ({ ...usage, sessionCount: 7, usedSessionCount: 5 })

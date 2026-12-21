@@ -182,6 +182,28 @@ func TestSendRejectsInvalidReasoningLevel(t *testing.T) {
 	}
 }
 
+func TestSendChecksExplicitModelLevelBeforeQueueing(t *testing.T) {
+	ctx := t.Context()
+	service, st, emitter, _ := newTestService(t)
+	m, err := st.CreateModel(ctx, store.Model{ID: "m2", ProviderID: "p1", Name: "glm-5.3"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	session := newSession(t, st, m.ID)
+	// 保持会话忙碌，只检查入队，不启动供应商请求。
+	service.sessions[session.ID] = &runningSession{}
+	err = service.Send(ctx, session.ID, "hi", config.ReasoningMedium, nil)
+	if err == nil || !strings.Contains(err.Error(), "推理级别") || len(emitter.names) != 0 {
+		t.Fatalf("protocol-only level was not rejected before enqueue: %v, events=%v", err, emitter.names)
+	}
+	if err := service.Send(ctx, session.ID, "hi", config.ReasoningHigh, nil); err != nil {
+		t.Fatal(err)
+	}
+	if queue := service.queue[session.ID]; len(queue) != 1 || queue[0].Reasoning != config.ReasoningHigh {
+		t.Fatalf("unexpected queued overrides: %+v", queue)
+	}
+}
+
 func TestSendRequiresSelectedModel(t *testing.T) {
 	ctx := context.Background()
 	service, st, _, _ := newTestService(t)

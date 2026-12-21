@@ -154,8 +154,6 @@ function formatTime(seconds: number): string {
  */
 export default function ProvidersPage({ onChanged }: Props) {
   const [providers, setProviders] = useState<ProviderView[]>([])
-  // 协议 → 可选推理级别：模型编辑弹窗按所属供应商的协议取档位。
-  const [protocolLevels, setProtocolLevels] = useState<Record<string, string[]>>({})
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState(false)
   // 展开的供应商 id；默认展开第一个，其余按需点开。
@@ -184,15 +182,7 @@ export default function ProvidersPage({ onChanged }: Props) {
 
   useEffect(() => {
     void refresh()
-    backend
-      .protocolReasoningLevels()
-      .then(setProtocolLevels)
-      .catch(() => setProtocolLevels({}))
   }, [refresh])
-
-  // 某个协议下的推理档位；未知协议按 OpenAI 兼容处理。
-  const levelsFor = (protocol: string) =>
-    protocolLevels[protocol] ?? protocolLevels['openai-chat'] ?? []
 
   const toggleExpand = (providerId: string) => {
     setExpanded((prev) =>
@@ -585,8 +575,8 @@ export default function ProvidersPage({ onChanged }: Props) {
     let maxOutputTokens = model.maxOutputTokens
     let reasoning = model.reasoning
     let capabilities = parseCapabilities(model.capabilities)
-    // 档位跟供应商协议走：Anthropic 没有 minimal，多了 xhigh/max。
-    const levels = levelsFor(provider.protocol)
+    const levels = model.reasoningLevels
+    const invalidReasoning = !!reasoning && !levels.includes(reasoning)
     modal.confirm({
       title: `编辑模型 ${model.name}`,
       width: 540,
@@ -625,7 +615,8 @@ export default function ProvidersPage({ onChanged }: Props) {
             aria-label="默认推理级别"
             virtual={false}
             style={{ width: '100%' }}
-            defaultValue={model.reasoning}
+            defaultValue={invalidReasoning ? undefined : model.reasoning}
+            placeholder="原推理级别已不可用，请重新选择"
             options={[
               { value: '', label: REASONING_LABELS[''] ?? '默认（不指定）' },
               ...levels.map((level) => ({
@@ -648,6 +639,10 @@ export default function ProvidersPage({ onChanged }: Props) {
       okText: '保存',
       cancelText: '取消',
       onOk: async () => {
+        if (reasoning && !levels.includes(reasoning)) {
+          message.warning('原推理级别已不可用，请重新选择或跟随默认')
+          throw new Error('请选择可用的推理级别')
+        }
         try {
           await backend.updateModel(model.id, label.trim(), contextWindow, maxOutputTokens, reasoning, capabilities)
           await refresh()
@@ -807,7 +802,7 @@ export default function ProvidersPage({ onChanged }: Props) {
         <div>
           <div className="page-title">供应商</div>
           <div className="page-sub">
-            先建供应商，再在它下面添加模型；协议按供应商选，推理档位跟着协议走
+            先建供应商，再添加模型；可选推理级别由协议和模型能力库共同决定
           </div>
         </div>
         <Space size={6}>

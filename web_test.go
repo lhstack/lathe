@@ -182,7 +182,7 @@ func TestWebDefaultSessionModelRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m, err := st.CreateModel(ctx, store.Model{ID: "m", ProviderID: p.ID, Name: "model"})
+	m, err := st.CreateModel(ctx, store.Model{ID: "m", ProviderID: p.ID, Name: "glm-5.3"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -197,6 +197,14 @@ func TestWebDefaultSessionModelRoundTrip(t *testing.T) {
 			t.Fatalf("%s: status=%d body=%q", method, w.Code, w.Body.String())
 		}
 		return w.Body.Bytes()
+	}
+	// 选择器通过 ListProviders 一次获取模型 ID 及已筛选的档位，不需要额外 RPC。
+	var views []ProviderView
+	if err := json.Unmarshal(call("ListProviders", `[]`), &views); err != nil || len(views) != 1 || len(views[0].Models) != 1 {
+		t.Fatalf("provider views = %+v, err=%v", views, err)
+	}
+	if got := views[0].Models[0]; got.ID != m.ID || strings.Join(got.ReasoningLevels, ",") != "low,high,max" {
+		t.Fatalf("wrong model or reasoning levels: %+v", got)
 	}
 	call("SaveDefaultSessionModel", `[{"modelId":"m","reasoning":"high"}]`)
 	var got store.DefaultSessionModel
