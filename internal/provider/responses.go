@@ -4,16 +4,17 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"slices"
 	"strings"
 
 	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/schema"
-	"github.com/openai/openai-go/v3/option"
-	"github.com/openai/openai-go/v3/packages/param"
-	"github.com/openai/openai-go/v3/responses"
-	"github.com/openai/openai-go/v3/shared"
+	"github.com/openai/openai-go/v4/option"
+	"github.com/openai/openai-go/v4/packages/param"
+	"github.com/openai/openai-go/v4/responses"
+	"github.com/openai/openai-go/v4/shared"
 
 	"lathe/internal/config"
 )
@@ -21,6 +22,8 @@ import (
 // responsesModel 只在供应商边界转换消息。历史由宿主管理，不引用上次 response_id。
 type responsesModel struct {
 	api            responses.ResponseService
+	options        config.ResponsesOptions
+	comparison     cacheComparison
 	name           string
 	effort         string
 	maxTokens      int
@@ -32,16 +35,30 @@ type responsesModel struct {
 
 var _ model.ToolCallingChatModel = (*responsesModel)(nil)
 
-func newResponsesModel(creds Credentials) *responsesModel {
+func responseOptions(creds Credentials) []option.RequestOption {
 	base := strings.TrimRight(strings.TrimSpace(creds.BaseURL), "/")
 	if base == "" {
 		base = config.DefaultBaseURL
 	}
 	// 直接构造 service，不让环境变量中的组织、项目和凭据污染自定义网关。
+	opts := []option.RequestOption{option.WithBaseURL(base + "/"), option.WithAPIKey(creds.APIKey),
+		option.WithHTTPClient(http.DefaultClient), option.WithMaxRetries(0)}
+	// v4 仅为本机直连网关放行明文 HTTP，保留 SDK 的回环地址二次校验。
+	if strings.HasPrefix(strings.ToLower(base), "http://") && config.ValidateResponsesURL(base) == nil {
+		opts = append(opts, option.WithUnsafeAllowHTTP())
+	}
+	return opts
+}
+
+func newResponsesModel(creds Credentials) *responsesModel {
 	return &responsesModel{
-		api: responses.NewResponseService(option.WithBaseURL(base+"/"), option.WithAPIKey(creds.APIKey),
-			option.WithHTTPClient(http.DefaultClient), option.WithMaxRetries(0)),
-		webSearch: creds.WebSearch, name: creds.ModelName, effort: creds.Reasoning, maxTokens: creds.MaxOutputTokens,
+		options:        creds.Responses,
+		comparison:     newCacheComparison(creds),
+		api:            responses.NewResponseService(responseOptions(creds)...),
+		webSearch:      creds.WebSearch,
+		name:           creds.ModelName,
+		effort:         creds.Reasoning,
+		maxTokens:      creds.MaxOutputTokens,
 		compaction:     creds.Compaction,
 		promptCacheKey: creds.PromptCacheKey,
 	}
@@ -58,11 +75,36 @@ func (m *responsesModel) Generate(ctx context.Context, messages []*schema.Messag
 	if err != nil {
 		return nil, err
 	}
+	return m.generate(ctx, req)
+}
+
+func (m *responsesModel) generate(ctx context.Context, req responses.ResponseNewParams) (*schema.Message, error) {
+	if m.options.Transport == config.TransportWS {
+		reader, err := m.streamRequest(ctx, req)
+		if err != nil {
+			return nil, err
+		}
+		defer reader.Close()
+		var chunks []*schema.Message
+		for {
+			chunk, err := reader.Recv()
+			if err == io.EOF {
+				return schema.ConcatMessages(chunks)
+			}
+			if err != nil {
+				return nil, err
+			}
+			chunks = append(chunks, chunk)
+		}
+	}
 	result, err := m.api.New(ctx, req)
 	if err != nil {
 		return nil, fmt.Errorf("provider: Responses generate: %w", err)
 	}
-	msg, err := responseMessage(result)
+	msg, err := responseMessage(result, req.Reasoning.Experimental.Persistent.Deadline != "")
+	if err == nil {
+		m.comparison.remember(result.ID)
+	}
 	if err == nil && m.webSearch {
 		refs := newWebSources(ctx)
 		refs.responses(result.Output)
@@ -83,7 +125,10 @@ func (m *responsesModel) request(messages []*schema.Message, opts []model.Option
 	if m.promptCacheKey != "" {
 		req.PromptCacheKey = param.NewOpt(m.promptCacheKey)
 	}
-	if m.effort != "" {
+	if m.effort == config.ReasoningPersistent {
+		req.Reasoning.Experimental.Persistent.Deadline = "24h"
+		req.Reasoning.Summary = "auto"
+	} else if m.effort != "" {
 		req.Reasoning.Effort = shared.ReasoningEffort(m.effort)
 		if m.effort != config.ReasoningNone {
 			req.Reasoning.Summary = "auto"
@@ -101,18 +146,22 @@ func (m *responsesModel) request(messages []*schema.Message, opts []model.Option
 	if err := setResponseTools(&req, options); err != nil {
 		return req, err
 	}
+	if m.effort == config.ReasoningPersistent {
+		req.Tools = append(req.Tools, responses.ToolUnionParam{OfClock: &responses.ClockToolParam{}})
+	}
 	if m.webSearch && len(options.AllowedToolNames) == 0 &&
 		(options.ToolChoice == nil || *options.ToolChoice == schema.ToolChoiceAllowed) {
 		req.Tools = append(req.Tools, responses.ToolParamOfWebSearch(responses.WebSearchToolTypeWebSearch))
 		req.Include = append(req.Include, responses.ResponseIncludableWebSearchCallActionSources)
 	}
 	for _, msg := range messages {
-		items, err := responseInput(msg)
+		items, err := responseInput(msg, m.effort == config.ReasoningPersistent)
 		if err != nil {
 			return req, fmt.Errorf("provider: Responses input: %w", err)
 		}
-		req.Input.OfInputItemList = append(req.Input.OfInputItemList, items...)
+		req.Input.OfMediaInputItemList = append(req.Input.OfMediaInputItemList, items...)
 	}
+	m.configureCache(&req)
 	return req, nil
 }
 

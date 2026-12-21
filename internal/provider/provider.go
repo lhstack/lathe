@@ -16,6 +16,7 @@ import (
 	claudemodel "github.com/cloudwego/eino-ext/components/model/claude"
 	"github.com/cloudwego/eino-ext/components/model/openai"
 	"github.com/cloudwego/eino/components/model"
+	openaisdk "github.com/openai/openai-go/v4"
 
 	"lathe/internal/config"
 	"lathe/internal/mockmodel"
@@ -34,6 +35,8 @@ const anthropicAPIVersion = "2023-06-01"
 
 // Credentials 是构造模型所需的连接信息。
 type Credentials struct {
+	Comparisons  *CacheComparisons
+	Responses    config.ResponsesOptions
 	ProviderName string
 	BaseURL      string
 	APIKey       string
@@ -84,6 +87,7 @@ func FromStore(p store.Provider, m store.Model, reasoning string) Credentials {
 	}
 	return Credentials{
 		ProviderName:    p.Name,
+		Responses:       p.Responses,
 		BaseURL:         p.BaseURL,
 		APIKey:          p.APIKey,
 		ModelName:       m.Name,
@@ -127,6 +131,14 @@ func NewChatModel(ctx context.Context, creds Credentials) (model.ToolCallingChat
 	case config.ProtocolGemini:
 		return newGeminiModel(ctx, creds)
 	case config.ProtocolOpenAIResponses:
+		if err := config.ValidateResponsesURL(creds.BaseURL); err != nil {
+			return nil, err
+		}
+		opts, err := creds.Responses.ForProtocol(protocol)
+		if err != nil {
+			return nil, err
+		}
+		creds.Responses = opts
 		return newResponsesModel(creds), nil
 	case config.ProtocolAnthropic:
 		return newAnthropicModel(ctx, creds)
@@ -286,7 +298,25 @@ func ProbeModels(ctx context.Context, protocol, baseURL, apiKey string) ([]strin
 		return probeGeminiModels(reqCtx, base, strings.TrimSpace(apiKey))
 	case config.ProtocolAnthropic:
 		endpoint = anthropicBaseURL(base) + "/v1/models"
-	case config.ProtocolOpenAIChat, config.ProtocolOpenAIResponses:
+	case config.ProtocolOpenAIResponses:
+		if err := config.ValidateResponsesURL(base); err != nil {
+			return nil, err
+		}
+		// 探测和实际请求使用同一套认证、HTTPS/回环地址校验与脱敏策略。
+		api := openaisdk.NewModelService(responseOptions(Credentials{BaseURL: base, APIKey: strings.TrimSpace(apiKey)})...)
+		page, err := api.List(reqCtx)
+		if err != nil {
+			return nil, fmt.Errorf("provider: Responses probe: %w", err)
+		}
+		ids := make([]string, 0, len(page.Data))
+		for _, m := range page.Data {
+			if strings.TrimSpace(m.ID) != "" {
+				ids = append(ids, m.ID)
+			}
+		}
+		sort.Strings(ids)
+		return ids, nil
+	case config.ProtocolOpenAIChat:
 		endpoint = base + "/models"
 	default:
 		return nil, fmt.Errorf("provider: unknown protocol %q", protocol)

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -108,5 +109,30 @@ func TestLoggerAppendsAcrossWrites(t *testing.T) {
 	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
 	if len(lines) != 2 {
 		t.Fatalf("两次写入应得到 2 行，got=%d", len(lines))
+	}
+}
+
+func TestLoggerRestrictsOldFileBeforeWritingError(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows 使用 ACL")
+	}
+	dir := t.TempDir()
+	logger := New(dir)
+	logger.Write(Entry{Kind: KindRun, Phase: "request"})
+	files, err := filepath.Glob(filepath.Join(dir, "requests-*.log"))
+	if err != nil || len(files) != 1 {
+		t.Fatalf("log files: %v, %v", files, err)
+	}
+	if err := os.Chmod(files[0], 0o644); err != nil {
+		t.Fatal(err)
+	}
+	logger.Write(Entry{Kind: KindRun, Phase: "retry", Err: "http_400", ErrorDetail: &ErrorDetail{Status: 400, Message: "unsupported option\ntry again"}})
+	info, err := os.Stat(files[0])
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("expected owner-only access: %v, %v", info, err)
+	}
+	data, err := os.ReadFile(files[0])
+	if err != nil || strings.Count(string(data), "\n") != 2 || !strings.Contains(string(data), `"message":"unsupported option\ntry again"`) {
+		t.Fatalf("invalid JSONL: %s, %v", data, err)
 	}
 }

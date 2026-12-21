@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -64,10 +65,11 @@ type Emitter interface {
 
 // Service 是对话用例的入口。
 type Service struct {
-	store    *store.Store
-	emitter  Emitter
-	cfg      *config.Config
-	approver *approvalRequester
+	cacheComparisons provider.CacheComparisons
+	store            *store.Store
+	emitter          Emitter
+	cfg              *config.Config
+	approver         *approvalRequester
 	// files 负责把附件落盘与回读，二进制不进数据库。
 	files *attachments.Store
 	// asker 管理带选项的提问：模型问、用户答，答案作为工具结果回传。
@@ -846,12 +848,13 @@ func (s *Service) Compact(ctx context.Context, sessionID string) (CompactResult,
 // compactHistory 复用已占用的执行槽。手动和回合末自动压缩都从已落库的完整历史生成摘要。
 func (s *Service) compactHistory(runCtx context.Context, session store.Session, reasoning string, manual bool, usage *turnUsage) (result CompactResult, err error) {
 	sessionID := session.ID
-	trace := reqlog.Entry{Kind: reqlog.KindSummarize, SessionID: sessionID, Phase: "before", Detail: "auto:turn-end",
+	var trace requestTrace
+	trace.Entry = reqlog.Entry{Kind: reqlog.KindSummarize, SessionID: sessionID, Phase: "before", Detail: "auto:turn-end",
 		Estimated: int(usage.context), Threshold: int(usage.threshold)}
 	if manual {
 		trace.Detail = "manual"
 	}
-	s.recorder.Write(trace)
+	s.recorder.Write(trace.Entry)
 	defer func() { s.logSummaryResult(trace, err) }()
 	history, err := s.loadHistory(runCtx, sessionID)
 	if err != nil {
@@ -916,12 +919,14 @@ func (s *Service) publishUsage(ctx context.Context, sessionID string, usage turn
 		return
 	}
 	s.emitter.Emit(events.NameAgentUsage, events.Usage{
-		SessionID:             sessionID,
-		PromptTokens:          usage.prompt,
-		CompletionTokens:      usage.completion,
-		TotalPromptTokens:     totals.PromptTokens,
-		TotalCompletionTokens: totals.CompletionTokens,
-		ContextUsed:           usage.context,
+		SessionID:              sessionID,
+		PromptTokens:           usage.prompt,
+		CompletionTokens:       usage.completion,
+		TotalPromptTokens:      totals.PromptTokens,
+		TotalCompletionTokens:  totals.CompletionTokens,
+		TotalCacheWriteTokens:  totals.CacheWriteTokens,
+		TotalWebSearchRequests: totals.WebSearchRequests,
+		ContextUsed:            usage.context,
 	})
 }
 
@@ -2155,12 +2160,17 @@ func (s *Service) run(
 			CompactionError: errorText(compactionErr), MessageID: last.ID, Seq: last.Seq,
 			Stopped: stopped, More: more, Error: errorText(runErr),
 		})
-		s.recorder.Write(reqlog.Entry{
+		var finish requestTrace
+		finish.Entry = reqlog.Entry{
 			Kind: reqlog.KindRun, SessionID: sessionID, Phase: "finish", Seq: last.Seq,
 			Detail: fmt.Sprintf("stopped=%t promptTokens=%d completionTokens=%d contextUsed=%d durationMs=%d",
 				stopped, usage.prompt, usage.completion, usage.context, time.Since(startedAt).Milliseconds()),
-			Err: requestErrorCode(runErr),
-		})
+		}
+		// 自动压缩失败由专用摘要模型记录，不套用主模型的配置和脱敏规则。
+		if runErr != nil && prepared != nil && !errors.Is(runErr, agent.ErrAutoSummary) {
+			finish.configure(session.ProviderID, prepared.creds)
+		}
+		s.recorder.Write(finish.withError(runErr))
 		if summaryLoaded {
 			s.emitSummaryIfChanged(finalizeCtx, sessionID, before)
 		}
@@ -2228,6 +2238,7 @@ func (s *Service) run(
 		s.mu.Unlock()
 		ctx = provider.WithSearchObserver(ctx, searches.observe)
 	}
+	usage.video = &prepared.videoUsage
 	a, err := s.buildAgent(ctx, session, reasoning, workDir, mcpConnections, input, prepared, searches, steering)
 	if err != nil {
 		runErr = err
@@ -2597,7 +2608,7 @@ func (s *Service) consumeVariant(
 		if _, err := s.flushAssistant(storeCtx, sessionID, turn, usage, false); err != nil {
 			return err
 		}
-		return s.consumeTool(storeCtx, sessionID, variant)
+		return s.consumeTool(storeCtx, sessionID, variant, usage)
 	}
 	return s.consumeAssistant(ctx, storeCtx, sessionID, variant, turn, usage, userSeq)
 }
@@ -2715,18 +2726,19 @@ func (s *Service) flushAssistant(
 	// 写「自上次落库以来的增量」而不是当时的总和：
 	// 同一回合的多次模型调用各落一行，写总和会让同一批 token 被重复计入。
 	promptTokens, completionTokens, cachedTokens := usage.takePending()
-	stored, err := s.store.AppendMessage(ctx, store.Message{
+	stored, err := s.store.AppendMessage(ctx, provider.WithResponseUsage(store.Message{
 		ID:               uuid.NewString(),
 		SessionID:        sessionID,
 		Role:             string(schema.Assistant),
 		Content:          merged.Content,
 		Reasoning:        merged.ReasoningContent,
 		ToolCalls:        toStoreToolCalls(merged.ToolCalls),
+		ResponseTail:     provider.ResponseTail(merged),
 		PromptTokens:     promptTokens,
 		CompletionTokens: completionTokens,
 		CachedTokens:     cachedTokens,
 		Stopped:          stopped,
-	})
+	}, merged))
 	if err != nil {
 		// 不清空 chunks：写失败时保留内容，调用方还能在收尾阶段重试一次。
 		return store.Message{}, err
@@ -2751,6 +2763,7 @@ func (s *Service) flushAssistant(
 
 // turnUsage 汇总本轮模型回报的 token 用量。
 type turnUsage struct {
+	video      *sync.Map
 	prompt     int64
 	completion int64
 	cached     int64
@@ -2834,12 +2847,12 @@ func toStoreToolCalls(calls []schema.ToolCall) []store.ToolCall {
 }
 
 // consumeTool 处理工具结果：流式结果合并成一条消息再落库。
-func (s *Service) consumeTool(ctx context.Context, sessionID string, variant *adk.MessageVariant) error {
+func (s *Service) consumeTool(ctx context.Context, sessionID string, variant *adk.MessageVariant, usage *turnUsage) error {
 	if !variant.IsStreaming {
 		if variant.Message == nil {
 			return nil
 		}
-		return s.persistTool(ctx, sessionID, variant.Message)
+		return s.persistTool(ctx, sessionID, variant.Message, usage)
 	}
 
 	reader := variant.MessageStream
@@ -2871,7 +2884,7 @@ func (s *Service) consumeTool(ctx context.Context, sessionID string, variant *ad
 	if err != nil {
 		return fmt.Errorf("chat: merge tool message: %w", err)
 	}
-	return s.persistTool(ctx, sessionID, merged)
+	return s.persistTool(ctx, sessionID, merged, usage)
 }
 
 // endOfStream 区分正常结束与真实错误。
@@ -2890,15 +2903,24 @@ func isCanceled(err error) bool {
 // persistTool 持久化一次工具执行结果。
 //
 // 工具进度已由 agent 层的回调实时推送给前端，这里不再重复发事件。
-func (s *Service) persistTool(ctx context.Context, sessionID string, msg *schema.Message) error {
-	if _, err := s.store.AppendMessage(ctx, store.Message{
+func (s *Service) persistTool(ctx context.Context, sessionID string, msg *schema.Message, usage *turnUsage) error {
+	row := store.Message{
 		ID:         uuid.NewString(),
 		SessionID:  sessionID,
 		Role:       string(schema.Tool),
 		Content:    msg.Content,
 		ToolName:   msg.ToolName,
 		ToolCallID: msg.ToolCallID,
-	}); err != nil {
+	}
+	if usage.video != nil && msg.ToolName == media.ToolReadVideo {
+		if entry, ok := usage.video.LoadAndDelete(msg.ToolCallID); ok {
+			video := entry.(*schema.Message)
+			usage.collect(video.ResponseMeta)
+			row.PromptTokens, row.CompletionTokens, row.CachedTokens = usage.takePending()
+			row = provider.WithResponseUsage(row, video)
+		}
+	}
+	if _, err := s.store.AppendMessage(ctx, row); err != nil {
 		return err
 	}
 	return nil
@@ -3025,9 +3047,9 @@ func (s *Service) buildAgent(ctx context.Context, session store.Session, reasoni
 	if err != nil {
 		return nil, err
 	}
-	trace := reqlog.Entry{Kind: reqlog.KindRun, SessionID: session.ID, Detail: "chat"}
+	trace := requestTrace{Entry: reqlog.Entry{Kind: reqlog.KindRun, SessionID: session.ID, Detail: "chat"}}
 	retryPolicy := s.modelRetryPolicy(session.ID, settings)
-	s.trackRequests(&retryPolicy, &trace, creds)
+	s.trackRequests(&retryPolicy, &trace, session.ProviderID, creds)
 	onRetry := retryPolicy.OnRetry
 	retryPolicy.OnRetry = func(attempt, max int, err error, wait time.Duration) {
 		if searches != nil {
@@ -3104,6 +3126,16 @@ func (s *Service) buildAgent(ctx context.Context, session store.Session, reasoni
 		mediaOptions := media.Options{Loader: loader, Workspace: workspaceReader{workDir: workDir}}
 		if creds.Protocol == config.ProtocolOpenAIResponses {
 			mediaOptions.ValidateAudio = provider.ValidateResponseAudio
+			mediaOptions.InspectVideo = func(ctx context.Context, callID, mime, focus string, data []byte) (string, error) {
+				video, err := provider.ReadResponseVideo(ctx, creds, mime, focus, data)
+				if video != nil {
+					prepared.videoUsage.Store(callID, &schema.Message{ResponseMeta: video.ResponseMeta, Extra: video.Extra})
+				}
+				if err != nil {
+					return "", err
+				}
+				return video.Content, nil
+			}
 		}
 		steering.files = &turnAttachments{files: s.files, items: input.Attachments}
 		mediaOptions.Attachments = steering.files
@@ -3111,7 +3143,7 @@ func (s *Service) buildAgent(ctx context.Context, session store.Session, reasoni
 		agentTools = append(agentTools, media.Tools(narrowCapabilities(creds.Protocol, model.Capabilities), mediaOptions)...)
 
 	}
-	var summaryTrace reqlog.Entry
+	var summaryTrace requestTrace
 	return agent.Build(ctx, agent.Options{
 		Model:          chatModel,
 		SummaryModel:   s.summaryModel(session, reasoning, settings, false, &summaryTrace),
@@ -3145,8 +3177,8 @@ func (s *Service) buildAgent(ctx context.Context, session store.Session, reasoni
 		},
 		// 在发起压缩的 goroutine 内成对写日志，避免异步消费 Before 事件时请求已经结束。
 		OnSummaryStarted: func(messages int) {
-			summaryTrace = reqlog.Entry{Kind: reqlog.KindSummarize, SessionID: session.ID, Phase: "before", Detail: "auto", Messages: messages}
-			s.recorder.Write(summaryTrace)
+			summaryTrace = requestTrace{Entry: reqlog.Entry{Kind: reqlog.KindSummarize, SessionID: session.ID, Phase: "before", Detail: "auto", Messages: messages}}
+			s.recorder.Write(summaryTrace.Entry)
 		},
 		// 摘要必须先落库，随后才允许中间件用它替换内存历史。
 		OnSummarized: func(callbackCtx context.Context, summary string) error {
@@ -3177,12 +3209,12 @@ func (s *Service) buildAgent(ctx context.Context, session store.Session, reasoni
 func narrowCapabilities(protocol, capabilities string) []string {
 	supported := config.SplitCapabilities(capabilities)
 	protocol = config.Protocol(protocol)
-	if protocol != config.ProtocolAnthropic && protocol != config.ProtocolOpenAIResponses {
+	if protocol != config.ProtocolAnthropic {
 		return supported
 	}
 	out := make([]string, 0, len(supported))
 	for _, name := range supported {
-		if name == config.CapabilityVideo || (name == config.CapabilityAudio && protocol == config.ProtocolAnthropic) {
+		if name == config.CapabilityVideo || name == config.CapabilityAudio {
 			continue
 		}
 		out = append(out, name)
@@ -3412,6 +3444,13 @@ func (s *Service) verifyReasoning(ctx context.Context, providerID, reasoning str
 	if err != nil {
 		return err
 	}
+	return validateReasoningLevel(protocol, level)
+}
+
+func validateReasoningLevel(protocol, level string) error {
+	if level == "" {
+		return nil
+	}
 	if config.IsValidReasoningFor(protocol, level) {
 		return nil
 	}
@@ -3469,6 +3508,13 @@ func (s *Service) saveAttachments(files []Attachment) ([]store.Attachment, error
 
 // defaultSelection 返回新建会话时应继承的供应商与模型。
 func (s *Service) defaultSelection(ctx context.Context) (store.Session, error) {
+	preferred, err := s.DefaultSessionModel(ctx)
+	if err != nil {
+		return store.Session{}, err
+	}
+	if preferred.ModelID != "" {
+		return s.resolveDefaultSessionModel(ctx, preferred)
+	}
 	providers, err := s.store.ListProviders(ctx)
 	if err != nil {
 		return store.Session{}, err
@@ -3673,10 +3719,7 @@ func (s *Service) replayMessages(ctx context.Context, sessionID string, summary 
 			history[len(history)-1].Content += "\n\n" + converted.Content
 			continue
 		}
-		for i, call := range msg.ToolCalls {
-			if call.Replay == nil || converted.Role != schema.Assistant {
-				continue
-			}
+		if converted.Role == schema.Assistant && (len(msg.ResponseTail) != 0 || slices.ContainsFunc(msg.ToolCalls, func(call store.ToolCall) bool { return call.Replay != nil })) {
 			if protocol == "" {
 				session, err := s.store.GetSession(ctx, sessionID)
 				if err != nil {
@@ -3687,7 +3730,7 @@ func (s *Service) replayMessages(ctx context.Context, sessionID string, summary 
 					return nil, err
 				}
 			}
-			converted.ToolCalls[i].Extra = provider.ReplayExtra(protocol, call.Replay)
+			provider.RestoreAssistantReplay(protocol, converted, msg)
 		}
 		// 轮中压缩只在当时的模型输入里省略工具原文。用量甚至小于已恢复的工具内容时，
 		// 不能再将其当作整个前缀的水位，也不能回退到压缩前的旧锚点。

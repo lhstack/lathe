@@ -13,7 +13,6 @@ import (
 	"lathe/internal/agent"
 	"lathe/internal/events"
 	"lathe/internal/provider"
-	"lathe/internal/reqlog"
 	"lathe/internal/store"
 )
 
@@ -23,7 +22,7 @@ func (s *Service) SetSessionCompactionSync(ctx context.Context, sessionID string
 
 // summaryModel 是自动和手动压缩共用的入口。与对话模型独立构造，
 // 只在确实需要摘要时解析专用配置，不在配置失效时偷偷换用主模型。
-func (s *Service) summaryModel(session store.Session, reasoning string, settings store.Settings, manual bool, trace *reqlog.Entry) model.BaseChatModel {
+func (s *Service) summaryModel(session store.Session, reasoning string, settings store.Settings, manual bool, trace *requestTrace) model.BaseChatModel {
 	progress := events.Compacting{SessionID: session.ID, Manual: manual}
 	report := func(runes, reasoning int) {
 		// 最终消费可能重放探读过的块，不能累加两遍或倒退。
@@ -53,7 +52,7 @@ func (s *Service) summaryModel(session store.Session, reasoning string, settings
 			creds.NonStreaming = current.CompactionSync
 			creds.Compaction = true
 			policy := s.modelRetryPolicy(session.ID, settings)
-			s.trackRequests(&policy, trace, creds)
+			s.trackRequests(&policy, trace, providerID, creds)
 			cm, err := s.newSessionModel(ctx, creds, session.ID, "summary")
 			if err != nil {
 				return nil, false, fmt.Errorf("初始化压缩摘要模型 %s：%w", creds.ModelName, err)

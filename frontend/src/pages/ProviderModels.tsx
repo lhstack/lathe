@@ -142,6 +142,7 @@ export function RemoteModelModal({ providerName, models, busy, onCancel, onImpor
     >
       <div className="remote-model-summary">
         远端共返回 {models.length} 个模型。已在本地的模型不会重复导入。
+        匹配「模型能力库」的模型会自动填入预设参数。
       </div>
       <ModelSelectionBar selection={selection} remote disabled={busy} />
       <div ref={listRef} className="remote-model-list">

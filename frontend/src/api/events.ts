@@ -226,6 +226,8 @@ export interface ApprovalPayload {
 }
 
 export interface UsagePayload {
+  totalCacheWriteTokens?: number
+  totalWebSearchRequests?: number
   sessionId: string
   promptTokens: number
   completionTokens: number

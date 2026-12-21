@@ -2,6 +2,7 @@ package provider
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/schema"
+	"github.com/openai/openai-go/v4/responses"
 
 	"lathe/internal/config"
 )
@@ -140,7 +142,12 @@ func TestNewProtocolSDKRetriesDisabled(t *testing.T) {
 				io.WriteString(w, `{"error":{"code":503,"message":"busy","status":"UNAVAILABLE"}}`)
 			})
 			_, err := WithRetry(cm, RetryPolicy{Max: 1}).Stream(t.Context(), retryStreamInput())
-			if err == nil || !strings.Contains(err.Error(), "busy") || count.Load() != 2 {
+			ok := err != nil && strings.Contains(err.Error(), "busy")
+			if protocol == config.ProtocolOpenAIResponses {
+				var apiErr *responses.Error
+				ok = errors.As(err, &apiErr) && apiErr.StatusCode == 503 && apiErr.Message == "busy"
+			}
+			if !ok || count.Load() != 2 {
 				t.Fatalf("requests=%d err=%v", count.Load(), err)
 			}
 		})
@@ -210,8 +217,8 @@ data: {"type":"response.completed","response":{"status":"completed","usage":{"in
 	if usage := msg.ResponseMeta.Usage; usage.TotalTokens != 11 || usage.CompletionTokensDetails.ReasoningTokens != 2 {
 		t.Fatalf("usage = %+v", usage)
 	}
-	items, err := responseInput(msg)
-	if err != nil || len(items) != 3 || items[0].OfReasoning.EncryptedContent.Value != "secret" || items[1].OfFunctionCall.CallID != "call_1" || items[2].OfFunctionCall.CallID != "call_2" {
+	items, err := responseInput(msg, false)
+	if err != nil || len(items) != 3 || items[0].OfResponseInputItemUnion.OfReasoning.EncryptedContent.Value != "secret" || items[1].OfResponseInputItemUnion.OfFunctionCall.CallID != "call_1" || items[2].OfResponseInputItemUnion.OfFunctionCall.CallID != "call_2" {
 		t.Fatalf("replay = %+v err=%v", items, err)
 	}
 	if _, err := reader.Recv(); err != io.EOF {

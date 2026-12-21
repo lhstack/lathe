@@ -95,13 +95,14 @@ const (
 // Anthropic 的 effort 只有 low/medium/high/xhigh/max，没有 none/minimal。
 // 具体取值见 ReasoningLevelsFor / IsValidReasoningFor。
 const (
-	ReasoningNone    = "none"
-	ReasoningMinimal = "minimal"
-	ReasoningLow     = "low"
-	ReasoningMedium  = "medium"
-	ReasoningHigh    = "high"
-	ReasoningXHigh   = "xhigh"
-	ReasoningMax     = "max"
+	ReasoningNone       = "none"
+	ReasoningMinimal    = "minimal"
+	ReasoningLow        = "low"
+	ReasoningMedium     = "medium"
+	ReasoningHigh       = "high"
+	ReasoningXHigh      = "xhigh"
+	ReasoningMax        = "max"
+	ReasoningPersistent = "persistent"
 )
 
 // ReasoningLevels 返回 OpenAI 兼容协议下的合法推理级别，按由弱到强排列。
@@ -123,6 +124,8 @@ func anthropicReasoningLevels() []string {
 // ReasoningLevelsFor 返回某个协议下可选的推理级别。
 func ReasoningLevelsFor(protocol string) []string {
 	switch Protocol(protocol) {
+	case ProtocolOpenAIResponses:
+		return append(ReasoningLevels(), ReasoningPersistent)
 	case ProtocolGemini:
 		return []string{ReasoningMinimal, ReasoningLow, ReasoningMedium, ReasoningHigh, ReasoningXHigh, ReasoningMax}
 	case ProtocolAnthropic:

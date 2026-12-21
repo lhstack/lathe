@@ -1,0 +1,96 @@
+package main
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+
+	"lathe/internal/config"
+	"lathe/internal/provider"
+	"lathe/internal/store"
+)
+
+func TestResponsesProviderOptions(t *testing.T) {
+	app, st := newTestApp(t)
+	const key = "test-never-return-this-key"
+	const protocol = config.ProtocolOpenAIResponses
+	p, err := app.CreateProvider("test", "", key, "", protocol)
+	if err != nil || p.Responses.Transport != "sse" || p.Responses.Diagnostics || p.Responses.CacheTTL != "" {
+		t.Fatalf("default: %+v %v", p, err)
+	}
+	opts := config.ResponsesOptions{Transport: "ws", CacheTTL: "12h", Diagnostics: true}
+	if err := app.UpdateProviderWithOptions(p.ID, p.Name, p.BaseURL, "", protocol, opts); err != nil {
+		t.Fatal(err)
+	}
+	views, err := app.ListProviders()
+	if err != nil || len(views) != 1 || views[0].Responses != opts {
+		t.Fatalf("roundtrip: %+v %v", views, err)
+	}
+	if raw, _ := json.Marshal(views); strings.Contains(string(raw), key) {
+		t.Fatal("plain key returned")
+	}
+	row, err := st.GetProvider(t.Context(), p.ID)
+	if err != nil || row.APIKey != key || provider.FromStore(row, store.Model{}, "").Responses != opts {
+		t.Fatal("credentials not preserved")
+	}
+	if err := app.UpdateProvider(p.ID, p.Name, p.BaseURL, "rotated", protocol); err != nil {
+		t.Fatal(err)
+	}
+	for _, invalid := range []config.ResponsesOptions{{Transport: "udp"}, {CacheTTL: "1h"}} {
+		if err := app.UpdateProviderWithOptions(p.ID, p.Name, p.BaseURL, "", protocol, invalid); err == nil {
+			t.Errorf("accepted %+v", invalid)
+		}
+	}
+	row, err = st.GetProvider(t.Context(), p.ID)
+	if err != nil || row.APIKey != "rotated" || row.Responses != opts {
+		t.Fatal("key rotation lost options")
+	}
+	if err := app.UpdateProviderWithOptions(p.ID, p.Name, p.BaseURL, "", config.ProtocolOpenAIChat, opts); err != nil {
+		t.Fatal(err)
+	}
+	row, err = st.GetProvider(t.Context(), p.ID)
+	if err != nil || row.Responses != p.Responses {
+		t.Fatal("Responses options leaked to chat")
+	}
+	for _, protocol := range config.Protocols() {
+		if config.IsValidReasoningFor(protocol, config.ReasoningPersistent) != (protocol == config.ProtocolOpenAIResponses) {
+			t.Errorf("persistent: %s", protocol)
+		}
+	}
+}
+
+func TestResponsesPersistentCatalogDoesNotSetDefault(t *testing.T) {
+	app, _ := newTestApp(t)
+	p, err := app.CreateProvider("catalog", "", "fixture", "", config.ProtocolOpenAIResponses)
+	if err != nil {
+		t.Fatal(err)
+	}
+	preset := store.ModelCapabilityPreset{
+		ModelID: "gpt-6.3-astra", Label: "本地预设", ContextWindow: 123000,
+		Capabilities: "text", ReasoningLevels: "high, Persistent，persistent",
+	}
+	if err := app.UpdateModelCapabilityPreset(preset); err != nil {
+		t.Fatal(err)
+	}
+	preset.ReasoningLevels = "persistent,unknown"
+	if err := app.UpdateModelCapabilityPreset(preset); err == nil {
+		t.Fatal("accepted unknown reasoning level")
+	}
+	presets, err := app.ListModelCapabilityPresets()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var levels string
+	for _, item := range presets {
+		if item.ModelID == preset.ModelID {
+			levels = item.ReasoningLevels
+		}
+	}
+	if levels != "high,persistent" {
+		t.Fatalf("stored levels: %q", levels)
+	}
+	models, err := app.SyncModels(p.ID, []string{preset.ModelID})
+	if err != nil || len(models) != 1 || models[0].ContextWindow != preset.ContextWindow || models[0].Reasoning != "" {
+		t.Fatalf("unexpected model defaults: %+v, %v", models, err)
+	}
+}

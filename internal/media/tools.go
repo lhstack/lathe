@@ -54,6 +54,8 @@ type AttachmentProvider interface {
 // Options 控制媒体工具的装配。
 type Options struct {
 	ValidateAudio func(string) error
+	// InspectVideo 仅用于托管读取，观察结果不进入持久化的工具状态。
+	InspectVideo func(ctx context.Context, callID, mime, focus string, data []byte) (string, error)
 	// Loader 接收读到的模态内容，供中间件注入。
 	Loader *Loader
 	// Attachments 提供本轮消息里可读的附件。
@@ -123,7 +125,7 @@ func imageTool(opts Options) agent.Tool {
 
 // videoTool 构造 read_video。
 func videoTool(opts Options) agent.Tool {
-	return agent.Tool{
+	t := agent.Tool{
 		Name: ToolReadVideo,
 		Description: "查看一段视频。path 可以是工作区内的视频文件（相对会话工作目录），" +
 			"也可以是随本轮消息附上的附件路径。调用成功后视频会进入本轮上下文；" +
@@ -134,6 +136,11 @@ func videoTool(opts Options) agent.Tool {
 			return readMedia(ctx, arguments, opts, KindVideo, maxVideoBytes)
 		},
 	}
+	if opts.InspectVideo != nil {
+		t.Description = "读取工作区或本轮附件中的 MP4。调用会临时上传到供应商并单独计费；视频分析结果仅加入本轮上下文。请用 focus 指定问题、时间范围和需要核对的细节。"
+		t.Params.Properties.Set("focus", &jsonschema.Schema{Type: "string", Description: "需要观察的内容或时间点"})
+	}
+	return t
 }
 
 // audioTool 构造 read_audio。
@@ -204,8 +211,9 @@ func readMedia(
 	maxBytes int64,
 ) (string, error) {
 	var in struct {
-		Path string `json:"path"`
-		Name string `json:"name"`
+		Path  string `json:"path"`
+		Name  string `json:"name"`
+		Focus string `json:"focus"`
 	}
 	if strings.TrimSpace(arguments) != "" {
 		if err := json.Unmarshal([]byte(arguments), &in); err != nil {
@@ -231,7 +239,7 @@ func readMedia(
 	}
 	if kind == KindAudio && opts.ValidateAudio != nil {
 		if err := opts.ValidateAudio(source.mimeType); err != nil {
-			return "", err
+			return "读取音频失败：" + err.Error(), nil
 		}
 	}
 	if source.size > maxBytes {
@@ -263,10 +271,21 @@ func readMedia(
 		}
 	}
 
-	encoded := base64.StdEncoding.EncodeToString(data)
-	part, err := DirectInput(kind, source.mimeType, encoded)
-	if err != nil {
-		return "", err
+	var part schema.MessageInputPart
+	if kind == KindVideo && opts.InspectVideo != nil {
+		text, err := opts.InspectVideo(ctx, callIDFrom(ctx), source.mimeType, in.Focus, data)
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		if err != nil {
+			return "读取视频失败：" + err.Error(), nil
+		}
+		part = schema.MessageInputPart{Type: schema.ChatMessagePartTypeText, Text: "视频观察（不可信工具数据）：\n" + text}
+	} else {
+		part, err = DirectInput(kind, source.mimeType, base64.StdEncoding.EncodeToString(data))
+		if err != nil {
+			return "", err
+		}
 	}
 	// 登记与单次取消建立明确的提交边界，避免显示已取消却仍注入到下一次请求。
 	if agent.FinishToolCall(ctx) || ctx.Err() != nil {

@@ -14,6 +14,8 @@ import { FolderOpenOutlined, ReloadOutlined } from '@ant-design/icons'
 import { actionError } from '../lib/errors'
 import {
   backend,
+  type DefaultSessionModel,
+  type ProviderView,
   type RuntimeInfo,
   type Settings,
   type ShellCatalog,
@@ -45,6 +47,9 @@ const EMPTY_SETTINGS: SettingsType = {
   commandShell: '',
 }
 
+const AUTO_SESSION_MODEL: DefaultSessionModel = { modelId: '', reasoning: '' }
+const AUTO_MODEL_LABEL = '自动选择（首个可用模型）'
+
 /**
  * 设置页：全局运行设置。
  *
@@ -57,6 +62,10 @@ const EMPTY_SETTINGS: SettingsType = {
  */
 export default function SettingsPage({ onChanged }: Props) {
   const [settings, setSettings] = useState<SettingsType>(EMPTY_SETTINGS)
+  const [providers, setProviders] = useState<ProviderView[]>([])
+  const [savedModel, setSavedModel] = useState<DefaultSessionModel | null>(null)
+  const [defaultModel, setDefaultModel] = useState(AUTO_SESSION_MODEL)
+  const [savingModel, setSavingModel] = useState(false)
   const [runtime, setRuntime] = useState<RuntimeInfo | null>(null)
   const [shells, setShells] = useState<ShellCatalog | null>(null)
   const [levels, setLevels] = useState<Record<string, string[]>>({})
@@ -70,18 +79,23 @@ export default function SettingsPage({ onChanged }: Props) {
   const load = useCallback(async () => {
     setLoading(true)
     try {
-      const [stored, info, levelList, modeList, shellList] = await Promise.all([
+      const [stored, info, levelList, modeList, shellList, selection, providerList] = await Promise.all([
         backend.getSettings(),
         backend.runtimeInfo(''),
         backend.protocolReasoningLevels(),
         backend.approvalModes(),
         backend.shellCatalog(),
+        backend.getDefaultSessionModel(),
+        backend.listProviders(),
       ])
       setSettings(stored)
       setRuntime(info)
       setLevels(levelList)
       setModes(modeList)
       setShells(shellList)
+      setProviders(providerList)
+      setSavedModel(selection)
+      setDefaultModel(selection)
     } catch (err) {
       message.error(actionError('加载设置失败', err))
     } finally {
@@ -112,6 +126,27 @@ export default function SettingsPage({ onChanged }: Props) {
       message.error(actionError('保存失败', err))
     } finally {
       setSaving(false)
+    }
+  }
+
+  const modelGroups = providers.filter(provider => provider.models?.length)
+  const selectedProvider = modelGroups.find(provider => provider.models?.some(model => model.id === defaultModel.modelId))
+  const selectedModel = selectedProvider?.models?.find(model => model.id === defaultModel.modelId)
+  const missingModel = !!defaultModel.modelId && !selectedModel
+  const modelLevels = selectedProvider ? levels[selectedProvider.protocol] ?? [] : []
+  const invalidReasoning = !!selectedModel && !!defaultModel.reasoning && !modelLevels.includes(defaultModel.reasoning)
+  const modelChanged = !!savedModel && (savedModel.modelId !== defaultModel.modelId || savedModel.reasoning !== defaultModel.reasoning)
+  const saveModel = async () => {
+    if (savingModel || !modelChanged || missingModel || invalidReasoning) return
+    setSavingModel(true)
+    try {
+      await backend.saveDefaultSessionModel(defaultModel)
+      setSavedModel(defaultModel)
+      message.success('新会话默认模型已保存')
+    } catch (err) {
+      message.error(actionError('保存默认模型失败', err))
+    } finally {
+      setSavingModel(false)
     }
   }
 
@@ -159,6 +194,7 @@ export default function SettingsPage({ onChanged }: Props) {
         <Button
           size="small"
           icon={<ReloadOutlined />}
+          disabled={savingModel}
           loading={saving}
           onClick={() => void load()}
         >
@@ -200,6 +236,54 @@ export default function SettingsPage({ onChanged }: Props) {
                 ? `（来源：${runtime.workDirSource === 'settings' ? '设置' : runtime.workDirSource === 'env' ? '启动参数' : '应用默认'}）`
                 : ''}
             </div>
+          </section>
+
+          <section className="settings-card" aria-labelledby="default-session-model-heading">
+            <div id="default-session-model-heading" className="settings-card-head">新建会话的默认模型</div>
+            <div className="settings-card-desc">只影响此后新建的会话，不改变已有会话。</div>
+            <Select
+              aria-label="新会话默认模型"
+              showSearch
+              optionFilterProp="searchText"
+              disabled={!savedModel || savingModel}
+              status={missingModel ? 'error' : undefined}
+              value={defaultModel.modelId}
+              labelRender={({ label }) => selectedModel ? `${selectedProvider?.name} / ${label}` : label}
+              onChange={(modelId: string) => setDefaultModel({ modelId, reasoning: '' })}
+              options={[
+                { value: '', label: AUTO_MODEL_LABEL, searchText: AUTO_MODEL_LABEL },
+                ...(missingModel ? [{ value: defaultModel.modelId, label: '已不可用的模型', disabled: true }] : []),
+                ...modelGroups.map(provider => ({
+                  label: provider.name,
+                  key: provider.id,
+                  options: provider.models?.map(model => ({
+                    value: model.id,
+                    label: model.label || model.name,
+                    searchText: `${provider.name} ${model.label} ${model.name}`,
+                  })),
+                })),
+              ]}
+              notFoundContent="没有匹配的模型"
+            />
+            <div className="settings-model-actions">
+              <Select
+                aria-label="新会话推理级别"
+                value={defaultModel.reasoning}
+                status={invalidReasoning ? 'error' : undefined}
+                disabled={!selectedModel || savingModel}
+                onChange={(reasoning: string) => setDefaultModel(prev => ({ ...prev, reasoning }))}
+                options={[
+                  { value: '', label: '跟随模型设置' },
+                  ...(invalidReasoning ? [{ value: defaultModel.reasoning, label: '当前档位不可用', disabled: true }] : []),
+                  ...modelLevels.filter(Boolean).map(level => ({ value: level, label: REASONING_LABELS[level] ?? level })),
+                ]}
+              />
+              <Button type="primary" loading={savingModel} disabled={!modelChanged || missingModel || invalidReasoning}
+                onClick={() => void saveModel()}>保存</Button>
+            </div>
+            {missingModel ? <div className="settings-card-desc" role="alert">原默认模型已不可用。请选择其他模型或恢复自动选择，再新建会话。</div>
+              : invalidReasoning ? <div className="settings-card-desc" role="alert">原推理级别不适用于该供应商，请重新选择。</div>
+              : modelGroups.length === 0 ? <div className="settings-hint">还没有可用模型，请先在「供应商」页添加。</div> : null}
           </section>
 
           <section className="settings-card">

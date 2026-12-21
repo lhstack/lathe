@@ -7,7 +7,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
-	"github.com/openai/openai-go/v3/responses"
+	"github.com/openai/openai-go/v4/responses"
 	"github.com/tidwall/gjson"
 
 	"lathe/internal/events"
@@ -117,11 +117,9 @@ func (s *webSources) responses(items []responses.ResponseOutputItemUnion) {
 	}
 }
 
-func (s *webSources) annotation(a any) {
-	if fields, ok := a.(map[string]any); ok && fields["type"] == "url_citation" {
-		title, _ := fields["title"].(string)
-		address, _ := fields["url"].(string)
-		s.cite(title, address)
+func (s *webSources) annotation(a responses.ResponseOutputTextAnnotationAddedEventAnnotationUnion) {
+	if a.Type == "url_citation" {
+		s.cite(a.Title, a.URL)
 	}
 }
 

@@ -25,31 +25,27 @@ export default function CapabilityPicker({ value, onChange }: Props) {
     onChange(value.filter((item) => item !== name))
   }
 
+  const option = (name: string) => (
+    <Checkbox
+      className="capability-option"
+      key={name}
+      checked={value.includes(name)}
+      onChange={(event) => toggle(name, event.target.checked)}
+    >
+      <span className="capability-label">{CAPABILITY_LABELS[name]}</span>
+      <span className="capability-hint">{CAPABILITY_HINTS[name]}</span>
+    </Checkbox>
+  )
+
   return (
     <Space direction="vertical" size={4} style={{ width: '100%' }}>
       <Typography.Text style={{ fontSize: 12.5 }}>输入模态</Typography.Text>
       <Checkbox checked disabled>
         {CAPABILITY_LABELS.text}
       </Checkbox>
-      {OPTIONS.map((name) => (
-        <Checkbox
-          key={name}
-          checked={value.includes(name)}
-          onChange={(event) => toggle(name, event.target.checked)}
-        >
-          {CAPABILITY_LABELS[name]}
-          <Typography.Text type="secondary" style={{ fontSize: 11.5, marginLeft: 6 }}>
-            {CAPABILITY_HINTS[name]}
-          </Typography.Text>
-        </Checkbox>
-      ))}
+      {OPTIONS.map(option)}
       <Typography.Text style={{ fontSize: 12.5 }}>内置工具</Typography.Text>
-      <Checkbox checked={value.includes('web_search')} onChange={(event) => toggle('web_search', event.target.checked)}>
-        {CAPABILITY_LABELS.web_search}
-        <Typography.Text type="secondary" style={{ fontSize: 11.5, marginLeft: 6 }}>
-          {CAPABILITY_HINTS.web_search}
-        </Typography.Text>
-      </Checkbox>
+      {option('web_search')}
     </Space>
   )
 }

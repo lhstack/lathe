@@ -289,10 +289,11 @@ export function formatRelativeTime(timestamp: number): string {
   return new Date(timestamp).toLocaleDateString('zh-CN')
 }
 
-/** 主导航视图：左侧图标轨道上的七个入口。 */
+/** 主导航视图。 */
 export type ViewKey =
   | 'chat'
   | 'providers'
+  | 'model-catalog'
   | 'mcp'
   | 'skills'
   | 'tasks'
@@ -305,6 +306,7 @@ export type ViewKey =
 export const VIEW_LABELS: Record<ViewKey, string> = {
   chat: '对话',
   providers: '供应商',
+  'model-catalog': '模型能力库',
   mcp: 'MCP（全局）',
   skills: '技能（全局）',
   tasks: '任务与审批',

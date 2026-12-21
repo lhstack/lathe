@@ -2,10 +2,32 @@ package provider
 
 import (
 	"github.com/cloudwego/eino-ext/components/model/gemini"
+	"github.com/cloudwego/eino/schema"
 
 	"lathe/internal/config"
 	"lathe/internal/store"
 )
+
+const responseTailKey = "lathe_responses_tail"
+
+// ResponseTail 只取本地管理的持久化推理项，不保留 SDK 的完整响应。
+func ResponseTail(msg *schema.Message) []store.ResponseReasoningItem {
+	tail, _ := msg.Extra[responseTailKey].([]store.ResponseReasoningItem)
+	return tail
+}
+
+// RestoreAssistantReplay 不把旧协议的时钟、密文或签名交给其他协议。
+func RestoreAssistantReplay(protocol string, msg *schema.Message, row store.Message) {
+	if protocol == config.ProtocolOpenAIResponses && len(row.ResponseTail) > 0 {
+		if msg.Extra == nil {
+			msg.Extra = make(map[string]any)
+		}
+		msg.Extra[responseTailKey] = row.ResponseTail
+	}
+	for i, call := range row.ToolCalls {
+		msg.ToolCalls[i].Extra = ReplayExtra(protocol, call.Replay)
+	}
+}
 
 // ToolReplay 只提取已知协议字段，不复制可能包含大对象的 SDK Extra。
 func ToolReplay(extra map[string]any) *store.ToolReplay {

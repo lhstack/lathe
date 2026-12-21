@@ -11,6 +11,7 @@ import {
   CheckOutlined,
   CheckSquareOutlined,
   CloseOutlined,
+  DatabaseOutlined,
   DeleteOutlined,
   EditOutlined,
   FolderOutlined,
@@ -32,6 +33,7 @@ import ChatPanel from './pages/ChatPanel'
 import TerminalPanel from './components/TerminalPanel'
 import TasksPanel from './pages/TasksPanel'
 import ProvidersPage from './pages/ProvidersPage'
+import ModelCatalogPage from './pages/ModelCatalogPage'
 import MCPServersPage from './pages/MCPServersPage'
 import SkillsPage from './pages/SkillsPage'
 import MCPServersPanel from './pages/MCPServersPanel'
@@ -61,6 +63,7 @@ import { EVENT_DONE, EVENT_QUEUED, EVENT_TASK, EVENT_USER, onEvent, type DonePay
 const NAV_ITEMS: { key: ViewKey; icon: React.ReactNode }[] = [
   { key: 'chat', icon: <MessageOutlined /> },
   { key: 'providers', icon: <ApiOutlined /> },
+  { key: 'model-catalog', icon: <DatabaseOutlined /> },
   { key: 'mcp', icon: <ToolOutlined /> },
   { key: 'skills', icon: <ReadOutlined /> },
   { key: 'tasks', icon: <CheckSquareOutlined /> },
@@ -1152,6 +1155,8 @@ function AppShell() {
             void refreshRuntime(activeId)
           }}
         />
+      ) : view === 'model-catalog' ? (
+        <ModelCatalogPage />
       ) : view === 'mcp' ? (
         <MCPServersPage />
       ) : view === 'skills' ? (

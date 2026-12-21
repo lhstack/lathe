@@ -65,6 +65,17 @@ export interface ProviderModel {
   createdAt: number
 }
 
+export interface ModelCapabilityPreset {
+  modelId: string
+  label: string
+  aliases: string
+  contextWindow: number
+  maxOutputTokens: number
+  capabilities: string
+  reasoningLevels: string
+  webSearchProtocol: string
+}
+
 /** 附件元信息，与 internal/store.Attachment 一一对应。 */
 export interface MessageAttachment {
   id: string
@@ -85,7 +96,14 @@ export interface AttachmentInput {
   base64Data: string
 }
 
+export interface ResponsesOptions {
+  transport: 'sse' | 'ws'
+  cacheTTL: '' | '30m' | '12h'
+  diagnostics: boolean
+}
+
 export interface ProviderView {
+  responses?: ResponsesOptions
   id: string
   name: string
   baseURL: string
@@ -139,8 +157,24 @@ export interface ApprovalRecord {
   createdAt: number
 }
 
+/** 未回报的计费数据不等于零。 */
+interface ResponseCounters {
+  cacheWriteTokens?: number
+  cacheWrite30m?: number
+  cacheWrite12h?: number
+  webSearchRequests?: number
+}
+
+export interface CacheDiagnostic {
+  type: 'cache_hit' | 'cache_miss' | 'comparison_response_not_found' | 'unavailable'
+  reason?: string
+  missedTokens?: number
+  reusableTokens?: number
+}
+
 /** 某个会话的用量汇总，与 internal/store.SessionUsageRow 一一对应。 */
-export interface SessionUsageRow {
+export interface SessionUsageRow extends ResponseCounters {
+  cacheDiagnostic?: CacheDiagnostic
   sessionId: string
   title: string
   promptTokens: number
@@ -212,7 +246,9 @@ export interface MessagePage {
   nextBeforeSeq: number
 }
 
-export interface SessionUsage {
+export interface SessionUsage extends ResponseCounters {
+  sessionCount?: number
+  usedSessionCount?: number
   promptTokens: number
   completionTokens: number
   cachedTokens: number
@@ -265,6 +301,13 @@ export interface Settings {
   retryDelayMs: number
   /** bash 工具使用的 shell ID；空串表示平台默认。 */
   commandShell: string
+}
+
+export interface DefaultSessionModel {
+  /** 空串表示自动选择；供应商由模型归属确定。 */
+  modelId: string
+  /** 空串表示跟随模型设置。 */
+  reasoning: string
 }
 
 /** shell 目录里的一项，与 internal/shell.Option 一一对应。 */
@@ -340,7 +383,9 @@ export interface MessageToolCall {  id: string
   arguments: string
 }
 
-export interface Message {
+export interface Message extends ResponseCounters {
+  cacheDiagnostic?: CacheDiagnostic
+  cachedTokens?: number
   searches?: SearchRecord[]
   task?: TaskNotice
   id: string
@@ -454,10 +499,15 @@ declare global {
             apiKey: string,
             protocol: string,
           ): Promise<void>
+          CreateProviderWithOptions(name: string, baseURL: string, apiKey: string, modelName: string, protocol: string, responses: ResponsesOptions): Promise<ProviderView>
+          UpdateProviderWithOptions(providerId: string, name: string, baseURL: string, apiKey: string, protocol: string, responses: ResponsesOptions): Promise<void>
           DeleteProvider(providerId: string): Promise<void>
           ClearProviderKey(providerId: string): Promise<void>
           TestProvider(providerId: string): Promise<string[] | null>
           SyncModels(providerId: string, modelNames: string[]): Promise<ProviderModel[] | null>
+          ListModelCapabilityPresets(): Promise<ModelCapabilityPreset[] | null>
+          UpdateModelCapabilityPreset(preset: ModelCapabilityPreset): Promise<void>
+          DeleteModelCapabilityPresets(modelIds: string[]): Promise<void>
           CreateModel(
             providerId: string,
             modelName: string,
@@ -627,6 +677,8 @@ declare global {
           // 全局设置与运行期状态
           GetSettings(): Promise<Settings>
           SaveSettings(settings: Settings): Promise<void>
+          GetDefaultSessionModel(): Promise<DefaultSessionModel>
+          SaveDefaultSessionModel(selection: DefaultSessionModel): Promise<void>
           ShellCatalog(): Promise<ShellCatalog>
           RuntimeInfo(sessionId: string): Promise<RuntimeInfo>
 
@@ -740,15 +792,22 @@ function app() {
 
 export const backend = {
   listProviders: async () => (await app().ListProviders()) ?? [],
-  createProvider: (name: string, baseURL: string, apiKey: string, modelName: string, protocol: string) =>
-    app().CreateProvider(name, baseURL, apiKey, modelName, protocol),
-  updateProvider: (providerId: string, name: string, baseURL: string, apiKey: string, protocol: string) =>
-    app().UpdateProvider(providerId, name, baseURL, apiKey, protocol),
+  createProvider: (name: string, baseURL: string, apiKey: string, modelName: string, protocol: string, responses?: ResponsesOptions) =>
+    protocol === 'openai-responses' && responses
+      ? app().CreateProviderWithOptions(name, baseURL, apiKey, modelName, protocol, responses)
+      : app().CreateProvider(name, baseURL, apiKey, modelName, protocol),
+  updateProvider: (providerId: string, name: string, baseURL: string, apiKey: string, protocol: string, responses?: ResponsesOptions) =>
+    protocol === 'openai-responses' && responses
+      ? app().UpdateProviderWithOptions(providerId, name, baseURL, apiKey, protocol, responses)
+      : app().UpdateProvider(providerId, name, baseURL, apiKey, protocol),
   deleteProvider: (providerId: string) => app().DeleteProvider(providerId),
   clearProviderKey: (providerId: string) => app().ClearProviderKey(providerId),
   testProvider: async (providerId: string) => (await app().TestProvider(providerId)) ?? [],
   syncModels: async (providerId: string, modelNames: string[]) =>
     (await app().SyncModels(providerId, modelNames)) ?? [],
+  listModelCapabilityPresets: async () => (await app().ListModelCapabilityPresets()) ?? [],
+  updateModelCapabilityPreset: (preset: ModelCapabilityPreset) => app().UpdateModelCapabilityPreset(preset),
+  deleteModelCapabilityPresets: (modelIds: string[]) => app().DeleteModelCapabilityPresets(modelIds),
   createModel: (
     providerId: string,
     modelName: string,
@@ -908,6 +967,8 @@ export const backend = {
 
   getSettings: () => app().GetSettings(),
   saveSettings: (settings: Settings) => app().SaveSettings(settings),
+  getDefaultSessionModel: () => app().GetDefaultSessionModel(),
+  saveDefaultSessionModel: (selection: DefaultSessionModel) => app().SaveDefaultSessionModel(selection),
   shellCatalog: () => app().ShellCatalog(),
   startTerminal: () => app().StartTerminal(),
   writeTerminal: (id: string, input: string) => app().WriteTerminal(id, input),

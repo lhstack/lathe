@@ -5,7 +5,7 @@
 // 供应商回报的真实 prompt、是否判定为「该压缩」全都没有记录。
 // 于是「到底有没有发起过压缩请求」只能靠反推，而反推是推断、不是证据。
 //
-// 这里只记**数值与判定**，绝不记请求正文、密钥或文件内容：
+// 记录数值、判定与脱敏后的错误详情，不记请求正文、密钥或文件内容：
 // 日志是排查用的旁路，不是对话历史的副本。
 package reqlog
 
@@ -30,6 +30,26 @@ const (
 	// KindRun 是回合开始与结束，用来把上面几类归到同一轮。
 	KindRun Kind = "run"
 )
+
+// ErrorDetail 仅接收已脱敏的诊断字段，不能直接序列化 SDK 错误、请求头或响应体。
+type ErrorDetail struct {
+	Status    int    `json:"status,omitempty"`
+	Event     string `json:"event,omitempty"`
+	Type      string `json:"type,omitempty"`
+	Code      string `json:"code,omitempty"`
+	Param     string `json:"param,omitempty"`
+	RequestID string `json:"requestId,omitempty"`
+	Context   string `json:"context,omitempty"`
+	Message   string `json:"message"`
+}
+
+// ResponsesConfig 是本次调用的配置快照。空 TTL 表示服务端默认策略，不记录缓存键。
+type ResponsesConfig struct {
+	SDKVersion  string `json:"sdkVersion"`
+	Transport   string `json:"transport"`
+	CacheTTL    string `json:"cacheTTL"`
+	Diagnostics bool   `json:"diagnostics"`
+}
 
 // Entry 是一条日志记录。
 //
@@ -67,19 +87,22 @@ type Entry struct {
 	TotalTokens int64 `json:"totalTokens,omitempty"`
 
 	// ---- KindSummarize / KindRun ----
-	// 只记录请求配置和失败分类，不能把 SDK 错误原文（含地址和响应体）写到日志。
-	Protocol            string `json:"protocol,omitempty"`
-	Model               string `json:"model,omitempty"`
-	Stream              *bool  `json:"stream,omitempty"`
-	MaxTokens           int    `json:"maxTokens,omitempty"`
-	ConfiguredMaxTokens int    `json:"configuredMaxTokens,omitempty"`
-	Attempt             int    `json:"attempt,omitempty"`
+	ProviderID          string           `json:"providerId,omitempty"`
+	Reasoning           string           `json:"reasoning,omitempty"`
+	Responses           *ResponsesConfig `json:"responses,omitempty"`
+	Protocol            string           `json:"protocol,omitempty"`
+	Model               string           `json:"model,omitempty"`
+	Stream              *bool            `json:"stream,omitempty"`
+	MaxTokens           int              `json:"maxTokens,omitempty"`
+	ConfiguredMaxTokens int              `json:"configuredMaxTokens,omitempty"`
+	Attempt             int              `json:"attempt,omitempty"`
 	// Phase 是阶段描述：before / request / retry / after / failed / canceled / start / finish。
 	Phase string `json:"phase,omitempty"`
 	// Detail 是给排查者的补充说明，只放短文本与数值，不放正文。
 	Detail string `json:"detail,omitempty"`
-	// Err 只允许固定分类及数字状态码。
-	Err string `json:"err,omitempty"`
+	// Err 保持原有分类，具体原因单独记录，避免破坏按错误码统计的工具。
+	Err         string       `json:"err,omitempty"`
+	ErrorDetail *ErrorDetail `json:"errorDetail,omitempty"`
 }
 
 // Logger 按天写 JSONL 到 <dir>/requests-YYYY-MM-DD.log。
@@ -119,23 +142,29 @@ func (l *Logger) Write(entry Entry) {
 	if err != nil {
 		return
 	}
-	if err := l.append(line); err != nil {
+	if err := l.append(line, entry.ErrorDetail != nil); err != nil {
 		return
 	}
 }
 
 // append 把一行写入当天的文件。
-func (l *Logger) append(line []byte) error {
-	if err := os.MkdirAll(l.dir, 0o755); err != nil {
+func (l *Logger) append(line []byte, private bool) error {
+	if err := os.MkdirAll(l.dir, 0o700); err != nil {
 		return fmt.Errorf("reqlog: create log dir: %w", err)
 	}
 	path := filepath.Join(l.dir, "requests-"+time.Now().Format("2006-01-02")+".log")
-	file, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	file, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
 		return fmt.Errorf("reqlog: open log file: %w", err)
 	}
 	// 显式关闭并检查错误：写入失败（磁盘满）也不上报，但句柄必须释放。
 	defer file.Close()
+	// 升级当天可能还在追加旧版创建的 0644 文件。
+	if private {
+		if err := file.Chmod(0o600); err != nil {
+			return fmt.Errorf("reqlog: restrict log permissions: %w", err)
+		}
+	}
 	if _, err := file.Write(append(line, '\n')); err != nil {
 		return fmt.Errorf("reqlog: write log line: %w", err)
 	}

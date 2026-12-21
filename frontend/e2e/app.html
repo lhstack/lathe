@@ -25,6 +25,11 @@
         id: 'provider-1', name: 'E2E Provider', baseURL: 'https://api.example.test/v1',
         protocol: 'openai-chat', hasAPIKey: true, apiKeyPreview: 'sk-e••••1234', models: [model],
       }]
+      if (new URLSearchParams(location.search).has('defaultSessionModel')) {
+        providers.push({ ...providers[0], id: 'p2', name: 'Anthropic 测试供应商', protocol: 'anthropic', models: [
+          { ...model, id: 'test-claude-id', providerId: 'p2', name: 'claude-test-model', label: 'Claude 测试' },
+        ] })
+      }
       const sessions = [session]
       if (new URLSearchParams(location.search).has('switchSessions')) {
         sessions.push({ ...session, id: 'second-session', title: '另一段长对话', updatedAt: now - 60000 })
@@ -96,6 +101,7 @@
         defaultApproval: 'suggest', contextTokens: 64000, workDir: '/workspace/e2e',
         maxIterations: 100, retryMax: 3, retryDelayMs: 1000, commandShell: 'bash',
       }
+      let defaultSessionModel = { modelId: '', reasoning: '' }
       window.__e2eCalls = []
       window.__e2eNextSeq = Math.max(...messages.map((item) => item.seq)) + 1
       const eventHandlers = new Map()
@@ -256,6 +262,8 @@
         ], errors: [] }),
         GetSettings: async () => ({ ...settings }),
         SaveSettings: async (next) => Object.assign(settings, next),
+        GetDefaultSessionModel: async () => ({ ...defaultSessionModel }),
+        SaveDefaultSessionModel: async (next) => { defaultSessionModel = { ...next } },
         ApprovalModes: async () => ['suggest', 'auto-edit', 'full-auto'],
         ShellCatalog: async () => ({ configuredId: 'bash', fallback: false, choices: [{ id: 'bash', label: 'Bash', dialect: 'bash', available: true, isDefault: true }], effective: { id: 'bash', label: 'Bash', dialect: 'bash', available: true, isDefault: true } }),
         FileSystemList: async (path) => {
@@ -316,6 +324,7 @@
         PickSkillSourceDir: async () => '/tmp/skills',
         TestProvider: async () => [],
         SyncModels: async () => [],
+        ListModelCapabilityPresets: async () => [],
         CreateModel: async (providerId, name, label, contextWindow, maxOutputTokens, capabilities) => {
           const created = { id: `model-${Date.now()}`, providerId, name, label, contextWindow, maxOutputTokens, reasoning: '', capabilities: capabilities.join(','), createdAt: Date.now() }
           providers = providers.map((item) => item.id === providerId ? { ...item, models: [...(item.models || []), created] } : item)

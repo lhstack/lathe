@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   Input,
+  Checkbox,
   Button,
   Space,
   Select,
+  Segmented,
   InputNumber,
   Empty,
   Typography,
@@ -25,7 +27,7 @@ import {
   CloudDownloadOutlined,
   InfoCircleOutlined,
 } from '@ant-design/icons'
-import { backend, type ProviderModel, type ProviderView } from '../api/backend'
+import { backend, type ProviderModel, type ProviderView, type ResponsesOptions } from '../api/backend'
 import { actionError } from '../lib/errors'
 import {
   REASONING_LABELS,
@@ -48,17 +50,29 @@ const protocolURLs: Record<string, string> = {
   gemini: 'https://generativelanguage.googleapis.com',
 }
 
+const defaultResponses: ResponsesOptions = { transport: 'sse', cacheTTL: '', diagnostics: false }
+
 // 静态 confirm 弹窗不会随外层变量变化重绘，协议说明和地址提示由表单自己维护。
-function ProtocolFields({ initial, url, onProtocol, onURL }: {
+function ProtocolFields({ initial, url, onProtocol, onURL, responses, onResponses }: {
+  responses: ResponsesOptions
+  onResponses: (value: ResponsesOptions) => void
   initial: string
   url?: string
   onProtocol: (value: string) => void
   onURL: (value: string) => void
 }) {
   const [protocol, setProtocol] = useState(initial)
+  const [options, setOptions] = useState(responses)
+  const changeOptions = (patch: Partial<ResponsesOptions>) => {
+    const next = { ...options, ...patch }
+    setOptions(next)
+    onResponses(next)
+  }
   return (
-    <>
+    <Space direction="vertical" style={{ width: '100%' }} size={6}>
       <Select
+        aria-label="请求协议"
+        virtual={false}
         style={{ width: '100%' }}
         value={protocol}
         options={Object.entries(PROTOCOL_LABELS).map(([value, label]) => ({ value, label }))}
@@ -76,7 +90,31 @@ function ProtocolFields({ initial, url, onProtocol, onURL }: {
         placeholder={`Base URL，${url ? '例如' : '留空用'} ${protocolURLs[protocol]}`}
         onChange={(e) => onURL(e.target.value)}
       />
-    </>
+      {protocol === 'openai-responses' && (
+        <>
+          <div className="responses-options">
+            <Text>传输方式</Text>
+            <Segmented<ResponsesOptions['transport']>
+              block aria-label="传输方式" value={options.transport}
+              options={[{ value: 'sse', label: 'SSE（默认）' }, { value: 'ws', label: 'WebSocket' }]}
+              onChange={(transport) => changeOptions({ transport })}
+            />
+            <Text>提示词前缀缓存</Text>
+            <Select
+              virtual={false} aria-label="提示词前缀缓存" value={options.cacheTTL}
+              options={[{ value: '', label: '服务端默认' }, { value: '30m', label: '整段 · 30 分钟' }, { value: '12h', label: '整段 · 12 小时' }]}
+              onChange={(cacheTTL) => changeOptions({ cacheTTL })}
+            />
+            <Checkbox checked={options.diagnostics} onChange={(e) => changeOptions({ diagnostics: e.target.checked })}>
+              请求缓存诊断（在用量页查看）
+            </Checkbox>
+          </div>
+          <Text type="secondary" style={{ fontSize: 11.5 }}>
+            WebSocket 也填 HTTPS 地址。整段缓存复用相同的输入前缀，不缓存回答；写入可能另行计费。仅在供应商支持时开启。
+          </Text>
+        </>
+      )}
+    </Space>
   )
 }
 
@@ -176,6 +214,7 @@ export default function ProvidersPage({ onChanged }: Props) {
     let baseURL = ''
     let apiKey = ''
     let protocol = 'openai-chat'
+    let responses = defaultResponses
     modal.confirm({
       title: '新建供应商',
       width: 540,
@@ -188,7 +227,7 @@ export default function ProvidersPage({ onChanged }: Props) {
               name = e.target.value
             }}
           />
-          <ProtocolFields initial={protocol} onProtocol={(v) => { protocol = v }} onURL={(v) => { baseURL = v }} />
+          <ProtocolFields initial={protocol} responses={responses} onResponses={(v) => { responses = v }} onProtocol={(v) => { protocol = v }} onURL={(v) => { baseURL = v }} />
           <Input.Password
             placeholder="API Key"
             onChange={(e) => {
@@ -219,6 +258,7 @@ export default function ProvidersPage({ onChanged }: Props) {
             apiKey.trim(),
             '',
             protocol,
+            responses,
           )
           await refresh()
           // 新建后直接展开，用户马上能看到空模型列表与「获取远端模型」入口。
@@ -256,6 +296,7 @@ export default function ProvidersPage({ onChanged }: Props) {
     let baseURL = provider.baseURL
     let apiKey = ''
     let protocol = provider.protocol || 'openai-chat'
+    let responses = provider.responses ?? defaultResponses
     modal.confirm({
       title: `编辑供应商「${provider.name}」`,
       width: 540,
@@ -268,7 +309,7 @@ export default function ProvidersPage({ onChanged }: Props) {
               name = e.target.value
             }}
           />
-          <ProtocolFields initial={protocol} url={provider.baseURL} onProtocol={(v) => { protocol = v }} onURL={(v) => { baseURL = v }} />
+          <ProtocolFields initial={protocol} responses={responses} onResponses={(v) => { responses = v }} url={provider.baseURL} onProtocol={(v) => { protocol = v }} onURL={(v) => { baseURL = v }} />
           <Input.Password
             placeholder={provider.hasAPIKey ? '留空则保留原密钥' : 'API Key'}
             onChange={(e) => {
@@ -281,7 +322,7 @@ export default function ProvidersPage({ onChanged }: Props) {
       cancelText: '取消',
       onOk: async () => {
         try {
-          await backend.updateProvider(provider.id, name.trim(), baseURL.trim(), apiKey, protocol)
+          await backend.updateProvider(provider.id, name.trim(), baseURL.trim(), apiKey, protocol, responses)
           await refresh()
           onChanged()
           message.success('已保存')
@@ -408,6 +449,14 @@ export default function ProvidersPage({ onChanged }: Props) {
               </span>
             </span>
           </div>
+          {provider.protocol === 'openai-responses' && (
+            <div className="detail-row">
+              <span className="detail-key">传输与缓存</span>
+              <span className="detail-value">
+                {provider.responses?.transport === 'ws' ? 'WebSocket' : 'SSE'} · {provider.responses?.cacheTTL ? `整段 ${provider.responses.cacheTTL}` : '服务端默认'} · 诊断{provider.responses?.diagnostics ? '已开启' : '已关闭'}
+              </span>
+            </div>
+          )}
           <div className="detail-row">
             <span className="detail-key">Base URL</span>
             <code className="detail-value">{provider.baseURL || '（默认端点）'}</code>
@@ -573,6 +622,8 @@ export default function ProvidersPage({ onChanged }: Props) {
             {outputBudgetHint(provider.protocol)}输出预算是思考、正文与工具参数共享的总额。
           </Text>
           <Select
+            aria-label="默认推理级别"
+            virtual={false}
             style={{ width: '100%' }}
             defaultValue={model.reasoning}
             options={[
@@ -833,6 +884,7 @@ export default function ProvidersPage({ onChanged }: Props) {
                         title={PROTOCOL_HINTS[provider.protocol] ?? ''}
                       >
                         {provider.protocol === 'openai-chat' ? 'OpenAI 兼容' : protocolLabel(provider.protocol)}
+                        {provider.protocol === 'openai-responses' && (provider.responses?.transport === 'ws' ? ' · WS' : ' · SSE')}
                       </span>
                       <span className="provider-count">{models.length} 个模型</span>
                       <span className="provider-host" title={provider.baseURL}>

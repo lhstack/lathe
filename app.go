@@ -158,13 +158,14 @@ func (a *App) Emit(name string, payload any) {
 
 // ProviderView 是暴露给前端的供应商视图，不包含凭据明文。
 type ProviderView struct {
-	ID            string        `json:"id"`
-	Name          string        `json:"name"`
-	BaseURL       string        `json:"baseURL"`
-	Protocol      string        `json:"protocol"`
-	HasAPIKey     bool          `json:"hasAPIKey"`
-	APIKeyPreview string        `json:"apiKeyPreview"`
-	Models        []store.Model `json:"models"`
+	Responses     config.ResponsesOptions `json:"responses"`
+	ID            string                  `json:"id"`
+	Name          string                  `json:"name"`
+	BaseURL       string                  `json:"baseURL"`
+	Protocol      string                  `json:"protocol"`
+	HasAPIKey     bool                    `json:"hasAPIKey"`
+	APIKeyPreview string                  `json:"apiKeyPreview"`
+	Models        []store.Model           `json:"models"`
 }
 
 // ListProviders 返回供应商及其模型列表。
@@ -185,6 +186,7 @@ func (a *App) ListProviders() ([]ProviderView, error) {
 			Name:          p.Name,
 			BaseURL:       p.BaseURL,
 			Protocol:      config.Protocol(p.Protocol),
+			Responses:     p.Responses,
 			HasAPIKey:     strings.TrimSpace(p.APIKey) != "",
 			APIKeyPreview: maskKey(p.APIKey),
 		}
@@ -209,6 +211,10 @@ func (a *App) ListProviders() ([]ProviderView, error) {
 // 由用户在供应商页自行「获取远端模型」或「手动添加」。
 // mock 仍一次登记全部内置模型，因为它存在的意义就是一次到位地做端到端自测。
 func (a *App) CreateProvider(name, baseURL, apiKey, modelName, protocol string) (ProviderView, error) {
+	return a.CreateProviderWithOptions(name, baseURL, apiKey, modelName, protocol, config.ResponsesOptions{})
+}
+
+func (a *App) CreateProviderWithOptions(name, baseURL, apiKey, modelName, protocol string, opts config.ResponsesOptions) (ProviderView, error) {
 	name = strings.TrimSpace(name)
 	baseURL = strings.TrimSpace(baseURL)
 	if name == "" {
@@ -234,12 +240,18 @@ func (a *App) CreateProvider(name, baseURL, apiKey, modelName, protocol string) 
 		return ProviderView{}, errors.New("app: api key is required")
 	}
 
+	if protocol == config.ProtocolOpenAIResponses {
+		if err := config.ValidateResponsesURL(baseURL); err != nil {
+			return ProviderView{}, err
+		}
+	}
 	p, err := a.store.CreateProvider(a.ctx, store.Provider{
-		ID:       uuid.NewString(),
-		Name:     name,
-		BaseURL:  baseURL,
-		APIKey:   strings.TrimSpace(apiKey),
-		Protocol: protocol,
+		Responses: opts,
+		ID:        uuid.NewString(),
+		Name:      name,
+		BaseURL:   baseURL,
+		APIKey:    strings.TrimSpace(apiKey),
+		Protocol:  protocol,
 	})
 	if err != nil {
 		return ProviderView{}, err
@@ -281,6 +293,7 @@ func (a *App) CreateProvider(name, baseURL, apiKey, modelName, protocol string) 
 		Name:          p.Name,
 		BaseURL:       p.BaseURL,
 		Protocol:      p.Protocol,
+		Responses:     p.Responses,
 		HasAPIKey:     strings.TrimSpace(p.APIKey) != "",
 		APIKeyPreview: maskKey(p.APIKey),
 		Models:        created,
@@ -301,6 +314,14 @@ func defaultReasoningFor(protocol string) string {
 //
 // 协议同样可改：改了协议后旧模型上不合法的推理级别由 SetSessionModel 拦下。
 func (a *App) UpdateProvider(providerID, name, baseURL, apiKey, protocol string) error {
+	p, err := a.store.GetProvider(a.ctx, providerID)
+	if err != nil {
+		return err
+	}
+	return a.UpdateProviderWithOptions(providerID, name, baseURL, apiKey, protocol, p.Responses)
+}
+
+func (a *App) UpdateProviderWithOptions(providerID, name, baseURL, apiKey, protocol string, opts config.ResponsesOptions) error {
 	name = strings.TrimSpace(name)
 	baseURL = strings.TrimSpace(baseURL)
 	if name == "" || baseURL == "" {
@@ -310,12 +331,18 @@ func (a *App) UpdateProvider(providerID, name, baseURL, apiKey, protocol string)
 		return fmt.Errorf("app: 不支持的协议%q，可选：%s",
 			protocol, strings.Join(config.Protocols(), "|"))
 	}
+	if config.Protocol(protocol) == config.ProtocolOpenAIResponses {
+		if err := config.ValidateResponsesURL(baseURL); err != nil {
+			return err
+		}
+	}
 	return a.store.UpdateProvider(a.ctx, store.Provider{
-		ID:       providerID,
-		Name:     name,
-		BaseURL:  baseURL,
-		APIKey:   strings.TrimSpace(apiKey),
-		Protocol: config.Protocol(protocol),
+		Responses: opts,
+		ID:        providerID,
+		Name:      name,
+		BaseURL:   baseURL,
+		APIKey:    strings.TrimSpace(apiKey),
+		Protocol:  config.Protocol(protocol),
 	})
 }
 
@@ -348,36 +375,24 @@ func (a *App) TestProvider(providerID string) ([]string, error) {
 
 // SyncModels 把探测到的模型写入数据库，已存在的模型跳过。
 func (a *App) SyncModels(providerID string, modelNames []string) ([]store.Model, error) {
-	existing, err := a.store.ListModels(a.ctx, providerID)
-	if err != nil {
-		return nil, err
-	}
-	known := make(map[string]struct{}, len(existing))
-	for _, m := range existing {
-		known[m.Name] = struct{}{}
-	}
+	return a.service.SyncModels(a.ctx, providerID, modelNames)
+}
 
-	for _, name := range modelNames {
-		name = strings.TrimSpace(name)
-		if name == "" {
-			continue
-		}
-		if _, ok := known[name]; ok {
-			continue
-		}
-		if _, err := a.store.CreateModel(a.ctx, store.Model{
-			ID:            uuid.NewString(),
-			ProviderID:    providerID,
-			Name:          name,
-			Label:         name,
-			ContextWindow: config.DefaultContextTokens,
-			Capabilities:  config.DefaultCapabilities,
-		}); err != nil {
-			return nil, err
-		}
-		known[name] = struct{}{}
-	}
-	return a.store.ListModels(a.ctx, providerID)
+// ListModelCapabilityPresets returns the application-owned import catalog.
+func (a *App) ListModelCapabilityPresets() ([]store.ModelCapabilityPreset, error) {
+	return a.store.ListModelCapabilityPresets(a.ctx)
+}
+
+// UpdateModelCapabilityPreset saves a local edit to an import preset.
+func (a *App) UpdateModelCapabilityPreset(p store.ModelCapabilityPreset) error {
+	p.ModelID = strings.TrimSpace(p.ModelID)
+	p.Label = strings.TrimSpace(p.Label)
+	return a.service.UpdateModelCapabilityPreset(a.ctx, p)
+}
+
+// DeleteModelCapabilityPresets 删除一条或多条导入预设，与供应商下的模型删除分开。
+func (a *App) DeleteModelCapabilityPresets(modelIDs []string) error {
+	return a.service.DeleteModelCapabilityPresets(a.ctx, modelIDs)
 }
 
 // CreateModel 手动新增一个模型。
@@ -1199,6 +1214,24 @@ func (a *App) SaveSettings(in store.Settings) error {
 		return err
 	}
 	return service.SaveSettings(a.ctx, in)
+}
+
+// GetDefaultSessionModel 返回新建普通会话的模型偏好。
+func (a *App) GetDefaultSessionModel() (store.DefaultSessionModel, error) {
+	service, err := a.chatService()
+	if err != nil {
+		return store.DefaultSessionModel{}, err
+	}
+	return service.DefaultSessionModel(a.ctx)
+}
+
+// SaveDefaultSessionModel 保存模型和推理级别，不修改已有会话。
+func (a *App) SaveDefaultSessionModel(in store.DefaultSessionModel) error {
+	service, err := a.chatService()
+	if err != nil {
+		return err
+	}
+	return service.SaveDefaultSessionModel(a.ctx, in)
 }
 
 // ShellCatalog 返回当前平台可用的命令 shell 目录。

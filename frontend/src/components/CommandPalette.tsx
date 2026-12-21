@@ -5,6 +5,7 @@ import {
   BarChartOutlined,
   CheckSquareOutlined,
   CodeOutlined,
+  DatabaseOutlined,
   FolderOpenOutlined,
   MessageOutlined,
   PlusOutlined,
@@ -69,6 +70,13 @@ export default function CommandPalette({
         hint: '供应商与模型维护',
         icon: <ApiOutlined />,
         run: () => onSelectView('providers'),
+      },
+      {
+        key: 'view-model-catalog',
+        label: '模型能力库',
+        hint: '搜索和编辑批量导入的模型预设',
+        icon: <DatabaseOutlined />,
+        run: () => onSelectView('model-catalog'),
       },
       {
         key: 'view-mcp',

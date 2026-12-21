@@ -808,8 +808,49 @@ func TestOpenAddsProtocolColumnToLegacyDB(t *testing.T) {
 	if p.Protocol != "" {
 		t.Fatalf("protocol = %q, want empty for legacy row", p.Protocol)
 	}
+	if p.Responses != (config.ResponsesOptions{Transport: config.TransportSSE}) {
+		t.Fatalf("legacy responses options = %+v", p.Responses)
+	}
 	if p.APIKey != "sk-old" {
 		t.Fatalf("api key = %q, want preserved", p.APIKey)
+	}
+}
+
+func TestResponsesLegacyMessagesKeepHistoryAndUnknownUsage(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	st, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := st.CreateSession(ctx, Session{ID: "s"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AppendMessage(ctx, Message{ID: "before", SessionID: "s", Role: "assistant", Content: "旧消息", PromptTokens: 14}); err != nil {
+		t.Fatal(err)
+	}
+	// 只在测试临时库中构造旧表，模拟已有历史后升级。
+	for _, column := range []string{"cache_write_tokens", "cache_write_30m", "cache_write_12h", "web_search_requests", "cache_diagnostic", "usage_inherited", "response_tail"} {
+		if _, err := st.db.ExecContext(ctx, "ALTER TABLE messages DROP COLUMN "+column); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	upgraded, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upgraded.Close()
+	rows, err := upgraded.ListMessages(ctx, "s")
+	if err != nil || len(rows) != 1 || rows[0].Content != "旧消息" || rows[0].ResponseTail != nil || rows[0].CacheDiagnostic != nil {
+		t.Fatalf("legacy history: %+v, %v", rows, err)
+	}
+	u, err := upgraded.UsageTotalsAll(ctx)
+	if err != nil || u.PromptTokens != 14 || u.WebSearchRequests != nil || u.CacheWriteTokens != nil || u.CacheWrite30m != nil || u.CacheWrite12h != nil {
+		t.Fatalf("legacy usage: %+v, %v", u, err)
 	}
 }
 

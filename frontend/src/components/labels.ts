@@ -42,6 +42,7 @@ export const REASONING_LABELS: Record<string, string> = {
   high: '高',
   xhigh: '超高',
   max: '最高',
+  persistent: '持久化推理',
 }
 
 /** 推理级别的作用说明，供设置页与选择器提示。 */
@@ -54,6 +55,7 @@ export const REASONING_HINTS: Record<string, string> = {
   high: '充分推理，适合复杂重构与多步排查',
   xhigh: '比高更高的推理预算，仅部分模型支持',
   max: '最高推理预算，仅部分模型支持，耗时与费用最高',
+  persistent: '实验功能：启用时钟，单轮最长 24 小时（含等待工具），仅限支持的 Responses 模型，可能增加费用',
 }
 
 /**
@@ -92,10 +94,10 @@ export const CAPABILITY_LABELS: Record<string, string> = {
 /** 模态的功能说明，供模型弹窗提示。 */
 export const CAPABILITY_HINTS: Record<string, string> = {
   text: '纯文本输入，所有模型都具备',
-  image: '声明后才注册 read_img，模型可主动读取本轮图片附件',
-  video: '声明后才注册 read_video，模型可主动读取本轮视频附件',
+  image: 'read_img：按需查看附件或工作区图片',
+  video: 'read_video：Responses 会临时上传 MP4，单独计费，分析后请求删除',
   web_search: '在输入框按需开启，需模型与服务商支持，可能额外计费',
-  audio: '声明后才注册 read_audio，模型可主动读取本轮音频附件',
+  audio: 'read_audio：按需收听附件或工作区音频',
 }
 
 /** 把逗号分隔的 capabilities 拆成数组，供选择器使用。 */

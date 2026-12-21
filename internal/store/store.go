@@ -57,6 +57,9 @@ CREATE TABLE IF NOT EXISTS providers (
 	base_url   TEXT NOT NULL,
 	api_key    TEXT NOT NULL DEFAULT '',
 	protocol   TEXT NOT NULL DEFAULT '',
+	responses_transport TEXT NOT NULL DEFAULT 'sse',
+	responses_cache_ttl TEXT NOT NULL DEFAULT '',
+	responses_diagnostics INTEGER NOT NULL DEFAULT 0,
 	created_at INTEGER NOT NULL,
 	updated_at INTEGER NOT NULL
 );
@@ -111,6 +114,7 @@ CREATE TABLE IF NOT EXISTS messages (
 	tool_name         TEXT NOT NULL DEFAULT '',
 	tool_call_id      TEXT NOT NULL DEFAULT '',
 	tool_calls        TEXT NOT NULL DEFAULT '[]',
+	response_tail     TEXT NOT NULL DEFAULT '',
 	attachments       TEXT NOT NULL DEFAULT '[]',
 	searches          TEXT NOT NULL DEFAULT '[]',
 	task_notice       TEXT NOT NULL DEFAULT '',
@@ -128,6 +132,12 @@ CREATE TABLE IF NOT EXISTS messages (
 	prompt_tokens     INTEGER NOT NULL DEFAULT 0,
 	completion_tokens INTEGER NOT NULL DEFAULT 0,
 	cached_tokens     INTEGER,
+	cache_write_tokens INTEGER,
+	cache_write_30m INTEGER,
+	cache_write_12h INTEGER,
+	web_search_requests INTEGER,
+	cache_diagnostic TEXT NOT NULL DEFAULT '',
+	usage_inherited INTEGER NOT NULL DEFAULT 0,
 	created_at        INTEGER NOT NULL,
 	UNIQUE (session_id, seq)
 );
@@ -190,7 +200,11 @@ type columnAddition struct {
 //
 // 新库由 schema 直接建出这些列，旧库靠这里补齐，两边结果一致。
 var columnAdditions = []columnAddition{
+	{table: "providers", column: "responses_transport", def: "TEXT NOT NULL DEFAULT 'sse'"},
+	{table: "providers", column: "responses_cache_ttl", def: "TEXT NOT NULL DEFAULT ''"},
+	{table: "providers", column: "responses_diagnostics", def: "INTEGER NOT NULL DEFAULT 0"},
 	{table: "models", column: "capabilities", def: "TEXT NOT NULL DEFAULT ''"},
+	{table: "model_capability_catalog", column: "deleted", def: "INTEGER NOT NULL DEFAULT 0"},
 	{table: "messages", column: "searches", def: "TEXT NOT NULL DEFAULT '[]'"},
 	{table: "messages", column: "task_notice", def: "TEXT NOT NULL DEFAULT ''"},
 	{table: "subagents", column: "allow_bash", def: "INTEGER NOT NULL DEFAULT 0"},
@@ -213,6 +227,13 @@ var columnAdditions = []columnAddition{
 	{table: "messages", column: "error", def: "TEXT NOT NULL DEFAULT ''"},
 	// NULL 表示旧记录，不将升级前的输入误算为缓存未命中。
 	{table: "messages", column: "cached_tokens", def: "INTEGER"},
+	{table: "messages", column: "cache_write_tokens", def: "INTEGER"},
+	{table: "messages", column: "cache_write_30m", def: "INTEGER"},
+	{table: "messages", column: "cache_write_12h", def: "INTEGER"},
+	{table: "messages", column: "web_search_requests", def: "INTEGER"},
+	{table: "messages", column: "response_tail", def: "TEXT NOT NULL DEFAULT ''"},
+	{table: "messages", column: "cache_diagnostic", def: "TEXT NOT NULL DEFAULT ''"},
+	{table: "messages", column: "usage_inherited", def: "INTEGER NOT NULL DEFAULT 0"},
 	{table: "models", column: "max_output_tokens", def: "INTEGER NOT NULL DEFAULT 0"},
 }
 
@@ -397,6 +418,10 @@ func Open(dataDir string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("store: apply schema: %w", err)
 	}
+	if _, err := db.Exec(modelCapabilityCatalogSQL); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("store: initialize model capability catalog: %w", err)
+	}
 	// 旧库的 CREATE TABLE IF NOT EXISTS 不会补列，需要逐列对齐一次。
 	if err := ensureColumns(context.Background(), db, columnAdditions); err != nil {
 		db.Close()
@@ -428,9 +453,10 @@ type Provider struct {
 	// Protocol 是请求协议，空串表示 OpenAI chat。
 	//
 	// 协议决定请求形状与推理参数，不能靠 BaseURL 推测。
-	Protocol  string `json:"protocol"`
-	CreatedAt int64  `json:"createdAt"`
-	UpdatedAt int64  `json:"updatedAt"`
+	Protocol  string                  `json:"protocol"`
+	Responses config.ResponsesOptions `json:"responses"`
+	CreatedAt int64                   `json:"createdAt"`
+	UpdatedAt int64                   `json:"updatedAt"`
 }
 
 // Model 是供应商下的一个可用模型。
@@ -533,14 +559,21 @@ type ToolCall struct {
 
 // ToolReplay 仅保留工具续调所需的字段，不持久化任意 SDK Extra。
 type ToolReplay struct {
-	GeminiSignature []byte               `json:"geminiSignature,omitempty"`
-	ResponseItemID  string               `json:"responseItemId,omitempty"`
-	Reasoning       []EncryptedReasoning `json:"reasoning,omitempty"`
+	GeminiSignature []byte                  `json:"geminiSignature,omitempty"`
+	ResponseItemID  string                  `json:"responseItemId,omitempty"`
+	Reasoning       []ResponseReasoningItem `json:"reasoning,omitempty"`
 }
 
-type EncryptedReasoning struct {
+// ResponseReasoningItem 按原顺序记录密文、时钟与助手消息分段。旧记录无 type，仍表示密文。
+type ResponseReasoningItem struct {
 	ID        string `json:"id"`
-	Encrypted string `json:"encrypted"`
+	Type      string `json:"type,omitempty"`
+	Encrypted string `json:"encrypted,omitempty"`
+	CallID    string `json:"callId,omitempty"`
+	Time      string `json:"time,omitempty"`
+	Reason    string `json:"reason,omitempty"`
+	Phase     string `json:"phase,omitempty"`
+	TextBytes int    `json:"textBytes,omitempty"` // 只记录在助手正文中的长度，不复制正文。
 }
 
 type storedToolCall struct {
@@ -550,6 +583,7 @@ type storedToolCall struct {
 
 // 只有独立续跑的首条通知是轮首；其余结果属于已有轮次，不能切开工具记录。
 const RoleTask = "task"
+
 // RoleSteer 是当前执行中的用户补充输入，不是下一次执行的轮首。
 const RoleSteer = "steer"
 
@@ -568,12 +602,17 @@ type Message struct {
 	ToolName   string     `json:"toolName"`
 	ToolCallID string     `json:"toolCallId"`
 	ToolCalls  []ToolCall `json:"toolCalls"`
+	// 最后一次函数调用之后（或没有函数调用时）的持久化推理项，只在同协议回放。
+	ResponseTail []ResponseReasoningItem `json:"-"`
 	// Feedback 是用户对这条回复的评价：good / bad / 空串（未评价）。
 	Feedback string `json:"feedback"`
 	// PromptTokens 是模型回报的输入 token 数，0 表示未回报。
 	PromptTokens int64 `json:"promptTokens"`
 	CachedTokens int64 `json:"cachedTokens"`
 	cacheUnknown bool
+	ResponseCounters
+	CacheDiagnostic *CacheDiagnostic `json:"cacheDiagnostic,omitempty"`
+	inheritedUsage  bool             // 分支保留原请求用量供历史估算，但不重复计费。
 	// CompletionTokens 是模型回报的输出 token 数，0 表示未回报。
 	CompletionTokens int64 `json:"completionTokens"`
 	// Attachments 是随消息一起发送的图片附件（不存原始 base64）。
@@ -619,13 +658,18 @@ type Attachment struct {
 
 // CreateProvider 新建供应商。
 func (s *Store) CreateProvider(ctx context.Context, p Provider) (Provider, error) {
+	var err error
+	p.Responses, err = p.Responses.ForProtocol(p.Protocol)
+	if err != nil {
+		return Provider{}, err
+	}
 	now := time.Now().UnixMilli()
 	p.CreatedAt = now
 	p.UpdatedAt = now
 	if _, err := s.db.ExecContext(ctx,
-		`INSERT INTO providers (id, name, base_url, api_key, protocol, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		p.ID, p.Name, p.BaseURL, p.APIKey, p.Protocol, p.CreatedAt, p.UpdatedAt); err != nil {
+		`INSERT INTO providers (id, name, base_url, api_key, protocol, responses_transport, responses_cache_ttl, responses_diagnostics, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		p.ID, p.Name, p.BaseURL, p.APIKey, p.Protocol, p.Responses.Transport, p.Responses.CacheTTL, p.Responses.Diagnostics, p.CreatedAt, p.UpdatedAt); err != nil {
 		return Provider{}, fmt.Errorf("store: create provider: %w", err)
 	}
 	return p, nil
@@ -635,17 +679,14 @@ func (s *Store) CreateProvider(ctx context.Context, p Provider) (Provider, error
 //
 // APIKey 为空表示保留原值，避免前端在只改名时把密钥清空。
 func (s *Store) UpdateProvider(ctx context.Context, p Provider) error {
-	now := time.Now().UnixMilli()
-	var err error
-	if p.APIKey == "" {
-		_, err = s.db.ExecContext(ctx,
-			`UPDATE providers SET name = ?, base_url = ?, protocol = ?, updated_at = ? WHERE id = ?`,
-			p.Name, p.BaseURL, p.Protocol, now, p.ID)
-	} else {
-		_, err = s.db.ExecContext(ctx,
-			`UPDATE providers SET name = ?, base_url = ?, protocol = ?, api_key = ?, updated_at = ? WHERE id = ?`,
-			p.Name, p.BaseURL, p.Protocol, p.APIKey, now, p.ID)
+	opts, err := p.Responses.ForProtocol(p.Protocol)
+	if err != nil {
+		return err
 	}
+	_, err = s.db.ExecContext(ctx, `UPDATE providers SET name = ?, base_url = ?, protocol = ?,
+  responses_transport = ?, responses_cache_ttl = ?, responses_diagnostics = ?,
+  api_key = COALESCE(NULLIF(?, ''), api_key), updated_at = ? WHERE id = ?`,
+		p.Name, p.BaseURL, p.Protocol, opts.Transport, opts.CacheTTL, opts.Diagnostics, p.APIKey, time.Now().UnixMilli(), p.ID)
 	if err != nil {
 		return fmt.Errorf("store: update provider: %w", err)
 	}
@@ -702,8 +743,8 @@ func (s *Store) DeleteProvider(ctx context.Context, providerID string) error {
 func (s *Store) GetProvider(ctx context.Context, providerID string) (Provider, error) {
 	var p Provider
 	err := s.db.QueryRowContext(ctx,
-		`SELECT id, name, base_url, api_key, protocol, created_at, updated_at FROM providers WHERE id = ?`,
-		providerID).Scan(&p.ID, &p.Name, &p.BaseURL, &p.APIKey, &p.Protocol, &p.CreatedAt, &p.UpdatedAt)
+		`SELECT id, name, base_url, api_key, protocol, responses_transport, responses_cache_ttl, responses_diagnostics, created_at, updated_at FROM providers WHERE id = ?`,
+		providerID).Scan(&p.ID, &p.Name, &p.BaseURL, &p.APIKey, &p.Protocol, &p.Responses.Transport, &p.Responses.CacheTTL, &p.Responses.Diagnostics, &p.CreatedAt, &p.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Provider{}, fmt.Errorf("store: provider %q: %w", providerID, ErrNotFound)
 	}
@@ -716,7 +757,7 @@ func (s *Store) GetProvider(ctx context.Context, providerID string) (Provider, e
 // ListProviders 按创建时间正序返回供应商。
 func (s *Store) ListProviders(ctx context.Context) ([]Provider, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, name, base_url, api_key, protocol, created_at, updated_at FROM providers ORDER BY created_at ASC`)
+		`SELECT id, name, base_url, api_key, protocol, responses_transport, responses_cache_ttl, responses_diagnostics, created_at, updated_at FROM providers ORDER BY created_at ASC`)
 	if err != nil {
 		return nil, fmt.Errorf("store: list providers: %w", err)
 	}
@@ -725,7 +766,7 @@ func (s *Store) ListProviders(ctx context.Context) ([]Provider, error) {
 	var out []Provider
 	for rows.Next() {
 		var p Provider
-		if err := rows.Scan(&p.ID, &p.Name, &p.BaseURL, &p.APIKey, &p.Protocol, &p.CreatedAt, &p.UpdatedAt); err != nil {
+		if err := rows.Scan(&p.ID, &p.Name, &p.BaseURL, &p.APIKey, &p.Protocol, &p.Responses.Transport, &p.Responses.CacheTTL, &p.Responses.Diagnostics, &p.CreatedAt, &p.UpdatedAt); err != nil {
 			return nil, fmt.Errorf("store: scan provider: %w", err)
 		}
 		out = append(out, p)
@@ -1256,6 +1297,14 @@ func (s *Store) appendMessageTx(ctx context.Context, tx *sql.Tx, msg Message) (M
 		return Message{}, err
 	}
 
+	var tail string
+	if len(msg.ResponseTail) != 0 {
+		encoded, err := json.Marshal(msg.ResponseTail)
+		if err != nil {
+			return Message{}, fmt.Errorf("store: encode response tail: %w", err)
+		}
+		tail = string(encoded)
+	}
 	var notice string
 	if msg.Task != nil {
 		encoded, err := json.Marshal(msg.Task)
@@ -1274,11 +1323,13 @@ func (s *Store) appendMessageTx(ctx context.Context, tx *sql.Tx, msg Message) (M
 	}
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO messages (id, session_id, seq, role, content, reasoning, tool_name, tool_call_id,
-		                       tool_calls, attachments, searches, task_notice, feedback, stopped, continued, error, prompt_tokens, completion_tokens, cached_tokens, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		                       tool_calls, attachments, searches, task_notice, feedback, stopped, continued, error, prompt_tokens, completion_tokens, cached_tokens,
+		                       cache_write_tokens, cache_write_30m, cache_write_12h, web_search_requests, cache_diagnostic, usage_inherited, response_tail, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		msg.ID, msg.SessionID, msg.Seq, msg.Role, msg.Content, msg.Reasoning,
 		msg.ToolName, msg.ToolCallID, encodedToolCalls, encodedAttachments, searches, notice, msg.Feedback, msg.Stopped, msg.Continued,
-		msg.Error, msg.PromptTokens, msg.CompletionTokens, cached, msg.CreatedAt); err != nil {
+		msg.Error, msg.PromptTokens, msg.CompletionTokens, cached,
+		msg.CacheWriteTokens, msg.CacheWrite30m, msg.CacheWrite12h, msg.WebSearchRequests, msg.CacheDiagnostic.encode(), msg.inheritedUsage, tail, msg.CreatedAt); err != nil {
 		return Message{}, fmt.Errorf("store: append message: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx,
@@ -1494,7 +1545,8 @@ func (s *Store) ListMessagesPage(ctx context.Context, sessionID string, beforeSe
 }
 
 const messageColumns = `id, session_id, seq, role, content, reasoning, tool_name, tool_call_id, tool_calls,
- attachments, searches, task_notice, feedback, stopped, continued, error, prompt_tokens, completion_tokens, cached_tokens, created_at`
+ attachments, searches, task_notice, feedback, stopped, continued, error, prompt_tokens, completion_tokens, cached_tokens,
+ cache_write_tokens, cache_write_30m, cache_write_12h, web_search_requests, cache_diagnostic, usage_inherited, response_tail, created_at`
 
 func scanMessageRows(rows *sql.Rows) ([]Message, error) {
 	var out []Message
@@ -1505,12 +1557,20 @@ func scanMessageRows(rows *sql.Rows) ([]Message, error) {
 			attachments, searches, notice string
 		)
 		var cached sql.NullInt64
+		var diagnosis, tail string
 		if err := rows.Scan(&msg.ID, &msg.SessionID, &msg.Seq, &msg.Role, &msg.Content,
 			&msg.Reasoning, &msg.ToolName, &msg.ToolCallID, &toolCall, &attachments, &searches, &notice, &msg.Feedback,
-			&msg.Stopped, &msg.Continued, &msg.Error, &msg.PromptTokens, &msg.CompletionTokens, &cached, &msg.CreatedAt); err != nil {
+			&msg.Stopped, &msg.Continued, &msg.Error, &msg.PromptTokens, &msg.CompletionTokens, &cached,
+			&msg.CacheWriteTokens, &msg.CacheWrite30m, &msg.CacheWrite12h, &msg.WebSearchRequests, &diagnosis, &msg.inheritedUsage, &tail, &msg.CreatedAt); err != nil {
 			return nil, fmt.Errorf("store: scan message: %w", err)
 		}
 		msg.CachedTokens, msg.cacheUnknown = cached.Int64, !cached.Valid
+		msg.CacheDiagnostic = decodeDiagnostic(diagnosis)
+		if tail != "" {
+			if err := json.Unmarshal([]byte(tail), &msg.ResponseTail); err != nil {
+				return nil, fmt.Errorf("store: decode response tail: %w", err)
+			}
+		}
 		calls, err := decodeToolCalls(toolCall)
 		if err != nil {
 			return nil, err
@@ -1748,6 +1808,7 @@ func (s *Store) BranchSession(ctx context.Context, sourceID, newID, title string
 	for i := range copies {
 		msg := &copies[i]
 		msg.SessionID = newID
+		msg.inheritedUsage = true
 		msg.Seq = int64(i + 1)
 		if msg.Task != nil && msg.Task.OriginID != "" {
 			msg.Task.OriginID = inputIDs[msg.Task.OriginID]
@@ -2043,6 +2104,7 @@ func (s *Store) UpdateTitle(ctx context.Context, sessionID, title string) error 
 
 // SessionUsage 是会话累计的 token 用量。
 type SessionUsage struct {
+	ResponseCounters
 	SessionCount     int64 `json:"sessionCount"`
 	UsedSessionCount int64 `json:"usedSessionCount"`
 	PromptTokens     int64 `json:"promptTokens"`
@@ -2057,8 +2119,10 @@ func (s *Store) UsageTotals(ctx context.Context, sessionID string) (SessionUsage
 	if err := s.db.QueryRowContext(ctx,
 		`SELECT COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(completion_tokens), 0), COALESCE(SUM(cached_tokens), 0)
 		 , COALESCE(SUM(prompt_tokens) FILTER (WHERE cached_tokens IS NOT NULL), 0)
-		 FROM messages WHERE session_id = ?`, sessionID).
-		Scan(&out.PromptTokens, &out.CompletionTokens, &out.CachedTokens, &out.CacheInputTokens); err != nil {
+   , SUM(cache_write_tokens),SUM(cache_write_30m),SUM(cache_write_12h),SUM(web_search_requests)
+		 FROM messages WHERE session_id = ? AND usage_inherited = 0`, sessionID).
+		Scan(&out.PromptTokens, &out.CompletionTokens, &out.CachedTokens, &out.CacheInputTokens,
+			&out.CacheWriteTokens, &out.CacheWrite30m, &out.CacheWrite12h, &out.WebSearchRequests); err != nil {
 		return SessionUsage{}, fmt.Errorf("store: usage totals: %w", err)
 	}
 	return out, nil
@@ -2070,9 +2134,11 @@ func (s *Store) UsageTotalsAll(ctx context.Context) (SessionUsage, error) {
 	if err := s.db.QueryRowContext(ctx,
 		`SELECT COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(completion_tokens), 0), COALESCE(SUM(cached_tokens), 0)
 		 , COALESCE(SUM(prompt_tokens) FILTER (WHERE cached_tokens IS NOT NULL), 0)
+   , SUM(cache_write_tokens),SUM(cache_write_30m),SUM(cache_write_12h),SUM(web_search_requests)
 		 , (SELECT COUNT(*) FROM sessions), COUNT(DISTINCT session_id) FILTER (WHERE prompt_tokens > 0 OR completion_tokens > 0)
- FROM messages`).
-		Scan(&out.PromptTokens, &out.CompletionTokens, &out.CachedTokens, &out.CacheInputTokens, &out.SessionCount, &out.UsedSessionCount); err != nil {
+ FROM messages WHERE usage_inherited = 0`).
+		Scan(&out.PromptTokens, &out.CompletionTokens, &out.CachedTokens, &out.CacheInputTokens,
+			&out.CacheWriteTokens, &out.CacheWrite30m, &out.CacheWrite12h, &out.WebSearchRequests, &out.SessionCount, &out.UsedSessionCount); err != nil {
 		return SessionUsage{}, fmt.Errorf("store: usage totals all: %w", err)
 	}
 	return out, nil
@@ -2080,14 +2146,16 @@ func (s *Store) UsageTotalsAll(ctx context.Context) (SessionUsage, error) {
 
 // SessionUsageRow 是某个会话的用量明细，供用量页跨会话聚合展示。
 type SessionUsageRow struct {
-	SessionID        string `json:"sessionId"`
-	Title            string `json:"title"`
-	PromptTokens     int64  `json:"promptTokens"`
-	CompletionTokens int64  `json:"completionTokens"`
-	CachedTokens     int64  `json:"cachedTokens"`
-	CacheInputTokens int64  `json:"cacheInputTokens"`
-	Messages         int64  `json:"messages"`
-	UpdatedAt        int64  `json:"updatedAt"`
+	ResponseCounters
+	CacheDiagnostic  *CacheDiagnostic `json:"cacheDiagnostic,omitempty"`
+	SessionID        string           `json:"sessionId"`
+	Title            string           `json:"title"`
+	PromptTokens     int64            `json:"promptTokens"`
+	CompletionTokens int64            `json:"completionTokens"`
+	CachedTokens     int64            `json:"cachedTokens"`
+	CacheInputTokens int64            `json:"cacheInputTokens"`
+	Messages         int64            `json:"messages"`
+	UpdatedAt        int64            `json:"updatedAt"`
 }
 
 // UsageBySession 按用量倒序返回各会话的 token 汇总。
@@ -2095,8 +2163,10 @@ func (s *Store) UsageBySession(ctx context.Context, limit int) ([]SessionUsageRo
 	query := `SELECT s.id, s.title,
 	                 COALESCE(SUM(m.prompt_tokens), 0), COALESCE(SUM(m.completion_tokens), 0),
 	                 COALESCE(SUM(m.prompt_tokens) FILTER (WHERE m.cached_tokens IS NOT NULL), 0),
-	                 COALESCE(SUM(m.cached_tokens), 0), COUNT(m.id), s.updated_at
-	          FROM sessions s LEFT JOIN messages m ON m.session_id = s.id
+	                 COALESCE(SUM(m.cached_tokens), 0), SUM(m.cache_write_tokens), SUM(m.cache_write_30m), SUM(m.cache_write_12h), SUM(m.web_search_requests),
+                  COALESCE((SELECT cache_diagnostic FROM messages WHERE session_id=s.id AND usage_inherited=0 AND cache_diagnostic <> '' ORDER BY seq DESC LIMIT 1), ''),
+                  (SELECT COUNT(*) FROM messages WHERE session_id=s.id), s.updated_at
+           FROM sessions s LEFT JOIN messages m ON m.session_id = s.id AND m.usage_inherited=0
 	          GROUP BY s.id ORDER BY (COALESCE(SUM(m.prompt_tokens), 0) +
 	                                  COALESCE(SUM(m.completion_tokens), 0)) DESC, s.updated_at DESC`
 	args := make([]any, 0, 1)
@@ -2113,10 +2183,12 @@ func (s *Store) UsageBySession(ctx context.Context, limit int) ([]SessionUsageRo
 	var out []SessionUsageRow
 	for rows.Next() {
 		var row SessionUsageRow
+		var diagnosis string
 		if err := rows.Scan(&row.SessionID, &row.Title, &row.PromptTokens, &row.CompletionTokens,
-			&row.CacheInputTokens, &row.CachedTokens, &row.Messages, &row.UpdatedAt); err != nil {
+			&row.CacheInputTokens, &row.CachedTokens, &row.CacheWriteTokens, &row.CacheWrite30m, &row.CacheWrite12h, &row.WebSearchRequests, &diagnosis, &row.Messages, &row.UpdatedAt); err != nil {
 			return nil, fmt.Errorf("store: scan usage row: %w", err)
 		}
+		row.CacheDiagnostic = decodeDiagnostic(diagnosis)
 		out = append(out, row)
 	}
 	if err := rows.Err(); err != nil {

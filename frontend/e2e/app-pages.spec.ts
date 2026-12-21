@@ -16,6 +16,7 @@ declare global {
 const navigation = [
   { label: '对话', heading: 'chat' },
   { label: '供应商', heading: '供应商' },
+  { label: '模型能力库', heading: '模型能力库' },
   { label: 'MCP（全局）', heading: 'MCP（全局）' },
   { label: '技能（全局）', heading: '技能（全局）' },
   { label: '任务与审批', heading: '任务与审批' },

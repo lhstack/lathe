@@ -33,7 +33,7 @@ func TestResponsesSearchAndAudioTurn(t *testing.T) {
 		if search != (n <= 2) {
 			t.Errorf("request %d: search=%t", n, search)
 		}
-		if !gjson.GetBytes(body, `tools.#(name=="read_audio")`).Exists() || gjson.GetBytes(body, `tools.#(name=="read_video")`).Exists() {
+		if !gjson.GetBytes(body, `tools.#(name=="read_audio")`).Exists() || !gjson.GetBytes(body, `tools.#(name=="read_video")`).Exists() {
 			t.Error("wrong media tool registration")
 		}
 		if strings.Contains(string(body), audio) != (n == 2) {

@@ -4479,6 +4479,19 @@ button.dir-picker-crumb:hover {
   font-variant-numeric: tabular-nums;
 }
 
+.usage-report {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  padding: 6px 12px;
+  font-size: 11px;
+  line-height: 1.55;
+  background: var(--bg-panel);
+  color: var(--text-secondary);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.usage-report:last-child,
 .usage-row:last-child {
   border-bottom: none;
 }
@@ -4581,6 +4594,12 @@ button.dir-picker-crumb:hover {
   font-size: 11.5px;
   line-height: 1.6;
   color: var(--text-muted);
+}
+
+.settings-model-actions {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
 }
 
 .settings-card-desc code {
@@ -4813,6 +4832,20 @@ button.dir-picker-crumb:hover {
 }
 
 /* 协议胶囊：行内空间紧，只放短标签，完整说明走 title。 */
+.responses-options {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 10px 12px;
+  margin: 4px 0;
+}
+
+.responses-options > .ant-checkbox-wrapper { grid-column: 1 / -1; }
+
+@media (max-width: 540px) {
+  .responses-options { grid-template-columns: minmax(0, 1fr); gap: 6px; }
+}
+
 .provider-protocol {
   flex-shrink: 0;
   padding: 0 5px;
@@ -4882,6 +4915,20 @@ button.dir-picker-crumb:hover {
   font-weight: 600;
   color: var(--text-secondary);
 }
+
+/* 说明换行时仍在自己的列内，勾选框对齐首行而不是整段说明的中心。 */
+.capability-option.ant-checkbox-wrapper { max-width: 100%; }
+.capability-option > .ant-checkbox { align-self: flex-start; margin-top: 3px; }
+.capability-option > .ant-checkbox + span {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  align-items: baseline;
+  column-gap: 8px;
+  min-width: 0;
+  padding-inline-end: 0;
+}
+.capability-label { line-height: 22px; }
+.capability-hint { font-size: 11.5px; line-height: 18px; color: var(--text-secondary); overflow-wrap: anywhere; }
 
 .model-empty {
   padding: 10px 0 6px;

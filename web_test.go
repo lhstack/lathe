@@ -10,9 +10,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 
 	"lathe/internal/config"
+	"lathe/internal/store"
 )
 
 func TestWebHandlerScopesAPIToTokenAndOrigin(t *testing.T) {
@@ -169,6 +171,65 @@ func TestWebRPCBodyLimitAllowsBase64Attachment(t *testing.T) {
 		mux.ServeHTTP(response, req)
 		if response.Code != test.status {
 			t.Errorf("%s: status=%d want %d body=%q", test.method, response.Code, test.status, response.Body.String())
+		}
+	}
+}
+
+func TestWebDefaultSessionModelRoundTrip(t *testing.T) {
+	app, st := newTestApp(t)
+	ctx := t.Context()
+	p, err := st.CreateProvider(ctx, store.Provider{ID: "p", Name: "provider", Protocol: config.ProtocolOpenAIChat})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := st.CreateModel(ctx, store.Model{ID: "m", ProviderID: p.ID, Name: "model"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/call/{method}", webRPC(app))
+	call := func(method, body string) []byte {
+		t.Helper()
+		r := httptest.NewRequest(http.MethodPost, "/api/call/"+method, strings.NewReader(body))
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, r)
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s: status=%d body=%q", method, w.Code, w.Body.String())
+		}
+		return w.Body.Bytes()
+	}
+	call("SaveDefaultSessionModel", `[{"modelId":"m","reasoning":"high"}]`)
+	var got store.DefaultSessionModel
+	if err := json.Unmarshal(call("GetDefaultSessionModel", `[]`), &got); err != nil || got.ModelID != m.ID || got.Reasoning != "high" {
+		t.Fatalf("preference = %+v, err=%v", got, err)
+	}
+	var session store.Session
+	if err := json.Unmarshal(call("CreateSession", `["测试",""]`), &session); err != nil || session.ProviderID != p.ID || session.ModelID != m.ID || session.Reasoning != "high" {
+		t.Fatalf("new session = %+v, err=%v", session, err)
+	}
+}
+
+func TestWebDeleteModelCapabilityPresets(t *testing.T) {
+	app, _ := newTestApp(t)
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/call/{method}", webRPC(app))
+	before, err := app.ListModelCapabilityPresets()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest(http.MethodPost, "/api/call/DeleteModelCapabilityPresets", strings.NewReader(`[["glm-5.3","hy4"]]`))
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("delete presets: %d %s", w.Code, w.Body.String())
+	}
+	after, err := app.ListModelCapabilityPresets()
+	if err != nil || len(after) != len(before)-2 {
+		t.Fatalf("presets after deletion: %d, %v", len(after), err)
+	}
+	for _, preset := range after {
+		if preset.ModelID == "glm-5.3" || preset.ModelID == "hy4" {
+			t.Fatalf("unexpected preset after deletion: %+v", preset)
 		}
 	}
 }

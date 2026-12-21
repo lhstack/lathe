@@ -437,9 +437,11 @@ type Approval struct {
 
 // Usage 报告本轮模型回报的 token 用量。
 type Usage struct {
-	SessionID        string `json:"sessionId"`
-	PromptTokens     int64  `json:"promptTokens"`
-	CompletionTokens int64  `json:"completionTokens"`
+	TotalCacheWriteTokens  *int64 `json:"totalCacheWriteTokens,omitempty"`
+	TotalWebSearchRequests *int64 `json:"totalWebSearchRequests,omitempty"`
+	SessionID              string `json:"sessionId"`
+	PromptTokens           int64  `json:"promptTokens"`
+	CompletionTokens       int64  `json:"completionTokens"`
 	// TotalPromptTokens 与 TotalCompletionTokens 是会话累计值。
 	TotalPromptTokens     int64 `json:"totalPromptTokens"`
 	TotalCompletionTokens int64 `json:"totalCompletionTokens"`

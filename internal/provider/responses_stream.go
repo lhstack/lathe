@@ -3,14 +3,13 @@ package provider
 import (
 	"context"
 	"fmt"
-	"io"
 	"maps"
 	"slices"
 	"strings"
 
 	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/schema"
-	"github.com/openai/openai-go/v3/responses"
+	"github.com/openai/openai-go/v4/responses"
 )
 
 func (m *responsesModel) Stream(ctx context.Context, messages []*schema.Message, opts ...model.Option) (*schema.StreamReader[*schema.Message], error) {
@@ -18,26 +17,38 @@ func (m *responsesModel) Stream(ctx context.Context, messages []*schema.Message,
 	if err != nil {
 		return nil, err
 	}
-	stream := m.api.NewStreaming(ctx, req)
-	if err := stream.Err(); err != nil {
-		stream.Close()
-		return nil, fmt.Errorf("provider: Responses stream: %w", err)
+	return m.streamRequest(ctx, req)
+}
+
+func (m *responsesModel) streamRequest(ctx context.Context, req responses.ResponseNewParams) (*schema.StreamReader[*schema.Message], error) {
+	stream, err := m.openEvents(ctx, req)
+	if err != nil {
+		return nil, err
 	}
 	reader, writer := schema.Pipe[*schema.Message](8)
 	go func() {
 		defer writer.Close()
-		defer stream.Close()
+		defer stream.close()
 		state := responseStream{
-			webSearch: m.webSearch,
-			refs:      newWebSources(ctx),
-			items:     make(map[int64]responses.ResponseOutputItemUnion),
-			arguments: make(map[int64]*strings.Builder),
+			persistent: req.Reasoning.Experimental.Persistent.Deadline != "",
+			webSearch:  m.webSearch,
+			refs:       newWebSources(ctx),
+			items:      make(map[int64]responses.ResponseOutputItemUnion),
+			arguments:  make(map[int64]*strings.Builder),
 		}
 		if m.compaction {
 			state.reasoningDeltas = make(map[int64]string)
 		}
-		for stream.Next() {
-			chunk, done, err := state.consume(stream.Current())
+		for {
+			ev, err := stream.next()
+			if err != nil {
+				writer.Send(nil, fmt.Errorf("provider: Responses stream: %w", err))
+				return
+			}
+			chunk, done, err := state.consume(ev)
+			if err == nil && done {
+				m.comparison.remember(ev.Response.ID)
+			}
 			if chunk != nil || err != nil {
 				if writer.Send(chunk, err) {
 					return
@@ -47,11 +58,6 @@ func (m *responsesModel) Stream(ctx context.Context, messages []*schema.Message,
 				return
 			}
 		}
-		err := stream.Err()
-		if err == nil {
-			err = io.ErrUnexpectedEOF
-		}
-		writer.Send(nil, fmt.Errorf("provider: Responses stream: %w", err))
 	}()
 	return reader, nil
 }
@@ -63,6 +69,7 @@ type responseStream struct {
 	arguments               map[int64]*strings.Builder
 	reasoningDeltas         map[int64]string
 	textSent, reasoningSent bool
+	persistent              bool
 	webSearch               bool
 	refs                    webSources
 }
@@ -91,6 +98,10 @@ func (s *responseStream) consume(ev responses.ResponseStreamEventUnion) (*schema
 		}
 	case "response.output_item.added", "response.output_item.done":
 		item := ev.Item
+		if ev.Type == "response.output_item.added" && item.Type == "reasoning" {
+			// 首个事件里的密文可能尚未完整，不能当作 done 的回放材料。
+			item.EncryptedContent = ""
+		}
 		if item.Type == "function_call" && item.Arguments.OfString != "" {
 			delete(s.arguments, ev.OutputIndex)
 		}
@@ -114,13 +125,13 @@ func (s *responseStream) consume(ev responses.ResponseStreamEventUnion) (*schema
 	case "response.completed":
 		msg, err := s.finish(ev.Response)
 		return msg, true, err
-	case "response.failed", "response.incomplete", "response.cancelled", "error":
-		if ev.Type == "response.incomplete" && ev.Response.IncompleteDetails.Reason == "max_output_tokens" {
-			return nil, true, ErrResponsesOutputLimit
-		}
+	case "response.incomplete":
+		return nil, true, responseIncomplete(ev.Response.IncompleteDetails.Reason)
+	case "response.failed", "response.cancelled", "error":
 		detail := strings.TrimSpace(fmt.Sprintf("%s %s %s %s %s", ev.Code, ev.Message,
 			ev.Response.Error.Code, ev.Response.Error.Message, ev.Response.IncompleteDetails.Reason))
-		return nil, true, fmt.Errorf("provider: Responses %s: %s", ev.Type, detail)
+		cause := fmt.Errorf("provider: Responses %s: %s", ev.Type, detail)
+		return nil, true, responseEventError(cause, ev.Type, ev.RawJSON())
 	}
 	return nil, false, nil
 }
@@ -149,16 +160,19 @@ func (s *responseStream) finish(result responses.Response) (*schema.Message, err
 			result.Output = append(result.Output, item)
 		}
 	}
-	// 部分网关的 completed 快照省略已在 done 事件发送过的密文。
+	// 完整的密文以 output_item.done 为准，部分网关的 completed 快照会省略阶段。
 	for i := range result.Output {
 		item := &result.Output[i]
-		if item.Type == "reasoning" && item.EncryptedContent == "" {
-			if done := s.items[int64(i)]; done.ID == item.ID {
+		if done, ok := s.items[int64(i)]; ok && done.ID == item.ID && done.Type == item.Type {
+			if item.Type == "reasoning" && done.EncryptedContent != "" {
 				item.EncryptedContent = done.EncryptedContent
+			}
+			if item.Type == "message" && item.Phase == "" {
+				item.Phase = done.Phase
 			}
 		}
 	}
-	msg, err := responseMessage(&result)
+	msg, err := responseMessage(&result, s.persistent)
 	if err != nil {
 		return nil, err
 	}

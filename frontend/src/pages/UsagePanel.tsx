@@ -1,8 +1,29 @@
-import { useEffect, useMemo, useState } from 'react'
+import { Fragment, useEffect, useMemo, useState } from 'react'
 import { App as AntApp, Empty, Spin } from 'antd'
-import { backend, type SessionUsage, type SessionUsageRow } from '../api/backend'
+import { backend, type CacheDiagnostic, type SessionUsage, type SessionUsageRow } from '../api/backend'
 import { actionError } from '../lib/errors'
 import { formatRelativeTime, formatTokens } from '../types/chat'
+
+const missReasons: Record<string, string> = {
+  model_changed: '模型变化', prompt_cache_key_changed: '缓存键变化', tools_changed: '工具列表变化',
+  text_format_changed: '文本格式变化', reasoning_effort_changed: '推理档位变化', verbosity_changed: '详略设置变化',
+  context_compacted: '上下文已压缩', input_changed: '输入变化', service_tier_changed: '服务等级变化',
+}
+
+function diagnosticLabel(d: CacheDiagnostic) {
+  const status = {
+    cache_hit: '命中', cache_miss: '未命中', comparison_response_not_found: '未找到对比响应', unavailable: '服务端暂不可用',
+  }[d.type]
+  return [status, d.reason && missReasons[d.reason],
+    d.missedTokens != null && `未命中 ${d.missedTokens} token`,
+    d.reusableTokens != null && `对比前缀可复用 ${d.reusableTokens} token`,
+  ].filter(Boolean).join(' · ')
+}
+
+function writeDetails(usage: SessionUsage | SessionUsageRow) {
+  return [usage.cacheWrite30m != null && `30 分钟 ${formatTokens(usage.cacheWrite30m)}`,
+    usage.cacheWrite12h != null && `12 小时 ${formatTokens(usage.cacheWrite12h)}`].filter(Boolean).join(' · ')
+}
 
 /** 用量页：跨会话聚合 token 消耗，按总量倒序。 */
 export default function UsagePanel() {
@@ -88,11 +109,21 @@ export default function UsagePanel() {
             </div>
             <div className="usage-card-note">{formatTokens(totals.cachedTokens)} 缓存 / {formatTokens(totals.cacheInputTokens)} 已知输入 token</div>
           </div>
+          <div className="usage-card" title={totals.cacheWriteTokens != null ? `${totals.cacheWriteTokens} token，已含在输入中` : '供应商未回报'}>
+            <div className="usage-card-label">缓存写入 token</div>
+            <div className="usage-card-value">{totals.cacheWriteTokens == null ? '—' : formatTokens(totals.cacheWriteTokens)}</div>
+            <div className="usage-card-note">{writeDetails(totals) || '已含在输入中'}</div>
+          </div>
+          <div className="usage-card">
+            <div className="usage-card-label">联网搜索</div>
+            <div className="usage-card-value">{totals.webSearchRequests == null ? '—' : `${totals.webSearchRequests} 次`}</div>
+            <div className="usage-card-note">供应商回报的计费请求数</div>
+          </div>
           <div className="usage-card">
             <div className="usage-card-label">会话数</div>
-            <div className="usage-card-value">{rows.length || '—'}</div>
+            <div className="usage-card-value">{totals.sessionCount ?? rows.length}</div>
             <div className="usage-card-note">
-              {rows.filter((row) => row.promptTokens > 0 || row.completionTokens > 0).length} 个有用量
+              {totals.usedSessionCount ?? rows.filter((row) => row.promptTokens > 0 || row.completionTokens > 0).length} 个有用量
             </div>
           </div>
         </div>
@@ -118,23 +149,32 @@ export default function UsagePanel() {
               const ratio = peak > 0 ? Math.max(used / peak, 0.02) : 0
               const cacheRate = row.cacheInputTokens > 0 ? Math.min(100, row.cachedTokens / row.cacheInputTokens * 100) : null
               return (
-                <div key={row.sessionId} className="usage-row">
-                  <span className="usage-name" title={row.title}>
-                    {row.title || '未命名'}
-                    <span className="usage-time">{formatRelativeTime(row.updatedAt)}</span>
-                  </span>
-                  <span>{row.messages}</span>
-                  <span>{row.promptTokens ? formatTokens(row.promptTokens) : '—'}</span>
-                  <span>{row.completionTokens ? formatTokens(row.completionTokens) : '—'}</span>
-                  <span className="usage-cache" title={`${formatTokens(row.cachedTokens)} 缓存输入 / ${formatTokens(row.cacheInputTokens)} 已知输入`}>
-                    {cacheRate === null ? '—' : `${cacheRate.toFixed(1)}%`}
-                    <small>{row.cachedTokens ? `${formatTokens(row.cachedTokens)} 缓存` : ''}</small>
-                  </span>
-                  <span className="usage-total">
-                    <span className="usage-bar" style={{ width: `${ratio * 100}%` }} />
-                    <span className="usage-bar-text">{used ? formatTokens(used) : '—'}</span>
-                  </span>
-                </div>
+                <Fragment key={row.sessionId}>
+                  <div className="usage-row">
+                    <span className="usage-name" title={row.title}>
+                      {row.title || '未命名'}
+                      <span className="usage-time">{formatRelativeTime(row.updatedAt)}</span>
+                    </span>
+                    <span>{row.messages}</span>
+                    <span>{row.promptTokens ? formatTokens(row.promptTokens) : '—'}</span>
+                    <span>{row.completionTokens ? formatTokens(row.completionTokens) : '—'}</span>
+                    <span className="usage-cache" title={`${formatTokens(row.cachedTokens)} 缓存输入 / ${formatTokens(row.cacheInputTokens)} 已知输入`}>
+                      {cacheRate === null ? '—' : `${cacheRate.toFixed(1)}%`}
+                      <small>{row.cachedTokens ? `${formatTokens(row.cachedTokens)} 缓存` : ''}</small>
+                    </span>
+                    <span className="usage-total">
+                      <span className="usage-bar" style={{ width: `${ratio * 100}%` }} />
+                      <span className="usage-bar-text">{used ? formatTokens(used) : '—'}</span>
+                    </span>
+                  </div>
+                  {(row.cacheWriteTokens != null || row.webSearchRequests != null || row.cacheDiagnostic) && (
+                    <div className="usage-report">
+                      {row.cacheWriteTokens != null && <span title={writeDetails(row)}>缓存写入 {row.cacheWriteTokens} token</span>}
+                      {row.webSearchRequests != null && <span>联网搜索 {row.webSearchRequests} 次</span>}
+                      {row.cacheDiagnostic && <span>最近缓存诊断：{diagnosticLabel(row.cacheDiagnostic)}</span>}
+                    </div>
+                  )}
+                </Fragment>
               )
             })}
           </div>

@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/cloudwego/eino/components/model"
 
@@ -18,6 +19,7 @@ import (
 // 避免删除回复后才发现设备文件无效，或校验、执行分别读取文件得到不同结果。
 type turnModel struct {
 	searchReady bool
+	videoUsage  sync.Map // 本轮 callID → 视频子请求用量，随工具结果一次落库。
 	creds       provider.Credentials
 	model       store.Model
 	client      model.ToolCallingChatModel
@@ -49,6 +51,7 @@ func (s *Service) newSessionModel(ctx context.Context, creds provider.Credential
 			return nil, fmt.Errorf("无法读取或创建设备标识，请检查用户主目录权限和 .lathe-device-id 文件：%w", err)
 		}
 		creds.PromptCacheKey = promptCacheKey(deviceID, sessionID, purpose)
+		creds.Comparisons = &s.cacheComparisons
 	}
 	return provider.NewChatModel(ctx, creds)
 }

@@ -182,6 +182,12 @@ func TestAnthropicSummaryBudgetAndFailure(t *testing.T) {
 				if entry.Kind != reqlog.KindSummarize {
 					continue
 				}
+				if mode == "rejected" && (entry.Phase == "retry" || entry.Phase == "failed") {
+					d := entry.ErrorDetail
+					if entry.ProviderID != "p2" || d == nil || d.Status != 400 || d.Type != "invalid_request_error" || !strings.Contains(d.Message, "max_tokens exceeds limit") {
+						t.Errorf("missing summary error detail: %+v, %+v", entry, d)
+					}
+				}
 				switch entry.Phase {
 				case "request":
 					summaryRequests++
