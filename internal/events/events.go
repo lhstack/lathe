@@ -87,6 +87,9 @@ type SearchStep struct {
 type SearchLink struct {
 	Title string `json:"title"`
 	URL   string `json:"url"`
+
+	// RefIDs 仅含能明确关联此 URL 的正文引用标识；旧记录及无标识来源留空。
+	RefIDs []string `json:"refIds,omitempty"`
 }
 
 // Delta 是模型输出的增量文本。
@@ -240,9 +243,10 @@ type Tool struct {
 
 // Done 标记一轮对话正常结束。
 type Done struct {
-	Searches      []SearchRecord `json:"searches,omitempty"`
-	QueueRevision uint64         `json:"queueRevision"`
-	Reasoning     string         `json:"reasoning"`
+	Persistent    *PersistentReasoning `json:"persistent,omitempty"`
+	Searches      []SearchRecord       `json:"searches,omitempty"`
+	QueueRevision uint64               `json:"queueRevision"`
+	Reasoning     string               `json:"reasoning"`
 	// 回答已成功落库后，独立报告回合末自动摘要的失败。
 	CompactionError string `json:"compactionError,omitempty"`
 	SessionID       string `json:"sessionId"`
@@ -284,8 +288,19 @@ type SteeringTarget struct {
 	WebSearch bool   `json:"webSearch"`
 }
 
+// PersistentReasoning 随队列快照和结束回执交接。只暴露本轮时钟，不包含回放 ID、密文或工具内容。
+type PersistentReasoning struct {
+	SessionID string `json:"sessionId"`
+	RunID     uint64 `json:"runId"`
+	Status    string `json:"status"`             // running / tools / finishing / stopping / completed / stopped / failed / expired
+	Deadline  string `json:"deadline,omitempty"` // 服务端 UTC 截止点；未收到前为空。
+	Reason    string `json:"reason,omitempty"`   // activated / turn_start / updated
+	Renewal   string `json:"renewal,omitempty"`  // queued / submitted / confirmed / unconfirmed / unused
+}
+
 // Queued 报告排队状态变化（含消息入队、开始执行、清空）。
 type Queued struct {
+	Persistent *PersistentReasoning `json:"persistent,omitempty"`
 	// ActiveUserSeq 为 0 表示尚无执行中的轮首，即使交接期间 Running 为真。
 	ActiveUserSeq  int64           `json:"activeUserSeq"`
 	SteeringTarget *SteeringTarget `json:"steeringTarget,omitempty"`

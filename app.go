@@ -15,6 +15,7 @@ import (
 	"lathe/internal/clipboard"
 	"lathe/internal/config"
 	"lathe/internal/events"
+	"lathe/internal/fileops"
 	"lathe/internal/filesystem"
 	"lathe/internal/mcps"
 	"lathe/internal/mockmodel"
@@ -708,13 +709,14 @@ func (a *App) QueuedMessageDetail(sessionID, localID string) (events.QueuedItem,
 // 前端在切换会话时会把面板整体卸载重建，本地 running 会归 false；
 // 重新挂载后必须能问到这里，否则会出现「界面空闲、后端仍在跑」。
 type SessionRunState struct {
-	ActiveUserSeq  int64                  `json:"activeUserSeq"`
-	SteeringTarget *events.SteeringTarget `json:"steeringTarget,omitempty"`
-	Subagents      []events.Subagent      `json:"subagents,omitempty"`
-	Searches       []events.Search        `json:"searches,omitempty"`
-	Tasks          []events.TaskNotice    `json:"tasks,omitempty"`
-	QueueRevision  uint64                 `json:"queueRevision"`
-	Running        bool                   `json:"running"`
+	Persistent     *events.PersistentReasoning `json:"persistent,omitempty"`
+	ActiveUserSeq  int64                       `json:"activeUserSeq"`
+	SteeringTarget *events.SteeringTarget      `json:"steeringTarget,omitempty"`
+	Subagents      []events.Subagent           `json:"subagents,omitempty"`
+	Searches       []events.Search             `json:"searches,omitempty"`
+	Tasks          []events.TaskNotice         `json:"tasks,omitempty"`
+	QueueRevision  uint64                      `json:"queueRevision"`
+	Running        bool                        `json:"running"`
 	// Pending 是排队中的消息条数。
 	Pending int `json:"pending"`
 	// Queued 是排队消息的快照，供界面渲染可展开的队列列表。
@@ -732,6 +734,7 @@ func (a *App) SessionRunState(sessionID string) (SessionRunState, error) {
 	id := strings.TrimSpace(sessionID)
 	snapshot, compacting, retries, searches := service.RunSnapshot(id)
 	return SessionRunState{
+		Persistent:     snapshot.Persistent,
 		ActiveUserSeq:  snapshot.ActiveUserSeq,
 		SteeringTarget: snapshot.SteeringTarget,
 		Subagents:      service.SubagentRuns(id),
@@ -744,6 +747,23 @@ func (a *App) SessionRunState(sessionID string) (SessionRunState, error) {
 		Retries:        retries,
 		Compacting:     compacting,
 	}, nil
+}
+
+// RenewPersistentReasoning 登记本轮下一次工具续调的 24 小时续期请求。
+func (a *App) RenewPersistentReasoning(sessionID string, runID uint64, deadline string) error {
+	service, err := a.chatService()
+	if err != nil {
+		return err
+	}
+	return service.RenewPersistentReasoning(strings.TrimSpace(sessionID), runID, deadline)
+}
+
+func (a *App) StopPersistentReasoning(sessionID string, runID uint64) error {
+	service, err := a.chatService()
+	if err != nil {
+		return err
+	}
+	return service.StopPersistentReasoning(strings.TrimSpace(sessionID), runID)
 }
 
 // PendingInteractions 返回会话当前挂起中的审批与提问。
@@ -844,13 +864,21 @@ func (a *App) SearchMessages(keyword string, limit int) ([]store.MessageHit, err
 	return service.SearchMessages(a.ctx, keyword, limit)
 }
 
-// ExportSessionMarkdown 把会话导出为 Markdown 文本，由前端负责写盘或复制。
-func (a *App) ExportSessionMarkdown(sessionID string) (string, error) {
+// DownloadSessionMarkdown returns the rendered Markdown through the browser download pipeline.
+func (a *App) DownloadSessionMarkdown(sessionID string) (fileops.DownloadContent, error) {
+	download, err := a.planSessionMarkdownDownload(sessionID)
+	if err != nil {
+		return fileops.DownloadContent{}, err
+	}
+	return download.Content()
+}
+
+func (a *App) planSessionMarkdownDownload(sessionID string) (fileops.Download, error) {
 	service, err := a.chatService()
 	if err != nil {
-		return "", err
+		return fileops.Download{}, err
 	}
-	return service.ExportMarkdown(a.ctx, sessionID)
+	return service.PlanMarkdownDownload(a.ctx, sessionID)
 }
 
 // SetMessageFeedback 记录用户对某条消息的评价（good / bad / 空串清除）。

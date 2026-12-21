@@ -4,7 +4,7 @@ import { isWeb, webApp } from './web'
 //
 // 字段名与 Go 侧 json tag 一一对应。
 
-import type { ApprovalPayload, AskPayload, CompactingPayload, QueuedItem, RetryPayload, SearchPayload, SearchRecord, SteeringTarget, SubagentRun, TaskNotice } from './events'
+import type { ApprovalPayload, AskPayload, CompactingPayload, PersistentReasoning, QueuedItem, RetryPayload, SearchPayload, SearchRecord, SteeringTarget, SubagentRun, TaskNotice } from './events'
 
 export interface FileSystemEntry {
   name: string
@@ -585,6 +585,7 @@ declare global {
           SessionRunState(sessionId: string): Promise<{
             activeUserSeq: number
             steeringTarget?: SteeringTarget
+            persistent?: PersistentReasoning
             queueRevision: number
             running: boolean
             pending: number
@@ -595,6 +596,8 @@ declare global {
             searches?: SearchPayload[]
             compacting?: CompactingPayload
           }>
+          RenewPersistentReasoning(sessionId: string, runId: number, deadline: string): Promise<void>
+          StopPersistentReasoning(sessionId: string, runId: number): Promise<void>
           // 会话当前挂起中的审批与提问（切换会话后靠它恢复卡片）。
           PendingInteractions(sessionId: string): Promise<{
             sessionId: string
@@ -686,7 +689,8 @@ declare global {
           RegenerateMessage(sessionId: string): Promise<void>
           RegenerateMessageWithOptions(sessionId: string, options: { webSearch: boolean; expectedUserId: string }): Promise<void>
           SearchMessages(keyword: string, limit: number): Promise<MessageHit[] | null>
-          ExportSessionMarkdown(sessionId: string): Promise<string>
+          DownloadSessionMarkdown(sessionId: string): Promise<WorkspaceDownload>
+          SaveSessionMarkdownDownload(sessionId: string, directory: string): Promise<string>
 
           // 消息评价与分支会话
           SetMessageFeedback(messageId: string, feedback: string): Promise<void>
@@ -872,6 +876,9 @@ export const backend = {
     steer: boolean,
   ) => app().SendQueuedMessage(sessionId, content, reasoning, files, steer),
   sessionRunState: (sessionId: string) => app().SessionRunState(sessionId),
+  renewPersistentReasoning: (sessionId: string, runId: number, deadline: string) =>
+    app().RenewPersistentReasoning(sessionId, runId, deadline),
+  stopPersistentReasoning: (sessionId: string, runId: number) => app().StopPersistentReasoning(sessionId, runId),
   pendingInteractions: async (sessionId: string) => {
     const value = await app().PendingInteractions(sessionId)
     return {
@@ -904,7 +911,8 @@ export const backend = {
     app().RegenerateMessageWithOptions(sessionId, { webSearch, expectedUserId }),
   searchMessages: async (keyword: string, limit: number) =>
     (await app().SearchMessages(keyword, limit)) ?? [],
-  exportSessionMarkdown: (sessionId: string) => app().ExportSessionMarkdown(sessionId),
+  downloadSessionMarkdown: (sessionId: string) => app().DownloadSessionMarkdown(sessionId),
+  saveSessionMarkdownDownload: (sessionId: string, directory: string) => app().SaveSessionMarkdownDownload(sessionId, directory),
   reasoningLevels: async () => (await app().ReasoningLevels()) ?? [],
   protocols: async () => (await app().Protocols()) ?? [],
   /** 协议 → 可选推理级别。一次拿全，避免按供应商逐个请求。 */

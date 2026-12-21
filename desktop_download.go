@@ -38,3 +38,12 @@ func (a *App) SavePreviewDownload(sessionID, path, directory string) (string, er
 	}
 	return download.SaveTo(directory)
 }
+
+// SaveSessionMarkdownDownload saves the export into a directory selected on the desktop.
+func (a *App) SaveSessionMarkdownDownload(sessionID, directory string) (string, error) {
+	download, err := a.planSessionMarkdownDownload(sessionID)
+	if err != nil {
+		return "", err
+	}
+	return download.SaveTo(directory)
+}

@@ -8,6 +8,8 @@ import MarkdownImage from './MarkdownImage'
 import WebLink from './WebLink'
 import WorkspaceResourceContextMenu from './WorkspaceResourceContextMenu'
 import { normalizeLinkTargets, parseMarkdownTarget } from '../lib/markdownTarget'
+import { renderCitations } from '../lib/citations'
+import type { SearchRecord } from '../api/events'
 import { highlightToHtml } from '../lib/highlight'
 import { backend } from '../api/backend'
 
@@ -80,6 +82,7 @@ const codeRenderers: Components = {
 
 interface Props {
   content: string
+  searches?: SearchRecord[]
   /** 会话 id：路径引用与图片都要靠它读取工作区文件。 */
   sessionId?: string
   /** 点击正文里的路径引用时触发；未提供时路径只是普通文本。 */
@@ -215,7 +218,7 @@ function LocalHTMLMedia({
 
 
 /** Markdown 正文渲染器，支持安全 HTML、表格、代码高亮与路径引用打开。 */
-function Markdown({ content, sessionId, onOpenPath }: Props) {
+function Markdown({ content, searches, sessionId, onOpenPath }: Props) {
   const htmlSchema = {
     ...defaultSchema,
     tagNames: [...(defaultSchema.tagNames ?? []), 'audio', 'video', 'source', 'track'],
@@ -239,7 +242,7 @@ function Markdown({ content, sessionId, onOpenPath }: Props) {
     <div className="md-body">
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
-        rehypePlugins={[rehypeRaw, normalizeLinkTargets, [rehypeSanitize, htmlSchema]]}
+        rehypePlugins={[rehypeRaw, normalizeLinkTargets, [renderCitations, searches], [rehypeSanitize, htmlSchema]]}
         urlTransform={urlTransform}
         components={{
           ...codeRenderers,

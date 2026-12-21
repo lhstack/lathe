@@ -1152,8 +1152,8 @@ Web 附件 RPC 另设 320 MiB 的整请求上限（包含 Base64、JSON 和正�
 - 重新生成会丢弃被删消息携带的 token 用量，累计统计相应回退，这是预期行为。
 - `store.SearchMessages` 只检索 `messages.content`，不检索思考过程与工具结果；
   关键词必须经 `escapeLike` 转义 `\` `%` `_`，空关键词直接返回空结果。
-- `chat.Service.ExportMarkdown` 生成 Markdown 文本（用户/助手正文 + 工具调用与结果代码块），
-  由前端用 Blob 下载；导出不含思考过程。
+- `chat.Service.PlanMarkdownDownload` 生成会话 Markdown（用户/助手正文 + 工具调用与结果代码块，不含思考过程），不在工作区写临时导出文件。
+  会话顶部按钮和 `/export` 复用文件下载入口：桌面选目录后保存且不覆盖同名文件，Web 直接下载；无内容时不生成文件。
 
 ## 整轮删除约定
 

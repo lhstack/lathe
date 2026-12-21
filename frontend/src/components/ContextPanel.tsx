@@ -13,6 +13,7 @@ import {
 import { backend, type ApprovalRecord, type RuntimeInfo, type Session } from '../api/backend'
 import { formatRelativeTime, formatTokens, type ChatContextState } from '../types/chat'
 import { APPROVAL_LABELS } from './labels'
+import PersistentReasoningCard from './PersistentReasoningCard'
 
 interface Props {
   session: Session | null
@@ -127,6 +128,10 @@ export default function ContextPanel({
           </span>
         </div>
       </section>
+
+      {session && context.persistent?.sessionId === session.id ? (
+        <PersistentReasoningCard key={`${session.id}:${context.persistent.clock?.runId ?? 'idle'}`} clock={context.persistent.clock} />
+      ) : null}
 
       <section className="context-section">
         <div className="context-head">

@@ -7,10 +7,12 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"lathe/internal/config"
 	"lathe/internal/provider"
+	"lathe/internal/store"
 )
 
 func TestDesktopDownloadsRespectWorkspaceAndSaveToChosenDirectory(t *testing.T) {
@@ -61,5 +63,39 @@ func TestDesktopDownloadsRespectWorkspaceAndSaveToChosenDirectory(t *testing.T) 
 		if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, want) {
 			t.Fatalf("download at %q = %v, err = %v", path, got, err)
 		}
+	}
+}
+
+func TestDesktopMarkdownExportSavesOnlyInChosenDirectory(t *testing.T) {
+	app, st := newTestApp(t)
+	root, dest := t.TempDir(), t.TempDir()
+	session, err := st.CreateSession(app.ctx, store.Session{ID: "markdown-test", Title: "../周报:会话?", WorkDir: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.SaveSessionMarkdownDownload(session.ID, dest); err == nil || !strings.Contains(err.Error(), "没有可导出") {
+		t.Fatalf("empty session: %v", err)
+	}
+	if _, err := st.AppendMessage(app.ctx, store.Message{ID: "msg", SessionID: session.ID, Role: "user", Content: "中文正文"}); err != nil {
+		t.Fatal(err)
+	}
+	path, err := app.SaveSessionMarkdownDownload(session.ID, dest)
+	if err != nil || path != filepath.Join(dest, "_周报_会话_.md") {
+		t.Fatalf("export path = %q, err = %v", path, err)
+	}
+	if got, err := os.ReadFile(path); err != nil || !strings.Contains(string(got), "## 用户\n\n中文正文") {
+		t.Fatalf("export = %q, err = %v", got, err)
+	}
+	if err := os.WriteFile(path, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.SaveSessionMarkdownDownload(session.ID, dest); err == nil || !strings.Contains(err.Error(), "已存在") {
+		t.Fatalf("duplicate save: %v", err)
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != "keep" {
+		t.Fatalf("existing file changed: %q, %v", got, err)
+	}
+	if files, err := os.ReadDir(root); err != nil || len(files) != 0 {
+		t.Fatalf("workspace files: %v, %v", files, err)
 	}
 }

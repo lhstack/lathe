@@ -83,6 +83,8 @@ type Service struct {
 	closed   atomic.Bool
 	mu       sync.Mutex
 	sessions map[string]*runningSession
+	// 仅保留当前或最近一次执行的时钟快照；下一次占用执行槽即清除。
+	clocks map[string]*reasoningClock
 	// queue 按会话保存等待执行的消息（排队与引导插队）。
 	// 后台 runner 结束时从队头取下一条继续跑，因此同一会话始终至多一轮在执行。
 	queue map[string][]QueuedMessage
@@ -146,6 +148,7 @@ func NewService(st *store.Store, emitter Emitter, cfg *config.Config) *Service {
 		subagents:    subagent.NewManager(),
 		mcp:          make(map[string]map[string]*mcpConnection),
 		sessions:     make(map[string]*runningSession),
+		clocks:       make(map[string]*reasoningClock),
 		queue:        make(map[string][]QueuedMessage),
 		taskVersions: make(map[string]map[string]uint64),
 		todos:        make(map[string]*tools.TodoList),
@@ -708,28 +711,30 @@ func branchTitle(title string) string {
 	return string(runes) + suffix
 }
 
-// ExportMarkdown 把全会话导出为 Markdown 文本（含工具调用摘要）。
+// exportMarkdown 把全会话导出为 Markdown 文本（含工具调用摘要）。
 //
 // 只导出可读的内容：工具参数与结果按代码块包裹，思考过程不导出。
-func (s *Service) ExportMarkdown(ctx context.Context, sessionID string) (string, error) {
+func (s *Service) exportMarkdown(ctx context.Context, sessionID string) (title, markdown string, err error) {
 	session, err := s.store.GetSession(ctx, sessionID)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	messages, err := s.store.ListMessages(ctx, sessionID)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 
 	var out strings.Builder
-	title := session.Title
-	if title == "" {
-		title = "未命名"
+	title = session.Title
+	heading := title
+	if strings.TrimSpace(heading) == "" {
+		heading = "未命名"
 	}
-	fmt.Fprintf(&out, "# %s\n\n", title)
+	fmt.Fprintf(&out, "# %s\n\n", heading)
 	if session.CreatedAt > 0 {
 		fmt.Fprintf(&out, "> 创建于 %s\n\n", time.UnixMilli(session.CreatedAt).Format("2006-01-02 15:04"))
 	}
+	headerLength := out.Len()
 
 	for _, msg := range messages {
 		switch schema.RoleType(msg.Role) {
@@ -750,7 +755,10 @@ func (s *Service) ExportMarkdown(ctx context.Context, sessionID string) (string,
 			fmt.Fprintf(&out, "### 工具结果 `%s`\n\n```\n%s\n```\n\n", msg.ToolName, strings.TrimSpace(msg.Content))
 		}
 	}
-	return out.String(), nil
+	if out.Len() == headerLength {
+		return "", "", errors.New("当前会话还没有可导出的内容")
+	}
+	return title, out.String(), nil
 }
 
 // prettyJSON 尝试缩进 JSON 参数，失败时原样返回。
@@ -1190,7 +1198,8 @@ func (s *Service) queueSnapshotLocked(sessionID string) events.Queued {
 		}
 	}
 	return events.Queued{SessionID: sessionID, ActiveUserSeq: seq, SteeringTarget: target, Items: items, Tasks: tasks, Pending: len(items),
-		Running: run != nil && (!run.ended || len(s.queue[sessionID]) > 0), QueueRevision: s.queueRevision}
+		Persistent: s.clockSnapshotLocked(sessionID),
+		Running:    run != nil && (!run.ended || len(s.queue[sessionID]) > 0), QueueRevision: s.queueRevision}
 }
 
 // RunSnapshot 避免跨交接点分两次读出上一轮的队列和下一轮的运行状态。
@@ -1374,6 +1383,7 @@ func (s *Service) claimRunWithOptions(ctx context.Context, sessionID string, opt
 func (s *Service) claimRunLocked(ctx context.Context, sessionID string, opts *TurnOptions, progress *events.Compacting) context.Context {
 	runCtx, cancel := context.WithCancel(ctx)
 	s.queueRevision++
+	delete(s.clocks, sessionID)
 	run := &runningSession{cancel: cancel, done: make(chan struct{}), cancels: agent.NewToolCancels(), compacting: progress}
 	if opts != nil {
 		run.target = events.SteeringTarget{RunID: s.queueRevision, WebSearch: opts.WebSearch}
@@ -2142,6 +2152,7 @@ func (s *Service) run(
 		more := len(s.queue[sessionID]) > 0
 		s.queueRevision++
 		revision := s.queueRevision
+		persistent := s.finishClockLocked(sessionID, stopped, runErr)
 		if run := s.sessions[sessionID]; run != nil {
 			run.ended = true
 			run.continueSeq = 0
@@ -2154,6 +2165,7 @@ func (s *Service) run(
 		}
 		s.mu.Unlock()
 		s.emitter.Emit(events.NameAgentDone, events.Done{
+			Persistent:    persistent,
 			Searches:      records,
 			QueueRevision: revision, SessionID: sessionID, UserSeq: userSeq,
 			Content: turn.content.String(), Reasoning: turn.reasoning.String(), Title: updatedTitle,
@@ -2207,6 +2219,9 @@ func (s *Service) run(
 			runErr = err
 			return
 		}
+	}
+	if prepared.clock != nil {
+		prepared.clock.start()
 	}
 	var mcpConnections []*mcpConnection
 	if prepared.creds.SearchOnly() {
@@ -2407,13 +2422,16 @@ func (s *Service) lastTurnAssistant(ctx context.Context, sessionID string) (stor
 	return store.Message{}, nil
 }
 
-// takeStopped 读出并清掉「本轮被用户停止」的标记。
+// takeStopped 固定本轮终态；开始收尾后不再接受时钟控制。
 func (s *Service) takeStopped(sessionID string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	entry, ok := s.sessions[sessionID]
 	if !ok {
 		return false
+	}
+	if clock := s.clocks[sessionID]; clock != nil {
+		clock.closed = true
 	}
 	return entry.stopped
 }

@@ -41,6 +41,7 @@ import {
   type DeltaPayload,
   type DonePayload,
   type ErrorPayload,
+  type PersistentReasoning,
   type QueuedPayload,
   type QueuedItem,
   type RetryPayload,
@@ -62,6 +63,7 @@ import { useSubagentRuns } from './useSubagentRuns'
 import FilePreview, { desktopLinkPreview, type WorkspacePreview } from '../components/FilePreview'
 import ModelPicker, { type PickerSection } from '../components/ModelPicker'
 import SessionFiles from '../components/SessionFiles'
+import { sessionMarkdownDownload, useDownload } from '../components/DownloadProvider'
 import ApprovalDrawer from '../components/ApprovalDrawer'
 import { createRequestEpoch } from '../lib/requestEpoch.js'
 import QueueDrawer from '../components/QueueDrawer'
@@ -261,6 +263,7 @@ export default function ChatPanel({
   }, [])
   const [failedDraft, setFailedDraft] = useState<{ input: string; drafts: AttachmentDraft[] } | null>(null)
   const [chatRunning, setRunning] = useState(false)
+  const [persistent, setPersistent] = useState<PersistentReasoning>()
   // ChatPanel 按会话 id 挂载。首批历史与实时消息合并后再显示列表；刷新时保留阅读位置。
   const [historyPhase, setHistoryPhase] = useState<'opening' | 'refreshing' | 'ready'>('opening')
   const loading = historyPhase !== 'ready'
@@ -351,6 +354,9 @@ export default function ChatPanel({
   }, [])
   const activeProvider = providers.find((item) => item.id === session.providerId)
   const activeModel = activeProvider?.models?.find((item) => item.id === session.modelId)
+  // 运行时按主回合的真实模式展示，空闲时才读取下一轮选择（含模型默认值）。
+  const persistentMode = running ? Boolean(persistent) : activeProvider?.protocol === 'openai-responses'
+    && (session.reasoning || activeModel?.reasoning) === 'persistent'
   const searchAvailable = activeModel?.capabilities?.split(',').includes('web_search') ?? false
   const searchOnly = activeProvider?.protocol === 'openai-chat' ||
     (activeProvider?.protocol === 'gemini' && /^(models\/)?gemini-2/.test(activeModel?.name ?? ''))
@@ -669,6 +675,7 @@ export default function ChatPanel({
     liveRunRef.current = false
     queueRevision.current = -1
     steeringTarget.current = undefined
+    setPersistent(undefined)
     resetTypewriter()
     streamIdRef.current = ''
     streamIdsByUserSeqRef.current.clear()
@@ -720,6 +727,7 @@ export default function ChatPanel({
           if (!liveRunRef.current) setRunning(runningNow)
           queueRevision.current = state.queueRevision ?? 0
           steeringTarget.current = state.steeringTarget
+          setPersistent(state.persistent)
           setPending(state.pending)
           setQueued(state.queued ?? [])
           setPendingTasks(state.tasks ?? [])
@@ -949,6 +957,7 @@ export default function ChatPanel({
       if (isActiveTurn) {
         liveRunRef.current = true
         runEndedRef.current = !payload.more
+        setPersistent(payload.more ? undefined : payload.persistent)
         if ((!payload.error && !payload.compactionError) || payload.stopped || payload.more) setRetries([])
       }
       if (payload.compactionError) message.warning(actionError('自动压缩失败，已保留历史', payload.compactionError))
@@ -1125,6 +1134,7 @@ export default function ChatPanel({
       if (revision < queueRevision.current) return
       queueRevision.current = revision
       steeringTarget.current = payload.steeringTarget
+      setPersistent(payload.persistent)
       setPending(payload.pending)
       setQueued(payload.items ?? [])
       setPendingTasks(payload.tasks ?? [])
@@ -1614,27 +1624,10 @@ export default function ChatPanel({
     [running, sessionId, message, modal, loadHistory],
   )
 
-  /** 导出会话为 Markdown 文件；空会话直接拒绝，不生成空文件。 */
-  const handleExport = useCallback(async () => {
-    try {
-      const markdown = await backend.exportSessionMarkdown(sessionId)
-      if (!markdown.trim()) {
-        message.warning('当前会话还没有可导出的内容')
-        return
-      }
-      const blob = new Blob([markdown], { type: 'text/markdown;charset=utf-8' })
-      const url = URL.createObjectURL(blob)
-      const anchor = document.createElement('a')
-      anchor.href = url
-      anchor.download = `${(session.title || 'session').replace(/[\\/:*?"<>|]/g, '_')}.md`
-      anchor.click()
-      // 立即 revoke 在部分浏览器会取消下载，等下一帧再释放。
-      window.setTimeout(() => URL.revokeObjectURL(url), 0)
-      message.success('已导出 Markdown')
-    } catch (err) {
-      message.error(actionError('导出失败', err))
-    }
-  }, [sessionId, session.title, message])
+  const requestDownload = useDownload()
+  const handleExport = useCallback(() => {
+    requestDownload(sessionMarkdownDownload(sessionId))
+  }, [requestDownload, sessionId])
 
   /** 打开模型弹层并高亮指定分区；不带分区就是普通打开。 */
   const openPicker = useCallback((section: PickerSection) => {
@@ -1678,7 +1671,7 @@ export default function ChatPanel({
           onCreateSession()
           break
         case 'export':
-          void handleExport()
+          handleExport()
           break
         case 'regenerate':
           void handleRegenerate()
@@ -1778,6 +1771,7 @@ export default function ChatPanel({
   useEffect(() => {
     if (!onContext) return
     onContext({
+      persistent: persistentMode ? { sessionId, clock: persistent } : undefined,
       subagents: subagentLinks,
       openSubagent,
       todos,
@@ -1786,7 +1780,7 @@ export default function ChatPanel({
       completionTokens: usage?.totalCompletionTokens ?? 0,
       contextUsed: streamContext ?? usage?.contextUsed ?? session.contextUsed,
     })
-  }, [onContext, subagentLinks, openSubagent, todos, running, usage, streamContext, session.contextUsed])
+  }, [onContext, subagentLinks, openSubagent, todos, running, persistentMode, persistent, usage, streamContext, session.contextUsed, sessionId])
 
   /** 跳到指定轮：滚到该轮用户消息的位置，切换回对话视图。 */
   const jumpToTurn = useCallback(async (turn: number) => {
@@ -1881,7 +1875,7 @@ export default function ChatPanel({
             </button>
           </Tooltip>
           <Tooltip title="导出为 Markdown">
-            <button type="button" className="composer-icon-btn" onClick={() => void handleExport()}>
+            <button type="button" className="composer-icon-btn" aria-label="导出为 Markdown" onClick={handleExport}>
               <ExportOutlined />
             </button>
           </Tooltip>

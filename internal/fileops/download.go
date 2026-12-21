@@ -56,6 +56,14 @@ func (d Download) SaveTo(directory string) (string, error) {
 	return path, nil
 }
 
+// TextDownload creates a download from already rendered UTF-8 text.
+func TextDownload(name, mimeType, text string) Download {
+	return Download{name, mimeType, func(out io.Writer) error {
+		_, err := io.WriteString(out, text)
+		return err
+	}}
+}
+
 // FileDownload 保存原始字节；limit 为 0 时不限制文件体积。
 func FileDownload(path string, limit int64) Download {
 	return Download{filepath.Base(path), "application/octet-stream", func(out io.Writer) error {

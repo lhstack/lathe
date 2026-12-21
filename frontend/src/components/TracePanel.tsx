@@ -4,6 +4,7 @@ import { CaretDownOutlined, CaretRightOutlined, SearchOutlined } from '@ant-desi
 import { looksLikeDiff } from './DiffBlock'
 import DiffBlock from './DiffBlock'
 import type { SearchRecord } from '../api/events'
+import { hideCitations } from '../lib/citations'
 import { SEARCH_STATUS, SearchDetail, searchSummary } from './SearchCard'
 import {
   formatDuration,
@@ -194,15 +195,16 @@ function buildRows(items: ChatItem[], earlierTurns: number): TraceRow[] {
     }
 
     if (item.reasoning) {
+      const reasoning = hideCitations(item.reasoning)
       rows.push({
         key: `${item.id}-reasoning`,
         turn,
         kind: 'reasoning',
         title: '模型思考',
-        subtitle: firstLine(item.reasoning),
+        subtitle: firstLine(reasoning),
         status: 'ok',
         durationMs: 0,
-        detail: item.reasoning,
+        detail: reasoning,
         diff: false,
       })
     }
@@ -232,15 +234,16 @@ function buildRows(items: ChatItem[], earlierTurns: number): TraceRow[] {
     })
 
     if (item.content) {
+      const content = hideCitations(item.content)
       rows.push({
         key: `${item.id}-answer`,
         turn,
         kind: 'answer',
         title: '模型回复',
-        subtitle: firstLine(item.content),
+        subtitle: firstLine(content),
         status: 'ok',
         durationMs: item.durationMs,
-        detail: item.content,
+        detail: content,
         diff: false,
       })
     }

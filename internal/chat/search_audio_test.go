@@ -16,6 +16,7 @@ import (
 )
 
 func TestResponsesSearchAndAudioTurn(t *testing.T) {
+	const answer = "answer\ue200cite\ue202turn1search2\ue201"
 	ctx := t.Context()
 	service, st, _, modelID := newTestService(t)
 	bus := newEventBus()
@@ -64,7 +65,7 @@ func TestResponsesSearchAndAudioTurn(t *testing.T) {
 				t.Errorf("audio tool output %q", got)
 			}
 		}
-		io.WriteString(w, `data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"answer","annotations":[{"type":"url_citation","url":"https://example.org/source","title":"Source"}]}]}]}}`+"\n\n")
+		io.WriteString(w, `data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"`+answer+`","annotations":[{"type":"url_citation","url":"https://example.org/source","title":"Source","ref_id":"turn1search2"}]}]}]}}`+"\n\n")
 	}))
 	defer server.Close()
 	if err := st.UpdateProvider(ctx, store.Provider{ID: "p1", Name: "test", BaseURL: server.URL, Protocol: config.ProtocolOpenAIResponses}); err != nil {
@@ -98,7 +99,7 @@ func TestResponsesSearchAndAudioTurn(t *testing.T) {
 	waitIdleSession(t, service, session.ID)
 	payload, _ := bus.last(events.NameAgentDone)
 	done, ok := payload.(events.Done)
-	if !ok || done.Error != "" || done.Content != "answer" || len(done.Searches) != 1 ||
+	if !ok || done.Error != "" || done.Content != answer || len(done.Searches) != 1 ||
 		done.Searches[0].Status != "ok" || len(done.Searches[0].Citations) != 1 || done.Searches[0].Citations[0].URL != "https://example.org/source" {
 		t.Fatalf("turn: %+v", payload)
 	}
@@ -113,10 +114,18 @@ func TestResponsesSearchAndAudioTurn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	foundCitation := false
 	for _, message := range history {
+		if len(message.Searches) == 1 && len(message.Searches[0].Citations) == 1 {
+			refs := message.Searches[0].Citations[0].RefIDs
+			foundCitation = message.Content == answer && len(refs) == 1 && refs[0] == "turn1search2"
+		}
 		if strings.Contains(message.Content, "https://example.org/source") {
 			t.Fatal("search citation leaked into message content")
 		}
+	}
+	if !foundCitation {
+		t.Fatal("history must preserve the original reply and the separate citation ID")
 	}
 	raw, err := json.Marshal(history)
 	if err != nil || strings.Contains(string(raw), audio) || !strings.Contains(string(raw), "https://example.org/source") {

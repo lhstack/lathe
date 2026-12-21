@@ -1,7 +1,7 @@
 // 工具调用与消息的数据形状：与 internal/events 一一对应。
 //
 // 这里只做类型与纯函数，不依赖 React，方便在组件之间共享。
-import type { CommandCard, SearchRecord, SubagentRun, TaskNotice, ToolPayload } from '../api/events'
+import type { CommandCard, PersistentReasoning, SearchRecord, SubagentRun, TaskNotice, ToolPayload } from '../api/events'
 
 /** 工具调用状态，与后端 events.ToolStatus* 一致。 */
 export type ToolStatus = 'running' | 'ok' | 'denied' | 'error' | 'interrupted' | 'cancelled'
@@ -329,6 +329,7 @@ export type SubagentLink = Pick<SubagentRun, 'sessionId' | 'id' | 'name' | 'prom
 
 /** 对话面板向框架层回报的实时状态，供右侧上下文面板与底部状态条使用。 */
 export interface ChatContextState {
+  persistent?: { sessionId: string; clock?: PersistentReasoning }
   subagents?: SubagentLink[]
   openSubagent?: (id: string) => void
   todos: TodoView[]

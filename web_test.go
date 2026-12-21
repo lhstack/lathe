@@ -52,7 +52,7 @@ func TestWebHandlerScopesAPIToTokenAndOrigin(t *testing.T) {
 	if err := json.Unmarshal([]byte(body), &protocols); err != nil || len(protocols) == 0 {
 		t.Fatalf("Protocols body=%q err=%v", body, err)
 	}
-	for _, method := range []string{"Quit", "RevealWorkspace", "RevealWorkspaceEntry", "OpenExternalURL", "SaveFileSystemDownload", "SaveWorkspaceDownload", "SavePreviewDownload"} {
+	for _, method := range []string{"Quit", "RevealWorkspace", "RevealWorkspaceEntry", "OpenExternalURL", "SaveFileSystemDownload", "SaveWorkspaceDownload", "SavePreviewDownload", "SaveSessionMarkdownDownload"} {
 		if status, _ := call("https://"+host, "Bearer secret", method); status != http.StatusNotFound {
 			t.Fatalf("%s must not be exposed, status=%d", method, status)
 		}
@@ -231,5 +231,37 @@ func TestWebDeleteModelCapabilityPresets(t *testing.T) {
 		if preset.ModelID == "glm-5.3" || preset.ModelID == "hy4" {
 			t.Fatalf("unexpected preset after deletion: %+v", preset)
 		}
+	}
+}
+
+func TestWebMarkdownDownloadReturnsUTF8Content(t *testing.T) {
+	app, st := newTestApp(t)
+	session, err := st.CreateSession(app.ctx, store.Session{ID: "web-export", Title: "会话/摘要"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AppendMessage(app.ctx, store.Message{ID: "msg", SessionID: session.ID, Role: "assistant", Content: "你好", Reasoning: "内部思考"}); err != nil {
+		t.Fatal(err)
+	}
+	handler, err := webHandler(app, "secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "https://lathe.example/api/call/DownloadSessionMarkdown", strings.NewReader(`["web-export"]`))
+	req.Header.Set("Origin", "https://lathe.example")
+	req.Header.Set("Authorization", "Bearer secret")
+	resp := httptest.NewRecorder()
+	handler.ServeHTTP(resp, req)
+	if resp.Code != http.StatusOK {
+		t.Fatalf("download: status = %d, body = %s", resp.Code, resp.Body)
+	}
+	var download struct{ Name, MimeType, Data string }
+	if err := json.Unmarshal(resp.Body.Bytes(), &download); err != nil {
+		t.Fatal(err)
+	}
+	got, err := base64.StdEncoding.DecodeString(download.Data)
+	if err != nil || download.Name != "会话_摘要.md" || download.MimeType != "text/markdown;charset=utf-8" ||
+		!strings.Contains(string(got), "## 助手\n\n你好") || strings.Contains(string(got), "内部思考") {
+		t.Fatalf("download: name = %q, mime = %q, content = %q, err = %v", download.Name, download.MimeType, got, err)
 	}
 }

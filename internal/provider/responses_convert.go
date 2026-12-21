@@ -121,6 +121,8 @@ func responseAssistantInput(msg *schema.Message, persistent bool) []responses.Re
 
 func appendClockItem(items []responses.ResponseMediaInputItemUnionParam, r store.ResponseReasoningItem) []responses.ResponseMediaInputItemUnionParam {
 	switch r.Type {
+	case "configuration_update":
+		return append(items, renewalItem(r.ID))
 	case "clock_call":
 		return append(items, responses.ResponseMediaInputItemParamOfClockCall(r.CallID, r.ID))
 	case "clock_call_output":

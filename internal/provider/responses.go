@@ -23,6 +23,7 @@ import (
 type responsesModel struct {
 	api            responses.ResponseService
 	options        config.ResponsesOptions
+	clock          PersistentClock
 	comparison     cacheComparison
 	name           string
 	effort         string
@@ -53,6 +54,7 @@ func responseOptions(creds Credentials) []option.RequestOption {
 func newResponsesModel(creds Credentials) *responsesModel {
 	return &responsesModel{
 		options:        creds.Responses,
+		clock:          creds.Clock,
 		comparison:     newCacheComparison(creds),
 		api:            responses.NewResponseService(responseOptions(creds)...),
 		webSearch:      creds.WebSearch,
@@ -101,7 +103,7 @@ func (m *responsesModel) generate(ctx context.Context, req responses.ResponseNew
 	if err != nil {
 		return nil, fmt.Errorf("provider: Responses generate: %w", err)
 	}
-	msg, err := responseMessage(result, req.Reasoning.Experimental.Persistent.Deadline != "")
+	msg, err := m.requestClock(req).message(result, req.Reasoning.Experimental.Persistent.Deadline != "", false)
 	if err == nil {
 		m.comparison.remember(result.ID)
 	}
@@ -126,7 +128,7 @@ func (m *responsesModel) request(messages []*schema.Message, opts []model.Option
 		req.PromptCacheKey = param.NewOpt(m.promptCacheKey)
 	}
 	if m.effort == config.ReasoningPersistent {
-		req.Reasoning.Experimental.Persistent.Deadline = "24h"
+		req.Reasoning.Experimental.Persistent.Deadline = persistentDeadline
 		req.Reasoning.Summary = "auto"
 	} else if m.effort != "" {
 		req.Reasoning.Effort = shared.ReasoningEffort(m.effort)
@@ -160,6 +162,9 @@ func (m *responsesModel) request(messages []*schema.Message, opts []model.Option
 			return req, fmt.Errorf("provider: Responses input: %w", err)
 		}
 		req.Input.OfMediaInputItemList = append(req.Input.OfMediaInputItemList, items...)
+	}
+	if m.effort == config.ReasoningPersistent && m.clock != nil && m.clock.Begin(followsToolResults(messages)) {
+		req.Input.OfMediaInputItemList = append(req.Input.OfMediaInputItemList, renewalItem(""))
 	}
 	m.configureCache(&req)
 	return req, nil

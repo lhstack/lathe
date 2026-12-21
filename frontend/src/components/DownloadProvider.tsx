@@ -52,6 +52,13 @@ export function previewDownload(sessionId: string, path: string): DownloadJob {
   }
 }
 
+export function sessionMarkdownDownload(sessionId: string): DownloadJob {
+  return {
+    save: (directory) => backend.saveSessionMarkdownDownload(sessionId, directory),
+    browser: async () => downloadInBrowser(await backend.downloadSessionMarkdown(sessionId)),
+  }
+}
+
 /** 整个桌面应用只挂一个目录弹窗；来源菜单或虚拟消息行卸载不影响已发起的下载。 */
 export function DownloadProvider({ children }: { children: ReactNode }) {
   const { message } = AntApp.useApp()

@@ -3610,6 +3610,70 @@ button.dir-picker-crumb:hover {
   background: var(--warning-solid);
 }
 
+.reasoning-clock {
+  flex: none;
+  display: grid;
+  gap: 8px;
+  margin: 2px 12px 6px;
+  padding: 12px;
+  border: 1px solid var(--border-default);
+  border-radius: 10px;
+  background: var(--bg-panel);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.reasoning-clock-head,
+.reasoning-clock-time,
+.reasoning-clock-deadline {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.reasoning-clock-head { color: var(--text-primary); font-weight: 600; }
+.reasoning-clock-head > .anticon { color: var(--accent); font-size: 14px; }
+.reasoning-clock-status {
+  margin-left: auto;
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  padding: 2px 8px;
+  border-radius: 12px;
+}
+.reasoning-clock-status.running, .reasoning-clock-status.tools { background: var(--accent-soft); color: var(--accent); }
+.reasoning-clock-status.completed { background: var(--success-soft); color: var(--success); }
+.reasoning-clock-status.failed, .reasoning-clock-status.expired { background: var(--danger-soft); color: var(--danger); }
+.reasoning-clock-time strong { margin-left: auto; font: 600 19px/1.2 var(--mono); color: var(--text-primary); }
+.reasoning-clock-track { height: 5px; background: var(--border-default); border-radius: 3px; overflow: hidden; }
+.reasoning-clock-track span { display: block; height: 100%; background: var(--accent); border-radius: inherit; }
+.reasoning-clock-deadline { flex-wrap: wrap; justify-content: space-between; font-size: 11px; }
+.reasoning-clock-deadline time { color: var(--text-primary); white-space: nowrap; }
+.reasoning-clock-hint { font-size: 11.5px; line-height: 1.55; }
+.reasoning-clock-actions { display: flex; gap: 8px; margin-top: 2px; }
+.reasoning-clock-actions button {
+  flex: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 30px;
+  padding: 0 4px;
+  font: inherit;
+  font-weight: 500;
+  border-radius: var(--radius-sm);
+  background: var(--accent-soft);
+  color: var(--accent);
+  border: 1px solid transparent;
+  cursor: pointer;
+}
+.reasoning-clock-actions button:last-child { background: var(--bg-elevated); color: var(--danger); border-color: var(--border-default); }
+.reasoning-clock-actions button:enabled:hover { border-color: currentColor; }
+.reasoning-clock-actions button:disabled { cursor: not-allowed; opacity: .55; }
+.ant-drawer .reasoning-clock-actions button { min-height: 40px; }
+
 .context-hint {
   font-size: 11.5px;
   line-height: 1.55;

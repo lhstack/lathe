@@ -18,6 +18,7 @@ import {
   RobotOutlined,
 } from '@ant-design/icons'
 import { wheelScroll } from '../lib/wheelScroll'
+import { hideCitations } from '../lib/citations'
 import Markdown from './Markdown'
 import SearchCard, { SEARCH_STATUS } from './SearchCard'
 import MessageAttachments from './MessageAttachments'
@@ -138,7 +139,7 @@ function Reasoning({ text }: { text: string }) {
         )}
         思考过程{lines > 1 ? ` · ${lines} 行` : ''}
       </button>
-      {open ? <div className="reasoning-body">{text}</div> : null}
+      {open ? <div className="reasoning-body">{hideCitations(text)}</div> : null}
     </div>
   )
 }
@@ -601,7 +602,7 @@ const AssistantMessage = memo(function AssistantMessage(props: {
           <SearchGroup records={part.searches} />
           {part.tools.length > 0 ? <ToolGroup item={part} onCancelTool={onCancelTool} /> : null}
           {part.cards && props.renderTasks?.(part.cards)}
-          {part.content ? <Markdown content={part.content} sessionId={sessionId} onOpenPath={onOpenPath} /> : null}
+          {part.content ? <Markdown content={part.content} searches={part.searches} sessionId={sessionId} onOpenPath={onOpenPath} /> : null}
         </Fragment>
       ))}
 

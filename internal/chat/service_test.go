@@ -1050,7 +1050,7 @@ func TestExportMarkdownIncludesToolCalls(t *testing.T) {
 		t.Fatalf("append tool message: %v", err)
 	}
 
-	markdown, err := service.ExportMarkdown(ctx, "s1")
+	_, markdown, err := service.exportMarkdown(ctx, "s1")
 	if err != nil {
 		t.Fatalf("export markdown: %v", err)
 	}

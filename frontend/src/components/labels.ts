@@ -55,7 +55,7 @@ export const REASONING_HINTS: Record<string, string> = {
   high: '充分推理，适合复杂重构与多步排查',
   xhigh: '比高更高的推理预算，仅部分模型支持',
   max: '最高推理预算，仅部分模型支持，耗时与费用最高',
-  persistent: '实验功能：启用时钟，单轮最长 24 小时（含等待工具），仅限支持的 Responses 模型，可能增加费用',
+  persistent: '实验功能，仅限支持的 Responses 模型。每轮最长 24 小时（含等待工具），可在「会话状态」查看倒计时、手动续期。可能增加费用。',
 }
 
 /**

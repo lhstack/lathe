@@ -11,6 +11,7 @@ import (
 	"github.com/cloudwego/eino/components/model"
 
 	"lathe/internal/config"
+	"lathe/internal/events"
 	"lathe/internal/provider"
 	"lathe/internal/store"
 )
@@ -19,6 +20,7 @@ import (
 // 避免删除回复后才发现设备文件无效，或校验、执行分别读取文件得到不同结果。
 type turnModel struct {
 	searchReady bool
+	clock       *reasoningClock
 	videoUsage  sync.Map // 本轮 callID → 视频子请求用量，随工具结果一次落库。
 	creds       provider.Credentials
 	model       store.Model
@@ -34,11 +36,18 @@ func (s *Service) prepareTurnModel(ctx context.Context, session store.Session, r
 		return nil, fmt.Errorf("当前模型未声明联网搜索能力")
 	}
 	creds.WebSearch = webSearch
-	client, err := s.newSessionModel(ctx, creds, session.ID, "chat")
+	// 时钟只交给主客户端。保留干净的凭据，供独立的托管媒体请求复用。
+	clientCreds := creds
+	var clock *reasoningClock
+	if creds.Protocol == config.ProtocolOpenAIResponses && creds.Reasoning == config.ReasoningPersistent && creds.ProviderName != provider.MockProviderName {
+		clock = &reasoningClock{service: s, state: events.PersistentReasoning{SessionID: session.ID}}
+		clientCreds.Clock = clock
+	}
+	client, err := s.newSessionModel(ctx, clientCreds, session.ID, "chat")
 	if err != nil {
 		return nil, err
 	}
-	return &turnModel{creds: creds, model: selected, client: client}, nil
+	return &turnModel{creds: creds, model: selected, client: client, clock: clock}, nil
 }
 
 // newSessionModel 在绑定工具和重试之前确定缓存键。离线模型和其他协议不依赖设备文件。

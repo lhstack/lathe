@@ -27,6 +27,8 @@ export const EVENT_RETRY_OK = 'agent:retry-ok'
 export interface SearchLink {
   title: string
   url: string
+  /** 供应商明确标注的引用标识；不能按来源数组的下标推断。 */
+  refIds?: string[]
 }
 
 export interface SearchRecord {
@@ -163,6 +165,7 @@ export interface ToolPayload {
 }
 
 export interface DonePayload {
+  persistent?: PersistentReasoning
   searches?: SearchRecord[]
   queueRevision: number
   reasoning?: string
@@ -262,6 +265,16 @@ export interface CompactingPayload {
   finished: boolean
 }
 
+/** 只展示服务端返回的 UTC 截止点；续期意向不改变 deadline。 */
+export interface PersistentReasoning {
+  sessionId: string
+  runId: number
+  status: 'running' | 'tools' | 'finishing' | 'stopping' | 'completed' | 'stopped' | 'failed' | 'expired'
+  deadline?: string
+  reason?: 'activated' | 'turn_start' | 'updated'
+  renewal?: 'queued' | 'submitted' | 'confirmed' | 'unconfirmed' | 'unused'
+}
+
 /** 同一轮首重做后 runId 不同。联网设置只代表此次执行，不能从会话开关推断。 */
 export interface SteeringTarget {
   runId: number
@@ -273,6 +286,7 @@ export interface QueuedPayload {
   /** 已落库的执行中轮首；仅占用执行槽或正在交接时为 0。 */
   activeUserSeq: number
   steeringTarget?: SteeringTarget
+  persistent?: PersistentReasoning
   queueRevision: number
   running: boolean
   sessionId: string

@@ -44,6 +44,12 @@ func (s *webSources) publish(status string) {
 		s.ID = uuid.NewString()
 	}
 	revision := 1 + len(s.Steps) + len(s.Citations) + len(s.Pages)
+	// 同一 URL 的标识可能在后续完整快照中才补齐，也要发布新版本。
+	for _, links := range [][]events.SearchLink{s.Citations, s.Pages} {
+		for _, link := range links {
+			revision += len(link.RefIDs)
+		}
+	}
 	if status != "running" {
 		revision++
 	}
@@ -92,9 +98,13 @@ func (s *webSources) responses(items []responses.ResponseOutputItemUnion) {
 		switch item.Type {
 		case "message":
 			for _, part := range item.Content {
+				var text citationText
+				if len(part.Annotations) > 0 {
+					text.append(part.Text)
+				}
 				for _, a := range part.Annotations {
 					if a.Type == "url_citation" {
-						s.cite(a.Title, a.URL)
+						s.cite(a.Title, a.URL, text.ref(gjson.Parse(a.RawJSON())))
 					}
 				}
 			}
@@ -111,20 +121,25 @@ func (s *webSources) responses(items []responses.ResponseOutputItemUnion) {
 				s.Error = "联网搜索失败"
 			}
 			for _, page := range action.Get("sources").Array() {
-				s.page(page.Get("title").String(), page.Get("url").String())
+				s.page(page.Get("title").String(), page.Get("url").String(), explicitRef(page))
 			}
 		}
 	}
 }
 
-func (s *webSources) annotation(a responses.ResponseOutputTextAnnotationAddedEventAnnotationUnion) {
+func (s *webSources) annotation(a responses.ResponseOutputTextAnnotationAddedEventAnnotationUnion, text *citationText) {
 	if a.Type == "url_citation" {
-		s.cite(a.Title, a.URL)
+		s.cite(a.Title, a.URL, text.ref(gjson.Parse(a.RawJSON())))
 	}
 }
 
-func (s *webSources) cite(title, address string) { s.Citations = addLink(s.Citations, title, address) }
-func (s *webSources) page(title, address string) { s.Pages = addLink(s.Pages, title, address) }
+func (s *webSources) cite(title, address, ref string) {
+	s.Citations = addLink(s.Citations, title, address, ref)
+}
+
+func (s *webSources) page(title, address, ref string) {
+	s.Pages = addLink(s.Pages, title, address, ref)
+}
 
 func webURL(address string) *url.URL {
 	if len(address) > 8192 {
@@ -140,22 +155,34 @@ func webURL(address string) *url.URL {
 	return u
 }
 
-func addLink(links []events.SearchLink, title, address string) []events.SearchLink {
+func addLink(links []events.SearchLink, title, address, ref string) []events.SearchLink {
 	u := webURL(address)
-	if u == nil || len(links) >= 32 {
+	if u == nil {
 		return links
 	}
 	address = u.String()
-	for _, link := range links {
+	for i, link := range links {
 		if link.URL == address {
+			if ref != "" && len(link.RefIDs) < 32 && !slices.Contains(link.RefIDs, ref) {
+				// 正在显示的旧快照可能仍引用这两个切片。
+				links = slices.Clone(links)
+				links[i].RefIDs = append(slices.Clone(link.RefIDs), ref)
+			}
 			return links
 		}
+	}
+	if len(links) >= 32 {
+		return links
 	}
 	title = strings.Join(strings.Fields(title), " ")
 	if title == "" || len(title) > 2048 {
 		title = u.Hostname()
 	}
-	return append(links, events.SearchLink{Title: title, URL: address})
+	link := events.SearchLink{Title: title, URL: address}
+	if ref != "" {
+		link.RefIDs = []string{ref}
+	}
+	return append(links, link)
 }
 
 func (s *webSources) finish() {

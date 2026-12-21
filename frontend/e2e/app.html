@@ -363,6 +363,14 @@
         handlers.QueuedMessageDetail = async (id, localId) => rows(id).find(row => row.localId === localId)
         handlers.EditQueuedMessage = async (id, localId, content) => publish(id, rows(id).map(row => row.localId === localId ? { ...row, content } : row))
       }
+      if (new URLSearchParams(location.search).has('persistent')) {
+        providers[0].protocol = 'openai-responses'
+        model.reasoning = 'persistent'
+        handlers.ProtocolReasoningLevels = async () => ({ 'openai-responses': ['', 'medium', 'persistent'] })
+        handlers.SetSessionModel = async (id, providerId, modelId, reasoning) => {
+          Object.assign(sessions.find(s => s.id === id), { providerId, modelId, reasoning })
+        }
+      }
       const webMode = new URLSearchParams(window.location.search).get('transport') === 'web'
       window.__e2eHandlers = handlers
       if (webMode) {

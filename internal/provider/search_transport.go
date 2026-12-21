@@ -153,6 +153,7 @@ type searchReply struct {
 	protocol string
 	refs     webSources
 	hidden   map[int64]*strings.Builder
+	chatText citationText
 }
 
 func (r *searchReply) convert(raw string, stream bool) (string, error) {
@@ -168,9 +169,14 @@ func (r *searchReply) convert(raw string, stream bool) (string, error) {
 		if stream {
 			key = "delta"
 		}
+		r.chatText.append(choice.Get(key + ".content").String())
 		for _, a := range choice.Get(key + ".annotations").Array() {
 			c := a.Get("url_citation")
-			r.refs.cite(c.Get("title").String(), c.Get("url").String())
+			ref := r.chatText.ref(c)
+			if ref == "" {
+				ref = explicitRef(a)
+			}
+			r.refs.cite(c.Get("title").String(), c.Get("url").String(), ref)
 		}
 		if !stream || choice.Get("finish_reason").String() != "" {
 			r.refs.finish()
@@ -191,13 +197,13 @@ func (r *searchReply) convert(raw string, stream bool) (string, error) {
 		}
 		chunks := meta.Get("groundingChunks").Array()
 		for _, chunk := range chunks {
-			r.refs.page(chunk.Get("web.title").String(), chunk.Get("web.uri").String())
+			r.refs.page(chunk.Get("web.title").String(), chunk.Get("web.uri").String(), explicitRef(chunk.Get("web")))
 		}
 		for _, support := range meta.Get("groundingSupports").Array() {
 			for _, ref := range support.Get("groundingChunkIndices").Array() {
 				if i := ref.Int(); ref.Type == gjson.Number && i >= 0 && i < int64(len(chunks)) {
 					web := chunks[i].Get("web")
-					r.refs.cite(web.Get("title").String(), web.Get("uri").String())
+					r.refs.cite(web.Get("title").String(), web.Get("uri").String(), explicitRef(web))
 				}
 			}
 		}
@@ -246,12 +252,12 @@ func (r *searchReply) claudeBlock(block gjson.Result) (bool, error) {
 			return true, fmt.Errorf("Claude 联网搜索失败：%s", code)
 		}
 		for _, item := range block.Get("content").Array() {
-			r.refs.page(item.Get("title").String(), item.Get("url").String())
+			r.refs.page(item.Get("title").String(), item.Get("url").String(), explicitRef(item))
 		}
 		return true, nil
 	case "text":
 		for _, c := range block.Get("citations").Array() {
-			r.refs.cite(c.Get("title").String(), c.Get("url").String())
+			r.refs.cite(c.Get("title").String(), c.Get("url").String(), explicitRef(c))
 		}
 	}
 	return false, nil
@@ -294,7 +300,7 @@ func (r *searchReply) claudeEvent(raw string, obj gjson.Result) (string, error) 
 			return "", nil
 		}
 		if c := obj.Get("delta.citation"); c.Exists() {
-			r.refs.cite(c.Get("title").String(), c.Get("url").String())
+			r.refs.cite(c.Get("title").String(), c.Get("url").String(), explicitRef(c))
 		}
 	case "message_delta":
 		if obj.Get("delta.stop_reason").String() == "pause_turn" {

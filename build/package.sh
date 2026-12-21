@@ -77,7 +77,17 @@ build_web(){
  cat >"$stage/README.txt" <<'EOF'
 Run this program from a terminal. It listens on 127.0.0.1:3210 by default and writes its access token to the startup log. Set LATHE_WEB_PORT to choose a fixed port, LATHE_WEB_ADDR=0.0.0.0 for Docker publishing, and LATHE_WEB_TOKEN to configure a token of at least 16 characters. Enter the logged token in the browser; refresh requires signing in again. For external access, publish only behind an HTTPS reverse proxy. Press Ctrl+C to exit. Application data is stored in ~/.lathe; AGENT_DATA_DIR overrides the directory.
 EOF
- case "$goos" in windows) (cd "$WORK" && zip -X -qr "$OUT/$name.zip" "$name") ;; *) tar -C "$WORK" -czf "$OUT/$name.tar.gz" "$name" ;; esac
+ case "$goos" in
+  windows) (cd "$WORK" && zip -X -qr "$OUT/$name.zip" "$name") ;;
+  *)
+   # macOS tar can synthesize ._lathe from metadata even in a clean staging directory.
+   local tar_flags=(--exclude='._*')
+   if tar --no-mac-metadata --no-xattrs --version >/dev/null 2>&1; then
+    tar_flags+=(--no-mac-metadata --no-xattrs)
+   fi
+   COPYFILE_DISABLE=1 tar "${tar_flags[@]}" -C "$WORK" -czf "$OUT/$name.tar.gz" "$name"
+   ;;
+ esac
 }
 
 if [[ "$MODE" != desktop ]]; then
