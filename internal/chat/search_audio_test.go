@@ -97,7 +97,9 @@ func TestResponsesSearchAndAudioTurn(t *testing.T) {
 	}
 	waitIdleSession(t, service, session.ID)
 	payload, _ := bus.last(events.NameAgentDone)
-	if done, ok := payload.(events.Done); !ok || done.Error != "" || !strings.Contains(done.Content, "https://example.org/source") {
+	done, ok := payload.(events.Done)
+	if !ok || done.Error != "" || done.Content != "answer" || len(done.Searches) != 1 ||
+		done.Searches[0].Status != "ok" || len(done.Searches[0].Citations) != 1 || done.Searches[0].Citations[0].URL != "https://example.org/source" {
 		t.Fatalf("turn: %+v", payload)
 	}
 	if err := service.Send(ctx, session.ID, "next", "", nil); err != nil {
@@ -110,6 +112,11 @@ func TestResponsesSearchAndAudioTurn(t *testing.T) {
 	history, err := st.ListMessages(ctx, session.ID)
 	if err != nil {
 		t.Fatal(err)
+	}
+	for _, message := range history {
+		if strings.Contains(message.Content, "https://example.org/source") {
+			t.Fatal("search citation leaked into message content")
+		}
 	}
 	raw, err := json.Marshal(history)
 	if err != nil || strings.Contains(string(raw), audio) || !strings.Contains(string(raw), "https://example.org/source") {

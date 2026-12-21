@@ -4,6 +4,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"reflect"
@@ -25,6 +26,19 @@ ReasoningLevels Protocols ProtocolReasoningLevels ReasoningLevelsForProtocol App
 SessionUsage UsageTotals UsageBySession WorkDir GetSettings SaveSettings ShellCatalog RuntimeInfo BrowseDir WorkspaceFilePaths ReadWorkspaceFile
 ReadWorkspaceBinary BrowseDirectories CreateDirectory DeleteWorkspace RenameWorkspace MoveWorkspace DownloadWorkspace DownloadPreviewWorkspace WorkspacePathInfo CreateWorkspaceFile CreateWorkspaceDirectory SaveWorkspaceText SessionTodos MCPStatus SaveMCPServer DeleteMCPServer SkillStatus SaveSkill DeleteSkill ImportSkills`
 
+// 200 MiB 的文件编码成 base64 后约 267 MiB；另外给 JSON 和正文留出余量。
+const webAttachmentRequestBytes = 320 << 20
+
+func webRPCBodyLimit(method string) int64 {
+	switch method {
+	case "SendMessage", "SendTrackedMessage", "SendTrackedMessageWithOptions",
+		"SendQueuedMessage", "SendTrackedQueuedMessage", "EditQueuedMessage":
+		return webAttachmentRequestBytes
+	default:
+		return 128 << 20
+	}
+}
+
 func webRPC(app *App) http.HandlerFunc {
 	methods := make(map[string]reflect.Value)
 	for _, name := range strings.Fields(webMethods) {
@@ -35,15 +49,23 @@ func webRPC(app *App) http.HandlerFunc {
 		methods[name] = fn
 	}
 	return func(w http.ResponseWriter, r *http.Request) {
-		method, ok := methods[r.PathValue("method")]
+		name := r.PathValue("method")
+		method, ok := methods[name]
 		if !ok {
 			http.NotFound(w, r)
 			return
 		}
-		// 包含 base64 附件的请求也需要传输上限；单个附件的类型和大小仍由业务层校验。
-		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 128<<20))
+		limit := webRPCBodyLimit(name)
+		rejectBody := func() {
+			http.Error(w, fmt.Sprintf("请求读取失败或超过 %d MiB", limit>>20), http.StatusRequestEntityTooLarge)
+		}
+		if r.ContentLength > limit {
+			rejectBody()
+			return
+		}
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
 		if err != nil {
-			http.Error(w, "请求读取失败或超过 128 MiB", 413)
+			rejectBody()
 			return
 		}
 		var raw []json.RawMessage

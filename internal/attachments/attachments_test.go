@@ -110,13 +110,50 @@ func TestRemoveIsIdempotent(t *testing.T) {
 	}
 }
 
-// TestSaveRejectsOversize 验证落盘上限与 media 工具的读取上限一致。
-func TestSaveRejectsOversize(t *testing.T) {
+func TestAttachmentSizeBoundary(t *testing.T) {
+	const limit = 200 << 20
 	st := NewStore(t.TempDir())
-	big := base64.StdEncoding.EncodeToString(make([]byte, config.MaxImageBytes+1))
-	if _, err := st.Save(Input{MimeType: "image/png", Base64Data: big}); err == nil ||
-		!strings.Contains(err.Error(), "不能超过") {
-		t.Fatalf("err = %v, want oversize rejection", err)
+	// 200 MiB 与多一个字节的文件编码长度相同，只按 Base64 字符串长度会漏判。
+	var encoded strings.Builder
+	encoded.Grow(base64.StdEncoding.EncodedLen(limit))
+	const block = 32 << 10
+	zeros := strings.Repeat("A", block)
+	length := base64.StdEncoding.EncodedLen(limit)
+	for remaining := length - 1; remaining > 0; remaining -= min(remaining, block) {
+		encoded.WriteString(zeros[:min(remaining, block)])
+	}
+	encoded.WriteByte('=')
+	item, err := st.Save(Input{Name: "large.zip", Base64Data: encoded.String()})
+	if err != nil || item.Bytes != limit {
+		t.Fatalf("保存 200 MiB：bytes=%d err=%v", item.Bytes, err)
+	}
+	abs, err := st.AbsolutePath(item.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stat, err := os.Stat(abs); err != nil || stat.Size() != limit {
+		t.Fatalf("落盘不完整：stat=%v err=%v", stat, err)
+	}
+	tooLarge := Input{MimeType: "image/png", Base64Data: encoded.String()[:length-1] + "A"}
+	if err := Validate(tooLarge); err == nil || !strings.Contains(err.Error(), "不能超过 200 MB") {
+		t.Fatalf("应拒绝超出 1 字节：err=%v", err)
+	}
+}
+
+func TestSaveRejectsInvalidStreamWithoutLeavingFile(t *testing.T) {
+	dir := t.TempDir()
+	st := NewStore(dir)
+	for _, invalid := range []string{"data:image/png;base64,", strings.Repeat("A", 1020) + "YQ==Yg=="} {
+		in := Input{Base64Data: invalid}
+		if Validate(in) == nil {
+			t.Fatal("验证接受了无效附件")
+		}
+		if _, err := st.Save(in); err == nil {
+			t.Fatal("保存接受了无效附件")
+		}
+	}
+	if files, err := os.ReadDir(filepath.Join(dir, "attachments")); err != nil || len(files) != 0 {
+		t.Fatalf("失败的附件不应落盘：files=%v err=%v", files, err)
 	}
 }
 

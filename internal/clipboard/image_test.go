@@ -79,7 +79,7 @@ func TestClipboardRejectsInvalidBitmap(t *testing.T) {
 		}
 	}
 	var out limitedPNG
-	if _, err := out.Write(make([]byte, config.MaxImageBytes+1)); err == nil {
+	if _, err := out.Write(make([]byte, config.MaxAttachmentBytes+1)); err == nil {
 		t.Fatal("oversize PNG accepted")
 	}
 }

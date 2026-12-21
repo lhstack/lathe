@@ -2,7 +2,6 @@ package provider
 
 import (
 	"context"
-	"fmt"
 	"net/url"
 	"slices"
 	"strings"
@@ -26,7 +25,7 @@ func newWebSources(ctx context.Context) webSources {
 	return webSources{observe: observe}
 }
 
-// 每个响应各自累积搜索，消息末尾的 Markdown 仍用于导出和回放。
+// 每个供应商响应分别累积结构化搜索记录，不改写模型正文。
 type webSources struct {
 	events.SearchRecord
 	observe  func(events.SearchRecord)
@@ -129,8 +128,6 @@ func (s *webSources) annotation(a any) {
 func (s *webSources) cite(title, address string) { s.Citations = addLink(s.Citations, title, address) }
 func (s *webSources) page(title, address string) { s.Pages = addLink(s.Pages, title, address) }
 
-var escapeLinkTitle = strings.NewReplacer(`\`, `\\`, `[`, `\[`, `]`, `\]`, `<`, `\<`, `>`, `\>`, `*`, `\*`, "`", "\\`", `|`, `\|`)
-
 func webURL(address string) *url.URL {
 	if len(address) > 8192 {
 		return nil
@@ -163,29 +160,10 @@ func addLink(links []events.SearchLink, title, address string) []events.SearchLi
 	return append(links, events.SearchLink{Title: title, URL: address})
 }
 
-func (s *webSources) markdown() string {
+func (s *webSources) finish() {
 	if s.Error != "" {
 		s.publish("error")
 	} else {
 		s.publish("ok")
 	}
-	links, label := s.Citations, "引用来源"
-	if len(links) == 0 {
-		links, label = s.Pages, "搜索来源"
-	}
-	if len(links) == 0 {
-		if s.Error != "" {
-			return "\n\n_联网搜索失败_"
-		}
-		if s.searched {
-			return "\n\n_已联网搜索_"
-		}
-		return ""
-	}
-	var out strings.Builder
-	fmt.Fprintf(&out, "\n\n**联网搜索 · %s**\n", label)
-	for _, link := range links {
-		fmt.Fprintf(&out, "\n- [%s](<%s>)", escapeLinkTitle.Replace(link.Title), link.URL)
-	}
-	return out.String()
 }

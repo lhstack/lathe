@@ -66,7 +66,7 @@ func (m *responsesModel) Generate(ctx context.Context, messages []*schema.Messag
 	if err == nil && m.webSearch {
 		refs := newWebSources(ctx)
 		refs.responses(result.Output)
-		msg.Content += refs.markdown()
+		refs.finish()
 	}
 	return msg, err
 }

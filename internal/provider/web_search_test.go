@@ -203,7 +203,7 @@ func TestNativeSearchAcrossProviders(t *testing.T) {
 						t.Fatalf("claude: %+v", snapshots)
 					}
 				}
-				if strings.Count(text, "answer") != 1 || strings.Count(text, "https://example.org/a") != 1 || strings.Contains(text, "unused") {
+				if text != "answer" {
 					t.Fatalf("reply = %q", text)
 				}
 			})
@@ -211,25 +211,27 @@ func TestNativeSearchAcrossProviders(t *testing.T) {
 	}
 }
 
-func TestGeminiSplitGroundingFooter(t *testing.T) {
+func TestGeminiSplitGroundingDoesNotChangeStream(t *testing.T) {
 	for _, finish := range []string{`"finishReason":"STOP",`, ""} {
 		input := `data: {"candidates":[{"content":{"role":"model","parts":[{"text":"answer"}]},"groundingMetadata":{"webSearchQueries":["prompt"]}}]}` + "\n\n" + `data: {"candidates":[{` + finish + `"content":{"role":"model","parts":[{"text":" continued"}]},"groundingMetadata":{"groundingChunks":[{"web":{"title":"Site","uri":"https://example.org/a"}}]}}]}` + "\n\n"
-		stream := &searchStream{reader: bufio.NewReader(strings.NewReader(input)), reply: &searchReply{protocol: config.ProtocolGemini}}
+		var snapshots []events.SearchRecord
+		stream := &searchStream{reader: bufio.NewReader(strings.NewReader(input)), reply: &searchReply{
+			protocol: config.ProtocolGemini,
+			refs:     webSources{observe: func(r events.SearchRecord) { snapshots = append(snapshots, r) }},
+		}}
 		raw, err := io.ReadAll(stream)
 		if err != nil {
 			t.Fatal(err)
 		}
-		var text strings.Builder
-		for _, line := range strings.Split(string(raw), "\n") {
-			if data, ok := strings.CutPrefix(line, "data: "); ok {
-				for _, part := range gjson.Get(data, "candidates.0.content.parts").Array() {
-					text.WriteString(part.Get("text").String())
-				}
-			}
+		if string(raw) != input {
+			t.Fatalf("stream changed: %q", raw)
 		}
-		got := text.String()
-		if !strings.HasPrefix(got, "answer continued\n\n") || strings.Count(got, "https://example.org/a") != 1 {
-			t.Fatalf("reply=%q", got)
+		if len(snapshots) < 2 || snapshots[0].Status != "running" {
+			t.Fatalf("missing search updates: %+v", snapshots)
+		}
+		final := snapshots[len(snapshots)-1]
+		if final.Status != "ok" || len(final.Citations) != 0 || len(final.Pages) != 1 || final.Pages[0].URL != "https://example.org/a" {
+			t.Fatalf("unexpected final record: %+v", final)
 		}
 	}
 }

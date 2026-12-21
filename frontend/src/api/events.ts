@@ -346,7 +346,6 @@ export interface TodosPayload {
 declare global {
   interface Window {
     runtime?: {
-      BrowserOpenURL?(url: string): void
       EventsOn(name: string, callback: (payload: unknown) => void): () => void
       EventsOff(name: string, ...additionalNames: string[]): void
     }

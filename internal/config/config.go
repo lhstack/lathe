@@ -290,20 +290,18 @@ func quoteCapability(name string) string {
 	return fmt.Sprintf("「%s」", name)
 }
 
-// 媒体附件落盘与读入模型上下文共用单文件上限。
+// MaxAttachmentBytes 是粘贴和选择文件共用的单文件落盘上限。
+const MaxAttachmentBytes = 200 << 20
+
+// 媒体输入模型的上限与本地附件大小独立，避免将大文件直接注入模型请求。
 const (
-	// MaxImageBytes 是单张图片上限。
 	MaxImageBytes = 8 << 20
-	// MaxVideoBytes 是单个视频上限。
 	MaxVideoBytes = 32 << 20
-	// MaxAudioBytes 是单个音频上限。
 	MaxAudioBytes = 16 << 20
-	// MaxFileBytes 是普通附件的单文件上限，不代表可一次读入模型的大小。
-	MaxFileBytes = 32 << 20
 )
 
-// AttachmentLimit 返回媒体或普通附件（空模态）的单文件上限。
-func AttachmentLimit(kind string) int64 {
+// ModelMediaLimit 返回单个媒体文件读入模型时的大小上限。
+func ModelMediaLimit(kind string) int64 {
 	switch kind {
 	case CapabilityImage:
 		return MaxImageBytes
@@ -311,8 +309,6 @@ func AttachmentLimit(kind string) int64 {
 		return MaxVideoBytes
 	case CapabilityAudio:
 		return MaxAudioBytes
-	case "":
-		return MaxFileBytes
 	default:
 		return 0
 	}

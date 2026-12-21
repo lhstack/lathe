@@ -5,6 +5,7 @@ import { isWeb } from '../api/web'
 import { backend } from '../api/backend'
 import { actionError } from '../lib/errors'
 import { copyImageDataUrl } from './AttachmentContextMenu'
+import { previewDownload, useDownload } from './DownloadProvider'
 
 interface Props {
   sessionId: string
@@ -16,6 +17,7 @@ interface Props {
 /** 右键菜单仅在本地文件确实存在时出现；Web 模式只提供浏览器下载。 */
 export default function WorkspaceResourceContextMenu({ sessionId, path, children, imageDataUrl }: Props) {
   const { message } = AntApp.useApp()
+  const requestDownload = useDownload()
   const [open, setOpen] = useState(false)
   const [isDirectory, setIsDirectory] = useState(false)
   const requestId = useRef(0)
@@ -63,6 +65,10 @@ export default function WorkspaceResourceContextMenu({ sessionId, path, children
   const handleMenuClick: MenuProps['onClick'] = ({ key }) => {
     requestId.current += 1
     setOpen(false)
+    if (key === 'download') {
+      requestDownload(previewDownload(sessionId, path))
+      return
+    }
     const task = async () => {
       if (key === 'copy-image' && imageDataUrl) {
         await copyImageDataUrl(imageDataUrl)
@@ -72,19 +78,6 @@ export default function WorkspaceResourceContextMenu({ sessionId, path, children
       if (key === 'reveal') {
         await backend.revealWorkspace(sessionId, path)
         return
-      }
-      if (key === 'download') {
-        const file = await backend.downloadPreviewWorkspace(sessionId, path)
-        const raw = atob(file.data)
-        const bytes = Uint8Array.from(raw, (char) => char.charCodeAt(0))
-        const url = URL.createObjectURL(new Blob([bytes], { type: file.mimeType || 'application/octet-stream' }))
-        const anchor = document.createElement('a')
-        anchor.href = url
-        anchor.download = file.name || path.split(/[\\/]/).pop() || 'download'
-        document.body.appendChild(anchor)
-        anchor.click()
-        anchor.remove()
-        window.setTimeout(() => URL.revokeObjectURL(url), 1000)
       }
     }
     void task().catch((err: unknown) => message.error(actionError('资源操作失败', err)))
@@ -97,7 +90,8 @@ export default function WorkspaceResourceContextMenu({ sessionId, path, children
       onOpenChange={handleOpenChange}
       menu={{ items, onClick: handleMenuClick }}
     >
-      <span style={{ display: 'contents' }}>{children}</span>
+      {/* 大图经 Portal 渲染，右键不能冒泡回原缩略图再开一个菜单。 */}
+      <span style={{ display: 'contents' }} onContextMenu={(event) => event.stopPropagation()}>{children}</span>
     </Dropdown>
   )
 }

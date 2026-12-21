@@ -20,7 +20,9 @@ interface Props {
   title?: string
   confirmText?: string
   onCancel: () => void
-  onConfirm: (path: string) => void
+  onConfirm: (path: string) => void | Promise<void>
+  confirmErrorTitle?: string
+  zIndex?: number
   defaultAction?: { hint: string; onClick: () => void }
 }
 
@@ -88,12 +90,15 @@ export default function DirectoryPicker({
   confirmText = '选择此目录',
   onCancel,
   onConfirm,
+  confirmErrorTitle = '确认失败',
+  zIndex,
   defaultAction,
 }: Props) {
   const [tree, setTree] = useState<DirTree | null>(null)
   const [current, setCurrent] = useState('')
   const [manual, setManual] = useState('')
   const [loading, setLoading] = useState(false)
+  const [confirming, setConfirming] = useState(false)
   const [error, setError] = useState('')
   const { message, modal } = AntApp.useApp()
   // 关闭后到达的响应不该再改状态，避免下次打开闪现旧目录。
@@ -143,26 +148,31 @@ export default function DirectoryPicker({
     }
   }
 
+  const cancel = () => { if (!confirming) onCancel() }
+
   // 确认前先核实路径确实是个可读目录：
   // 选错目录的反馈应该留在弹窗里，而不是关掉后到别处才报。
   const confirm = async () => {
+    if (loading || confirming) return
     const path = manual.trim()
     if (!path) {
       setError('请先选择或输入一个目录')
       return
     }
-    setLoading(true)
+    setConfirming(true)
     setError('')
+    let verified = false
     try {
       const next = await backend.browseDirectories(path)
       if (!aliveRef.current) return
       // 顺手把用户输入统一成后端解析后的绝对路径。
-      onConfirm(next.path)
+      verified = true
+      await onConfirm(next.path)
     } catch (err) {
       if (!aliveRef.current) return
-      setError(actionError('这个目录不可用', err))
+      setError(actionError(verified ? confirmErrorTitle : '这个目录不可用', err))
     } finally {
-      if (aliveRef.current) setLoading(false)
+      setConfirming(false)
     }
   }
 
@@ -171,6 +181,7 @@ export default function DirectoryPicker({
     let name = ''
     modal.confirm({
       title: '在当前目录新建文件夹',
+      zIndex: zIndex === undefined ? undefined : zIndex + 1,
       width: 460,
       content: (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
@@ -210,7 +221,10 @@ export default function DirectoryPicker({
     <Modal
       open={open}
       title={title}
-      onCancel={onCancel}
+      onCancel={cancel}
+      closable={!confirming}
+      zIndex={zIndex}
+      keyboard={!confirming}
       width={640}
       destroyOnClose
       footer={
@@ -222,10 +236,10 @@ export default function DirectoryPicker({
               </Button>
             </Tooltip>
           )}
-          <Button icon={<FolderAddOutlined />} onClick={createFolder}>新建文件夹</Button>
-          {!isWeb && <Button onClick={() => void pickNative()}>系统选择框</Button>}
-          <Button onClick={onCancel}>取消</Button>
-          <Button type="primary" icon={<CheckOutlined />} onClick={() => void confirm()}>
+          <Button disabled={loading || confirming || !current} icon={<FolderAddOutlined />} onClick={createFolder}>新建文件夹</Button>
+          {!isWeb && <Button disabled={confirming} onClick={() => void pickNative()}>系统选择框</Button>}
+          <Button disabled={confirming} onClick={cancel}>取消</Button>
+          <Button type="primary" disabled={loading} loading={confirming} icon={<CheckOutlined />} onClick={() => void confirm()}>
             {confirmText}
           </Button>
         </div>
@@ -238,7 +252,7 @@ export default function DirectoryPicker({
             <button
               type="button"
               className="dir-picker-crumb-btn"
-              disabled={!tree?.parent}
+              disabled={!tree?.parent || confirming}
               onClick={() => tree?.parent && void load(tree.parent)}
             >
               <ArrowUpOutlined />
@@ -246,6 +260,7 @@ export default function DirectoryPicker({
           </Tooltip>
           <Tooltip title="用户主目录">
             <button
+              disabled={confirming}
               type="button"
               className="dir-picker-crumb-btn"
               onClick={() => void load('')}
@@ -278,6 +293,7 @@ export default function DirectoryPicker({
             <button
               type="button"
               className="dir-picker-crumb-btn"
+              disabled={confirming}
               onClick={() => void load(current)}
             >
               <ReloadOutlined />
@@ -299,6 +315,7 @@ export default function DirectoryPicker({
                 type="button"
                 className="dir-picker-row"
                 title={dir.path}
+                disabled={confirming}
                 onClick={() => void load(dir.path)}
               >
                 <FolderOutlined />
@@ -315,6 +332,7 @@ export default function DirectoryPicker({
 
         <Input
           value={manual}
+          disabled={confirming}
           onChange={(e) => setManual(e.target.value)}
           onPressEnter={() => void confirm()}
           placeholder="绝对路径，可直接输入"

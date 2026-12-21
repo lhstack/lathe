@@ -604,7 +604,12 @@ declare global {
           DownloadWorkspace(sessionId: string, path: string): Promise<WorkspaceDownload>
           WorkspacePathInfo(sessionId: string, path: string): Promise<WorkspacePathInfo>
           DownloadPreviewWorkspace(sessionId: string, path: string): Promise<WorkspaceDownload>
+          SaveFileSystemDownload(paths: string[], directory: string): Promise<string>
+          SaveWorkspaceDownload(sessionId: string, paths: string[], directory: string): Promise<string>
+          SavePreviewDownload(sessionId: string, path: string, directory: string): Promise<string>
           RevealWorkspace(sessionId: string, path: string): Promise<void>
+          /** 仅桌面端：将已点击的 HTTP(S) 链接交给系统浏览器。 */
+          OpenExternalURL(url: string): Promise<void>
           /** 仅桌面端：在父目录中定位工作区条目，不进入被选中的文件夹。 */
           RevealWorkspaceEntry(sessionId: string, path: string): Promise<void>
           BrowseDirectories(path: string): Promise<DirTree>
@@ -886,9 +891,13 @@ export const backend = {
   moveWorkspace: (sessionId: string, paths: string[], destination: string) => app().MoveWorkspace(sessionId, paths, destination),
   downloadPreviewWorkspace: (sessionId: string, path: string) => app().DownloadPreviewWorkspace(sessionId, path),
   downloadWorkspace: (sessionId: string, path: string) => app().DownloadWorkspace(sessionId, path) as Promise<WorkspaceDownload>,
+  saveFileSystemDownload: (paths: string[], directory: string) => app().SaveFileSystemDownload(paths, directory),
+  saveWorkspaceDownload: (sessionId: string, paths: string[], directory: string) => app().SaveWorkspaceDownload(sessionId, paths, directory),
+  savePreviewDownload: (sessionId: string, path: string, directory: string) => app().SavePreviewDownload(sessionId, path, directory),
   workspacePathInfo: (sessionId: string, path: string) => app().WorkspacePathInfo(sessionId, path),
   revealWorkspace: (sessionId: string, path: string) => app().RevealWorkspace(sessionId, path),
   revealWorkspaceEntry: (sessionId: string, path: string) => app().RevealWorkspaceEntry(sessionId, path),
+  openExternalURL: async (url: string) => app().OpenExternalURL(url),
   createDirectory: (parentPath: string, name: string) =>
     app().CreateDirectory(parentPath, name),
   pickDirectory: () => app().PickDirectory(),

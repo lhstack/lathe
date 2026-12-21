@@ -14,6 +14,7 @@ import { previewKind } from '../lib/previewKind'
 import { formatBytes, formatRelativeTime } from '../types/chat'
 import { FileContentView } from './FilePreview'
 import TextFileEditor, { type EditableTextFile } from './TextFileEditor'
+import { useDownload, workspaceDownload } from './DownloadProvider'
 import { languageForPath } from '../lib/highlight'
 
 interface Props {
@@ -44,6 +45,7 @@ export default function SessionFiles({ sessionId, open, onReference }: Props) {
 
 function Browser({ sessionId, onReference }: Omit<Props, 'open'>) {
   const { message, modal } = AntApp.useApp()
+  const requestDownload = useDownload()
   const [listing, setListing] = useState<DirListing | null>(null)
   const [{ history, cursor }, setHistory] = useState({ history: ['.'], cursor: 0 })
   const [selected, setSelected] = useState('')
@@ -274,23 +276,6 @@ function Browser({ sessionId, onReference }: Omit<Props, 'open'>) {
     })
   }
 
-  async function downloadSelection() {
-    if (!selectedPaths.length) return
-    setWorking(true)
-    try {
-      for (const path of selectedPaths) {
-        const file = await backend.downloadWorkspace(sessionId, path)
-        const anchor = document.createElement('a')
-        anchor.href = `data:${file.mimeType};base64,${file.data}`
-        anchor.download = file.name
-        anchor.click()
-        await new Promise((resolve) => window.setTimeout(resolve, 120))
-      }
-      message.success(selectedPaths.length > 1 ? `已开始下载 ${selectedPaths.length} 项` : '已开始下载')
-    } catch (err) { message.error(actionError('下载失败', err)) }
-    finally { setWorking(false) }
-  }
-
   return (
     <div className="files-pane" onKeyDown={handleKeys}>
       <div className="files-head">
@@ -333,13 +318,17 @@ function Browser({ sessionId, onReference }: Omit<Props, 'open'>) {
 
             {!listing && loading ? <div className="files-loading"><Spin size="small" /></div> : null}
             {listing && !entries.length && <div className="files-hint">{query ? '没有匹配的文件或目录' : '目录为空'}</div>}
-            {entries.map((entry, index) => (
-              <Dropdown key={entry.path} trigger={['contextMenu']} menu={{
+            {entries.map((entry, index) => {
+              const downloadPaths = selectedPaths.includes(entry.path) ? selectedPaths : [entry.path]
+              const downloadLabel = !isWeb && (downloadPaths.length > 1 || entry.isDir)
+                ? `压缩并下载${downloadPaths.length > 1 ? ` ${downloadPaths.length} 项` : ''}`
+                : `下载${downloadPaths.length > 1 ? ` ${downloadPaths.length} 项` : ''}`
+              return <Dropdown key={entry.path} trigger={['contextMenu']} menu={{
                 items: [
                   ...(!isWeb ? [{ key: 'reveal', icon: <FolderOpenOutlined />, label: '在系统中打开所在目录' }] : []),
                   { key: 'move', icon: <FolderOutlined />, label: `移动${selectedPaths.length > 1 ? ` ${selectedPaths.length} 项` : ''}` },
                   { key: 'rename', icon: <EditOutlined />, label: '重命名', disabled: selectedPaths.length > 1 },
-                  { key: 'download', icon: <DownloadOutlined />, label: `下载${selectedPaths.length > 1 ? ` ${selectedPaths.length} 项` : ''}` },
+                  { key: 'download', icon: <DownloadOutlined />, label: downloadLabel },
                   ...(entry.editable ? [{ key: 'edit', icon: <EditOutlined />, label: '编辑文本' }] : []),
                   { key: 'delete', icon: <DeleteOutlined />, label: `删除${selectedPaths.length > 1 ? ` ${selectedPaths.length} 项` : ''}`, danger: true },
                 ],
@@ -347,7 +336,7 @@ function Browser({ sessionId, onReference }: Omit<Props, 'open'>) {
                   if (key === 'reveal' && !isWeb) void revealEntry(entry.path)
                   if (key === 'move') beginOperation('move')
                   if (key === 'rename') beginOperation('rename')
-                  if (key === 'download') void downloadSelection()
+                  if (key === 'download') requestDownload(workspaceDownload(sessionId, downloadPaths))
                   if (key === 'edit') void beginTextEdit(entry.path)
                   if (key === 'delete') deleteSelection()
                 },
@@ -367,7 +356,7 @@ function Browser({ sessionId, onReference }: Omit<Props, 'open'>) {
                   {entry.isDir && <RightOutlined />}
                 </button>
               </Dropdown>
-            ))}
+            })}
           </div>
           </Dropdown>
           <div className="files-hint">{selectedPaths.length ? `已选 ${selectedPaths.length} 项 · Ctrl/Shift+单击多选 · ` : ''}{entries.length} 项{listing?.truncated ? ' · 仅列出前 500 项' : ' · ↑ ↓ 切换 · Enter 打开 · 右键操作'}</div>

@@ -46,8 +46,8 @@ func bitmapURL(dib []byte) (string, error) {
 type limitedPNG struct{ bytes.Buffer }
 
 func (out *limitedPNG) Write(p []byte) (int, error) {
-	if len(p) > config.MaxImageBytes-out.Len() {
-		return 0, fmt.Errorf("剪贴板图片超过 %d MB", config.MaxImageBytes>>20)
+	if len(p) > config.MaxAttachmentBytes-out.Len() {
+		return 0, fmt.Errorf("剪贴板图片超过 %d MB", config.MaxAttachmentBytes>>20)
 	}
 	return out.Buffer.Write(p)
 }

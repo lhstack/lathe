@@ -12,6 +12,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"mime"
 	"os"
 	"path"
@@ -62,16 +63,16 @@ type Input struct {
 
 // Validate 在入队或打断当前回合前执行与落盘一致的检查。
 func Validate(item Input) error {
-	_, _, err := decodeAttachment(item, MimeType(item.Name, item.MimeType))
+	_, err := decodeBase64To(io.Discard, item.Base64Data)
 	return err
 }
 
 // Save 校验附件后按原始字节保存。
 func (s *Store) Save(item Input) (store.Attachment, error) {
 	mimeType := MimeType(item.Name, item.MimeType)
-	data, ext, err := decodeAttachment(item, mimeType)
-	if err != nil {
-		return store.Attachment{}, err
+	ext := extensionOf(mimeType)
+	if ext == "" {
+		ext = ".bin"
 	}
 	name := displayName(item.Name, mimeType)
 	id := uuid.NewString()
@@ -80,15 +81,25 @@ func (s *Store) Save(item Input) (store.Attachment, error) {
 	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
 		return store.Attachment{}, fmt.Errorf("attachments: create dir: %w", err)
 	}
-	if err := os.WriteFile(abs, data, 0o600); err != nil {
-		return store.Attachment{}, fmt.Errorf("attachments: write file: %w", err)
+	file, err := os.OpenFile(abs, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return store.Attachment{}, fmt.Errorf("attachments: create file: %w", err)
+	}
+	size, err := decodeBase64To(file, item.Base64Data)
+	closeErr := file.Close()
+	if err != nil || closeErr != nil {
+		_ = os.Remove(abs)
+		if err != nil {
+			return store.Attachment{}, err
+		}
+		return store.Attachment{}, fmt.Errorf("attachments: close file: %w", closeErr)
 	}
 	return store.Attachment{
 		ID:       id,
 		Name:     name,
 		MimeType: mimeType,
 		Path:     rel,
-		Bytes:    int64(len(data)),
+		Bytes:    size,
 	}, nil
 }
 
@@ -157,40 +168,39 @@ func (s *Store) absPath(rel string) (string, error) {
 	return filepath.Join(s.dataDir, clean), nil
 }
 
-// 附件格式不限制上传；只为已知媒体分配受控扩展名，其他格式保留原名和 MIME 作元数据。
-func decodeAttachment(item Input, mimeType string) ([]byte, string, error) {
-	kind := KindOf(mimeType)
-	ext := extensionOf(mimeType)
-	if ext == "" {
-		ext = ".bin"
-	}
-	content, err := decodeBase64(item.Base64Data)
-	if err != nil {
-		return nil, "", err
-	}
-	if len(content) == 0 {
-		return nil, "", errors.New("文件内容为空")
-	}
-	if limit := config.AttachmentLimit(kind); int64(len(content)) > limit {
-		return nil, "", fmt.Errorf("单个文件不能超过 %d MB，当前 %.1f MB", limit>>20, float64(len(content))/(1<<20))
-	}
-	return content, ext, nil
-}
-
-// decodeBase64 解码附件内容：兼容带 data URL 前缀的写法。
-func decodeBase64(raw string) ([]byte, error) {
+// decodeBase64To 流式验证并解码到目标，避免再为大附件分配一份完整字节。
+func decodeBase64To(dst io.Writer, raw string) (int64, error) {
 	text := strings.TrimSpace(raw)
 	if text == "" {
-		return nil, errors.New("缺少附件数据")
+		return 0, errors.New("缺少附件数据")
 	}
 	if idx := strings.Index(text, ";base64,"); strings.HasPrefix(text, "data:") && idx >= 0 {
 		text = text[idx+len(";base64,"):]
 	}
-	data, err := base64.StdEncoding.DecodeString(text)
-	if err != nil {
-		return nil, fmt.Errorf("文件数据不是合法的 base64：%w", err)
+	// 流式解码器的分块边界不能变成接受中途填充的理由。
+	if strings.Contains(strings.TrimRight(text, "=\r\n"), "=") {
+		return 0, errors.New("文件数据不是合法的 base64")
 	}
-	return data, nil
+	const limit = config.MaxAttachmentBytes
+	if len(text) > base64.StdEncoding.EncodedLen(limit) &&
+		len(text)-strings.Count(text, "\n")-strings.Count(text, "\r") > base64.StdEncoding.EncodedLen(limit) {
+		return 0, fmt.Errorf("单个文件不能超过 %d MB", limit>>20)
+	}
+	n, err := io.CopyN(dst, base64.NewDecoder(base64.StdEncoding, strings.NewReader(text)), limit+1)
+	if n > limit {
+		return 0, fmt.Errorf("单个文件不能超过 %d MB", limit>>20)
+	}
+	if err != io.EOF {
+		var corrupt base64.CorruptInputError
+		if errors.As(err, &corrupt) || errors.Is(err, io.ErrUnexpectedEOF) {
+			return 0, fmt.Errorf("文件数据不是合法的 base64：%w", err)
+		}
+		return 0, fmt.Errorf("attachments: write file: %w", err)
+	}
+	if n == 0 {
+		return 0, errors.New("文件内容为空")
+	}
+	return n, nil
 }
 
 // MimeType 兼容系统剪贴板未提供类型的文件。只用扩展名推断，不解析文件正文。

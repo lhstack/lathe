@@ -6,26 +6,16 @@ import { backend, type FileSystemEntry, type FileSystemListing, type FileSystemP
 import { FileSystemPreviewView } from '../components/FilePreview'
 import TextFileEditor, { type EditableTextFile } from '../components/TextFileEditor'
 import DirectoryPicker from '../components/DirectoryPicker'
+import { fileSystemDownload, useDownload } from '../components/DownloadProvider'
 import { actionError } from '../lib/errors'
 import { formatBytes, formatRelativeTime } from '../types/chat'
 
 const { Text } = Typography
 interface ContextMenuState { x: number; y: number; paths: string[]; entry: FileSystemEntry | null }
 
-function saveDownload(name: string, mimeType: string, base64: string) {
-  const raw = atob(base64)
-  const bytes = new Uint8Array(raw.length)
-  for (let i = 0; i < raw.length; i += 1) bytes[i] = raw.charCodeAt(i)
-  const url = URL.createObjectURL(new Blob([bytes], { type: mimeType }))
-  const anchor = document.createElement('a')
-  anchor.href = url
-  anchor.download = name
-  anchor.click()
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
-}
-
 export default function FileSystemPage({ compact }: { compact: boolean }) {
   const { message, modal } = AntApp.useApp()
+  const requestDownload = useDownload()
   const [listing, setListing] = useState<FileSystemListing | null>(null)
   const [pathInput, setPathInput] = useState('')
   const [selected, setSelected] = useState<string[]>([])
@@ -86,11 +76,10 @@ export default function FileSystemPage({ compact }: { compact: boolean }) {
     } catch (err) { message.error(actionError('打开编辑器失败', err)) }
   }
 
-  const download = async (paths: string[]) => {
-    try {
-      const result = await backend.fileSystemDownload(paths)
-      saveDownload(result.name, result.mimeType, result.data)
-    } catch (err) { message.error(actionError('下载失败', err)) }
+  const download = (paths: string[]) => {
+    if (!paths.length) return
+    setContextMenu(null)
+    requestDownload(fileSystemDownload(paths))
   }
 
   const startMove = (paths: string[]) => {
@@ -283,7 +272,10 @@ export default function FileSystemPage({ compact }: { compact: boolean }) {
     <Modal title={createKind === 'directory' ? '新建文件夹' : '新建文件'} open={createKind !== null} onCancel={() => setCreateKind(null)} onOk={() => void createEntry()} okText="创建" cancelText="取消">
       <Input autoFocus value={createName} onChange={(event) => setCreateName(event.target.value)} onPressEnter={() => void createEntry()} placeholder={createKind === 'directory' ? '文件夹名称' : '文件名（可包含扩展名）'} />
     </Modal>
-    <Modal className="filesystem-preview-modal" title={preview?.name} open={preview !== null} footer={null} width={900} onCancel={() => setPreview(null)} destroyOnClose>
+    <Modal className="filesystem-preview-modal" title={preview && <Space>
+      <span>{preview.name}</span>
+      <Button size="small" icon={<DownloadOutlined />} onClick={() => download([preview.path])}>下载</Button>
+    </Space>} open={preview !== null} footer={null} width={900} onCancel={() => setPreview(null)} destroyOnClose>
       {preview ? <div className="filesystem-preview"><FileSystemPreviewView item={preview} onSaveText={(path, content, revision) => backend.fileSystemSaveText(path, content, revision)} /></div> : null}
     </Modal>
     <TextFileEditor

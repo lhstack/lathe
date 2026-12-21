@@ -16,7 +16,7 @@ import (
 )
 
 // 仅给开启搜索的客户端安装。Eino 的 Claude 适配器拒绝 web_search_tool_result，
-// Chat 适配器丢弃 annotations；在协议边界把引用转换成普通正文，保留原生流和用量。
+// Chat 适配器丢弃 annotations；在协议边界提取结构化搜索记录，不往正文注入文字。
 type searchTransport struct {
 	protocol string
 	base     http.RoundTripper
@@ -110,11 +110,8 @@ func (s *searchStream) next() (string, error) {
 	for {
 		line, err := s.reader.ReadString('\n')
 		if err == io.EOF && len(line) == 0 && len(fields)+len(lines) == 0 && s.reply.protocol == config.ProtocolGemini {
-			// 部分网关正常结束时没有 finishReason。仅在完整事件之后补一次来源。
-			if text := s.reply.footer(); text != "" {
-				data, _ := json.Marshal(text)
-				return fmt.Sprintf("data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":%s}]}}]}\n\n", data), nil
-			}
+			// 部分网关没有 finishReason；正常读完时收尾搜索记录。
+			s.reply.refs.finish()
 		}
 		if err != nil && (err != io.EOF || (len(line) == 0 && len(fields)+len(lines) == 0)) {
 			return "", err
@@ -137,13 +134,7 @@ func (s *searchStream) next() (string, error) {
 	}
 	raw := strings.Join(lines, "\n")
 	if raw == "[DONE]" && s.reply.protocol == config.ProtocolOpenAIChat {
-		if footer := s.reply.footer(); footer != "" {
-			chunk, err := sjson.Set(`{"choices":[{"index":0,"delta":{}}]}`, "choices.0.delta.content", footer)
-			if err != nil {
-				return "", err
-			}
-			return "data: " + chunk + "\n\ndata: [DONE]\n\n", nil
-		}
+		s.reply.refs.finish()
 	}
 	converted, err := s.reply.convert(raw, true)
 	if err != nil {
@@ -152,34 +143,16 @@ func (s *searchStream) next() (string, error) {
 	if converted == "" {
 		return "", nil
 	}
-	prefix := ""
-	if s.reply.protocol == config.ProtocolAnthropic && gjson.Get(raw, "type").String() == "message_delta" {
-		if footer := s.reply.footer(); footer != "" {
-			text, _ := json.Marshal(footer)
-			prefix = fmt.Sprintf("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":%d,\"content_block\":{\"type\":\"text\",\"text\":%s}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":%d}\n\n", s.reply.nextIndex, text, s.reply.nextIndex)
-		}
-	}
 	for _, line := range strings.Split(converted, "\n") {
 		fields = append(fields, "data: "+line)
 	}
-	return prefix + strings.Join(fields, "\n") + "\n\n", nil
+	return strings.Join(fields, "\n") + "\n\n", nil
 }
 
 type searchReply struct {
-	protocol  string
-	refs      webSources
-	sent      bool
-	hidden    map[int64]*strings.Builder
-	nextIndex int64
-}
-
-func (r *searchReply) footer() string {
-	if r.sent {
-		return ""
-	}
-	text := r.refs.markdown()
-	r.sent = text != ""
-	return text
+	protocol string
+	refs     webSources
+	hidden   map[int64]*strings.Builder
 }
 
 func (r *searchReply) convert(raw string, stream bool) (string, error) {
@@ -200,9 +173,7 @@ func (r *searchReply) convert(raw string, stream bool) (string, error) {
 			r.refs.cite(c.Get("title").String(), c.Get("url").String())
 		}
 		if !stream || choice.Get("finish_reason").String() != "" {
-			if text := r.footer(); text != "" {
-				return sjson.Set(raw, "choices.0."+key+".content", choice.Get(key+".content").String()+text)
-			}
+			r.refs.finish()
 		}
 	case config.ProtocolGemini:
 		// Gemini 3 可先返回服务端工具调用，groundingMetadata 则通常到最后一包才有。
@@ -231,9 +202,7 @@ func (r *searchReply) convert(raw string, stream bool) (string, error) {
 			}
 		}
 		if !stream || obj.Get("candidates.0.finishReason").String() != "" {
-			if text := r.footer(); text != "" {
-				return sjson.Set(raw, "candidates.0.content.parts.-1", map[string]string{"text": text})
-			}
+			r.refs.finish()
 		}
 	case config.ProtocolAnthropic:
 		if stream {
@@ -252,13 +221,7 @@ func (r *searchReply) convert(raw string, stream bool) (string, error) {
 		if obj.Get("stop_reason").String() == "pause_turn" {
 			return "", fmt.Errorf("Claude 联网搜索暂停，请继续提问")
 		}
-		if text := r.footer(); text != "" {
-			part, err := json.Marshal(map[string]string{"type": "text", "text": text})
-			if err != nil {
-				return "", err
-			}
-			blocks = append(blocks, part)
-		}
+		r.refs.finish()
 		if obj.Get("content").IsArray() {
 			return sjson.Set(raw, "content", blocks)
 		}
@@ -298,7 +261,6 @@ func (r *searchReply) claudeEvent(raw string, obj gjson.Result) (string, error) 
 	i := obj.Get("index").Int()
 	switch obj.Get("type").String() {
 	case "content_block_start":
-		r.nextIndex = max(r.nextIndex, i+1)
 		hide, err := r.claudeBlock(obj.Get("content_block"))
 		if err != nil {
 			return "", err
@@ -338,6 +300,7 @@ func (r *searchReply) claudeEvent(raw string, obj gjson.Result) (string, error) 
 		if obj.Get("delta.stop_reason").String() == "pause_turn" {
 			return "", fmt.Errorf("Claude 联网搜索暂停，请继续提问")
 		}
+		r.refs.finish()
 	}
 	return raw, nil
 }

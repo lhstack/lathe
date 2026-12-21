@@ -1840,6 +1840,10 @@ func (s *Service) applySearchAttachments(q store.Message, history []*schema.Mess
 		if !config.HasCapability(model.Capabilities, kind) {
 			return errors.New("搜索模型不支持这种附件，请关闭联网搜索或切换模型")
 		}
+		limit := config.ModelMediaLimit(kind)
+		if f.Bytes > limit {
+			return fmt.Errorf("附件%s已上传，但超过当前搜索模型的 %d MB 读取上限", quoteValue(f.Name), limit>>20)
+		}
 		data, err := s.files.Read(f)
 		if err != nil {
 			return fmt.Errorf("读取搜索附件失败：%w", err)

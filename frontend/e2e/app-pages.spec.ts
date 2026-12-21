@@ -2345,6 +2345,47 @@ for (const transport of ['wails', 'web'] as const) {
     expect(errors).toEqual([])
   })
 
+  test(`file picker and paste accept 200 MB and reject one byte more (${transport})`, async ({ page }) => {
+    const errors: string[] = []
+    page.on('pageerror', error => errors.push(error.message))
+    await page.addInitScript(() => {
+      // 让真实 FileReader 读取小夹具，只替换边界检查所用的大小，避免在假绑定中复制数百 MB。
+      const size = Object.getOwnPropertyDescriptor(Blob.prototype, 'size')!
+      Object.defineProperty(Blob.prototype, 'size', {
+        ...size,
+        get() {
+          if (this instanceof File && /^(at-limit|over-limit)-/.test(this.name)) {
+            return 200 * 1024 * 1024 + Number(this.name.startsWith('over-limit-'))
+          }
+          return size.get!.call(this)
+        },
+      })
+    })
+    await page.goto(`/e2e/app.html?queueSmoke&transport=${transport}`)
+    await expect(page.locator('.chat-turn-label')).toContainText('/ 100 轮')
+    await page.locator('.composer input[type=file]').setInputFiles([
+      { name: 'at-limit-upload.zip', mimeType: 'application/zip', buffer: Buffer.from('ok') },
+      { name: 'over-limit-upload.zip', mimeType: 'application/zip', buffer: Buffer.from('no') },
+    ])
+    const composer = page.locator('.composer')
+    const drafts = composer.locator('.composer-draft')
+    await expect(composer.getByRole('button', { name: '预览 at-limit-upload.zip' })).toBeVisible()
+    await expect(drafts).toHaveCount(1)
+    const warnings = page.locator('.ant-message-warning').filter({ hasText: '单个文件不能超过 200 MB' })
+    await expect(warnings).toHaveCount(1)
+    await expect(warnings).toHaveCount(0)
+    await page.locator('.composer textarea').evaluate(input => {
+      const clipboardData = new DataTransfer()
+      clipboardData.items.add(new File(['ok'], 'at-limit-paste.png', { type: 'image/png' }))
+      clipboardData.items.add(new File(['no'], 'over-limit-paste.wav', { type: 'audio/wav' }))
+      input.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData }))
+    })
+    await expect(composer.getByRole('button', { name: '预览 at-limit-paste.png' })).toBeVisible()
+    await expect(drafts).toHaveCount(2)
+    await expect(warnings).toHaveCount(1)
+    expect(errors).toEqual([])
+  })
+
   test(`file picker and HTML image paste keep non-image files (${transport})`, async ({ page }) => {
     const errors: string[] = []
     page.on('pageerror', error => errors.push(error.message))
@@ -2930,6 +2971,54 @@ for (const transport of ['wails', 'web'] as const) {
 }
 
 for (const transport of ['wails', 'web'] as const) {
+  test(`reply links containing tildes open without rewriting the URL (${transport})`, async ({ page, context }) => {
+    const errors: string[] = []
+    page.on('pageerror', (error) => errors.push(error.message))
+    const urls = [
+      'https://mobile.links.example.test/jobs/abc~~/',
+      'https://links.example.test/jobs/def~~/?category=it&sort=new#results',
+    ]
+    // Intercept the first request from any new tab; never visit an external site.
+    await context.route(/^https:\/\/(?:mobile\.)?links\.example\.test\//, (route) =>
+      route.fulfill({ contentType: 'text/html', body: '<title>External fixture</title>' }))
+    await page.setViewportSize({ width: 1440, height: 960 })
+    await page.goto(`/e2e/app.html?transport=${transport}&fourTurns=short`)
+    await expect(page.locator('.msg-assistant[data-turn="4"]')).toBeVisible()
+    await page.evaluate((addresses) => {
+      window.__e2eHandlers.OpenExternalURL = async () => undefined
+      const turn = { sessionId: 'e2e-session', userSeq: 9 }
+      window.__e2eEmit('agent:user', { ...turn, seq: 9, messageId: 'link-question', content: '查找岗位链接' })
+      window.__e2eEmit('agent:done', { ...turn, messageId: 'link-reply', seq: 10,
+        content: addresses.map((url, index) => `- [岗位 ${index + 1}](<${url}>)`).join('\n') })
+    }, urls)
+
+    for (const [index, url] of urls.entries()) {
+      const link = page.getByRole('link', { name: `岗位 ${index + 1}`, exact: true })
+      await expect(link).toHaveAttribute('href', url)
+      if (transport === 'web') {
+        const [popup] = await Promise.all([page.waitForEvent('popup'), link.click()])
+        await expect(popup).toHaveURL(url)
+        await popup.close()
+      } else {
+        await link.click()
+        await expect.poll(() => page.evaluate(() => window.__e2eCalls
+          .filter((call) => call.method === 'OpenExternalURL').map((call) => call.args[0]))).toEqual(urls.slice(0, index + 1))
+      }
+    }
+    if (transport === 'web') {
+      expect(await page.evaluate(() => window.__e2eCalls.some((call) => call.method === 'OpenExternalURL'))).toBe(false)
+    } else {
+      await page.evaluate(() => {
+        window.__e2eHandlers.OpenExternalURL = async () => { throw new Error('默认浏览器未配置') }
+      })
+      await page.getByRole('link', { name: '岗位 1', exact: true }).click()
+      await expect(page.getByText('打开链接失败：默认浏览器未配置')).toBeVisible()
+    }
+    expect(errors).toEqual([])
+  })
+}
+
+for (const transport of ['wails', 'web'] as const) {
   test(`native web search updates one card and exposes searchable sources in the trace (${transport})`, async ({ page }, info) => {
     const errors: string[] = []
     page.on('pageerror', (error) => errors.push(error.message))
@@ -2965,11 +3054,9 @@ for (const transport of ['wails', 'web'] as const) {
     const source = card.getByRole('link', { name: /气象公报/ })
     await expect(source).toHaveAttribute('href', 'https://example.org/weather')
     if (transport === 'wails') {
-      await page.evaluate(() => {
-        Object.assign(window.runtime!, { BrowserOpenURL: (url: string) => window.__e2eCalls.push({ method: 'openURL', args: [url] }) })
-      })
+      await page.evaluate(() => { window.__e2eHandlers.OpenExternalURL = async () => undefined })
       await source.click()
-      expect(await page.evaluate(() => window.__e2eCalls.find(c => c.method === 'openURL')?.args)).toEqual(['https://example.org/weather'])
+      expect(await page.evaluate(() => window.__e2eCalls.find(c => c.method === 'OpenExternalURL')?.args)).toEqual(['https://example.org/weather'])
     } else {
       await expect(source).toHaveAttribute('target', '_blank')
       await expect(source).toHaveAttribute('rel', 'noopener noreferrer')
@@ -3024,5 +3111,125 @@ for (const transport of ['wails', 'web'] as const) {
     await expect(card).toContainText('供应商未返回搜索词')
     await expect(card).toContainText('保存的链接')
     await expect(card).not.toContainText('后台查询')
+  })
+}
+
+for (const transport of ['wails', 'web'] as const) {
+  test(`file downloads follow the desktop directory picker or browser (${transport})`, async ({ page }) => {
+    const errors: string[] = []
+    page.on('pageerror', (error) => errors.push(error.message))
+    await page.setViewportSize({ width: 1440, height: 960 })
+    await page.goto(`/e2e/app.html?fourTurns=short&transport=${transport}`)
+    await expect(page.locator('.msg-assistant[data-turn="4"]')).toBeVisible()
+    await page.evaluate(() => {
+      const api = window.__e2eHandlers
+      api.BrowseDirectories = async (path) => ({ path: path || '/home/test', parent: '/', dirs: [{ name: 'Downloads', path: '/home/test/Downloads' }] })
+      api.SaveFileSystemDownload = async (_paths, directory) => {
+        if (directory === '/home/test') throw new Error('文件已存在')
+        return `${directory}/src.zip`
+      }
+      api.SaveWorkspaceDownload = async (_id, _paths, directory) => `${directory}/selected-items.zip`
+      api.SavePreviewDownload = async (_id, _path, directory) => `${directory}/README.md`
+      api.FileSystemDownload = async () => ({ name: 'src.zip', mimeType: 'application/zip', data: btoa('fixture') })
+      api.DownloadWorkspace = async () => ({ name: 'README.md', mimeType: 'text/plain', data: btoa('original workspace file') })
+      api.DownloadPreviewWorkspace = async () => ({ name: 'README.md', mimeType: 'text/plain', data: btoa('original Markdown resource') })
+      const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/lNUAAAAASUVORK5CYII='
+      api.ReadWorkspaceBinary = async (_session, path) => ({ path, dataUrl: `data:image/png;base64,${png}`, mimeType: 'image/png', size: 68, truncated: false })
+      api.WorkspacePathInfo = async () => ({ exists: true, isDir: false, size: 68 })
+    })
+
+    const singleDownload = /(?:^|\s)下载$/
+    const picker = page.getByRole('dialog', { name: '选择下载目录' })
+    const calls = () => page.evaluate(() => window.__e2eCalls.filter(c => /Download/.test(c.method)))
+    const download = async (action: Locator, filename: string) => {
+      if (transport === 'web') {
+        const [file] = await Promise.all([page.waitForEvent('download'), action.click()])
+        expect(file.suggestedFilename()).toBe(filename)
+        const stream = await file.createReadStream()
+        const chunks: Buffer[] = []
+        for await (const chunk of stream) chunks.push(Buffer.from(chunk))
+        return Buffer.concat(chunks).toString()
+      }
+      await action.click()
+      await expect(picker).toBeVisible()
+    }
+    const save = () => picker.getByRole('button', { name: '保存到此目录' }).click()
+
+    await page.getByRole('button', { name: '文件', exact: true }).click()
+    await page.locator('tr[data-row-key="/workspace/src"]').click()
+    const zip = page.getByRole('button', { name: '压缩下载' })
+    const zipBytes = await download(zip, 'src.zip')
+    if (transport === 'wails') {
+      await picker.getByRole('button', { name: /取\s*消/ }).click()
+      expect(await calls()).toEqual([])
+      await download(zip, 'src.zip')
+      await save()
+      await expect(picker).toContainText('保存下载失败：文件已存在')
+      await picker.getByRole('button', { name: /Downloads$/ }).click()
+      await save()
+      await expect(picker).toBeHidden()
+      await expect(page.getByText('已保存到：/home/test/Downloads/src.zip')).toBeVisible()
+    } else expect(zipBytes).toBe('fixture')
+
+    await page.getByRole('button', { name: '对话', exact: true }).click()
+    await page.locator('.chat-head-actions .composer-icon-btn').first().click()
+    const readme = page.locator('.files-row').filter({ hasText: 'README.md' })
+    if (transport === 'wails') {
+      await readme.click()
+      await page.locator('.files-row').filter({ hasText: 'src' }).click({ modifiers: ['ControlOrMeta'] })
+    }
+    await readme.click({ button: 'right' })
+    const sessionBytes = await download(page.getByRole('menuitem', { name: transport === 'wails' ? /压缩并下载 2 项$/ : singleDownload }), 'README.md')
+    if (transport === 'wails') {
+      await save()
+      await expect(picker).toBeHidden()
+    } else expect(sessionBytes).toBe('original workspace file')
+    await page.locator('.ant-drawer-close').click()
+    await page.evaluate(() => {
+      const turn = { sessionId: 'e2e-session', userSeq: 9 }
+      window.__e2eEmit('agent:user', { ...turn, seq: 9, messageId: 'download-question', content: '查看文件' })
+      window.__e2eEmit('agent:done', { ...turn, seq: 10, messageId: 'download-reply', content: '[项目说明](README.md)\n\n![本地图示](photo.png)' })
+    })
+
+    const link = page.getByRole('link', { name: '项目说明' })
+    await link.click({ button: 'right' })
+    const original = await download(page.getByRole('menuitem', { name: singleDownload }), 'README.md')
+    if (transport === 'wails') {
+      await save()
+      await expect(picker).toBeHidden()
+    } else expect(original).toBe('original Markdown resource')
+
+    await link.click()
+    const preview = page.getByRole('dialog').filter({ hasText: 'README.md' })
+    await expect(preview).toBeVisible()
+    const fullFile = await download(preview.getByRole('button', { name: singleDownload }), 'README.md')
+    if (transport === 'wails') {
+      await save()
+      await expect(picker).toBeHidden()
+      await preview.locator('.ant-modal-close').click()
+      await page.locator('.md-media-image-frame').filter({ has: page.getByRole('img', { name: '本地图示' }) }).click()
+      await page.locator('.ant-image-preview-img').click({ button: 'right' })
+      await download(page.getByRole('menuitem', { name: singleDownload }), 'photo.png')
+      await save()
+      await expect(picker).toBeHidden()
+      expect(await calls()).toEqual([
+        { method: 'SaveFileSystemDownload', args: [['/workspace/src'], '/home/test'] },
+        { method: 'SaveFileSystemDownload', args: [['/workspace/src'], '/home/test/Downloads'] },
+        { method: 'SaveWorkspaceDownload', args: ['e2e-session', ['README.md', 'src'], '/home/test/Downloads'] },
+        { method: 'SavePreviewDownload', args: ['e2e-session', 'README.md', '/home/test/Downloads'] },
+        { method: 'SavePreviewDownload', args: ['e2e-session', 'README.md', '/home/test/Downloads'] },
+        { method: 'SavePreviewDownload', args: ['e2e-session', 'photo.png', '/home/test/Downloads'] },
+      ])
+    } else {
+      expect(fullFile).toBe('original Markdown resource')
+      await expect(picker).toHaveCount(0)
+      expect(await calls()).toEqual([
+        { method: 'FileSystemDownload', args: [['/workspace/src']] },
+        { method: 'DownloadWorkspace', args: ['e2e-session', 'README.md'] },
+        { method: 'DownloadPreviewWorkspace', args: ['e2e-session', 'README.md'] },
+        { method: 'DownloadPreviewWorkspace', args: ['e2e-session', 'README.md'] },
+      ])
+    }
+    expect(errors).toEqual([])
   })
 }

@@ -1,9 +1,6 @@
 package filesystem
 
 import (
-	"archive/zip"
-	"bytes"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -53,11 +50,7 @@ type Preview struct {
 	Binary     bool   `json:"binary"`
 	Truncated  bool   `json:"truncated"`
 }
-type Download struct {
-	Name     string `json:"name"`
-	MimeType string `json:"mimeType"`
-	Data     string `json:"data"`
-}
+type Download = fileops.DownloadContent
 
 func canonicalDirectory(raw string) (string, error) {
 	path := strings.TrimSpace(raw)
@@ -394,136 +387,47 @@ func copyEntry(source, destination string) error {
 	return os.Chtimes(destination, info.ModTime(), info.ModTime())
 }
 
-func CreateDownload(rawPaths []string) (Download, error) {
+func CreateDownload(paths []string) (Download, error) {
+	download, err := PlanDownload(paths)
+	if err != nil {
+		return Download{}, err
+	}
+	return download.Content()
+}
+
+func PlanDownload(rawPaths []string) (fileops.Download, error) {
 	if len(rawPaths) == 0 || len(rawPaths) > maxSelection {
-		return Download{}, errors.New("下载项目数量无效")
+		return fileops.Download{}, errors.New("下载项目数量无效")
 	}
 	paths := make([]string, 0, len(rawPaths))
+	var singleFile bool
 	for _, raw := range rawPaths {
 		if strings.TrimSpace(raw) == "" {
-			return Download{}, errors.New("下载路径不能为空")
+			return fileops.Download{}, errors.New("下载路径不能为空")
 		}
 		abs, err := filepath.Abs(raw)
 		if err != nil {
-			return Download{}, err
+			return fileops.Download{}, err
 		}
 		info, err := os.Lstat(abs)
 		if err != nil {
-			return Download{}, err
+			return fileops.Download{}, err
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
-			return Download{}, fmt.Errorf("拒绝下载符号链接：%s", filepath.Base(abs))
+			return fileops.Download{}, fmt.Errorf("拒绝下载符号链接：%s", filepath.Base(abs))
 		}
+		if !info.IsDir() && !info.Mode().IsRegular() {
+			return fileops.Download{}, fmt.Errorf("「%s」不是普通文件，无法下载", filepath.Base(abs))
+		}
+		singleFile = len(rawPaths) == 1 && !info.IsDir()
 		paths = append(paths, abs)
 	}
-	if len(paths) == 1 {
-		info, err := os.Stat(paths[0])
-		if err != nil {
-			return Download{}, err
-		}
-		if !info.IsDir() {
-			data, err := os.ReadFile(paths[0])
-			if err != nil {
-				return Download{}, err
-			}
-			if len(data) > maxArchiveBytes {
-				return Download{}, errors.New("单文件下载超过 64 MiB 限制")
-			}
-			return Download{Name: filepath.Base(paths[0]), MimeType: "application/octet-stream", Data: base64.StdEncoding.EncodeToString(data)}, nil
-		}
-	}
-	var buf bytes.Buffer
-	zw := zip.NewWriter(&buf)
-	names := map[string]bool{}
-	for _, path := range paths {
-		info, err := os.Lstat(path)
-		if err != nil {
-			_ = zw.Close()
-			return Download{}, err
-		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			_ = zw.Close()
-			return Download{}, fmt.Errorf("拒绝将符号链接打包下载：%s", filepath.Base(path))
-		}
-		base := filepath.Base(path)
-		if info.IsDir() {
-			err = filepath.WalkDir(path, func(file string, entry os.DirEntry, walkErr error) error {
-				if walkErr != nil {
-					return walkErr
-				}
-				if entry.Type()&os.ModeSymlink != 0 {
-					return nil
-				}
-				rel, e := filepath.Rel(filepath.Dir(path), file)
-				if e != nil {
-					return e
-				}
-				return addZipEntry(zw, &buf, names, file, filepath.ToSlash(rel), entry.IsDir())
-			})
-		} else {
-			err = addZipEntry(zw, &buf, names, path, base, false)
-		}
-		if err != nil {
-			_ = zw.Close()
-			return Download{}, fmt.Errorf("压缩下载失败：%w", err)
-		}
-	}
-	if err := zw.Close(); err != nil {
-		return Download{}, err
+	if singleFile {
+		return fileops.FileDownload(paths[0], maxArchiveBytes), nil
 	}
 	name := filepath.Base(paths[0])
 	if len(paths) > 1 {
 		name = "selected-items"
 	}
-	name += ".zip"
-	return Download{Name: name, MimeType: "application/zip", Data: base64.StdEncoding.EncodeToString(buf.Bytes())}, nil
-}
-
-func addZipEntry(zw *zip.Writer, buf *bytes.Buffer, names map[string]bool, path, name string, isDir bool) error {
-	if len(names) >= maxArchiveEntries {
-		return errors.New("压缩包项目数量超过 100000 项限制")
-	}
-	if buf.Len() > maxArchiveBytes {
-		return errors.New("压缩包超过 256 MiB 限制")
-	}
-	name = filepath.ToSlash(name)
-	if isDir {
-		name += "/"
-	}
-	if names[name] {
-		return fmt.Errorf("压缩包内有重名项目：%s", name)
-	}
-	names[name] = true
-	info, err := os.Lstat(path)
-	if err != nil {
-		return err
-	}
-	header, err := zip.FileInfoHeader(info)
-	if err != nil {
-		return err
-	}
-	header.Name = name
-	if !isDir {
-		header.Method = zip.Deflate
-	}
-	w, err := zw.CreateHeader(header)
-	if err != nil {
-		return err
-	}
-	if isDir {
-		return nil
-	}
-	file, err := os.Open(path)
-	if err != nil {
-		return err
-	}
-	_, copyErr := io.Copy(w, io.LimitReader(file, int64(maxArchiveBytes-buf.Len())+1))
-	closeErr := file.Close()
-	if copyErr != nil {
-		return copyErr
-	}
-	if buf.Len() > maxArchiveBytes {
-		return errors.New("压缩包超过 256 MiB 限制")
-	}
-	return closeErr
+	return fileops.ZipDownload(name+".zip", paths, false, maxArchiveBytes, maxArchiveEntries), nil
 }

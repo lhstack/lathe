@@ -11,12 +11,9 @@ import { backend } from '../api/backend'
 import { actionError } from './errors'
 import type { AttachmentDraft, AttachmentView } from '../types/chat'
 
-const MAX_FILE_BYTES = 32 << 20
-
-/** 体积上限（字节），与 internal/config 的分档上限保持一致。 */
-export const MAX_IMAGE_BYTES = 8 << 20
-export const MAX_VIDEO_BYTES = 32 << 20
-export const MAX_AUDIO_BYTES = 16 << 20
+/** 粘贴和文件选择共用的单文件上限，与后端 config.MaxAttachmentBytes 对齐。 */
+export const MAX_ATTACHMENT_BYTES = 200 * 1024 * 1024
+const MAX_ATTACHMENT_MB = MAX_ATTACHMENT_BYTES / (1024 * 1024)
 
 /** 按 MIME 推断模态；未知类型返回空串。 */
 export function kindOf(mimeType: string): 'image' | 'video' | 'audio' | '' {
@@ -26,28 +23,13 @@ export function kindOf(mimeType: string): 'image' | 'video' | 'audio' | '' {
   return ''
 }
 
-/** 返回某个模态的体积上限，与后端 config.AttachmentLimit 对齐。 */
-export function limitOf(kind: ReturnType<typeof kindOf>): number {
-  switch (kind) {
-    case 'image':
-      return MAX_IMAGE_BYTES
-    case 'video':
-      return MAX_VIDEO_BYTES
-    case 'audio':
-      return MAX_AUDIO_BYTES
-    default:
-      return MAX_FILE_BYTES
-  }
-}
-
 /** 校验文件是否为受支持的附件；不支持时返回面向用户的中文原因。 */
 export function checkAttachmentFile(file: File): string | null {
-  const limit = limitOf(kindOf(file.type))
   if (file.size === 0) {
     return '文件内容为空'
   }
-  if (file.size > limit) {
-    return `单个文件不能超过 ${limit >> 20} MB，当前 ${(file.size / (1 << 20)).toFixed(1)} MB`
+  if (file.size > MAX_ATTACHMENT_BYTES) {
+    return `单个文件不能超过 ${MAX_ATTACHMENT_MB} MB，当前 ${formatBytes(file.size)}`
   }
   return null
 }
@@ -178,7 +160,8 @@ function embeddedImage(src: string, index: number): File {
   if (!header) throw new Error('不支持的剪贴板图片格式')
   const mime = header[1].toLowerCase()
   const encoded = src.slice(header[0].length).replace(/\s/g, '')
-  if (encoded.length > Math.ceil(MAX_IMAGE_BYTES / 3) * 4) throw new Error('剪贴板图片超过 8 MB')
+  const oversize = `剪贴板图片超过 ${MAX_ATTACHMENT_MB} MB`
+  if (encoded.length > Math.ceil(MAX_ATTACHMENT_BYTES / 3) * 4) throw new Error(oversize)
   let binary: string
   try {
     binary = atob(encoded)
@@ -186,7 +169,7 @@ function embeddedImage(src: string, index: number): File {
     throw new Error('剪贴板图片数据不完整')
   }
   if (!binary.length) throw new Error('剪贴板图片为空')
-  if (binary.length > MAX_IMAGE_BYTES) throw new Error('剪贴板图片超过 8 MB')
+  if (binary.length > MAX_ATTACHMENT_BYTES) throw new Error(oversize)
   const bytes = new Uint8Array(binary.length)
   for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
   return new File([bytes], `粘贴图片-${index}.${mime.slice(6)}`, { type: mime })

@@ -4,12 +4,15 @@ package main
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"testing"
+
+	"lathe/internal/config"
 )
 
 func TestWebHandlerScopesAPIToTokenAndOrigin(t *testing.T) {
@@ -47,7 +50,7 @@ func TestWebHandlerScopesAPIToTokenAndOrigin(t *testing.T) {
 	if err := json.Unmarshal([]byte(body), &protocols); err != nil || len(protocols) == 0 {
 		t.Fatalf("Protocols body=%q err=%v", body, err)
 	}
-	for _, method := range []string{"Quit", "RevealWorkspace", "RevealWorkspaceEntry"} {
+	for _, method := range []string{"Quit", "RevealWorkspace", "RevealWorkspaceEntry", "OpenExternalURL", "SaveFileSystemDownload", "SaveWorkspaceDownload", "SavePreviewDownload"} {
 		if status, _ := call("https://"+host, "Bearer secret", method); status != http.StatusNotFound {
 			t.Fatalf("%s must not be exposed, status=%d", method, status)
 		}
@@ -143,5 +146,29 @@ func TestWebRPCRejectsWrongArgumentCount(t *testing.T) {
 	mux.ServeHTTP(response, req)
 	if response.Code != http.StatusBadRequest {
 		t.Fatalf("status=%d body=%q", response.Code, response.Body.String())
+	}
+}
+
+func TestWebRPCBodyLimitAllowsBase64Attachment(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/call/{method}", webRPC(NewApp(nil, nil)))
+	for _, test := range []struct {
+		method string
+		length int64
+		status int
+	}{
+		{"SendTrackedMessage", int64(base64.StdEncoding.EncodedLen(config.MaxAttachmentBytes)) + 1024, http.StatusBadRequest},
+		{"EditQueuedMessage", int64(base64.StdEncoding.EncodedLen(config.MaxAttachmentBytes)) + 1024, http.StatusBadRequest},
+		{"SendTrackedMessageWithOptions", webAttachmentRequestBytes + 1, http.StatusRequestEntityTooLarge},
+		{"SetSessionPinned", (128 << 20) + 1, http.StatusRequestEntityTooLarge},
+	} {
+		// 用参数数量错误的短请求探测是否通过了 Content-Length 门槛，不分配整个请求体。
+		req := httptest.NewRequest(http.MethodPost, "/api/call/"+test.method, bytes.NewBufferString("[]"))
+		req.ContentLength = test.length
+		response := httptest.NewRecorder()
+		mux.ServeHTTP(response, req)
+		if response.Code != test.status {
+			t.Errorf("%s: status=%d want %d body=%q", test.method, response.Code, test.status, response.Body.String())
+		}
 	}
 }

@@ -1,24 +1,16 @@
 package tools
 
 import (
-	"archive/zip"
-	"bytes"
-	"encoding/base64"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
 
+	"lathe/internal/fileops"
 	"lathe/internal/textfile"
 )
 
-// DownloadContent carries a file or ZIP archive across the Wails bridge.
-type DownloadContent struct {
-	Name     string `json:"name"`
-	MimeType string `json:"mimeType"`
-	Data     string `json:"data"` // base64
-}
+type DownloadContent = fileops.DownloadContent
 
 // ResolveWorkspaceEntry 返回文件列表中条目的绝对路径，供系统文件管理器选中。
 // 与 Markdown 预览不同，不能定位工作区外的路径或打开工作区根的上级目录。
@@ -163,101 +155,60 @@ func (b *Browser) Move(paths []string, destination string) error {
 	return nil
 }
 
-// Download reads a file as-is or packages a directory into a ZIP archive.
+// Download reads a file as-is or packages a directory for browser download.
 func (b *Browser) Download(raw string) (DownloadContent, error) {
-	abs, err := b.workspace.resolve(raw)
+	download, err := b.PlanDownload([]string{raw})
 	if err != nil {
 		return DownloadContent{}, err
 	}
-	info, err := os.Stat(abs)
-	if err != nil {
-		return DownloadContent{}, err
-	}
-	name := filepath.Base(abs)
-	if !info.IsDir() {
-		data, err := os.ReadFile(abs)
-		if err != nil {
-			return DownloadContent{}, err
-		}
-		return DownloadContent{Name: name, MimeType: "application/octet-stream", Data: base64.StdEncoding.EncodeToString(data)}, nil
-	}
-	var buf bytes.Buffer
-	zw := zip.NewWriter(&buf)
-	err = filepath.WalkDir(abs, func(path string, entry os.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if entry.Type()&os.ModeSymlink != 0 {
-			return nil
-		}
-		rel, err := filepath.Rel(abs, path)
-		if err != nil {
-			return err
-		}
-		if rel == "." {
-			return nil
-		}
-		rel = filepath.ToSlash(rel)
-		if entry.IsDir() {
-			rel += "/"
-		}
-		fileInfo, err := entry.Info()
-		if err != nil {
-			return err
-		}
-		header, err := zip.FileInfoHeader(fileInfo)
-		if err != nil {
-			return err
-		}
-		header.Name = rel
-		if !entry.IsDir() {
-			header.Method = zip.Deflate
-		}
-		writer, err := zw.CreateHeader(header)
-		if err != nil {
-			return err
-		}
-		if entry.IsDir() {
-			return nil
-		}
-		file, err := os.Open(path)
-		if err != nil {
-			return err
-		}
-		_, copyErr := io.Copy(writer, file)
-		closeErr := file.Close()
-		if copyErr != nil {
-			return copyErr
-		}
-		return closeErr
-	})
-	if err != nil {
-		_ = zw.Close()
-		return DownloadContent{}, fmt.Errorf("打包目录失败: %w", err)
-	}
-	if err := zw.Close(); err != nil {
-		return DownloadContent{}, err
-	}
-	return DownloadContent{Name: name + ".zip", MimeType: "application/zip", Data: base64.StdEncoding.EncodeToString(buf.Bytes())}, nil
+	return download.Content()
 }
 
-// DownloadPreview reads an existing preview reference, including absolute paths outside the workspace.
-// It is deliberately file-only; directory references are opened in the file manager instead.
+// PlanDownload enforces the session workspace boundary for each selected entry.
+func (b *Browser) PlanDownload(rawPaths []string) (fileops.Download, error) {
+	if len(rawPaths) == 0 {
+		return fileops.Download{}, fmt.Errorf("请选择下载项目")
+	}
+	paths := make([]string, 0, len(rawPaths))
+	for _, raw := range rawPaths {
+		abs, err := b.workspace.resolve(raw)
+		if err != nil {
+			return fileops.Download{}, err
+		}
+		info, err := os.Stat(abs)
+		if err != nil {
+			return fileops.Download{}, err
+		}
+		if !info.IsDir() && !info.Mode().IsRegular() {
+			return fileops.Download{}, fmt.Errorf("「%s」不是普通文件，无法下载", raw)
+		}
+		if len(rawPaths) == 1 {
+			if info.IsDir() {
+				return fileops.ZipDownload(filepath.Base(abs)+".zip", []string{abs}, true, 0, 0), nil
+			}
+			return fileops.FileDownload(abs, 0), nil
+		}
+		paths = append(paths, abs)
+	}
+	return fileops.ZipDownload("selected-items.zip", paths, false, 0, 0), nil
+}
+
 func (b *Browser) DownloadPreview(raw string) (DownloadContent, error) {
-	abs, isDir, err := b.ResolveAccessiblePreviewPath(raw)
+	download, err := b.PlanPreviewDownload(raw)
 	if err != nil {
 		return DownloadContent{}, err
 	}
-	if isDir {
-		return DownloadContent{}, fmt.Errorf("目录不能作为文件下载")
-	}
-	data, err := os.ReadFile(abs)
+	return download.Content()
+}
+
+// PlanPreviewDownload allows explicitly referenced files outside the workspace, as previews do.
+func (b *Browser) PlanPreviewDownload(raw string) (fileops.Download, error) {
+	abs, isDir, err := b.ResolveAccessiblePreviewPath(raw)
 	if err != nil {
-		return DownloadContent{}, fmt.Errorf("读取「%s」失败：%w", raw, err)
+		return fileops.Download{}, err
 	}
-	return DownloadContent{
-		Name:     filepath.Base(abs),
-		MimeType: "application/octet-stream",
-		Data:     base64.StdEncoding.EncodeToString(data),
-	}, nil
+	if isDir {
+		return fileops.Download{}, fmt.Errorf("目录不能作为文件下载")
+	}
+	return fileops.FileDownload(abs, 0), nil
 }

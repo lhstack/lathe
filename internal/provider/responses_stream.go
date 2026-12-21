@@ -167,7 +167,7 @@ func (s *responseStream) finish(result responses.Response) (*schema.Message, err
 	}
 	if s.webSearch {
 		s.refs.responses(result.Output)
-		msg.Content += s.refs.markdown()
+		s.refs.finish()
 	}
 	if s.reasoningSent {
 		msg.ReasoningContent = ""

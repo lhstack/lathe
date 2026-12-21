@@ -814,8 +814,9 @@ PowerShell 里写 `ls -la`、在 cmd 里写 `$(...)`：两边都跑不起来，�
    - 已注入的消息（`UserInputMultiContent` 非空）必须跳过，否则多轮迭代会把状态文本丢掉；
    - 内容**不落库、不回放**：本轮结束即丢，下一轮不再出现。
 
-单文件上限统一取 `config.AttachmentLimit`：图片 8 MiB、视频 32 MiB、音频 16 MiB、普通文件 32 MiB（`MaxFileBytes`）。
-媒体落盘与读取共用上限；普通文件可附上不代表可解析，读取边界由 `read_attachment` 单独校验。
+聊天中粘贴和选择文件共用 `config.MaxAttachmentBytes`（单个原始文件 200 MiB，不分模态），前端先提示，后端按解码后字节数校验。
+Web 附件 RPC 另设 320 MiB 的整请求上限（包含 Base64、JSON 和正文）。上传上限不等于模型读取上限：
+`config.ModelMediaLimit` 保留读入模型的图片 8 MiB、视频 32 MiB、音频 16 MiB；普通文件由 `read_attachment` 负责读取。
 
 前端约定：
 

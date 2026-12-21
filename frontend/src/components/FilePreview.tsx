@@ -14,6 +14,7 @@ import * as pdfjs from 'pdfjs-dist'
 import { highlightLines, languageForPath } from '../lib/highlight'
 import WorkspaceResourceContextMenu from './WorkspaceResourceContextMenu'
 import TextFileEditor, { type EditableTextFile } from './TextFileEditor'
+import { previewDownload, useDownload } from './DownloadProvider'
 
 export type WorkspacePreview = FileContent | BinaryContent
 const maxMediaBytes = 24 * 1024 * 1024
@@ -415,23 +416,8 @@ export function PreviewModal({ path, onClose, onDownload, children, width = 860 
  * 放在里面会让「点击正文路径」永远打不开（真实报障）。
  */
 export default function FilePreview({ path, line, sessionId, initial, onClose }: Props) {
-  const { message } = AntApp.useApp()
-  const download = async () => {
-    if (!path) return
-    try {
-      const binary = previewKind(path) !== 'text'
-      const item = binary ? await backend.readWorkspaceBinary(sessionId, path) : await backend.readWorkspaceFile(sessionId, path)
-      const blob = binary && 'dataUrl' in item
-        ? await (await fetch(item.dataUrl)).blob()
-        : new Blob([('content' in item ? item.content : '')], { type: 'application/octet-stream' })
-      const url = URL.createObjectURL(blob)
-      const anchor = document.createElement('a')
-      anchor.href = url
-      anchor.download = path.split(/[\\/]/).pop() || 'download'
-      anchor.click()
-      window.setTimeout(() => URL.revokeObjectURL(url), 1000)
-    } catch (err) { message.error(actionError('下载失败', err)) }
-  }
+  const requestDownload = useDownload()
+  const download = () => { if (path) requestDownload(previewDownload(sessionId, path)) }
   return (
     <PreviewModal path={path} onClose={onClose} onDownload={download}>
       {path && <FileContentView

@@ -39,6 +39,7 @@ import SkillsPanel from './pages/SkillsPanel'
 import UsagePanel from './pages/UsagePanel'
 import SettingsPage from './pages/SettingsPage'
 import FileSystemPage from './pages/FileSystemPage'
+import { DownloadProvider } from './components/DownloadProvider'
 import ContextPanel from './components/ContextPanel'
 import { useCommands } from './pages/useCommands'
 import SessionConfigPanel from './components/SessionConfigPanel'
@@ -149,6 +150,10 @@ function saveContextOpen(open: boolean): void {
 }
 
 export default function App() {
+  return <DownloadProvider><AppShell /></DownloadProvider>
+}
+
+function AppShell() {
   const [view, setView] = useState<ViewKey>('chat')
   // 保存期间也按会话隔离，立即发送或切换面板时仍用刚选的值。
   const [pendingWebSearch, setPendingWebSearch] = useState<Record<string, boolean>>({})

@@ -2,6 +2,7 @@ import React from 'react'
 import ReactDOM from 'react-dom/client'
 import { App as AntApp } from 'antd'
 import Markdown from '../src/components/Markdown'
+import { DownloadProvider } from '../src/components/DownloadProvider'
 import '../src/index.css'
 
 const png = 'https://media.test/probe.png'
@@ -19,9 +20,11 @@ const content = `![Probe image](${png})
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <AntApp>
+    <DownloadProvider>
     <main style={{ width: 360, padding: 24 }}>
       <Markdown content={content} sessionId="e2e-session" />
       <span data-testid="media-e2e-ready" />
     </main>
+    </DownloadProvider>
   </AntApp>,
 )
