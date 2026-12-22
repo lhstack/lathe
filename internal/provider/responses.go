@@ -165,13 +165,6 @@ func (m *responsesModel) request(messages []*schema.Message, opts []model.Option
 	if options.TopP != nil {
 		req.TopP = param.NewOpt(float64(*options.TopP))
 	}
-	if m.deepSeek && (m.webSearch || m.readURL) {
-		// 即使调用方重复绑定了本地函数，联网回合也只向供应商声明已授权的原生工具。
-		if len(options.AllowedToolNames) > 0 || (options.ToolChoice != nil && *options.ToolChoice == schema.ToolChoiceForced) {
-			return req, fmt.Errorf("provider: DeepSeek 联网时不能指定本地函数")
-		}
-		options.Tools = nil
-	}
 	if err := setResponseTools(&req, options); err != nil {
 		return req, err
 	}

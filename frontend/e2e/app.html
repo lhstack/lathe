@@ -39,7 +39,7 @@
           name: nativeMode === 'pro' ? 'deepseek-v4-pro' : 'deepseek-flash',
           reasoning: 'high', reasoningLevels: ['none', 'low', 'high', 'max'],
           capabilities: nativeMode === 'none' ? 'text' : nativeMode === 'read' ? 'text,read_url' : 'text,web_search,read_url',
-          supportedNativeTools: nativeMode === 'pro' ? ['web_search'] : ['web_search', 'read_url'], nativeToolsOnly: true,
+          supportedNativeTools: nativeMode === 'pro' ? ['web_search'] : ['web_search', 'read_url'], nativeToolsOnly: false,
         })
         Object.assign(session, { reasoning: 'high', enabledNativeTools: [] })
       }

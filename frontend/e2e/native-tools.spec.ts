@@ -28,7 +28,7 @@ for (const transport of ['wails', 'web'] as const) {
     await search.click()
     await expect(menu).toContainText('深度搜索')
     await expect(menu).toContainText('可关闭「联网搜索」')
-    await expect(menu).toContainText('不使用本地工具')
+    await expect(menu).not.toContainText('不使用本地工具')
     await expect(trigger).toHaveAccessibleName('联网工具，已开启 2 项')
     await page.screenshot({ path: info.outputPath(`native-tools-${transport}.png`), animations: 'disabled' })
     expect(await menu.evaluate(el => {

@@ -27,14 +27,14 @@ func TestDeepSeekRequestTools(t *testing.T) {
 		readURL bool
 		tools   []string
 	}{
-		{"deepseek-flash", true, true, []string{"deepseek_web_search", "deepseek_read_url"}},
-		{"deepseek-flash", true, false, []string{"deepseek_web_search"}},
-		{"deepseek-flash", false, true, []string{"deepseek_read_url"}},
-		{"gateway/custom-dsf", true, true, []string{"deepseek_web_search", "deepseek_read_url"}},
-		{"gateway/custom-dsf", true, false, []string{"deepseek_web_search"}},
-		{"gateway/custom-dsf", false, true, []string{"deepseek_read_url"}},
+		{"deepseek-flash", true, true, []string{"function", "deepseek_web_search", "deepseek_read_url"}},
+		{"deepseek-flash", true, false, []string{"function", "deepseek_web_search"}},
+		{"deepseek-flash", false, true, []string{"function", "deepseek_read_url"}},
+		{"gateway/custom-dsf", true, true, []string{"function", "deepseek_web_search", "deepseek_read_url"}},
+		{"gateway/custom-dsf", true, false, []string{"function", "deepseek_web_search"}},
+		{"gateway/custom-dsf", false, true, []string{"function", "deepseek_read_url"}},
 		{"gateway/custom-dsf", false, false, []string{"function"}},
-		{"deepseek-v4-pro", true, false, []string{"web_search"}},
+		{"deepseek-v4-pro", true, false, []string{"function", "web_search"}},
 		{"deepseek-flash", false, false, []string{"function"}},
 	} {
 		t.Run(fmt.Sprintf("%s/search=%t/readURL=%t", tc.model, tc.search, tc.readURL), func(t *testing.T) {
@@ -52,7 +52,9 @@ func TestDeepSeekRequestTools(t *testing.T) {
 					var got []string
 					for _, f := range body.Get("tools").Array() {
 						got = append(got, f.Get("type").String())
-						if f.Get("type").String() != "function" && f.Get("name").Exists() {
+						if f.Get("type").String() == "function" && f.Get("name").String() != "read" {
+							t.Errorf("missing bound function name: %s", f.Raw)
+						} else if f.Get("type").String() != "function" && f.Get("name").Exists() {
 							t.Errorf("unexpected native tool name: %s", f.Raw)
 						}
 					}
@@ -75,8 +77,8 @@ func TestDeepSeekRequestTools(t *testing.T) {
 				ModelName: tc.model, Reasoning: config.ReasoningHigh, WebSearch: tc.search, MaxOutputTokens: 2400,
 				ReadURL:        tc.readURL,
 				PromptCacheKey: "not-for-deepseek", Responses: config.ResponsesOptions{Transport: config.TransportWS, CacheTTL: "12h", Diagnostics: true}}
-			if creds.SearchOnly() != (tc.search || tc.readURL) {
-				t.Fatal("unexpected search mode")
+			if creds.SearchOnly() {
+				t.Fatal("DeepSeek should keep local tools on a native tool turn")
 			}
 			ids, err := ProbeModels(t.Context(), creds.Protocol, creds.BaseURL, creds.APIKey)
 			if err != nil || !slices.Equal(ids, []string{tc.model}) {
@@ -86,7 +88,6 @@ func TestDeepSeekRequestTools(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			// 联网时即使上层绑定了函数，也不能把它与原生工具混发。
 			m, err = m.WithTools([]*schema.ToolInfo{{Name: "read", Desc: "Read a file"}})
 			if err != nil {
 				t.Fatal(err)

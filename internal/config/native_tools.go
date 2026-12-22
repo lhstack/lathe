@@ -164,7 +164,7 @@ func (m NativeToolMap) Rules(legacy string) (map[string]NativeTools, error) {
 // NativeToolsOnly 表示应用在该模式下只注册托管工具，不混用本地函数。
 func NativeToolsOnly(protocol, model string) bool {
 	switch Protocol(protocol) {
-	case ProtocolOpenAIChat, ProtocolDeepSeekResponses:
+	case ProtocolOpenAIChat:
 		return true
 	case ProtocolGemini:
 		return strings.HasPrefix(strings.TrimPrefix(model, "models/"), "gemini-2")

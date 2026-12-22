@@ -58,14 +58,17 @@ func TestDeepSeekNativeToolSnapshots(t *testing.T) {
 			t.Errorf("wrong endpoint or model: %s %s", r.URL.Path, body.Get("model"))
 		}
 		// 引导不会把下一轮勾选的搜索加进当前执行。排队时的搜索也不跟随随后保存的偏好。
-		tools := body.Get("tools.#.type").Array()
+		if body.Get(`tools.#(name=="read").type`).String() != "function" {
+			t.Errorf("request %d: built-in read is missing", n)
+		}
 		want := map[int32]string{1: "deepseek_read_url", 2: "deepseek_read_url", 3: "deepseek_web_search", 4: "deepseek_read_url"}
-		if n == 5 {
-			if len(tools) == 0 || body.Get(`tools.#(type!="function")`).Exists() {
-				t.Error("ordinary turn inherited native tools")
+		native := body.Get(`tools.#(type!="function")#`).Array()
+		if expected := want[n]; expected == "" {
+			if len(native) != 0 {
+				t.Errorf("request %d inherited native tools: %v", n, native)
 			}
-		} else if len(tools) != 1 || tools[0].String() != want[n] {
-			t.Errorf("request %d: wrong tools %v", n, tools)
+		} else if len(native) != 1 || native[0].Get("type").String() != expected {
+			t.Errorf("request %d: wrong native tools %v", n, native)
 		}
 		if n == 1 {
 			duringFirst()

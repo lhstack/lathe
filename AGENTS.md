@@ -512,7 +512,7 @@ profile 或 PID 定向清理进程，**不得批量 `Stop-Process msedge`**。
 ### DeepSeek 官方 Responses
 
 - 供应商使用 `deepseek-responses`，默认 `https://api.deepseek.com`，复用 OpenAI Go SDK 的 HTTP 与 SSE；不下发 OpenAI 的缓存扩展、加密推理或 WebSocket 选项。
-- `deepseek-flash` 按本轮授权分别声明 `deepseek_web_search`、`deepseek_read_url`，`deepseek-v4-pro` 只声明 `web_search`。任一原生工具开启时不注册本地函数；全部关闭时保留普通函数工具。
+- `deepseek-flash` 按本轮授权分别声明 `deepseek_web_search`、`deepseek_read_url`，`deepseek-v4-pro` 只声明 `web_search`。开启原生工具不影响内置工具和 MCP；它们按原有审批策略执行，并以 `type: "function"` 与原生工具一同声明。
 - Flash 开启推理且同时声明两项时提示深度搜索；只读指定链接可关闭搜索、保留读取，不自动调整用户选择。网页由供应商处理，不在本地抓取或解码；`web_search_call` 和签名只在 SQLite 保存并按同一协议回放，界面只取步骤、页面和引用。
 - 只按终态 `usage.server_tool_use` 中的 `tool_search`、`tool_fetch`、`tool_image_search` 分别统计搜索、网页抓取与图片搜索；不根据步骤或引用推算，不把未上报算为零。失败和截断回合补记实际报告的次数。
 
