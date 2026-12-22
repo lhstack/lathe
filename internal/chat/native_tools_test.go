@@ -175,24 +175,7 @@ func TestDeepSeekFailedNativeUsage(t *testing.T) {
 				}
 				fmt.Fprintf(w, `data: {"type":"response.%s","response":{"status":"%s","error":{"code":"server_error","message":"interrupted"},"incomplete_details":{"reason":"max_output_tokens"},"usage":{"server_tool_use":{"tool_search":0,"tool_fetch":2,"tool_image_search":3}}}}`+"\n\n", terminal, terminal)
 			}))
-			t.Cleanup(server.Close)
-			t.Cleanup(s.Close)
-			if err := db.UpdateProvider(ctx, store.Provider{ID: "p1", Name: "native", Protocol: config.ProtocolDeepSeekResponses, BaseURL: server.URL}); err != nil {
-				t.Fatal(err)
-			}
-			model, err := db.CreateModel(ctx, store.Model{ID: "flash", ProviderID: "p1", Name: config.DeepSeekFlash, ContextWindow: 64000, Capabilities: "text,web_search"})
-			if err != nil {
-				t.Fatal(err)
-			}
-			settings, err := s.Settings(ctx)
-			if err != nil {
-				t.Fatal(err)
-			}
-			settings.WorkDir, settings.RetryMax = t.TempDir(), 0
-			if err := s.SaveSettings(ctx, settings); err != nil {
-				t.Fatal(err)
-			}
-			id := newSession(t, db, model.ID).ID
+			id := setupDeepSeekSearch(t, s, db, server)
 			opts := TurnOptions{NativeTools: config.NativeSearch}
 			if err := s.SendWithOptions(ctx, id, "test", "", "q", nil, opts); err != nil {
 				t.Fatal(err)
@@ -208,6 +191,105 @@ func TestDeepSeekFailedNativeUsage(t *testing.T) {
 				if err != nil || calls.Load() != int32(i+1) || counts.WebFetchRequests == nil || *counts.WebFetchRequests != 2 || counts.ImageSearchRequests == nil || *counts.ImageSearchRequests != 3 || counts.WebSearchRequests == nil || *counts.WebSearchRequests != 0 {
 					t.Fatalf("attempt %d: unexpected totals %+v, %v", i, counts, err)
 				}
+			}
+		})
+	}
+}
+
+func setupDeepSeekSearch(t *testing.T, s *Service, db *store.Store, server *httptest.Server) string {
+	t.Helper()
+	ctx := t.Context()
+	t.Cleanup(server.Close)
+	t.Cleanup(s.Close)
+	s.emitter = newEventBus()
+	if err := db.UpdateProvider(ctx, store.Provider{ID: "p1", Name: "native", Protocol: config.ProtocolDeepSeekResponses, BaseURL: server.URL}); err != nil {
+		t.Fatal(err)
+	}
+	model, err := db.CreateModel(ctx, store.Model{ID: "flash", ProviderID: "p1", Name: config.DeepSeekFlash, ContextWindow: 64000, Capabilities: "text,web_search"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings, err := s.Settings(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings.WorkDir, settings.RetryMax = t.TempDir(), 0
+	if err := s.SaveSettings(ctx, settings); err != nil {
+		t.Fatal(err)
+	}
+	return newSession(t, db, model.ID).ID
+}
+
+// 失败发生在首个助手片段前，已提交的引导在失败收尾时才追加到轮首之后。
+func TestRegenerateDeepSeekFailureBeforeFirstDelta(t *testing.T) {
+	for _, guide := range []bool{false, true} {
+		t.Run(fmt.Sprintf("steer=%t", guide), func(t *testing.T) {
+			ctx := t.Context()
+			s, db, _, _ := newTestService(t)
+			var calls atomic.Int32
+			var id string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, err := io.ReadAll(r.Body)
+				if err != nil || strings.Contains(string(body), "guidance-probe") {
+					t.Errorf("unexpected steering input or read failure: %v", err)
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				switch calls.Add(1) {
+				case 1:
+					if guide {
+						if err := s.SendTracked(ctx, id, "guidance-probe", "", "guide", nil, true); err != nil {
+							t.Error(err)
+						}
+					}
+					io.WriteString(w, `data: {"type":"response.web_search_call.in_progress","output_index":0}`+"\n\n")
+					io.WriteString(w, `data: {"type":"response.failed","response":{"status":"failed","error":{"code":"server_error","message":"previous failure"},"usage":{"server_tool_use":{"tool_search":2,"tool_fetch":3,"tool_image_search":0}}}}`+"\n\n")
+				case 2:
+					io.WriteString(w, `data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"regenerated-answer"}]}],"usage":{"input_tokens":100,"output_tokens":3,"total_tokens":103,"server_tool_use":{"tool_search":1}}}}`+"\n\n")
+				default:
+					t.Error("unexpected extra request")
+					http.Error(w, "no further calls expected", http.StatusBadRequest)
+				}
+			}))
+			id = setupDeepSeekSearch(t, s, db, server)
+			opts := TurnOptions{NativeTools: config.NativeSearch}
+			if err := s.SendWithOptions(ctx, id, "test", "", "q", nil, opts); err != nil {
+				t.Fatal(err)
+			}
+			waitIdleSession(t, s, id)
+			rows, err := db.ListMessages(ctx, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(rows) < 1 || (!guide && len(rows) != 1) || (guide && (len(rows) != 2 || rows[1].Role != store.RoleSteer)) {
+				t.Fatalf("unexpected failure history: %+v", rows)
+			}
+			head := rows[0]
+			if head.Role != "user" || head.Error == "" || len(head.Searches) == 0 || head.WebSearchRequests == nil || *head.WebSearchRequests != 2 ||
+				head.WebFetchRequests == nil || *head.WebFetchRequests != 3 || head.ImageSearchRequests == nil || *head.ImageSearchRequests != 0 {
+				t.Fatalf("missing failure on turn head: %+v", head)
+			}
+			opts.ExpectedUserID = head.ID
+			if err := s.RegenerateWithOptions(ctx, id, opts); err != nil {
+				t.Fatal(err)
+			}
+			waitIdleSession(t, s, id)
+			rows, err = db.ListMessages(ctx, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			u, err := db.UsageTotals(ctx, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if calls.Load() != 2 || len(rows) != 2 || rows[0].ID != head.ID || rows[0].Content != head.Content ||
+				rows[1].Role != "assistant" || rows[1].Content != "regenerated-answer" || rows[1].Error != "" {
+				t.Fatalf("redo: rows=%+v calls=%d", rows, calls.Load())
+			}
+			if rows[0].Error != "" || len(rows[0].Searches) != 0 || rows[0].ResponseCounters != (store.ResponseCounters{}) {
+				t.Errorf("old outcome retained: %+v", rows[0])
+			}
+			if u.WebSearchRequests == nil || *u.WebSearchRequests != 1 || u.WebFetchRequests != nil || u.ImageSearchRequests != nil {
+				t.Errorf("usage should include only the new answer: %+v", u)
 			}
 		})
 	}

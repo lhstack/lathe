@@ -105,12 +105,8 @@ func (s *Store) ListModelCapabilityPresets(ctx context.Context) ([]ModelCapabili
 	return presets, nil
 }
 
-type presetExecer interface {
-	ExecContext(context.Context, string, ...any) (sql.Result, error)
-}
-
 // 插入新预设；已删除的预设恢复为用户预设，已有可见预设不覆盖。
-func insertModelCapabilityPreset(ctx context.Context, db presetExecer, p ModelCapabilityPreset) (bool, error) {
+func insertModelCapabilityPreset(ctx context.Context, db execer, p ModelCapabilityPreset) (bool, error) {
 	res, err := db.ExecContext(ctx, `INSERT INTO model_capability_catalog
 		(model_id, label, aliases, context_window, max_output_tokens, capabilities, reasoning_levels, web_search_protocol, native_tools, edited)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
@@ -171,7 +167,7 @@ func (s *Store) UpdateModelCapabilityPreset(ctx context.Context, p ModelCapabili
 	return updateModelCapabilityPreset(ctx, s.db, p)
 }
 
-func updateModelCapabilityPreset(ctx context.Context, db presetExecer, p ModelCapabilityPreset) error {
+func updateModelCapabilityPreset(ctx context.Context, db execer, p ModelCapabilityPreset) error {
 	res, err := db.ExecContext(ctx, `UPDATE model_capability_catalog SET label = ?, aliases = ?,
 		context_window = ?, max_output_tokens = ?, capabilities = ?, reasoning_levels = ?,
 		web_search_protocol = ?, native_tools = ?, edited = 1 WHERE model_id = ? AND deleted = 0`, p.Label, p.Aliases, p.ContextWindow,

@@ -67,7 +67,7 @@ func (s *Service) validateModelReasoning(ctx context.Context, protocol, modelNam
 		return fmt.Errorf("读取模型推理档位：%w", err)
 	}
 	if !slices.Contains(ModelReasoningLevels(protocol, modelName, presets), level) {
-		return fmt.Errorf("推理级别%s不适用于当前模型%s，请重新选择或跟随默认", quoteValue(level), quoteValue(modelName))
+		return fmt.Errorf("推理级别%s不适用于当前模型%s，请重新选择推理级别或在「供应商」中修改模型默认值", quoteValue(level), quoteValue(modelName))
 	}
 	return nil
 }

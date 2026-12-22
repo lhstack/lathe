@@ -15,10 +15,10 @@ import (
 
 type testPersistentClock struct {
 	deadline, reason string
-	completed        bool
+	renew, completed bool
 }
 
-func (c *testPersistentClock) Begin(toolResults bool) bool { return toolResults }
+func (c *testPersistentClock) Begin() bool { return c.renew }
 func (c *testPersistentClock) Observe(deadline, reason string) {
 	c.deadline, c.reason = deadline, reason
 }
@@ -42,7 +42,7 @@ func TestPersistentReasoningSocketRenewal(t *testing.T) {
 		}
 		_, _, _ = conn.Read(ctx)
 	})
-	clock := &testPersistentClock{}
+	clock := &testPersistentClock{renew: true}
 	m.effort, m.clock = config.ReasoningPersistent, clock
 	call := schema.ToolCall{ID: "c", Type: "function", Function: schema.FunctionCall{Name: "read", Arguments: `{}`}}
 	msg, err := m.Generate(t.Context(), []*schema.Message{schema.AssistantMessage("", []schema.ToolCall{call}), schema.ToolMessage("ok", "c"), schema.UserMessage("继续")})

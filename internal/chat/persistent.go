@@ -94,7 +94,7 @@ func (c *reasoningClock) update(change func(*events.PersistentReasoning)) {
 	})
 }
 
-func (c *reasoningClock) Begin(toolResults bool) (renew bool) {
+func (c *reasoningClock) Begin() (renew bool) {
 	c.update(func(state *events.PersistentReasoning) {
 		// 同一请求断流重试：丢弃失败尝试的时钟预览，按相同输入重发一次变更。
 		// 若此前尚未提交，保留用户在流式等待期间刚登记的意向。
@@ -110,7 +110,9 @@ func (c *reasoningClock) Begin(toolResults bool) (renew bool) {
 			state.Status = "running"
 		}
 		c.before = new(*state)
-		renew = toolResults && state.Status == "tools" && state.Renewal == "queued"
+		// 只有本轮主模型的 Complete(true) 会进入 tools；下一次主请求就是
+		// 该批次的续跑，即便工具结果已被交接摘要替换或末尾追加了引导。
+		renew = state.Status == "tools" && state.Renewal == "queued"
 		if renew {
 			state.Renewal = "submitted"
 		}

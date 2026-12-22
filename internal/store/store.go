@@ -426,6 +426,11 @@ type Store struct {
 	db *sql.DB
 }
 
+// execer 让单条写入也能复用调用方的事务。
+type execer interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}
+
 // Open 打开（并在缺失时创建）数据目录下的 SQLite 数据库。
 func Open(dataDir string) (*Store, error) {
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
@@ -1850,10 +1855,20 @@ func deleteTurnTx(
 }
 
 // DeleteMessagesAfter 删除会话内序号大于 seq 的全部消息。
-//
-// 用于「重新生成」：丢弃上一轮的所有输出（含工具结果）后重跑，
-// 因此这些消息携带的 token 用量也会随之消失，累计统计会相应回退。
 func (s *Store) DeleteMessagesAfter(ctx context.Context, sessionID string, seq int64) error {
+	return s.truncateMessages(ctx, sessionID, seq, 0)
+}
+
+// ResetLastTurn 重做时保留轮首及同批任务结果，原子丢弃旧输出和轮首上的旧结局。
+// 首个助手片段前失败的回合也可能有后续引导，不能靠尾部是否为空判断结局存在哪里。
+func (s *Store) ResetLastTurn(ctx context.Context, sessionID string, turnSeq, inputEnd int64) error {
+	if turnSeq <= 0 || inputEnd < turnSeq {
+		return errors.New("store: invalid regeneration boundary")
+	}
+	return s.truncateMessages(ctx, sessionID, inputEnd, turnSeq)
+}
+
+func (s *Store) truncateMessages(ctx context.Context, sessionID string, seq, resetTurnSeq int64) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -1864,11 +1879,26 @@ func (s *Store) DeleteMessagesAfter(ctx context.Context, sessionID string, seq i
 	if err := tx.QueryRowContext(ctx, `SELECT MAX(summarized_until,summary_through) FROM sessions WHERE id=?`, sessionID).Scan(&through); err != nil {
 		return err
 	}
-	if seq < through {
+	if seq < through || (resetTurnSeq > 0 && resetTurnSeq <= through) {
 		return errors.New("store: cannot truncate summarized history")
+	}
+	if resetTurnSeq > 0 {
+		var latest int64
+		if err := tx.QueryRowContext(ctx, `SELECT seq FROM messages WHERE session_id = ?
+			AND role IN ('user', 'task') ORDER BY seq DESC LIMIT 1`, sessionID).Scan(&latest); err != nil {
+			return fmt.Errorf("store: read last turn: %w", err)
+		}
+		if latest != resetTurnSeq {
+			return errors.New("store: last turn changed before regeneration")
+		}
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM messages WHERE session_id = ? AND seq > ?`, sessionID, seq); err != nil {
 		return fmt.Errorf("store: delete messages after %d: %w", seq, err)
+	}
+	if resetTurnSeq > 0 {
+		if err := setEmptyTurnOutcome(ctx, tx, sessionID, resetTurnSeq, false, false, ""); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }
@@ -2704,7 +2734,11 @@ func (s *Store) SetMessageStopped(ctx context.Context, messageID string, stopped
 // SetEmptyTurnOutcome 在首个助手片段之前就结束时，状态归属本轮提问。
 // 不额外插入 assistant 消息，避免空内容进入下次请求的模型上下文。
 func (s *Store) SetEmptyTurnOutcome(ctx context.Context, sessionID string, userSeq int64, stopped, continued bool, failure string) error {
-	res, err := s.db.ExecContext(ctx, `UPDATE messages SET stopped = ?, continued = ?, error = ?, searches = '[]',
+	return setEmptyTurnOutcome(ctx, s.db, sessionID, userSeq, stopped, continued, failure)
+}
+
+func setEmptyTurnOutcome(ctx context.Context, db execer, sessionID string, userSeq int64, stopped, continued bool, failure string) error {
+	res, err := db.ExecContext(ctx, `UPDATE messages SET stopped = ?, continued = ?, error = ?, searches = '[]',
 		web_search_requests = NULL, web_fetch_requests = NULL, image_search_requests = NULL
 		WHERE session_id = ? AND seq = ? AND role IN ('user', 'task')`, stopped, continued, failure, sessionID, userSeq)
 	if err != nil {

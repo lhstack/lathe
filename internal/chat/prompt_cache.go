@@ -16,8 +16,8 @@ import (
 	"lathe/internal/store"
 )
 
-// 一轮固定同一份模型配置和已初始化的客户端。重做先准备成功再裁剪历史，
-// 避免删除回复后才发现设备文件无效，或校验、执行分别读取文件得到不同结果。
+// 一轮固定同一份通过校验的模型配置。普通发送在落库前解析，客户端仍在后台初始化；
+// 重做则先初始化成功再裁剪历史，避免配置或设备文件无效时丢失回复。
 type turnModel struct {
 	searchReady bool
 	clock       *reasoningClock
@@ -27,27 +27,39 @@ type turnModel struct {
 	client      model.ToolCallingChatModel
 }
 
-func (s *Service) prepareTurnModel(ctx context.Context, session store.Session, reasoning string, tools config.NativeTools) (*turnModel, error) {
+func (s *Service) resolveTurnModel(ctx context.Context, session store.Session, reasoning string, tools config.NativeTools) (*turnModel, error) {
+	// 显式覆盖优先于会话；两者都为空时 credentials 取模型默认值。只校验最终档位。
+	if reasoning == "" {
+		reasoning = strings.TrimSpace(session.Reasoning)
+	}
 	creds, selected, err := s.credentials(ctx, session.ProviderID, session.ModelID, reasoning)
 	if err != nil {
+		return nil, err
+	}
+	if err := s.validateModelReasoning(ctx, creds.Protocol, selected.Name, creds.Reasoning); err != nil {
 		return nil, err
 	}
 	if err := validateTurnTools(config.NativeToolsFor(creds.Protocol, creds.BaseURL), selected, tools); err != nil {
 		return nil, err
 	}
 	creds.SetNativeTools(tools)
+	return &turnModel{creds: creds, model: selected}, nil
+}
+
+func (s *Service) initTurnModel(ctx context.Context, sessionID string, turn *turnModel) error {
 	// 时钟只交给主客户端。保留干净的凭据，供独立的托管媒体请求复用。
-	clientCreds := creds
+	clientCreds := turn.creds
 	var clock *reasoningClock
-	if creds.Protocol == config.ProtocolOpenAIResponses && creds.Reasoning == config.ReasoningPersistent && creds.ProviderName != provider.MockProviderName {
-		clock = &reasoningClock{service: s, state: events.PersistentReasoning{SessionID: session.ID}}
+	if clientCreds.Protocol == config.ProtocolOpenAIResponses && clientCreds.Reasoning == config.ReasoningPersistent && clientCreds.ProviderName != provider.MockProviderName {
+		clock = &reasoningClock{service: s, state: events.PersistentReasoning{SessionID: sessionID}}
 		clientCreds.Clock = clock
 	}
-	client, err := s.newSessionModel(ctx, clientCreds, session.ID, "chat")
+	client, err := s.newSessionModel(ctx, clientCreds, sessionID, "chat")
 	if err != nil {
-		return nil, err
+		return err
 	}
-	return &turnModel{creds: creds, model: selected, client: client, clock: clock}, nil
+	turn.client, turn.clock = client, clock
+	return nil
 }
 
 // newSessionModel 在绑定工具和重试之前确定缓存键。离线模型和其他协议不依赖设备文件。

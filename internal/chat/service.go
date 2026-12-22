@@ -1090,38 +1090,30 @@ func (s *Service) send(ctx context.Context, sessionID, content, reasoning, local
 	if err != nil {
 		return err
 	}
-	reasoning = strings.TrimSpace(reasoning)
-	if err := s.verifySelection(ctx, session.ProviderID, session.ModelID, reasoning); err != nil {
-		return err
-	}
 	if err := validateAttachments(files); err != nil {
 		return err
 	}
-	// 只有可能独立开一轮的消息才按草稿的工具授权校验。引导在入队锁内
-	// 核对执行 ID 和实际模型，不受输入框里下一轮开关的影响。
-	if opts.SteerRunID == 0 {
-		if err := s.verifyTurnOptions(ctx, session, opts); err != nil {
-			return err
-		}
-		if err := s.checkSearchFiles(ctx, session, opts, files); err != nil {
-			return err
-		}
-	}
-	// 调用方未显式指定时，回落到会话级保存的推理级别。
-	if reasoning == "" {
-		reasoning = session.Reasoning
-	}
-
 	message := QueuedMessage{
 		Options:   opts,
 		Content:   content,
-		Reasoning: reasoning,
+		Reasoning: strings.TrimSpace(reasoning),
 		Files:     files,
 		LocalID:   localID,
 		Steer:     steer,
 		CreatedAt: time.Now(),
 	}
 
+	// 引导沿用正在执行的模型，不检查下一轮的默认档位或工具授权。
+	// 可能独立开一轮时，先按实际生效的配置校验，失败不能入队。
+	var selected *turnModel
+	if opts.SteerRunID != 0 {
+		err = s.verifySelection(ctx, session.ProviderID, session.ModelID, message.Reasoning)
+	} else {
+		selected, err = s.modelForMessage(ctx, session, message)
+	}
+	if err != nil {
+		return err
+	}
 	runCtx, err := s.enqueueOrClaim(ctx, sessionID, message)
 	if err != nil {
 		return err
@@ -1131,7 +1123,7 @@ func (s *Service) send(ctx context.Context, sessionID, content, reasoning, local
 	}
 
 	// 会话空闲：同步完成「校验后的准备工作」，错误才能返回给调用方。
-	if err := s.persistAndStart(ctx, runCtx, session, message); err != nil {
+	if err := s.persistAndStart(ctx, runCtx, session, message, selected); err != nil {
 		// 准备期间也可能收到新消息或引导，失败时继续处理队列。
 		s.finishRun(sessionID, context.WithoutCancel(ctx))
 		return err
@@ -1148,7 +1140,7 @@ type QueuedMessage struct {
 	taskVersion uint64
 	Options     TurnOptions
 	Content     string
-	Reasoning   string
+	Reasoning   string // 只保存显式覆盖；跟随默认时按实际开跑的会话和模型解析。
 	Files       []Attachment
 	// LocalID 是前端为这条消息生成的占位 id，落库后原样回传。
 	// 引导插队会改变落库顺序，因此配对不能只依赖到达顺序。
@@ -1307,11 +1299,29 @@ func summarizeQueuedContent(content string) string {
 	return string(runes[:maxQueuedContentRunes]) + "…"
 }
 
+func (s *Service) modelForMessage(ctx context.Context, session store.Session, message QueuedMessage) (*turnModel, error) {
+	selected, err := s.resolveTurnModel(ctx, session, message.Reasoning, message.Options.tools())
+	if err != nil {
+		return nil, err
+	}
+	if selected.creds.SearchOnly() {
+		if err := validateSearchFiles(selected.model, message.Files); err != nil {
+			return nil, err
+		}
+	}
+	return selected, nil
+}
+
 // persistAndStart 落库用户消息、准备历史并启动后台回合。
-func (s *Service) persistAndStart(ctx, runCtx context.Context, session store.Session, message QueuedMessage) error {
+func (s *Service) persistAndStart(ctx, runCtx context.Context, session store.Session, message QueuedMessage, selected *turnModel) error {
 	sessionID := session.ID
-	if err := s.checkSearchFiles(ctx, session, message.Options, message.Files); err != nil {
-		return err
+	if selected == nil {
+		// 队列不持有凭据。排队期间会话、模型默认值或预设可能已变，保存附件前重新校验。
+		var err error
+		selected, err = s.modelForMessage(ctx, session, message)
+		if err != nil {
+			return err
+		}
 	}
 	saved, err := s.saveAttachments(message.Files)
 	if err != nil {
@@ -1372,7 +1382,7 @@ func (s *Service) persistAndStart(ctx, runCtx context.Context, session store.Ses
 		return err
 	}
 
-	s.launch(runCtx, session, message.Reasoning, title, history, stored, message.Options, nil)
+	s.launch(runCtx, session, selected.creds.Reasoning, title, history, stored, message.Options, selected)
 	return nil
 }
 
@@ -1485,7 +1495,7 @@ func (s *Service) finishRun(sessionID string, base context.Context) {
 		}
 		session, err := s.store.GetSession(base, sessionID)
 		if err == nil {
-			err = s.persistAndStart(base, runCtx, session, next)
+			err = s.persistAndStart(base, runCtx, session, next, nil)
 		}
 		if err == nil {
 			return
@@ -1837,7 +1847,7 @@ func (s *Service) markStoppedLocked(sessionID string) context.CancelFunc {
 
 // Regenerate 丢弃上一轮的全部输出并基于同一条用户消息重跑。
 //
-// 只在最后一轮上生效：历史末尾必须是助手（或工具）输出，否则没有可重做的内容。
+// 只重做最后一轮；首个助手片段前停止或失败时，结局保存在轮首，也允许重做。
 func (s *Service) Regenerate(ctx context.Context, sessionID string) error {
 	return s.RegenerateWithOptions(ctx, sessionID, TurnOptions{})
 }
@@ -1958,11 +1968,8 @@ func (s *Service) RegenerateWithOptions(ctx context.Context, sessionID string, o
 	if err != nil {
 		return err
 	}
-	if err := s.verifySelection(ctx, session.ProviderID, session.ModelID, ""); err != nil {
-		return err
-	}
-
-	if err := s.verifyTurnOptions(ctx, session, opts); err != nil {
+	prepared, err := s.resolveTurnModel(ctx, session, "", opts.tools())
+	if err != nil {
 		return err
 	}
 	messages, err := s.store.ListMessages(ctx, sessionID)
@@ -1984,12 +1991,12 @@ func (s *Service) RegenerateWithOptions(ctx context.Context, sessionID string, o
 	if opts.ExpectedUserID != "" && opts.ExpectedUserID != question.ID {
 		return errors.New("最后一轮已变化，请刷新后再重新生成")
 	}
-	if opts.tools() != 0 && len(question.Attachments) > 0 {
+	if prepared.creds.SearchOnly() && len(question.Attachments) > 0 {
 		files := make([]Attachment, len(question.Attachments))
 		for i, f := range question.Attachments {
 			files[i].MimeType = f.MimeType
 		}
-		if err := s.checkSearchFiles(ctx, session, opts, files); err != nil {
+		if err := validateSearchFiles(prepared.model, files); err != nil {
 			return err
 		}
 	}
@@ -2020,8 +2027,7 @@ func (s *Service) RegenerateWithOptions(ctx context.Context, sessionID string, o
 	if err != nil {
 		return err
 	}
-	prepared, err := s.prepareTurnModel(runCtx, session, session.Reasoning, opts.tools())
-	if err != nil {
+	if err := s.initTurnModel(runCtx, sessionID, prepared); err != nil {
 		return err
 	}
 	if prepared.creds.SearchOnly() {
@@ -2030,21 +2036,15 @@ func (s *Service) RegenerateWithOptions(ctx context.Context, sessionID string, o
 		}
 		prepared.searchReady = true
 	}
-	if err := s.store.DeleteMessagesAfter(runCtx, sessionID, messages[inputEnd].Seq); err != nil {
+	if err := s.store.ResetLastTurn(runCtx, sessionID, boundary, messages[inputEnd].Seq); err != nil {
 		return err
 	}
 
-	// 首个片段前结束的回合，结局保存在问题上；确认能够启动重试后才清除它。
-	if emptyTurn {
-		if err := s.store.SetEmptyTurnOutcome(runCtx, sessionID, boundary, false, false, ""); err != nil {
-			return err
-		}
-	}
 	s.invalidateTaskOrigin(sessionID, question.ID)
 	s.setActiveInput(question)
 	s.emitQueue(sessionID, false)
 	launched = true
-	s.launch(runCtx, session, session.Reasoning, "", history, question, opts, prepared)
+	s.launch(runCtx, session, prepared.creds.Reasoning, "", history, question, opts, prepared)
 	return nil
 }
 
@@ -2277,8 +2277,14 @@ func (s *Service) run(
 		return
 	}
 	if prepared == nil {
-		prepared, err = s.prepareTurnModel(ctx, session, reasoning, opts.tools())
+		prepared, err = s.resolveTurnModel(ctx, session, reasoning, opts.tools())
 		if err != nil {
+			runErr = err
+			return
+		}
+	}
+	if prepared.client == nil {
+		if err := s.initTurnModel(ctx, sessionID, prepared); err != nil {
 			runErr = err
 			return
 		}
@@ -3478,6 +3484,12 @@ func (s *Service) approverFor(session store.Session) agent.Approver {
 
 // credentials 组合会话选择对应的供应商与模型凭据。
 func (s *Service) credentials(ctx context.Context, providerID, modelID, reasoning string) (provider.Credentials, store.Model, error) {
+	if strings.TrimSpace(providerID) == "" {
+		return provider.Credentials{}, store.Model{}, errors.New("这个会话还没有选择供应商，请在顶部选择模型")
+	}
+	if strings.TrimSpace(modelID) == "" {
+		return provider.Credentials{}, store.Model{}, errors.New("这个会话还没有选择模型，请在顶部选择模型")
+	}
 	p, err := s.store.GetProvider(ctx, providerID)
 	if err != nil {
 		return provider.Credentials{}, store.Model{}, err
@@ -3488,31 +3500,18 @@ func (s *Service) credentials(ctx context.Context, providerID, modelID, reasonin
 	}
 	if m.ProviderID != p.ID {
 		return provider.Credentials{}, store.Model{}, fmt.Errorf(
-			"chat: model %q does not belong to provider %q", modelID, providerID)
+			"模型%s不属于供应商%s，请重新选择模型", quoteValue(modelID), quoteValue(providerID))
 	}
 	return provider.FromStore(p, m, reasoning), m, nil
 }
 
 // verifySelection 校验模型归属及本次显式指定的推理档位。
 func (s *Service) verifySelection(ctx context.Context, providerID, modelID, reasoning string) error {
-	if strings.TrimSpace(providerID) == "" {
-		return errors.New("这个会话还没有选择供应商，请在顶部选择模型")
-	}
-	if strings.TrimSpace(modelID) == "" {
-		return errors.New("这个会话还没有选择模型，请在顶部选择模型")
-	}
-	p, err := s.store.GetProvider(ctx, providerID)
+	creds, m, err := s.credentials(ctx, providerID, modelID, reasoning)
 	if err != nil {
 		return err
 	}
-	m, err := s.store.GetModel(ctx, modelID)
-	if err != nil {
-		return err
-	}
-	if m.ProviderID != p.ID {
-		return fmt.Errorf("模型%s不属于供应商%s，请重新选择模型", quoteValue(modelID), quoteValue(providerID))
-	}
-	return s.validateModelReasoning(ctx, p.Protocol, m.Name, reasoning)
+	return s.validateModelReasoning(ctx, creds.Protocol, m.Name, reasoning)
 }
 
 // 普通发送不按模态或扩展名拒收；排队、引导和编辑都要在改变队列前检查数据和大小。

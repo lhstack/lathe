@@ -213,7 +213,7 @@ func (m *responsesModel) request(messages []*schema.Message, opts []model.Option
 		}
 		req.Input.OfMediaInputItemList = append(req.Input.OfMediaInputItemList, items...)
 	}
-	if m.effort == config.ReasoningPersistent && m.clock != nil && m.clock.Begin(followsToolResults(messages)) {
+	if m.effort == config.ReasoningPersistent && m.clock != nil && m.clock.Begin() {
 		req.Input.OfMediaInputItemList = append(req.Input.OfMediaInputItemList, renewalItem(""))
 	}
 	if !m.deepSeek {

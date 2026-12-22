@@ -10,10 +10,10 @@ import (
 	"lathe/internal/store"
 )
 
-// PersistentClock 属于一次主回合，而不是供应商或某个连接。Begin 仅在本次
-// 请求确实需要提交手动续期时返回 true。Observe 也可以在长流尚未结束时触发。
+// PersistentClock 只属于一次主回合。Complete 标明主模型是否发起了工具批次；
+// Begin 按该次执行的进度决定是否续期，不从可能已压缩的输入或历史工具推断。
 type PersistentClock interface {
-	Begin(toolResults bool) bool
+	Begin() bool
 	Observe(deadline, reason string)
 	Complete(hasTools bool)
 }
@@ -27,19 +27,6 @@ func renewalItem(id string) responses.ResponseMediaInputItemUnionParam {
 		update.ID = param.NewOpt(id)
 	}
 	return responses.ResponseMediaInputItemUnionParam{OfResponseInputItemUnion: &responses.ResponseInputItemUnionParam{OfConfigurationUpdate: update}}
-}
-
-// 工具结果后可能还有本轮引导或后台通知。不能把历史轮次中的结果当作本次续调。
-func followsToolResults(messages []*schema.Message) bool {
-	for i := len(messages) - 1; i >= 0; i-- {
-		switch messages[i].Role {
-		case schema.Tool:
-			return true
-		case schema.Assistant:
-			return false
-		}
-	}
-	return false
 }
 
 // 当前请求的更新总在输入末尾，历史中已确认的更新后面还有对应的服务端输出。

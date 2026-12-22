@@ -175,7 +175,7 @@ func TestPersistentReasoningRunIsolation(t *testing.T) {
 		return c
 	}
 	first, other := start("one"), start("other")
-	if first.Begin(true) || s.RenewPersistentReasoning("one", first.state.RunID, "") == nil {
+	if first.Begin() || s.RenewPersistentReasoning("one", first.state.RunID, "") == nil {
 		t.Fatal("missing deadline should not permit renewal")
 	}
 	const deadline = "2026-02-03T04:05:06Z"
@@ -184,11 +184,11 @@ func TestPersistentReasoningRunIsolation(t *testing.T) {
 	if err := s.RenewPersistentReasoning("one", first.state.RunID, deadline); err != nil {
 		t.Fatal(err)
 	}
-	if !first.Begin(true) || first.state.Renewal != "submitted" || other.Begin(true) {
+	if !first.Begin() || first.state.Renewal != "submitted" || other.Begin() {
 		t.Fatal("wrong continuation")
 	}
 	first.Complete(true)
-	if first.state.Renewal != "unconfirmed" || first.state.Deadline != deadline || first.Begin(true) {
+	if first.state.Renewal != "unconfirmed" || first.state.Deadline != deadline || first.Begin() {
 		t.Fatal("unconfirmed renewal treated as successful or repeated")
 	}
 	if err := s.StopPersistentReasoning("one", first.state.RunID); err != nil || !s.takeStopped("one") || other.state.Status != "running" {
@@ -200,7 +200,7 @@ func TestPersistentReasoningRunIsolation(t *testing.T) {
 	if next.state.Deadline != "" || !errors.Is(s.StopPersistentReasoning("one", first.state.RunID), errClockChanged) || !errors.Is(s.RenewPersistentReasoning("one", first.state.RunID, deadline), errClockChanged) {
 		t.Fatal("stale action crossed a handoff")
 	}
-	next.Begin(false)
+	next.Begin()
 	next.Observe(deadline, "turn_start")
 	if err := s.RenewPersistentReasoning("one", next.state.RunID, deadline); err != nil {
 		t.Fatal(err)
@@ -217,4 +217,29 @@ func TestPersistentReasoningRunIsolation(t *testing.T) {
 	}
 	s.finishRun("one", t.Context())
 	s.finishRun("other", t.Context())
+}
+
+// 失败尝试可能已预览截止点，重试首个请求和自然回答后的新引导都不能消费续期。
+func TestPersistentReasoningNoRenewalWithoutToolBatch(t *testing.T) {
+	s, _, _, _ := newTestService(t)
+	const id, first = "s", "2030-05-06T07:08:09Z"
+	if _, err := s.claimRunWithOptions(t.Context(), id, &TurnOptions{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	defer s.finishRun(id, t.Context())
+	c := &reasoningClock{service: s, state: events.PersistentReasoning{SessionID: id}}
+	c.start()
+	c.Begin()
+	c.Observe(first, "activated")
+	if err := s.RenewPersistentReasoning(id, c.state.RunID, first); err != nil {
+		t.Fatal(err)
+	}
+	if c.Begin() || c.state.Renewal != "queued" {
+		t.Fatalf("renewal on initial request retry: %+v", c.state)
+	}
+	c.Observe(first, "activated")
+	c.Complete(false)
+	if c.Begin() || c.state.Deadline != "" || c.state.Renewal != "" {
+		t.Fatalf("clock leaked into post-answer steering: %+v", c.state)
+	}
 }
