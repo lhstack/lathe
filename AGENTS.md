@@ -45,7 +45,7 @@ Agent 内核使用 `cloudwego/eino` 的 ADK 部分，供应商实现来自 `clou
 │   ├── provider/               把凭据构造为 eino ChatModel，并提供 /models 探测
 │   ├── mockmodel/              离线内置模型，用于无凭据端到端自测
 │   ├── agent/                  Agent 实例装配：ChatModelAgent + 中间件 + 工具 + 审批
-│   ├── tools/                  内置工具 read/write/edit/find/grep/bash + 待办，以及只读工作区浏览与预览
+│   ├── tools/                  内置工具 read/write/edit/glob/grep/bash + 待办，以及只读工作区浏览与预览
 │   ├── shell/                  可选命令 shell 目录：稳定 ID、平台默认、路径解析、各方言调用参数与工具描述（describe.go）
 │   ├── process/                后台命令管理：与前台共用同一个 shell、进程树登记与树杀
 │   ├── winproc/                子进程隐藏窗口与整树终止（Windows Job Object / Unix 进程组）
@@ -505,14 +505,16 @@ profile 或 PID 定向清理进程，**不得批量 `Stop-Process msedge`**。
 
 ### 供应商原生工具
 
-- `models.capabilities` 独立声明 `web_search` / `read_url`；原生工具还需通过协议和真实模型 ID 校验。`NativeToolRules` 用于新建模型和预设，`ProviderModelView` 提供 `supportedNativeTools` 和 `nativeToolsOnly`。不向前端提供密钥或协议回放原文。
+- `models.capabilities` 独立声明 `web_search` / `read_url`；原生工具还需通过协议和真实模型 ID 校验。`NativeToolRules` 用于新建模型和预设，`ProviderModelView` 提供 `supportedNativeTools`。不向前端提供密钥或协议回放原文。
 - 会话 `enabled_native_tools` 是名称数组 JSON，空串仅兼容旧 `web_search`，`[]` 表示全部关闭。新会话默认关闭。一个可用工具直接切换，多个工具共用入口、独立开关；切换模型只发送当前可用的交集。
 - `SetSessionNativeTools` 保存后续偏好；`TurnOptions.nativeTools` 按值固定发送、排队和重做的授权，旧 `webSearch` 只代表搜索。引导按执行 ID 沿用当前轮，排队编辑不改授权。摘要、子代理、媒体子请求和任务自动续跑不继承主轮工具。
+- 开启原生联网工具不禁用内置工具、MCP、技能或媒体读取；本地工具沿用原有审批策略。网页内容是不可信资料，不授予任何额外工具权限。
 
 ### DeepSeek 官方 Responses
 
 - 供应商使用 `deepseek-responses`，默认 `https://api.deepseek.com`，复用 OpenAI Go SDK 的 HTTP 与 SSE；不下发 OpenAI 的缓存扩展、加密推理或 WebSocket 选项。
 - `deepseek-flash` 按本轮授权分别声明 `deepseek_web_search`、`deepseek_read_url`，`deepseek-v4-pro` 只声明 `web_search`。开启原生工具不影响内置工具和 MCP；它们按原有审批策略执行，并以 `type: "function"` 与原生工具一同声明。
+- 本地路径匹配工具名为 `glob`；启用 `deepseek_web_search` 时 `find` 是保留名，不另外注册 `find` 别名。`TestDeepSeekNativeToolSnapshots` 验证联网工具和 `glob` 同时发送。
 - Flash 开启推理且同时声明两项时提示深度搜索；只读指定链接可关闭搜索、保留读取，不自动调整用户选择。网页由供应商处理，不在本地抓取或解码；`web_search_call` 和签名只在 SQLite 保存并按同一协议回放，界面只取步骤、页面和引用。
 - 只按终态 `usage.server_tool_use` 中的 `tool_search`、`tool_fetch`、`tool_image_search` 分别统计搜索、网页抓取与图片搜索；不根据步骤或引用推算，不把未上报算为零。失败和截断回合补记实际报告的次数。
 
@@ -575,11 +577,11 @@ profile 或 PID 定向清理进程，**不得批量 `Stop-Process msedge`**。
 - 工具集由 `internal/tools.Builtin` 提供，通过 `agent.Options.Tools` 注入，
   在 `chat.Service.buildAgent` 装配，工作目录取 `chat.workDirWithSource(ctx, sessionID)`（见「工作目录约定」）。
 - **工具名一律小写**（eino/OpenAI 协议里工具名就是标识符）：
-  `read`、`write`、`edit`、`find`、`grep`、`bash`，加上 `todo_write` 与按能力动态注册的 `read_img` / `read_video` / `read_audio`。
-  旧的 `read_file` / `write_file` / `apply_patch` / `list_dir` / `glob` / `run_command` **已全部废弃**，
+  `read`、`write`、`edit`、`glob`、`grep`、`bash`，加上 `todo_write` 与按能力动态注册的 `read_img` / `read_video` / `read_audio`。
+  旧的 `read_file` / `write_file` / `apply_patch` / `list_dir` / `find` / `run_command` **已全部废弃**，
   不做历史回放兼容（旧会话里的工具名只当作普通字符串回放）。
   改名前后的对应关系：`read_file`→`read`、`write_file`→`write`、`apply_patch`→`edit`、
-  `glob`→`find`、`run_command`→`bash`，`list_dir` 删除并并入 `read`。
+  `find`→`glob`、`run_command`→`bash`，`list_dir` 删除并并入 `read`。
   前端中文名映射在 `types/chat.ts` 的 `TOOL_LABELS`（未知工具直接显示原名，不会崩）；
   **新增工具必须同时补 `TOOL_LABELS`**，否则卡片会露出裸英文名。
 - `read` 同时承担「读文件」与「列目录」：路径是目录时列出条目（目录名以 `/` 结尾），
@@ -647,11 +649,11 @@ profile 或 PID 定向清理进程，**不得批量 `Stop-Process msedge`**。
   匿名寄存器粘贴也是空实现。本项目同样显式拒绝而不近似猜测——猜测通常对，正是这份契约要消灭的失效模式。
 - 工具结果里的错误码（`EDIT_TAG_MISMATCH` / `EDIT_LINES_UNSEEN` / `EDIT_PARSE_FAILED` / `EDIT_NO_CHANGE` …）
   **必须保留在回给模型的文本里**：它是模型学到固定修法的唯一锚点，也让「该重新 read」与「该改语法」可区分。
-- `find` 与 `grep` 的契约对齐 PI-Desktop 的 `Glob` / `Grep`（实现在
-  `internal/tools/find.go`、`grep.go`、`search.go`、`grep_rg.go`），两者输出都是**结构化 JSON**：
+- `glob` 与 `grep` 的契约对齐 PI-Desktop 的 `Glob` / `Grep`（实现在
+  `internal/tools/glob.go`、`grep.go`、`search.go`、`grep_rg.go`），两者输出都是**结构化 JSON**：
   「一共几条、有没有截断、为什么截断、每个文件的 tag」在同一份契约里，模型不用从文本尾巴里猜。
   旧的中文文本行输出（`a.go:2:内容`、`…（已达 N 条上限）`）已作废。
-- `find` 参数：`pattern`（**可省略**，省略等价于 `**/*`）、`path`（目录，默认工作区根）、
+- `glob` 参数：`pattern`（**可省略**，省略等价于 `**/*`）、`path`（目录，默认工作区根）、
   `limit`（默认 `globDefaultLimit=400`，硬上限 `globMaxLimit=1000`，越界夹取而非报错）。
   候选上限 `globMaxCandidates = globMaxLimit*8`，字节预算 `maxSearchBytes`=128 KiB。
   输出 `{matches, count, truncated, notice?}`，`truncated` 时 notice 点名
@@ -668,14 +670,14 @@ profile 或 PID 定向清理进程，**不得批量 `Stop-Process msedge`**。
 - **`truncated` 只在真的丢了东西时为真**：结果数恰好等于 `headLimit` / `limit` **不算截断**。
   写成「收满即截断」会让模型看到假信号去无意义地提高上限。
   实现手段是每文件/每批多采一条（`--max-count headLimit+1`），多的那条与多出的文件才是证据。
-  `TestGrepResultAtLimitIsNotTruncated` 与 `TestFindOrdersByModificationTimeAndLimit` 守这一点。
+  `TestGrepResultAtLimitIsNotTruncated` 与 `TestGlobOrdersByModificationTimeAndLimit` 守这一点。
 - **排序一律按文件 mtime 倒序**（同刻按绝对路径升序稳定）：刚被编辑过的文件远比字母序靠前的
   更可能是问题所在，于是被上限截断时留下的正好是有用的那一半。rg 并行扫描的顺序**不可用**，
   必须重排（`orderRipgrepHits` / `sortCandidates`）。
 - **glob 用 `github.com/bmatcuk/doublestar/v4`，不用 `filepath.Match`**：后者不支持 `{a,b}` 大括号展开、
   也不真懂 `**`（只按单段 `*` 处理）。模式**同时匹配相对路径与裸文件名**，因此 `src/**/*.ts` 与
   `*.ts` 都能用——只认前者会让写 `*.ts` 的模型拿零结果然后退回 shell 的 find。
-  相关用例：`TestIncludeSupportsBraceExpansion`、`TestFindMatchesBareFileName`、`TestFindPatternOptional`。
+  相关用例：`TestIncludeSupportsBraceExpansion`、`TestGlobMatchesBareFileName`、`TestGlobPatternOptional`。
 - **两条搜索路径（系统 `rg` 与进程内搜索）结果必须一致**：
   - 它们**不是各写一遍「差不多」的循环**：各自只负责产出「按 mtime 排好序的逐文件命中」，
     上限、字节预算、`truncated` 判定与输出形状全部由同一个 `collectGrepScan` 完成；
@@ -697,8 +699,8 @@ profile 或 PID 定向清理进程，**不得批量 `Stop-Process msedge`**。
     过滤成零结果，正是把模型推回 shell 的原因（与 PI 的 `scoped` 语义一致）。
   - `.git` 两种模式都恒跳过（里面只有对象库与钩子）。
   - 注意 `path: "."` 也算显式：它等于「我就是要按当前目录原样搜」。
-  - 守护：`TestGrepScopedPathBypassesIgnore`、`TestFindScopedPathBypassesHeavyDirSkip`；
-    未指定 path 时的老约定仍由 `TestGrepRespectsGitignore` / `TestFindRespectsGitignore` 守着。
+  - 守护：`TestGrepScopedPathBypassesIgnore`、`TestGlobScopedPathBypassesHeavyDirSkip`；
+    未指定 path 时的老约定仍由 `TestGrepRespectsGitignore` / `TestGlobRespectsGitignore` 守着。
 - **二进制文件跳过而不是有损解码**（`searchFileReader` + `hashline.LooksBinary`）：正则匹配到
   一堆乱码命中的结果，模型没法据此做任何事。**UTF-16 必须先整体解码再判二进制**
   （`decodeUTF16SearchFile`，上限 `maxDecodedSearchFile`=32 MiB）：PowerShell 日志里的零字节是
@@ -712,7 +714,7 @@ profile 或 PID 定向清理进程，**不得批量 `Stop-Process msedge`**。
 - **所有路径类工具统一走 `workspace.resolve`**：相对路径基于 `WorkDir` 解析，
   越界（含符号链接指向外部）直接报错，不做静默回退。
 - 工具以宿主用户权限执行，因此必须显式校验输入，并对输出做上限截断
-  （读文件 `maxReadBytes` 60 KiB，命令输出 60 KiB，`find`/`grep` 合计 `maxSearchBytes` 128 KiB）。
+  （读文件 `maxReadBytes` 60 KiB，命令输出 60 KiB，`glob`/`grep` 合计 `maxSearchBytes` 128 KiB）。
 - 命令执行失败属于模型需要知道的信息，返回文本而非宿主错误；
   但参数非法、路径越界、路径不存在这类调用方错误必须返回 error。
 - `tools.BrowseDirectories` / `tools.CreateDirectory` **不是给模型用的工具**：它们是目录选择器的后端支持，
@@ -793,7 +795,7 @@ PowerShell 里写 `ls -la`、在 cmd 里写 `$(...)`：两边都跑不起来，�
 
 ## 多模态约定（元数据 + 动态工具 + 中间件注入）
 
-以下约定适用于启用本地工具的普通对话，不改变仅使用供应商原生联网工具的模式。**不要把 base64 拼进消息正文**。
+普通对话和开启供应商原生联网工具的对话使用同一套附件流程。**不要把 base64 拼进消息正文**。
 
 普通文件与媒体都先发清单，只有媒体需要中间件注入：
 
@@ -1260,12 +1262,12 @@ Web 附件 RPC 另设 320 MiB 的整请求上限（包含 Base64、JSON 和正�
 ### 消息区布局约束
 
 - **工具输出里的 JSON 必须重新缩进后展示**（`types/chat.ts` 的 `prettyToolContent` →
-  `ToolCard` 的 `<pre className="tool-output">`）：`find` / `grep` 的输出是单行结构化 JSON，
+  `ToolCard` 的 `<pre className="tool-output">`）：`glob` / `grep` 的输出是单行结构化 JSON，
   不缩进就折成一屏乱麻，看不出哪些字段是命中行。`prettyToolContent` 只做缩进：
   以 `{` / `[` 开头且能 `JSON.parse` 才重排，其余（纯文本、diff、报错文案）一律原样返回——
   解析失败不得丢内容，也不得把非 JSON 强行包一层。
   折叠行的参数摘要（`summarizeToolArguments`）把 `pattern` 提到 `path` 之前：
-  find/grep 的核心信息是「搜什么」，只显示 path 会看起来像在搜整个目录。
+  glob/grep 的核心信息是「搜什么」，只显示 path 会看起来像在搜整个目录。
 
 - **Markdown 里的图片必须回读成 data URL**（`components/MarkdownImage.tsx` → `readWorkspaceBinary`）。
   模型写的 `![x](preview.png)` 是工作区相对路径，交给浏览器会拿 WebView 的 base URL 去解析，

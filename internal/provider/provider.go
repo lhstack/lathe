@@ -81,11 +81,6 @@ func (c Credentials) OutputBudget() int {
 	return limit
 }
 
-// SearchOnly 表示原生搜索与本地函数不能混用的请求。
-func (c Credentials) SearchOnly() bool {
-	return (c.WebSearch || c.ReadURL) && config.NativeToolsOnly(c.Protocol, c.ModelName)
-}
-
 // FromStore 把持久化的供应商与模型组合成构造参数。
 func FromStore(p store.Provider, m store.Model, reasoning string) Credentials {
 	if strings.TrimSpace(reasoning) == "" {

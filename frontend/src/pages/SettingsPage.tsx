@@ -469,7 +469,7 @@ export default function SettingsPage({ onChanged }: Props) {
           <section className="settings-card">
             <div className="settings-card-head">项目规则注入</div>
             <div className="settings-card-desc">
-              工作目录根部的 <code>AGENTS.md</code> 会自动拼进系统提示词，最多 8 KiB。
+              工作目录根部的 <code>AGENTS.md</code> 会完整注入系统提示词，不截断；仍受模型上下文窗口限制。
             </div>
             <div className="settings-kv">
               <span>状态</span>

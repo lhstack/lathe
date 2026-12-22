@@ -68,7 +68,7 @@ func TestSessionRunStateSubagentStream(t *testing.T) {
 				t.Error("subagent did not expose its preview before EOF")
 				return
 			}
-			io.WriteString(w, `data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"function_call","id":"fc_child","call_id":"child_call","name":"find","arguments":"{\"pattern\":\"*.go\"}"}]}}`+"\n\n")
+			io.WriteString(w, `data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"function_call","id":"fc_child","call_id":"child_call","name":"glob","arguments":"{\"pattern\":\"*.go\"}"}]}}`+"\n\n")
 		case 2:
 			io.WriteString(w, `data: {"type":"response.output_text.delta","delta":"应撤回"}
 
@@ -174,7 +174,7 @@ data: {"type":"response.output_text.delta","delta":"结论"}
 	}
 	v := state.Subagents[0]
 	if v.Status != "success" || v.MessageID != messageID || v.Content != "首段结论" || v.Reasoning != "可见推理" ||
-		len(v.Tools) != 1 || v.Tools[0].CallID != "child_call" || v.Tools[0].Status != "ok" || v.Tools[0].Content == "" {
+		len(v.Tools) != 1 || v.Tools[0].CallID != "child_call" || v.Tools[0].ToolName != "glob" || v.Tools[0].Status != "ok" || v.Tools[0].Content == "" {
 		t.Fatalf("incorrect final snapshot: %+v", v)
 	}
 	rows, err := db.ListMessages(t.Context(), session.ID)

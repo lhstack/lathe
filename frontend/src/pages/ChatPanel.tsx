@@ -2090,7 +2090,6 @@ export default function ChatPanel({
               <div className="composer-actions">
                 <NativeToolsButton key={session.modelId} available={availableTools} enabled={enabledTools}
                   saving={pendingTools !== undefined} running={running}
-                  nativeOnly={activeModel?.nativeToolsOnly ?? activeProvider?.protocol === 'openai-chat'}
                   deepSeek={activeProvider?.protocol === 'deepseek-responses'}
                   reasoning={session.reasoning || activeModel?.reasoning || ''}
                   onChange={tools => onNativeToolsChange(session, tools)} />

@@ -111,7 +111,7 @@ func TestResponsesToolImagesAndOptions(t *testing.T) {
 		{Type: schema.ChatMessagePartTypeText, Text: "image"},
 		{Type: schema.ChatMessagePartTypeImageURL, Image: &schema.MessageInputImage{MessagePartCommon: schema.MessagePartCommon{Base64Data: &img, MIMEType: "image/png"}}},
 	}
-	req, err := m.request([]*schema.Message{msg}, []model.Option{model.WithTools([]*schema.ToolInfo{{Name: "find"}, {Name: "write"}}), model.WithToolChoice(schema.ToolChoiceForced, "find")})
+	req, err := m.request([]*schema.Message{msg}, []model.Option{model.WithTools([]*schema.ToolInfo{{Name: "glob"}, {Name: "write"}}), model.WithToolChoice(schema.ToolChoiceForced, "glob")})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,7 +119,7 @@ func TestResponsesToolImagesAndOptions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, s := range []string{`"tool_choice":"required"`, `"name":"find"`, `"type":"input_image"`, `data:image/png;base64,YWJj`, `"call_id":"call_1"`} {
+	for _, s := range []string{`"tool_choice":"required"`, `"name":"glob"`, `"type":"input_image"`, `data:image/png;base64,YWJj`, `"call_id":"call_1"`} {
 		if !strings.Contains(string(raw), s) {
 			t.Errorf("missing %s in %s", s, raw)
 		}
@@ -189,7 +189,7 @@ func TestResponsesParallelToolOrderAndUsage(t *testing.T) {
 
 data: {"type":"response.output_item.added","output_index":2,"item":{"type":"function_call","name":"read","id":"fc_2","call_id":"call_2"}}
 
-data: {"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","name":"find","id":"fc_1","call_id":"call_1"}}
+data: {"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","name":"glob","id":"fc_1","call_id":"call_1"}}
 
 data: {"type":"response.function_call_arguments.delta","output_index":1,"delta":"{"}
 

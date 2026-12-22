@@ -2,6 +2,7 @@ package tools
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -114,7 +115,7 @@ func decodeGrepArgs(arguments string) (grepArgs, error) {
 		return grepArgs{}, err
 	}
 	if strings.TrimSpace(raw.Pattern) == "" {
-		return grepArgs{}, errNoPattern
+		return grepArgs{}, errors.New("pattern 不能为空")
 	}
 
 	mode, err := normalizeOutputMode(raw.OutputMode)

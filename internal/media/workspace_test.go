@@ -75,13 +75,16 @@ func TestReadImagePrefersAttachmentOverWorkspace(t *testing.T) {
 // 而它真正想读的是工作区里本来就在的文件。
 func TestReadImageReportsMissingPathWithBothHints(t *testing.T) {
 	tool := imageTool(Options{Loader: NewLoader(), Workspace: &fakeWorkspace{}})
+	if !strings.Contains(tool.Description, "用 glob") {
+		t.Fatalf("image tool must reference the registered glob name: %s", tool.Description)
+	}
 
 	out, err := tool.Run(context.Background(), `{"path":"nope.png"}`)
 	if err != nil {
 		t.Fatalf("err = %v, 找不到文件不应当作宿主错误", err)
 	}
-	if !strings.Contains(out, "工作区") {
-		t.Fatalf("out = %q, 应当提示可以用工作区路径", out)
+	if !strings.Contains(out, "工作区") || !strings.Contains(out, "用 glob") {
+		t.Fatalf("out = %q, 应当提示用 glob 核对工作区路径", out)
 	}
 	if !strings.Contains(out, "附件") {
 		t.Fatalf("out = %q, 应当提示也可能是附件", out)

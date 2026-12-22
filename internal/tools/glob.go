@@ -2,23 +2,22 @@ package tools
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"strings"
 
 	"lathe/internal/agent"
 )
 
-// findTool 按 glob 模式查找文件路径。
+// globTool 按 glob 模式查找文件路径。
 //
 // 契约对齐 PI-Desktop 的 Glob：模式同时匹配相对路径与裸文件名，
 // 结果按修改时间倒序，limit 有显式上限，输出是结构化 JSON。
 // 之所以要结构化，是因为「一共几条、有没有被截断、为什么截断」原来是
 // 混在文本尾巴里的，模型得靠读最后一行猜。
-func findTool(w *workspace) agent.Tool {
+func globTool(w *workspace) agent.Tool {
 	return agent.Tool{
-		Name: "find",
-		Description: "按 glob 模式查找文件，如 **/*.go、internal/**/*.ts 或 *.{ts,tsx}。" +
+		Name: "glob",
+		Description: "按 glob 模式查找工作区内的文件路径，如 **/*.go、internal/**/*.ts 或 *.{ts,tsx}。" +
 			"结果按修改时间倒序（最新在前），最多返回 limit 条（默认 400，最大 1000）。" +
 			"模式同时匹配相对路径与裸文件名，因此 src/**/*.ts 与 *.ts 都能用；" +
 			"pattern 省略时等价于 **/*，即列出全部文件。" +
@@ -35,7 +34,7 @@ func findTool(w *workspace) agent.Tool {
 			}
 		}`),
 		Run: func(ctx context.Context, arguments string) (string, error) {
-			in, err := decodeFindArgs(arguments)
+			in, err := decodeGlobArgs(arguments)
 			if err != nil {
 				return "", err
 			}
@@ -52,27 +51,27 @@ func findTool(w *workspace) agent.Tool {
 			if err != nil {
 				return "", err
 			}
-			return renderFindMatches(req, candidates, capped, clampFindLimit(in.Limit))
+			return renderGlobMatches(req, candidates, capped, clampGlobLimit(in.Limit))
 		},
 	}
 }
 
-// findArgs 是 find 的参数。
-type findArgs struct {
+// globArgs 是 glob 的参数。
+type globArgs struct {
 	Pattern string `json:"pattern"`
 	Path    string `json:"path"`
 	Limit   int    `json:"limit"`
 }
 
-// decodeFindArgs 解析参数并把省略的 pattern 折成 **/*。
+// decodeGlobArgs 解析参数并把省略的 pattern 折成 **/*。
 //
-// pattern 可省略是刻意的：`find` 最常见的用法就是「这个目录里有什么」，
+// pattern 可省略是刻意的：glob 最常见的用法就是「这个目录里有什么」，
 // 逼模型先写一个 `**/*` 只是多一轮往返。
-func decodeFindArgs(arguments string) (findArgs, error) {
-	in := findArgs{}
+func decodeGlobArgs(arguments string) (globArgs, error) {
+	in := globArgs{}
 	if strings.TrimSpace(arguments) != "" {
 		if err := decodeArgs(arguments, &in); err != nil {
-			return findArgs{}, err
+			return globArgs{}, err
 		}
 	}
 	in.Pattern = strings.TrimSpace(in.Pattern)
@@ -82,11 +81,11 @@ func decodeFindArgs(arguments string) (findArgs, error) {
 	return in, nil
 }
 
-// clampFindLimit 把 limit 收敛到 [1, globMaxLimit]。
+// clampGlobLimit 把 limit 收敛到 [1, globMaxLimit]。
 //
 // 越界夹取而不是报错：limit 只是展示条数，不是语义参数，
 // 给出 5000 说明用户想「尽量多」，直接按上限给即可。
-func clampFindLimit(limit int) int {
+func clampGlobLimit(limit int) int {
 	if limit <= 0 {
 		return globDefaultLimit
 	}
@@ -96,11 +95,11 @@ func clampFindLimit(limit int) int {
 	return limit
 }
 
-// renderFindMatches 按修改时间顺序拼出 find 的结果 JSON。
+// renderGlobMatches 按修改时间顺序拼出 glob 的结果 JSON。
 //
 // 字节预算与条数上限都算在「真正要展示的路径」上，因此被截断时
 // 留下的总是最新的一批。
-func renderFindMatches(req searchRequest, candidates []searchCandidate, capped bool, limit int) (string, error) {
+func renderGlobMatches(req searchRequest, candidates []searchCandidate, capped bool, limit int) (string, error) {
 	matches := make([]string, 0, min(limit, len(candidates)))
 	truncated := capped
 	bytes := 0
@@ -130,6 +129,3 @@ func renderFindMatches(req searchRequest, candidates []searchCandidate, capped b
 	}
 	return marshalSearchOutput(payload)
 }
-
-// errNoPattern 是 find 与 grep 共用的空模式错误。
-var errNoPattern = errors.New("pattern 不能为空")

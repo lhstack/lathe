@@ -19,12 +19,11 @@ import (
 // 一轮固定同一份通过校验的模型配置。普通发送在落库前解析，客户端仍在后台初始化；
 // 重做则先初始化成功再裁剪历史，避免配置或设备文件无效时丢失回复。
 type turnModel struct {
-	searchReady bool
-	clock       *reasoningClock
-	videoUsage  sync.Map // 本轮 callID → 视频子请求用量，随工具结果一次落库。
-	creds       provider.Credentials
-	model       store.Model
-	client      model.ToolCallingChatModel
+	clock      *reasoningClock
+	videoUsage sync.Map // 本轮 callID → 视频子请求用量，随工具结果一次落库。
+	creds      provider.Credentials
+	model      store.Model
+	client     model.ToolCallingChatModel
 }
 
 func (s *Service) resolveTurnModel(ctx context.Context, session store.Session, reasoning string, tools config.NativeTools) (*turnModel, error) {

@@ -181,7 +181,7 @@ export function summarizeToolArguments(raw: string): string {
     const parsed = JSON.parse(text) as Record<string, unknown>
     // 优先展示最能说明影响面的字段。
     //
-    // pattern 排在 path 前面：find / grep 的核心信息是「搜什么」，
+    // pattern 排在 path 前面：glob / grep 的核心信息是「搜什么」，
     // 只显示 path 会看起来像在搜整个目录。其余工具没有 pattern，不受影响。
     for (const key of ['pattern', 'command', 'path', 'include', 'query', 'glob']) {
       const value = parsed[key]
@@ -232,7 +232,7 @@ export function prettyArguments(raw: string): string {
 /**
  * 把工具输出里的 JSON 重新缩进，非 JSON 文本原样返回。
  *
- * find / grep 的输出是单行 JSON：直接塞进 `<pre>` 会折成一屏乱麻，
+ * glob / grep 的输出是单行 JSON：直接塞进 `<pre>` 会折成一屏乱麻，
  * 看不出哪些字段是命中行。这里只做缩进，不改内容也不做语义解释——
  * 解析失败（纯文本、diff、报错文案）一律走原样分支。
  */
@@ -251,7 +251,7 @@ const TOOL_LABELS: Record<string, string> = {
   read: '读取文件',
   write: '写入文件',
   edit: '编辑文件',
-  find: '查找文件',
+  glob: '查找文件',
   grep: '搜索内容',
   bash: '执行命令',
   todo_write: '更新待办',

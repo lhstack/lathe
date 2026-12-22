@@ -36,10 +36,10 @@ func TestProtocolToolReplay(t *testing.T) {
 						t.Errorf("bad Gemini request %s", r.URL)
 					}
 					if n == 1 {
-						io.WriteString(w, `data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"find","args":{"pattern":"*.go"}},"thoughtSignature":"c2ln"}]},"finishReason":"STOP"}]}`+"\n\n")
+						io.WriteString(w, `data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"glob","args":{"pattern":"*.go"}},"thoughtSignature":"c2ln"}]},"finishReason":"STOP"}]}`+"\n\n")
 						return
 					}
-					checkProtocolFields(t, request, `"thoughtSignature":"c2ln"`, `"functionResponse":`, `"name":"find"`)
+					checkProtocolFields(t, request, `"thoughtSignature":"c2ln"`, `"functionResponse":`, `"name":"glob"`)
 					io.WriteString(w, `data: {"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]}`+"\n\n")
 					return
 				}
@@ -50,7 +50,7 @@ func TestProtocolToolReplay(t *testing.T) {
 				if n == 1 {
 					io.WriteString(w, `data: {"type":"response.output_item.done","output_index":0,"item":{"id":"rs_1","type":"reasoning","summary":[],"encrypted_content":"opaque"}}
 
-data: {"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"find","arguments":""}}
+data: {"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"glob","arguments":""}}
 
 data: {"type":"response.function_call_arguments.delta","output_index":1,"delta":"{\"pattern\":"}
 
@@ -113,6 +113,9 @@ data: {"type":"response.completed","response":{"status":"completed","output":[{"
 			}
 			if len(messages) != 6 || len(messages[1].ToolCalls) != 1 || messages[1].ToolCalls[0].Replay == nil {
 				t.Fatalf("messages: %+v", messages)
+			}
+			if messages[1].ToolCalls[0].Name != "glob" || messages[2].ToolName != "glob" || messages[2].ToolCallID != messages[1].ToolCalls[0].ID {
+				t.Fatalf("glob call and result not paired: %+v / %+v", messages[1], messages[2])
 			}
 			raw, err := json.Marshal(messages)
 			if err != nil || strings.Contains(string(raw), "opaque") || strings.Contains(string(raw), "c2ln") {

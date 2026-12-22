@@ -19,17 +19,17 @@ import (
 	"lathe/internal/tools/hashline"
 )
 
-// find / grep 共用的预算与上限，取值对齐 PI-Desktop 的 BUDGET_SEARCH。
+// glob / grep 共用的预算与上限，取值对齐 PI-Desktop 的 BUDGET_SEARCH。
 const (
 	// maxSearchBytes 是单次搜索结果正文的字节预算。
 	maxSearchBytes = 128 * 1024
 	// maxSearchLines 是 headLimit 的上限（结果行数预算）。
 	maxSearchLines = 4000
-	// globDefaultLimit 是 find 未指定 limit 时的返回条数。
+	// globDefaultLimit 是 glob 未指定 limit 时的返回条数。
 	globDefaultLimit = 400
-	// globMaxLimit 是 find 的 limit 硬上限。
+	// globMaxLimit 是 glob 的 limit 硬上限。
 	globMaxLimit = 1000
-	// globMaxCandidates 是 find 最多纳入排序的候选文件数。
+	// globMaxCandidates 是 glob 最多纳入排序的候选文件数。
 	globMaxCandidates = globMaxLimit * 8
 	// grepDefaultHeadLimit 是 grep 默认的命中行数（content）或文件数（其它模式）。
 	grepDefaultHeadLimit = 200
@@ -64,7 +64,7 @@ type searchRequest struct {
 
 // searchRequest 把 path 参数解析成搜索位置。
 //
-// allowFile 决定单文件是否合法：find 只搜目录，grep 两者皆可。
+// allowFile 决定单文件是否合法：glob 只搜目录，grep 两者皆可。
 func (w *workspace) searchRequest(raw string, allowFile bool) (searchRequest, error) {
 	absRoot, err := filepath.Abs(w.root)
 	if err != nil {
@@ -92,7 +92,7 @@ func (w *workspace) searchRequest(raw string, allowFile bool) (searchRequest, er
 		if allowFile {
 			return searchRequest{}, fmt.Errorf("path%s既不是文件也不是目录；grep 需要一个文件或目录", quotePath(trimmed))
 		}
-		return searchRequest{}, fmt.Errorf("path%s不是目录；find 只能搜索目录", quotePath(trimmed))
+		return searchRequest{}, fmt.Errorf("path%s不是目录；glob 只能搜索目录", quotePath(trimmed))
 	}
 	req.searchRoot = resolved
 	req.scoped = true
@@ -120,7 +120,7 @@ func (r searchRequest) displayAll(paths []string) []string {
 	return out
 }
 
-// globMatcher 是 find / grep 共用的 glob 匹配器。
+// globMatcher 是两个搜索工具共用的 glob 匹配器。
 //
 // 用 doublestar 而不是 filepath.Match：后者不支持 `{a,b}` 大括号展开，
 // 也无法正确表达 `**`（只按单段 `*` 处理），而模型写 `*.{ts,tsx}`
@@ -395,7 +395,7 @@ func decodeUTF16SearchFile(head []byte, path string) (string, bool) {
 
 // marshalSearchOutput 把结构化结果序列化成回给模型的 JSON。
 //
-// find / grep 的输出是结构化 JSON 而不是文本行：目的是把「一共几条、
+// glob / grep 的输出是结构化 JSON 而不是文本行：目的是把「一共几条、
 // 有没有被截断、为什么截断、每个文件的 tag」放进同一份契约里，
 // 模型不用再从文本尾巴里猜。
 func marshalSearchOutput(payload map[string]any) (string, error) {

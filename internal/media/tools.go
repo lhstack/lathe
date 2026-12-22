@@ -114,7 +114,7 @@ func imageTool(opts Options) agent.Tool {
 		Description: "查看一张图片。path 可以是工作区内的图片文件（相对会话工作目录），" +
 			"也可以是随本轮消息附上的附件路径。调用成功后图片会进入本轮上下文，" +
 			"之后可以直接描述图片内容；本工具只返回读取状态，不返回图片数据本身。" +
-			"图片格式不支持时请直接用 Glob 确认文件是否存在，不要反复重试。",
+			"图片格式不支持时请直接用 glob 确认文件是否存在，不要反复重试。",
 		Policy: agent.PolicyRead,
 		Params: attachmentSchema("图片"),
 		Run: func(ctx context.Context, arguments string) (string, error) {
@@ -346,7 +346,7 @@ func missingMediaText(path string, kind Kind) string {
 	if kind == KindImage {
 		return fmt.Sprintf(
 			"没有找到「%s」。可以先确认两点："+
-				"1) 它是不是工作区里的真实文件（用 Glob 找一下，路径相对会话工作目录）；"+
+				"1) 它是不是工作区里的真实文件（用 glob 找一下，路径相对会话工作目录）；"+
 				"2) 它是不是随本轮消息附上的文件（消息里会列出附件路径）。"+
 				"两种都不是时，%s 无法读取它。",
 			path, name)

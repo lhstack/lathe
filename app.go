@@ -176,7 +176,6 @@ type ProviderModelView struct {
 	store.Model
 	ReasoningLevels      []string           `json:"reasoningLevels"`
 	SupportedNativeTools config.NativeTools `json:"supportedNativeTools"`
-	NativeToolsOnly      bool               `json:"nativeToolsOnly"`
 }
 
 // ListProviders 返回供应商及其模型列表。
@@ -218,7 +217,6 @@ func providerView(p store.Provider, models []store.Model, presets []store.ModelC
 				Model:                m,
 				ReasoningLevels:      chat.ModelReasoningLevels(view.Protocol, m.Name, presets),
 				SupportedNativeTools: target.Supported(m.Name),
-				NativeToolsOnly:      config.NativeToolsOnly(view.Protocol, m.Name),
 			})
 		}
 	}

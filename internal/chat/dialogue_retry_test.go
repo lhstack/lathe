@@ -163,7 +163,7 @@ func TestInterruptedResponsesTurn(t *testing.T) {
 		case 1:
 			io.WriteString(w, `data: {"type":"response.output_text.delta","delta":"prefix:"}
 
-data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"function_call","id":"fc_1","call_id":"call_1","name":"find","arguments":"{\"pattern\":\"*.go\"}"}]}}
+data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"function_call","id":"fc_1","call_id":"call_1","name":"glob","arguments":"{\"pattern\":\"*.go\"}"}]}}
 
 `)
 		case 2:

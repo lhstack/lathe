@@ -55,7 +55,7 @@ func TestToolPoliciesAreDeclared(t *testing.T) {
 		"read":  agent.PolicyRead,
 		"write": agent.PolicyWrite,
 		"edit":  agent.PolicyWrite,
-		"find":  agent.PolicyRead,
+		"glob":  agent.PolicyRead,
 		"grep":  agent.PolicyRead,
 		"bash":  agent.PolicyExec,
 	}
@@ -356,9 +356,9 @@ func TestGlobMatchesRecursively(t *testing.T) {
 		}
 	}
 
-	out, err := runTool(t, dir, "find", `{"pattern":"**/*.go"}`)
+	out, err := runTool(t, dir, "glob", `{"pattern":"**/*.go"}`)
 	if err != nil {
-		t.Fatalf("find: %v", err)
+		t.Fatalf("glob: %v", err)
 	}
 	for _, want := range []string{"a.go", "sub/b.go", "sub/deep/c.go"} {
 		if !strings.Contains(out, want) {
@@ -382,9 +382,9 @@ func TestGlobSkipsHeavyDirs(t *testing.T) {
 		}
 	}
 
-	out, err := runTool(t, dir, "find", `{"pattern":"**/*.go"}`)
+	out, err := runTool(t, dir, "glob", `{"pattern":"**/*.go"}`)
 	if err != nil {
-		t.Fatalf("find: %v", err)
+		t.Fatalf("glob: %v", err)
 	}
 	if !strings.Contains(out, "keep.go") {
 		t.Errorf("out missing keep.go:\n%s", out)

@@ -61,6 +61,12 @@ func TestDeepSeekNativeToolSnapshots(t *testing.T) {
 		if body.Get(`tools.#(name=="read").type`).String() != "function" {
 			t.Errorf("request %d: built-in read is missing", n)
 		}
+		if tool := body.Get(`tools.#(name=="glob")`); tool.Get("type").String() != "function" || tool.Get("parameters.properties.pattern.type").String() != "string" {
+			t.Errorf("request %d: built-in glob schema is missing: %s", n, tool.Raw)
+		}
+		if body.Get(`tools.#(name=="find")`).Exists() {
+			t.Errorf("request %d: reserved name find must not be sent as a tool or alias", n)
+		}
 		want := map[int32]string{1: "deepseek_read_url", 2: "deepseek_read_url", 3: "deepseek_web_search", 4: "deepseek_read_url"}
 		native := body.Get(`tools.#(type!="function")#`).Array()
 		if expected := want[n]; expected == "" {

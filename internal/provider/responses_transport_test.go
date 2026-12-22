@@ -150,12 +150,12 @@ func TestResponsesSocketRetryAndMetadata(t *testing.T) {
 	m := socketTestModel(t, func(ctx context.Context, conn *websocket.Conn, data []byte) {
 		if calls.Add(1) == 1 {
 			// 已收到局部参数，不是一次完整工具调用；不应移交给本地执行。
-			_ = conn.Write(ctx, websocket.MessageText, []byte(`{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","name":"find","call_id":"partial"}}`))
+			_ = conn.Write(ctx, websocket.MessageText, []byte(`{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","name":"glob","call_id":"partial"}}`))
 			return
 		}
 		for _, ev := range []string{
 			`{"type":"response.output_text.annotation.added","annotation":{"type":"url_citation","title":"Result","url":"https://example.test/article"}}`,
-			`{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","call_id":"good","name":"find","arguments":"{}"}}`,
+			`{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","call_id":"good","name":"glob","arguments":"{}"}}`,
 			`{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":100,"input_tokens_details":{"cached_tokens":40,"cache_write_tokens":25}},"tool_usage":{"web_search":{"num_requests":2}}}}`,
 		} {
 			if err := conn.Write(ctx, websocket.MessageText, []byte(ev)); err != nil {

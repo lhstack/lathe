@@ -1,7 +1,9 @@
 package chat
 
 import (
+	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +14,7 @@ import (
 	"github.com/tidwall/gjson"
 	"lathe/internal/config"
 	"lathe/internal/events"
+	"lathe/internal/mcps"
 	"lathe/internal/store"
 )
 
@@ -133,128 +136,153 @@ func TestResponsesSearchAndAudioTurn(t *testing.T) {
 	}
 }
 
-func TestSteerLocalTurnIgnoresDraftSearchAttachmentLimits(t *testing.T) {
+func TestSearchTurnAcceptsQueuedAndSteeringAttachmentsDuringSetup(t *testing.T) {
 	ctx := t.Context()
 	s, db, _, model := newTestService(t)
 	session := newSession(t, db, model)
 	enableSteeringSearch(t, s, session)
-	if err := db.UpdateProvider(ctx, store.Provider{ID: "p1", Name: "test", BaseURL: "http://localhost", Protocol: config.ProtocolOpenAIChat}); err != nil {
-		t.Fatal(err)
-	}
 	id := session.ID
-	if _, err := s.claimRunWithOptions(ctx, id, &TurnOptions{}, nil); err != nil {
+	opts := TurnOptions{NativeTools: config.NativeSearch}
+	run, err := s.claimRunWithOptions(ctx, id, &opts, nil)
+	if err != nil {
 		t.Fatal(err)
 	}
+	defer func() {
+		for _, message := range s.QueuedMessages(id) {
+			_ = s.CancelQueued(ctx, id, message.LocalID)
+		}
+		s.finishRun(id, ctx)
+		s.Close()
+	}()
+
+	// 本轮尚未发出模型请求，附件走通用校验，不受联网工具初始化或媒体能力影响。
 	audio := []Attachment{{Name: "sound.wav", MimeType: "audio/wav", Base64Data: "UklGRgAAAABXQVZFZm10IA=="}}
-	// 同一个附件，独立搜索轮不支持，追加到当前普通轮则可以作为文件使用。
-	if err := s.SendWithOptions(ctx, id, "later", "", "later", audio, TurnOptions{WebSearch: true}); err == nil {
-		t.Fatal("ordinary queue bypassed search-only attachment validation")
-	}
-	if err := s.SendWithOptions(ctx, id, "now", "", "now", audio, TurnOptions{WebSearch: true, Steer: true}); err != nil {
+	if err := s.SendWithOptions(ctx, id, "later", "", "queued", audio, opts); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.EditQueued(ctx, id, "now", "edited", audio); err != nil {
+	if err := s.EditQueued(ctx, id, "queued", "edited queue", audio); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.CancelQueued(ctx, id, "now"); err != nil {
+	if err := s.SteerQueued(ctx, id, "queued"); err != nil {
 		t.Fatal(err)
 	}
-	s.finishRun(id, ctx)
+	if err := s.SendTracked(ctx, id, "now", "", "direct", audio, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EditQueued(ctx, id, "direct", "edited steer", audio); err != nil {
+		t.Fatal(err)
+	}
+	state, _, _, _ := s.RunSnapshot(id)
+	q := state.Items
+	if run.Err() != nil || state.SteeringTarget == nil || state.SteeringTarget.NativeTools != config.NativeSearch || len(q) != 2 ||
+		!q[0].Steering || q[0].NativeTools != config.NativeSearch || q[0].Content != "edited queue" || len(q[0].Attachments) != 1 ||
+		!q[1].Steering || q[1].NativeTools != 0 || q[1].Content != "edited steer" || len(q[1].Attachments) != 1 {
+		t.Fatalf("attachments or tool authorization changed: %+v", state)
+	}
 }
 
-func TestSearchOnlyDirectImageAndUnsupportedSteer(t *testing.T) {
-	ctx := t.Context()
-	s, db, _, model := newTestService(t)
-	bus := newEventBus()
-	s.emitter = bus
-	const image = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
-	id := newSession(t, db, model).ID
-	audio := []Attachment{{Name: "sound.wav", MimeType: "audio/wav", Base64Data: "UklGRgAAAABXQVZFZm10IA=="}}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		b, err := io.ReadAll(r.Body)
-		if err != nil {
-			t.Error(err)
-			return
-		}
-		if !gjson.GetBytes(b, "web_search_options").Exists() || len(gjson.GetBytes(b, "tools").Array()) != 0 || !strings.Contains(string(b), image) || strings.Contains(string(b), "read_img") {
-			t.Error("expected search with direct image and no local tools")
-		}
-		// 非搜索消息本可排队；改为引导时必须按本轮实际的仅搜索模型重新验证附件。
-		if err := s.SendTracked(ctx, id, "listen", "", "audio", audio, false); err != nil {
-			t.Error(err)
-		}
-		if err := s.SteerQueued(ctx, id, "audio"); err == nil || !strings.Contains(err.Error(), "不支持这种附件") {
-			t.Errorf("unsupported queued audio: %v", err)
-		}
-		if err := s.SendTracked(ctx, id, "listen now", "", "direct", audio, true); err == nil {
-			t.Error("unsupported audio accepted as search guidance")
-		}
-		if q := s.QueuedMessages(id); len(q) != 1 || q[0].WebSearch || q[0].Steering || len(q[0].Attachments) != 1 {
-			t.Errorf("rejected conversion changed queued message: %+v", q)
-		}
-		if err := s.CancelQueued(ctx, id, "audio"); err != nil {
-			t.Error(err)
-		}
-		if err := s.SendTracked(ctx, id, "text only", "", "edit", nil, true); err != nil {
-			t.Error(err)
-		}
-		if err := s.EditQueued(ctx, id, "edit", "listen", audio); err == nil {
-			t.Error("unsupported edit accepted as search guidance")
-		}
-		if q := s.QueuedMessages(id); len(q) != 1 || !q[0].Steering || q[0].Content != "text only" || len(q[0].Attachments) != 0 {
-			t.Errorf("rejected edit changed guidance: %+v", q)
-		}
-		if err := s.CancelQueued(ctx, id, "edit"); err != nil {
-			t.Error(err)
-		}
-		w.Header().Set("Content-Type", "text/event-stream")
-		io.WriteString(w, `data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"answer"},"finish_reason":"stop"}]}`+"\n\ndata: [DONE]\n\n")
-	}))
-	defer srv.Close()
-	if err := db.UpdateProvider(ctx, store.Provider{ID: "p1", Name: "test", BaseURL: srv.URL, Protocol: config.ProtocolOpenAIChat}); err != nil {
-		t.Fatal(err)
-	}
-	m, err := db.GetModel(ctx, model)
-	if err != nil {
-		t.Fatal(err)
-	}
-	m.Capabilities = "text,image,web_search"
-	if err := db.UpdateModel(ctx, m); err != nil {
-		t.Fatal(err)
-	}
-	cfg, err := s.Settings(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg.WorkDir = t.TempDir()
-	cfg.RetryMax = 0
-	if err := s.SaveSettings(ctx, cfg); err != nil {
-		t.Fatal(err)
-	}
-	run, err := s.claimRun(ctx, id)
-	if err != nil {
-		t.Fatal(err)
-	}
-	err = s.SendWithOptions(ctx, id, "listen", "", "q", audio, TurnOptions{WebSearch: true, Steer: true})
-	if err == nil || run.Err() != nil || s.PendingMessages(id) > 0 {
-		t.Fatalf("unsupported search input err=%v, run=%v", err, run.Err())
-	}
-	s.finishRun(id, ctx)
-	err = s.SendWithOptions(ctx, id, "look at photo", "", "q", []Attachment{{Name: "shot.png", MimeType: "image/png", Base64Data: image}}, TurnOptions{WebSearch: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	waitIdleSession(t, s, id)
-	done, _ := bus.last(events.NameAgentDone)
-	if _, ok := bus.find(events.NameAgentSearch); ok {
-		t.Fatal("no native search evidence, unexpected search event")
-	}
-	if done == nil || done.(events.Done).Content != "answer" {
-		t.Fatalf("done=%+v", done)
-	}
-	history, err := s.loadHistory(ctx, id)
-	if err != nil || len(history) != 2 || len(history[0].UserInputMultiContent) != 0 || strings.Contains(history[0].Content, image) {
-		t.Fatalf("unexpected history: %v, %v", history, err)
+// 用本地模型与 MCP 夹具验证同一请求中的工具声明，以及附件读取结果的回传。
+func TestNativeSearchWithLocalToolsOnSendAndRegenerate(t *testing.T) {
+	const (
+		fileText = "fixture attachment text"
+		image    = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+		source   = "https://example.org/source"
+		chatCall = `{"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_read","type":"function","function":{"name":"read_attachment","arguments":"{\"path\":\"notes.txt\"}"}}]},"finish_reason":"tool_calls"}]}`
+		chatDone = `{"choices":[{"index":0,"delta":{"role":"assistant","content":"answer","annotations":[{"type":"url_citation","url_citation":{"url":"` + source + `","title":"Fixture"}}]},"finish_reason":"stop"}]}`
+		gemCall  = `{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"read_attachment","args":{"path":"notes.txt"}}}]},"finishReason":"STOP"}]}`
+		gemDone  = `{"candidates":[{"content":{"role":"model","parts":[{"text":"answer"}]},"finishReason":"STOP","groundingMetadata":{"webSearchQueries":["fixture"],"groundingSupports":[{"groundingChunkIndices":[0]}],"groundingChunks":[{"web":{"title":"Fixture","uri":"` + source + `"}}]}}]}`
+	)
+	for _, tc := range []struct {
+		protocol, model, search, function, result, call, done string
+	}{
+		{config.ProtocolOpenAIChat, "fixture-chat", "web_search_options", `tools.#(function.name==%q)`, `messages.#(tool_call_id=="call_read").content`, chatCall, chatDone},
+		{config.ProtocolGemini, "gemini-2.5-flash", `tools.#(googleSearch)`, `tools.#(functionDeclarations).functionDeclarations.#(name==%q)`, `contents.#(parts.#(functionResponse.name=="read_attachment")).parts.#(functionResponse.name=="read_attachment").functionResponse.response`, gemCall, gemDone},
+	} {
+		t.Run(tc.protocol, func(t *testing.T) {
+			ctx := t.Context()
+			s, db, _, _ := newTestService(t)
+			bus := newEventBus()
+			s.emitter = bus
+			mcp := newLocalMCP(t, "inspect")
+			encoded := base64.StdEncoding.EncodeToString([]byte(fileText))
+			var requests atomic.Int32
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				raw, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				n := requests.Add(1)
+				body := gjson.ParseBytes(raw)
+				if !body.Get(tc.search).Exists() {
+					t.Errorf("request %d: missing native search", n)
+				}
+				for _, tool := range []string{"glob", toolReadAttachment, "read_img", "mcp__fixture__inspect"} {
+					if !body.Get(fmt.Sprintf(tc.function, tool)).Exists() {
+						t.Errorf("request %d: missing local tool %s", n, tool)
+					}
+				}
+				if strings.Contains(string(raw), image) || strings.Contains(string(raw), encoded) {
+					t.Errorf("request %d: unexpected attachment bytes", n)
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				switch n {
+				case 1, 3:
+					if !strings.Contains(string(raw), "notes.txt") || !strings.Contains(string(raw), "shot.png") || strings.Contains(string(raw), fileText) {
+						t.Errorf("request %d: expected attachment metadata only", n)
+					}
+					fmt.Fprintf(w, "data: %s\n\n", tc.call)
+				case 2, 4:
+					if got := body.Get(tc.result); !strings.Contains(got.Raw, fileText) {
+						t.Errorf("request %d: missing attachment tool result: %s", n, got.Raw)
+					}
+					fmt.Fprintf(w, "data: %s\n\n", tc.done)
+				default:
+					t.Errorf("unexpected request %d", n)
+					http.Error(w, "unexpected request", http.StatusBadRequest)
+					return
+				}
+				if tc.protocol == config.ProtocolOpenAIChat {
+					io.WriteString(w, "data: [DONE]\n\n")
+				}
+			}))
+			t.Cleanup(upstream.Close)
+			t.Cleanup(s.Close)
+			if err := db.UpdateProvider(ctx, store.Provider{ID: "p1", Name: "native", BaseURL: upstream.URL, Protocol: tc.protocol}); err != nil {
+				t.Fatal(err)
+			}
+			model, err := db.CreateModel(ctx, store.Model{ID: "mixed", ProviderID: "p1", Name: tc.model, ContextWindow: 64000, Capabilities: "text,image,web_search"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			const id = "mixed-search"
+			if _, err := db.CreateSession(ctx, store.Session{ID: id, Title: "联网测试", ProviderID: "p1", ModelID: model.ID, WorkDir: t.TempDir()}); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.SaveMCPServer(ctx, "", mcps.ServerConfig{Name: "fixture", Transport: mcps.TransportHTTP, URL: mcp.URL}, string(mcps.ScopeGlobal)); err != nil {
+				t.Fatal(err)
+			}
+			files := []Attachment{{Name: "notes.txt", Base64Data: encoded}, {Name: "shot.png", MimeType: "image/png", Base64Data: image}}
+			opts := TurnOptions{NativeTools: config.NativeSearch}
+			checkDone := func(wantRequests int32) {
+				t.Helper()
+				waitIdleSession(t, s, id)
+				payload, _ := bus.last(events.NameAgentDone)
+				done, ok := payload.(events.Done)
+				if requests.Load() != wantRequests || !ok || done.Error != "" || done.Content != "answer" || len(done.Searches) != 1 ||
+					done.Searches[0].Status != "ok" || len(done.Searches[0].Citations) != 1 || done.Searches[0].Citations[0].URL != source {
+					t.Fatalf("after %d requests: %+v", requests.Load(), payload)
+				}
+			}
+			if err := s.SendWithOptions(ctx, id, "search and read my notes", "", "", files, opts); err != nil {
+				t.Fatal(err)
+			}
+			checkDone(2)
+			if err := s.RegenerateWithOptions(ctx, id, opts); err != nil {
+				t.Fatal(err)
+			}
+			checkDone(4)
+		})
 	}
 }
 

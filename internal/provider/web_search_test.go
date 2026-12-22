@@ -58,18 +58,18 @@ func TestNativeSearchAcrossProviders(t *testing.T) {
 	const geminiResponse = `{"candidates":[{"content":{"role":"model","parts":[{"text":"answer"}]},"finishReason":"STOP","groundingMetadata":{"webSearchQueries":["query A","query B"],"groundingSupports":[{"groundingChunkIndices":[0]}],"groundingChunks":[{"web":{"title":"Site","uri":"https://example.org/a"}}]}}]}`
 	const responsesResult = `{"status":"completed","output":[{"type":"web_search_call","id":"ws","status":"completed","action":{"type":"search","query":"query A","queries":["query A","query B"],"sources":[{"type":"url","url":"https://example.org/unused"}]}},{"type":"web_search_call","action":{"type":"open_page","url":"https://example.org/page"}},{"type":"web_search_call","action":{"type":"find_in_page","url":"https://example.org/page","pattern":"keyword"}},{"type":"message","content":[{"type":"output_text","text":"answer","annotations":[` + citation + `]}]}]}`
 	cases := []struct {
-		protocol, key, reply string
-		events               []string
+		protocol, key, function, reply string
+		events                         []string
 	}{
-		{config.ProtocolOpenAIChat, "web_search_options", `{"choices":[{"message":{"role":"assistant","content":"answer","annotations":[` + chatCitation + `]},"finish_reason":"stop"}]}`, []string{
+		{config.ProtocolOpenAIChat, "web_search_options", `tools.#(function.name=="glob")`, `{"choices":[{"message":{"role":"assistant","content":"answer","annotations":[` + chatCitation + `]},"finish_reason":"stop"}]}`, []string{
 			`{"choices":[{"index":0,"delta":{"role":"assistant","content":"answer"}}]}`,
 			`{"choices":[{"index":0,"delta":{"annotations":[` + chatCitation + `]},"finish_reason":"stop"}]}`, `[DONE]`}},
-		{config.ProtocolOpenAIResponses, `tools.#(type=="web_search")`, responsesResult, []string{
+		{config.ProtocolOpenAIResponses, `tools.#(type=="web_search")`, `tools.#(name=="glob")`, responsesResult, []string{
 			`{"type":"response.output_text.delta","delta":"answer"}`,
 			`{"type":"response.output_text.annotation.added","annotation":` + citation + `}`,
 			`{"type":"response.completed","response":` + responsesResult + `}`}},
-		{config.ProtocolGemini, `tools.#(googleSearch)`, geminiResponse, []string{geminiResponse}},
-		{config.ProtocolAnthropic, `tools.#(type=="web_search_20250305")`, `{"type":"message","role":"assistant","content":[{"type":"server_tool_use","id":"srv_1","name":"web_search","input":{"query":"query A"}},` + block + `,{"type":"text","text":"answer","citations":[` + claudeCitation + `]}],"stop_reason":"end_turn"}`, []string{
+		{config.ProtocolGemini, `tools.#(googleSearch)`, `tools.#(functionDeclarations).functionDeclarations.#(name=="glob")`, geminiResponse, []string{geminiResponse}},
+		{config.ProtocolAnthropic, `tools.#(type=="web_search_20250305")`, `tools.#(name=="glob")`, `{"type":"message","role":"assistant","content":[{"type":"server_tool_use","id":"srv_1","name":"web_search","input":{"query":"query A"}},` + block + `,{"type":"text","text":"answer","citations":[` + claudeCitation + `]}],"stop_reason":"end_turn"}`, []string{
 			`{"type":"message_start","message":{"type":"message","role":"assistant","content":[],"usage":{"input_tokens":5,"output_tokens":1}}}`,
 			`{"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","id":"srv_1","name":"web_search","input":{}}}`,
 			`{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"query\":\"que"}}`,
@@ -105,14 +105,14 @@ func TestNativeSearchAcrossProviders(t *testing.T) {
 						t.Errorf("unexpected prompt_cache_key for %s", tc.protocol)
 					}
 					if tc.protocol == config.ProtocolAnthropic {
-						for _, path := range []string{"system.0", "tools.#(name==\"find\")", "messages.0.content.0"} {
+						for _, path := range []string{"system.0", `tools.#(name=="glob")`, "messages.0.content.0"} {
 							control := gjson.GetBytes(body, path+".cache_control")
 							if control.Get("type").String() != "ephemeral" || control.Get("ttl").String() != "5m" {
 								t.Errorf("%s.cache_control = %s, want ephemeral/5m", path, control.Raw)
 							}
 						}
 					}
-					if tc.protocol != config.ProtocolOpenAIChat && !strings.Contains(string(body), `"name":"find"`) {
+					if !gjson.GetBytes(body, tc.function).Exists() {
 						t.Errorf("missing local function: %s", body)
 					}
 					if tc.protocol == config.ProtocolGemini && !gjson.GetBytes(body, "toolConfig.includeServerSideToolInvocations").Bool() {
@@ -137,11 +137,9 @@ func TestNativeSearchAcrossProviders(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if !creds.SearchOnly() {
-					cm, err = cm.WithTools([]*schema.ToolInfo{{Name: "find", Desc: "Find"}})
-					if err != nil {
-						t.Fatal(err)
-					}
+				cm, err = cm.WithTools([]*schema.ToolInfo{{Name: "glob", Desc: "Find files by glob"}})
+				if err != nil {
+					t.Fatal(err)
 				}
 				input := []*schema.Message{schema.SystemMessage("Search for evidence."), schema.UserMessage("query")}
 				var text string

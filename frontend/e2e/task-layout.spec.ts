@@ -394,9 +394,9 @@ for (const transport of ['wails', 'web']) {
         if (args[0] !== 'second-session') return result
         const row = result.messages[6]
         result.messages[7] = { ...row, id: 'start', seq: 8, role: 'assistant', content: '初步分析',
-          toolCalls: [{ name: 'find', id: 'lookup', arguments: '{}' }] }
+          toolCalls: [{ name: 'glob', id: 'lookup', arguments: '{}' }] }
         if (fresh) result.messages.push(
-          { ...row, id: 'result', seq: 9, role: 'tool', toolCallId: 'lookup', toolName: 'find', content: '查到了' },
+          { ...row, id: 'result', seq: 9, role: 'tool', toolCallId: 'lookup', toolName: 'glob', content: '查到了' },
           { ...row, id: 'guide', seq: 10, role: 'steer', content: '继续' },
         )
         else await new Promise<void>(resolve => {
@@ -410,7 +410,7 @@ for (const transport of ['wails', 'web']) {
     await page.evaluate(() => {
       const turn = { sessionId: 'second-session', userSeq: 7 }
       const emit = window.__e2eEmit
-      emit('agent:tool', { ...turn, index: 0, callId: 'lookup', toolName: 'find', status: 'ok', content: '查到了' })
+      emit('agent:tool', { ...turn, index: 0, callId: 'lookup', toolName: 'glob', status: 'ok', content: '查到了' })
       emit('agent:user', { sessionId: turn.sessionId, inTurnSeq: 7, seq: 10, messageId: 'guide', content: '继续',
         preceding: { content: '初步分析', reasoning: '' } })
       emit('agent:delta', { ...turn, content: '初步分析之后' })
@@ -418,7 +418,7 @@ for (const transport of ['wails', 'web']) {
     })
     await page.evaluate(() => window.__releaseQueueRequest!())
     const reply = page.locator('.msg-assistant[data-turn="4"]')
-    await expectTimeline(reply, [/1 次工具调用.*find.*完成/, '初步分析', '继续', '初步分析之后'])
+    await expectTimeline(reply, [/1 次工具调用.*glob.*完成/, '初步分析', '继续', '初步分析之后'])
     await expect(reply.locator('.caret')).toHaveCount(0)
     await expect(reply.locator('.msg-actions')).toHaveCount(1)
     expect(errors).toEqual([])

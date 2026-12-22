@@ -863,6 +863,44 @@ func TestBranchTitleStaysWithinLimit(t *testing.T) {
 	}
 }
 
+func TestAgentsMDInjectedWithoutTruncation(t *testing.T) {
+	ctx := t.Context()
+	service, st, _, modelID := newTestService(t)
+	t.Cleanup(service.Close)
+	workDir := t.TempDir()
+	session, err := st.CreateSession(ctx, store.Session{
+		ID: "s1", Title: "测试", ProviderID: "p1", ModelID: modelID, WorkDir: workDir,
+	})
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+
+	// 用超过旧上限的多字节规则，验证末尾未被截断，界面也不把字节数当成字符数。
+	rules := "# 工作区规则\n" + strings.Repeat("规则📝\n", 4096) + "必须保留的末尾规则"
+	path := filepath.Join(workDir, "AGENTS.md")
+	if err := os.WriteFile(path, []byte("\n  "+rules+"\n\t"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	instruction, err := service.instruction(ctx, session.ID)
+	if err != nil {
+		t.Fatalf("instruction: %v", err)
+	}
+	want := Instruction + "\n\n以下是当前工作区的项目约定，必须遵守：\n\n" + rules
+	if instruction != want {
+		t.Errorf("instruction did not include the full trimmed rules (got %d bytes, want %d)", len(instruction), len(want))
+	}
+
+	info, err := service.RuntimeInfo(ctx, session.ID)
+	if err != nil {
+		t.Fatalf("runtime info: %v", err)
+	}
+	if !info.AgentsMDInjected || info.AgentsMDPath != path || info.AgentsMDRunes != len([]rune(rules)) {
+		t.Errorf("runtime rules = %t, %q, %d characters; want true, %q, %d characters",
+			info.AgentsMDInjected, info.AgentsMDPath, info.AgentsMDRunes, path, len([]rune(rules)))
+	}
+}
+
 // TestRuntimeInfoFallsBackToModelWindow 验证阈值回落在规则文件缺失时依然生效。
 func TestRuntimeInfoFallsBackToModelWindow(t *testing.T) {
 	ctx := context.Background()

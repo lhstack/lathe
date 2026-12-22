@@ -28,30 +28,12 @@ func (s *Service) steeringRunID(id string) uint64 {
 	return 0
 }
 
-// 引导只追加输入，不会重建模型或工具。只按正在执行的模型校验附件，
-// 不改消息原有的工具选项，避免准备失败后交接到新一轮时带出本轮授权。
-func (run *runningSession) validateSteeringFiles(files []Attachment) error {
-	if len(files) == 0 {
-		return nil
-	}
-	if run.searchModel != nil {
-		return validateSearchFiles(*run.searchModel, files)
-	}
-	if (run.target.NativeTools != 0 || run.target.WebSearch) && run.searches == nil {
-		return errors.New("本轮联网工具正在准备中，请稍后再提交附件")
-	}
-	return nil
-}
-
 // 引导组成队头的一段 FIFO。仍在等待的消息可以编辑或撤回；工具、审批和提问
 // 与引导队列无关，只有迭代器消费完工具结果才允许取走这一段。
 func (s *Service) queueSteeringLocked(id string, msg QueuedMessage, index int) error {
 	run := s.sessions[id]
 	if run == nil || run.stopped || run.ended || run.sealed {
 		return errors.New("当前回合已结束，无法插入引导，请正常发送")
-	}
-	if err := run.validateSteeringFiles(msg.Files); err != nil {
-		return err
 	}
 	q := s.queue[id]
 	if index >= 0 {
@@ -100,14 +82,13 @@ func (s *Service) takeSteering(id string, seq int64, ending, failed bool) []Queu
 // 此时前一批中最慢的工具结果也已经写入，不会把用户消息夹进 tool_calls 中间。
 type steeringDelivery struct {
 	*adk.BaseChatModelAgentMiddleware
-	service     *Service
-	id          string
-	remaining   int
-	limit       int
-	pending     func(string) []schema.MessageInputPart
-	files       *turnAttachments
-	searchModel *store.Model
-	searches    *searchTurn
+	service   *Service
+	id        string
+	remaining int
+	limit     int
+	pending   func(string) []schema.MessageInputPart
+	files     *turnAttachments
+	searches  *searchTurn
 	// 仅由消费迭代器的 goroutine 在成功提交引导后推进，不改变模型和工具的执行。
 	turn                     *assistantTurn
 	batchStartSeq            int64
@@ -193,11 +174,6 @@ func (d *steeringDelivery) appendInputs(ctx context.Context, seq int64, batch []
 			return nil, err
 		}
 		inputs = append(inputs, input)
-		if d.searchModel != nil {
-			if err := s.applySearchAttachments(row, inputs, *d.searchModel); err != nil {
-				return nil, err
-			}
-		}
 	}
 	stored, err := s.store.AppendTurnBatch(context.WithoutCancel(ctx), rows, 0)
 	if err != nil {

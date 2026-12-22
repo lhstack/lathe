@@ -82,7 +82,6 @@ export interface ProviderModel extends StoredModel {
   /** 供应商视图按模型预设和协议计算的可选档位；空数组表示只可跟随默认。 */
   reasoningLevels: string[]
   supportedNativeTools?: NativeTool[]
-  nativeToolsOnly?: boolean
 }
 
 export interface ModelCapabilityPreset {

@@ -1,5 +1,5 @@
 import { expect, test, type Locator, type Page } from '@playwright/test'
-import type { ProviderView } from '../src/api/backend'
+import type { ProviderView, RuntimeInfo } from '../src/api/backend'
 
 declare global {
   interface Window {
@@ -782,7 +782,7 @@ test('sending resumes follow but later receipts, reasoning, tools and completion
     await expect(back).toBeVisible()
   }
   await expectReading()
-  const tool = { toolName: 'find', index: 0, callId: 'find-current' }
+  const tool = { toolName: 'glob', index: 0, callId: 'glob-current' }
   const events = [
     { name: 'agent:delta', payload: { reasoning: '思路' }, marker: '.reasoning-toggle' },
     { name: 'agent:delta', payload: { reasoning: '继续推理' }, marker: '.reasoning-toggle' },
@@ -819,6 +819,8 @@ for (const transport of ['wails', 'web'] as const) {
     await expect(toggle).toHaveAttribute('aria-pressed', 'false')
     await toggle.click()
     await expect(toggle).toHaveAttribute('aria-pressed', 'true')
+    await toggle.hover()
+    await expect(page.getByRole('tooltip')).toHaveText('关闭联网搜索。由模型按需调用，可能额外计费。')
     await select('另一段长对话', false)
     await select('E2E 会话', true)
     const input = page.locator('.composer textarea')
@@ -1906,6 +1908,27 @@ test('outer file editor saves, cancels, and refuses a stale revision', async ({ 
   await page.getByRole('button', { name: '放弃修改' }).click()
 })
 
+test('settings shows the full AGENTS.md character count without truncation', async ({ page }) => {
+  const errors: string[] = []
+  page.on('pageerror', (error) => errors.push(error.message))
+  await openApp(page)
+  const ruleCount = 16_384
+  await page.evaluate((agentsMDRunes) => {
+    const handlers = window.__e2eHandlers
+    const runtimeInfo = handlers.RuntimeInfo
+    handlers.RuntimeInfo = async (...args) => ({ ...(await runtimeInfo(...args) as RuntimeInfo), agentsMDRunes })
+  }, ruleCount)
+  const formattedCount = await page.evaluate((count) => count.toLocaleString(), ruleCount)
+
+  await page.getByRole('button', { name: '设置', exact: true }).click()
+  const card = page.locator('.settings-card').filter({ hasText: '项目规则注入' })
+  await expect(card.getByText(/会完整注入系统提示词，不截断/)).toBeVisible()
+  const countRow = card.locator('.settings-kv').filter({ hasText: '注入字符数' })
+  await expect(countRow.getByText(formattedCount, { exact: true })).toBeVisible()
+  await checkLayout(page)
+  expect(errors).toEqual([])
+})
+
 test('tasks scope, settings theme, terminal stop, and file creation interactions work', async ({ page }) => {
   await openApp(page)
   await page.getByRole('button', { name: '任务与审批', exact: true }).click()
@@ -1943,7 +1966,7 @@ test('interrupted text is replaced without dropping the preceding tool or replay
   await page.evaluate(() => {
     const turn = { sessionId: 'e2e-session', userSeq: 2001 }
     window.__e2eEmit('agent:delta', { ...turn, content: 'prefix:' })
-    window.__e2eEmit('agent:tool', { ...turn, toolName: 'find', callId: 'find-1', index: 0, status: 'ok' })
+    window.__e2eEmit('agent:tool', { ...turn, toolName: 'glob', callId: 'glob-1', index: 0, status: 'ok' })
     window.__e2eEmit('agent:delta', { ...turn, content: 'old answer'.repeat(30), reasoning: 'old thought' })
   })
   const bubble = page.locator('.msg-assistant').last()
@@ -1955,7 +1978,11 @@ test('interrupted text is replaced without dropping the preceding tool or replay
     window.__e2eEmit('agent:done', { ...turn, messageId: 'retried', seq: 2002 })
   })
   await expect(bubble.locator('.md-body')).toHaveText('prefix:new answer')
-  await expect(bubble.locator('.tool-group-head')).toContainText('find')
+  const toolGroup = bubble.locator('.tool-group-head')
+  await expect(toolGroup).toContainText('glob')
+  await toolGroup.click()
+  await expect(bubble.locator('.tool-name')).toHaveText('glob')
+  await expect(bubble.locator('.tool-arg')).toHaveText('查找文件')
   await expect(bubble).not.toContainText('old thought')
 })
 
@@ -2624,7 +2651,7 @@ for (const transport of ['wails', 'web'] as const) {
     const selectSecond = (page: Page) => page.locator('.session-row-title').filter({ hasText: '另一段长对话' }).click()
 
     const split = { sessionId: 'second-session', userSeq: 3 }
-    const toolEnd = { ...split, callId: 'pending', index: 0, toolName: 'find', status: 'ok', content: '最后的结果' }
+    const toolEnd = { ...split, callId: 'pending', index: 0, toolName: 'glob', status: 'ok', content: '最后的结果' }
     const finished = { ...split, messageId: 'split-166', seq: 166, content: '最早的回复\n\n分页处的回复\n\n最近的回复\n\n继续输出' }
 
     test('a long tool turn reconnects to a single reply before and after done', async ({ page }) => {

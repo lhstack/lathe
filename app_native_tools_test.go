@@ -42,7 +42,7 @@ func TestNativeToolCatalogModelAndSession(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, m := range views[0].Models {
-		if m.NativeToolsOnly || m.SupportedNativeTools != config.DeclaredNativeTools(m.Capabilities) {
+		if m.SupportedNativeTools != config.DeclaredNativeTools(m.Capabilities) {
 			t.Errorf("view: %+v", m)
 		}
 	}

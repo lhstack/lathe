@@ -45,16 +45,16 @@ func TestGrepRespectsGitignore(t *testing.T) {
 	}
 }
 
-// TestFindRespectsGitignore 验证 find 与 grep 看到同一批文件。
-func TestFindRespectsGitignore(t *testing.T) {
+// TestGlobRespectsGitignore 验证 glob 与 grep 看到同一批文件。
+func TestGlobRespectsGitignore(t *testing.T) {
 	dir := t.TempDir()
 	seedFile(t, dir, ".gitignore", "*.log\n")
 	seedFile(t, dir, "keep.go", "package a\n")
 	seedFile(t, dir, "debug.log", "x\n")
 
-	out, err := runTool(t, dir, "find", `{"pattern":"**/*"}`)
+	out, err := runTool(t, dir, "glob", `{"pattern":"**/*"}`)
 	if err != nil {
-		t.Fatalf("find: %v", err)
+		t.Fatalf("glob: %v", err)
 	}
 	if !strings.Contains(out, "keep.go") {
 		t.Fatalf("out 缺少 keep.go：\n%s", out)

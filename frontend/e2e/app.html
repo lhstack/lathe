@@ -39,7 +39,7 @@
           name: nativeMode === 'pro' ? 'deepseek-v4-pro' : 'deepseek-flash',
           reasoning: 'high', reasoningLevels: ['none', 'low', 'high', 'max'],
           capabilities: nativeMode === 'none' ? 'text' : nativeMode === 'read' ? 'text,read_url' : 'text,web_search,read_url',
-          supportedNativeTools: nativeMode === 'pro' ? ['web_search'] : ['web_search', 'read_url'], nativeToolsOnly: false,
+          supportedNativeTools: nativeMode === 'pro' ? ['web_search'] : ['web_search', 'read_url'],
         })
         Object.assign(session, { reasoning: 'high', enabledNativeTools: [] })
       }
@@ -150,7 +150,7 @@
         for (let i = 0; i < 40; i++) batch(i ? '' : '最早的回复', call(`early-${i}`, 'read'))
         batch('分页处的回复', call('left', 'bash'), call('right', 'grep'))
         for (let i = 0; i < 38; i++) batch('', call(`late-${i}`, 'read'))
-        const last = [call('ready', 'read'), call('pending', 'find')]
+        const last = [call('ready', 'read'), call('pending', 'glob')]
         add('assistant', '最近的回复', { toolCalls: last })
         result(last[0])
         if (older) {

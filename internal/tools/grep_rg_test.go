@@ -44,16 +44,16 @@ func runGrep(t *testing.T, dir string, payload map[string]any) map[string]any {
 	return parsed
 }
 
-// runFind 执行 find 并把结果解析成 map。
-func runFind(t *testing.T, dir string, payload map[string]any) map[string]any {
+// runGlob 执行 glob 并把结果解析成 map。
+func runGlob(t *testing.T, dir string, payload map[string]any) map[string]any {
 	t.Helper()
-	out, err := runTool(t, dir, "find", grepArgsJSON(t, payload))
+	out, err := runTool(t, dir, "glob", grepArgsJSON(t, payload))
 	if err != nil {
-		t.Fatalf("find(%v): %v", payload, err)
+		t.Fatalf("glob(%v): %v", payload, err)
 	}
 	var parsed map[string]any
 	if err := json.Unmarshal([]byte(out), &parsed); err != nil {
-		t.Fatalf("find 输出不是合法 JSON：%v\n%s", err, out)
+		t.Fatalf("glob 输出不是合法 JSON：%v\n%s", err, out)
 	}
 	return parsed
 }
@@ -75,8 +75,8 @@ func grepMatchPaths(payload map[string]any) []string {
 	return out
 }
 
-// findMatches 取出 find 的匹配路径集合。
-func findMatches(payload map[string]any) []string {
+// globMatches 取出 glob 的匹配路径集合。
+func globMatches(payload map[string]any) []string {
 	rows, _ := payload["matches"].([]any)
 	out := make([]string, 0, len(rows))
 	for _, raw := range rows {
@@ -220,8 +220,8 @@ func setModTime(t *testing.T, path string, when time.Time) {
 	}
 }
 
-// TestFindOrdersByModificationTimeAndLimit 验证 find 的排序与 limit。
-func TestFindOrdersByModificationTimeAndLimit(t *testing.T) {
+// TestGlobOrdersByModificationTimeAndLimit 验证 glob 的排序与 limit。
+func TestGlobOrdersByModificationTimeAndLimit(t *testing.T) {
 	dir := t.TempDir()
 	base := time.Now().Add(-3 * time.Hour)
 	for index, name := range []string{"a.go", "b.go", "c.go"} {
@@ -229,8 +229,8 @@ func TestFindOrdersByModificationTimeAndLimit(t *testing.T) {
 		setModTime(t, filepath.Join(dir, name), base.Add(time.Duration(index)*time.Hour))
 	}
 
-	payload := runFind(t, dir, map[string]any{"pattern": "*.go", "limit": 2})
-	got := findMatches(payload)
+	payload := runGlob(t, dir, map[string]any{"pattern": "*.go", "limit": 2})
+	got := globMatches(payload)
 	if !reflect.DeepEqual(got, []string{"b.go", "c.go"}) {
 		t.Fatalf("matches = %v, want 最新的两条", got)
 	}
@@ -245,28 +245,28 @@ func TestFindOrdersByModificationTimeAndLimit(t *testing.T) {
 	}
 }
 
-// TestFindPatternOptional 验证省略 pattern 等价于 **/*。
-func TestFindPatternOptional(t *testing.T) {
+// TestGlobPatternOptional 验证省略 pattern 等价于 **/*。
+func TestGlobPatternOptional(t *testing.T) {
 	dir := t.TempDir()
 	seedFile(t, dir, "a.go", "x\n")
 	seedFile(t, dir, "sub/b.ts", "x\n")
 
-	payload := runFind(t, dir, map[string]any{})
-	got := findMatches(payload)
+	payload := runGlob(t, dir, map[string]any{})
+	got := globMatches(payload)
 	if !reflect.DeepEqual(got, []string{"a.go", "sub/b.ts"}) {
 		t.Fatalf("matches = %v, want 全部文件", got)
 	}
 }
 
-// TestFindMatchesBareFileName 验证裸文件名模式匹配任意层级。
-func TestFindMatchesBareFileName(t *testing.T) {
+// TestGlobMatchesBareFileName 验证裸文件名模式匹配任意层级。
+func TestGlobMatchesBareFileName(t *testing.T) {
 	dir := t.TempDir()
 	seedFile(t, dir, "a.go", "x\n")
 	seedFile(t, dir, "sub/deep/b.go", "x\n")
 
-	payload := runFind(t, dir, map[string]any{"pattern": "*.go"})
-	if len(findMatches(payload)) != 2 {
-		t.Fatalf("matches = %v, want 两条", findMatches(payload))
+	payload := runGlob(t, dir, map[string]any{"pattern": "*.go"})
+	if len(globMatches(payload)) != 2 {
+		t.Fatalf("matches = %v, want 两条", globMatches(payload))
 	}
 }
 
@@ -417,17 +417,17 @@ func TestGrepScopedPathBypassesIgnore(t *testing.T) {
 	}
 }
 
-// TestFindScopedPathBypassesHeavyDirSkip 验证 find 同样遵守 scoped 语义。
-func TestFindScopedPathBypassesHeavyDirSkip(t *testing.T) {
+// TestGlobScopedPathBypassesHeavyDirSkip 验证 glob 同样遵守 scoped 语义。
+func TestGlobScopedPathBypassesHeavyDirSkip(t *testing.T) {
 	dir := t.TempDir()
 	seedFile(t, dir, "node_modules/dep/index.js", "x\n")
 
-	unscoped := findMatches(runFind(t, dir, map[string]any{"pattern": "**/*.js"}))
+	unscoped := globMatches(runGlob(t, dir, map[string]any{"pattern": "**/*.js"}))
 	if len(unscoped) != 0 {
 		t.Fatalf("未指定 path 时应跳过 node_modules，得到 %v", unscoped)
 	}
 
-	scoped := findMatches(runFind(t, dir, map[string]any{"pattern": "**/*.js", "path": "node_modules"}))
+	scoped := globMatches(runGlob(t, dir, map[string]any{"pattern": "**/*.js", "path": "node_modules"}))
 	if !reflect.DeepEqual(scoped, []string{"node_modules/dep/index.js"}) {
 		t.Fatalf("显式 path 应当搜进 node_modules，得到 %v", scoped)
 	}
@@ -578,13 +578,13 @@ func TestGrepCaseInsensitiveFlag(t *testing.T) {
 	}
 }
 
-// TestGrepRejectsUnreadablePathKind 验证 find 拒绝文件、grep 接受文件。
+// TestGrepRejectsUnreadablePathKind 验证 glob 拒绝文件、grep 接受文件。
 func TestSearchPathKindValidation(t *testing.T) {
 	dir := t.TempDir()
 	seedFile(t, dir, "a.txt", "x\n")
 
-	if _, err := runTool(t, dir, "find", `{"pattern":"*","path":"a.txt"}`); err == nil {
-		t.Fatal("find 不应接受文件路径")
+	if _, err := runTool(t, dir, "glob", `{"pattern":"*","path":"a.txt"}`); err == nil {
+		t.Fatal("glob 不应接受文件路径")
 	}
 	if _, err := runTool(t, dir, "grep", `{"pattern":"x","path":"a.txt"}`); err != nil {
 		t.Fatalf("grep 应当接受文件路径：%v", err)
@@ -603,7 +603,7 @@ func TestSearchRejectsEscape(t *testing.T) {
 	if _, err := runTool(t, dir, "grep", `{"pattern":"needle","path":"../outside-search.txt"}`); err == nil {
 		t.Fatal("grep 不应越过工作区")
 	}
-	if _, err := runTool(t, dir, "find", `{"pattern":"*","path":".."}`); err == nil {
-		t.Fatal("find 不应越过工作区")
+	if _, err := runTool(t, dir, "glob", `{"pattern":"*","path":".."}`); err == nil {
+		t.Fatal("glob 不应越过工作区")
 	}
 }

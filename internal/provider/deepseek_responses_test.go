@@ -77,9 +77,6 @@ func TestDeepSeekRequestTools(t *testing.T) {
 				ModelName: tc.model, Reasoning: config.ReasoningHigh, WebSearch: tc.search, MaxOutputTokens: 2400,
 				ReadURL:        tc.readURL,
 				PromptCacheKey: "not-for-deepseek", Responses: config.ResponsesOptions{Transport: config.TransportWS, CacheTTL: "12h", Diagnostics: true}}
-			if creds.SearchOnly() {
-				t.Fatal("DeepSeek should keep local tools on a native tool turn")
-			}
 			ids, err := ProbeModels(t.Context(), creds.Protocol, creds.BaseURL, creds.APIKey)
 			if err != nil || !slices.Equal(ids, []string{tc.model}) {
 				t.Fatalf("probe = %v, %v", ids, err)

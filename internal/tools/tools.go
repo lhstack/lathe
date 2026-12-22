@@ -78,7 +78,7 @@ func Builtin(opts BuiltinOptions) []agent.Tool {
 		readTool(root, opts.Snapshots, opts.SessionID),
 		writeTool(root, opts.Snapshots, opts.SessionID),
 		editTool(root, opts.Snapshots, opts.SessionID),
-		findTool(root),
+		globTool(root),
 		grepTool(root, opts.Snapshots, opts.SessionID),
 		bashTool(root, timeout, opts.ShellID),
 	}
