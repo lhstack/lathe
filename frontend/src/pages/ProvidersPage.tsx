@@ -3,6 +3,7 @@ import {
   Input,
   Checkbox,
   Button,
+  Dropdown,
   Space,
   Select,
   Segmented,
@@ -26,6 +27,7 @@ import {
   RightOutlined,
   CloudDownloadOutlined,
   InfoCircleOutlined,
+  MoreOutlined,
 } from '@ant-design/icons'
 import { backend, type NativeToolRule, type ProviderModel, type ProviderView, type ResponsesOptions } from '../api/backend'
 import { matchingTools, modelCapabilities, modelTools, supportedCapabilities } from '../lib/nativeTools'
@@ -172,9 +174,7 @@ function formatTime(seconds: number): string {
 /**
  * 供应商页：可展开的列表式 CRUD。
  *
- * 第一层是供应商行，点行首箭头展开出该供应商的模型列表；
- * 供应商行右侧固定四个动作（详情 / 编辑 / 添加模型 / 删除），
- * 模型行右侧三个动作（详情 / 编辑 / 删除）。
+ * 桌面保留行内操作；窄屏把管理动作收进菜单，不挤压供应商名或模型 ID。
  *
  * 为什么是展开列表而不是左右两栏：模型数量差异极大（1~几十个），
  * 两栏会让右侧详情在只有一个模型时留出大片空白，而列表式能按需展开，
@@ -820,7 +820,7 @@ export default function ProvidersPage({ onChanged }: Props) {
   const totalModels = providers.reduce((sum, p) => sum + (p.models?.length ?? 0), 0)
 
   return (
-    <div className="page-pane">
+    <div className="page-pane providers-page">
       <div className="page-head">
         <div>
           <div className="page-title">供应商</div>
@@ -828,9 +828,9 @@ export default function ProvidersPage({ onChanged }: Props) {
             先建供应商，再添加模型；可选推理级别由协议和模型能力库共同决定
           </div>
         </div>
-        <Space size={6}>
-          <Button size="small" icon={<ReloadOutlined />} loading={loading} onClick={() => void refresh()}>
-            刷新
+        <Space size={6} wrap className="providers-page-actions">
+          <Button size="small" className="providers-refresh" aria-label="刷新供应商" icon={<ReloadOutlined />} loading={loading} onClick={() => void refresh()}>
+            <span>刷新</span>
           </Button>
           <Button
             size="small"
@@ -840,7 +840,7 @@ export default function ProvidersPage({ onChanged }: Props) {
           >
             离线 Mock
           </Button>
-          <Button size="small" type="primary" icon={<PlusOutlined />} onClick={handleCreateProvider}>
+          <Button size="small" className="providers-create" type="primary" icon={<PlusOutlined />} onClick={handleCreateProvider}>
             新建供应商
           </Button>
         </Space>
@@ -857,7 +857,7 @@ export default function ProvidersPage({ onChanged }: Props) {
             description={<span style={{ fontSize: 12 }}>还没有供应商，先建一个</span>}
             style={{ marginTop: 48 }}
           >
-            <Space>
+            <Space wrap>
               <Button type="primary" icon={<PlusOutlined />} onClick={handleCreateProvider}>
                 新建供应商
               </Button>
@@ -893,24 +893,27 @@ export default function ProvidersPage({ onChanged }: Props) {
                     <button
                       type="button"
                       className="provider-row-main"
+                      aria-expanded={isOpen}
                       onClick={() => toggleExpand(provider.id)}
                     >
                       <ApiOutlined className="provider-icon" />
-                      <span className="provider-name">{provider.name}</span>
-                      <span
-                        className={`provider-protocol${provider.protocol === 'anthropic' ? ' anthropic' : ''}`}
-                        title={PROTOCOL_HINTS[provider.protocol] ?? ''}
-                      >
-                        {provider.protocol === 'openai-chat' ? 'OpenAI 兼容' : protocolLabel(provider.protocol)}
-                        {provider.protocol === 'openai-responses' && (provider.responses?.transport === 'ws' ? ' · WS' : ' · SSE')}
-                      </span>
-                      <span className="provider-count">{models.length} 个模型</span>
-                      <span
-                        className={`provider-flag${provider.hasAPIKey ? '' : ' missing'}`}
-                        title={provider.hasAPIKey ? provider.apiKeyPreview : '未设置密钥'}
-                      >
-                        {provider.hasAPIKey ? <KeyOutlined /> : <CloseCircleOutlined />}
-                        {provider.hasAPIKey ? '已配置密钥' : '无密钥'}
+                      <span className="provider-name" title={provider.name}>{provider.name}</span>
+                      <span className="provider-meta">
+                        <span
+                          className={`provider-protocol${provider.protocol === 'anthropic' ? ' anthropic' : ''}`}
+                          title={PROTOCOL_HINTS[provider.protocol] ?? ''}
+                        >
+                          {provider.protocol === 'openai-chat' ? 'OpenAI 兼容' : protocolLabel(provider.protocol)}
+                          {provider.protocol === 'openai-responses' && (provider.responses?.transport === 'ws' ? ' · WS' : ' · SSE')}
+                        </span>
+                        <span className="provider-count">{models.length} 个模型</span>
+                        <span
+                          className={`provider-flag${provider.hasAPIKey ? '' : ' missing'}`}
+                          title={provider.hasAPIKey ? provider.apiKeyPreview : '未设置密钥'}
+                        >
+                          {provider.hasAPIKey ? <KeyOutlined /> : <CloseCircleOutlined />}
+                          {provider.hasAPIKey ? '已配置密钥' : '无密钥'}
+                        </span>
                       </span>
                     </button>
                     <button type="button" className="provider-host" title={provider.baseURL}
@@ -918,11 +921,12 @@ export default function ProvidersPage({ onChanged }: Props) {
                       onClick={() => toggleExpand(provider.id)}>
                       {hostOf(provider.baseURL)}
                     </button>
-                    <Space size={2} className="provider-row-actions">
+                    <Space size={2} className="provider-row-actions providers-wide-only">
                       <Tooltip title="详情">
                         <Button
                           size="small"
                           type="text"
+                          aria-label="供应商详情"
                           icon={<InfoCircleOutlined />}
                           onClick={() => handleProviderDetail(provider)}
                         />
@@ -931,6 +935,7 @@ export default function ProvidersPage({ onChanged }: Props) {
                         <Button
                           size="small"
                           type="text"
+                          aria-label="编辑供应商"
                           icon={<EditOutlined />}
                           disabled={busy}
                           onClick={() => handleEditProvider(provider)}
@@ -940,6 +945,7 @@ export default function ProvidersPage({ onChanged }: Props) {
                         <Button
                           size="small"
                           type="text"
+                          aria-label="添加模型"
                           icon={<PlusOutlined />}
                           disabled={busy}
                           onClick={() => handleAddModels(provider)}
@@ -949,19 +955,33 @@ export default function ProvidersPage({ onChanged }: Props) {
                         <Button
                           size="small"
                           type="text"
+                          aria-label="删除供应商"
                           danger
                           icon={<DeleteOutlined />}
                           onClick={() => handleDeleteProvider(provider)}
                         />
                       </Tooltip>
                     </Space>
+                    <div className="provider-row-menu providers-compact-only">
+                      <Dropdown trigger={['click']} menu={{ items: [
+                        { key: 'detail', label: '供应商详情', icon: <InfoCircleOutlined />, onClick: () => handleProviderDetail(provider) },
+                        { key: 'edit', label: '编辑供应商', icon: <EditOutlined />, disabled: busy, onClick: () => handleEditProvider(provider) },
+                        { key: 'key', label: '更换密钥', icon: <KeyOutlined />, onClick: () => handleReplaceKey(provider) },
+                        ...(provider.hasAPIKey ? [{ key: 'clear', label: '清除密钥', icon: <CloseCircleOutlined />,
+                          danger: true, onClick: () => handleClearKey(provider) }] : []),
+                        { type: 'divider' },
+                        { key: 'delete', label: '删除供应商', icon: <DeleteOutlined />, danger: true, onClick: () => handleDeleteProvider(provider) },
+                      ] }}>
+                        <Button type="text" className="provider-touch-menu" icon={<MoreOutlined />} aria-label="供应商操作" />
+                      </Dropdown>
+                    </div>
                   </div>
 
                   {isOpen ? (
                     <div className="provider-row-body">
                       <div className="provider-models-head">
                         <span className="provider-models-title">模型 ({models.length})</span>
-                        <Space size={4}>
+                        <Space size={4} className="provider-key-actions providers-wide-only">
                           <Button
                             size="small"
                             type="text"
@@ -980,9 +1000,12 @@ export default function ProvidersPage({ onChanged }: Props) {
                               清除密钥
                             </Button>
                           ) : null}
+                        </Space>
+                        <div className="provider-model-add-actions">
                           <Button
                             size="small"
                             type="text"
+                            className="provider-remote-models"
                             icon={<CloudDownloadOutlined />}
                             loading={busy}
                             onClick={() => void handleProbeRemote(provider)}
@@ -992,12 +1015,14 @@ export default function ProvidersPage({ onChanged }: Props) {
                           <Button
                             size="small"
                             type="text"
+                            className="provider-manual-models"
                             icon={<PlusOutlined />}
+                            disabled={busy}
                             onClick={() => handleAddModels(provider)}
                           >
                             手动添加
                           </Button>
-                        </Space>
+                        </div>
                       </div>
 
                       {models.length === 0 ? (

@@ -21,6 +21,7 @@ import (
 	"lathe/internal/mockmodel"
 	"lathe/internal/provider"
 	"lathe/internal/shell"
+	"lathe/internal/skills"
 	"lathe/internal/store"
 	"lathe/internal/terminal"
 	"lathe/internal/tools"
@@ -1710,6 +1711,67 @@ func (a *App) SaveSkill(workDir, scope, name, description, body string) error {
 		return err
 	}
 	return service.SaveSkill(a.ctx, dir, scope, name, description, body)
+}
+
+// CreateSkillPackage creates a directory with one raw SKILL.md entry.
+func (a *App) CreateSkillPackage(workDir, scope, directory, content string) error {
+	pkg, err := a.skillPackage(workDir, scope, directory)
+	if err != nil {
+		return err
+	}
+	return pkg.Create(content)
+}
+
+func (a *App) ListSkillFiles(workDir, scope, directory string) ([]skills.PackageEntry, error) {
+	pkg, err := a.skillPackage(workDir, scope, directory)
+	if err != nil {
+		return nil, err
+	}
+	return pkg.List()
+}
+
+func (a *App) ReadSkillFile(workDir, scope, directory, path string) (skills.PackageText, error) {
+	pkg, err := a.skillPackage(workDir, scope, directory)
+	if err != nil {
+		return skills.PackageText{}, err
+	}
+	return pkg.Read(path)
+}
+
+func (a *App) SaveSkillFile(workDir, scope, directory, path, content, revision string) (string, error) {
+	pkg, err := a.skillPackage(workDir, scope, directory)
+	if err != nil {
+		return "", err
+	}
+	return pkg.Save(path, content, revision)
+}
+
+func (a *App) CreateSkillEntry(workDir, scope, directory, path string, folder bool) error {
+	pkg, err := a.skillPackage(workDir, scope, directory)
+	if err != nil {
+		return err
+	}
+	return pkg.CreateEntry(path, folder)
+}
+
+func (a *App) DeleteSkillEntry(workDir, scope, directory, path string) error {
+	pkg, err := a.skillPackage(workDir, scope, directory)
+	if err != nil {
+		return err
+	}
+	return pkg.RemoveEntry(path)
+}
+
+func (a *App) skillPackage(workDir, scope, directory string) (skills.PackageFiles, error) {
+	service, err := a.chatService()
+	if err != nil {
+		return skills.PackageFiles{}, err
+	}
+	dir, err := a.scopeDir(workDir, scope)
+	if err != nil {
+		return skills.PackageFiles{}, err
+	}
+	return service.SkillPackage(dir, scope, directory), nil
 }
 
 // SetSkillEnabled 启用或停用一个技能，不修改技能正文。

@@ -1536,7 +1536,7 @@ test('provider remote model search selects only new models and preserves choices
   expect(errors).toEqual([])
 })
 
-test('provider bulk actions fit on a phone and deleting all models keeps the provider', async ({ page }, testInfo) => {
+test('provider menus, model cards and bulk actions fit on a phone', async ({ page }) => {
   const errors: string[] = []
   page.on('pageerror', error => errors.push(error.message))
   await openApp(page, { width: 390, height: 844 }, 'web')
@@ -1545,6 +1545,7 @@ test('provider bulk actions fit on a phone and deleting all models keeps the pro
     const [provider] = await api.ListProviders() as ProviderView[]
     const base = provider.models![0]
     const long = 'model-' + 'm'.repeat(120)
+    Object.assign(provider, { name: 'Provider-' + 'p'.repeat(62), baseURL: 'https://example.test/' + 'v'.repeat(80) })
     provider.models = [base, { ...base, id: 'long', name: long, label: long }]
     api.DeleteModels = async () => { provider.models = [] }
     api.TestProvider = async () => [long, base.name]
@@ -1552,21 +1553,47 @@ test('provider bulk actions fit on a phone and deleting all models keeps the pro
   await page.getByRole('button', { name: /更多/ }).click()
   await page.getByRole('button', { name: '供应商', exact: true }).click()
   const row = page.locator('.provider-row').first()
-  const rowAlignment = await row.evaluate((el) => {
-    const host = el.querySelector('.provider-host')!.getBoundingClientRect()
-    const actions = el.querySelector('.provider-row-actions')!.getBoundingClientRect()
-    return { hostCenter: host.top + host.height / 2, actionCenter: actions.top + actions.height / 2 }
-  })
-  expect(Math.abs(rowAlignment.hostCenter - rowAlignment.actionCenter)).toBeLessThanOrEqual(3)
+  const dialog = page.getByRole('dialog')
+  const overflow = () => page.evaluate(() => Array.from(document.querySelectorAll(
+    'html, .shell, .page-pane, .page-head, .provider-row, .provider-row-head, .model-selection-bar, .model-row, .ant-modal-body, .remote-model-list',
+  )).filter(el => el.scrollWidth > el.clientWidth + 1).map(el => el.className))
+  await expect(row.locator('.model-head')).toBeHidden()
+  for (const width of [390, 320]) {
+    await page.setViewportSize({ width, height: 844 })
+    const geometry = await row.evaluate(el => {
+      const host = el.querySelector('.provider-host')!.getBoundingClientRect()
+      const name = el.querySelector('.provider-name')!.getBoundingClientRect()
+      const menu = el.querySelector('.provider-row-menu button')!.getBoundingClientRect()
+      const search = el.querySelector('.model-search')!.getBoundingClientRect()
+      const toolbar = el.querySelector('.model-selection-bar')!.getBoundingClientRect()
+      const model = el.querySelector('.model-row:not(.model-head) .model-name')!.getBoundingClientRect()
+      const modelMenu = el.querySelector('.model-actions .provider-touch-menu')!.getBoundingClientRect()
+      return { host, name, menu, search, toolbar, model, modelMenu }
+    })
+    expect(geometry.name.right).toBeLessThan(geometry.menu.left)
+    expect(geometry.host.top).toBeGreaterThan(geometry.name.bottom)
+    expect(geometry.menu.height).toBeGreaterThanOrEqual(40)
+    expect(geometry.modelMenu.height).toBeGreaterThanOrEqual(40)
+    expect(geometry.model.right).toBeLessThan(geometry.modelMenu.left)
+    expect(geometry.search.width).toBeCloseTo(geometry.toolbar.width, 0)
+    expect(await overflow()).toEqual([])
+  }
+  await row.getByRole('button', { name: '供应商操作' }).click()
+  await expect(page.getByRole('menuitem', { name: '更换密钥' })).toBeVisible()
+  await page.getByRole('menuitem', { name: '供应商详情' }).click()
+  await expect(dialog).toContainText('Base URL')
+  await dialog.getByRole('button', { name: /关\s*闭/ }).click()
+  await row.getByRole('button', { name: 'e2e-model 操作' }).click()
+  await page.getByRole('menuitem', { name: '编辑模型' }).click()
+  await expect(dialog).toContainText('编辑模型 e2e-model')
+  expect(await overflow()).toEqual([])
+  await dialog.getByRole('button', { name: /取\s*消/ }).click()
+  await row.getByRole('button', { name: '手动添加' }).click()
+  await expect(dialog.getByRole('textbox', { name: '模型 ID', exact: true })).toBeVisible()
+  await dialog.getByRole('button', { name: /取\s*消/ }).click()
   await row.getByRole('checkbox', { name: '全选' }).check()
   await expect(row.locator('.model-selection-count')).toHaveText('已选 2 个')
-  const overflow = () => page.evaluate(() => Array.from(document.querySelectorAll(
-    'html, .shell, .page-pane, .page-head, .provider-row, .model-selection-bar, .model-row, .ant-modal-body, .remote-model-list',
-  )).filter(el => el.scrollWidth > el.clientWidth + 1).map(el => el.className))
-  expect(await overflow()).toEqual([])
-  await page.screenshot({ path: testInfo.outputPath('provider-mobile.png'), animations: 'disabled' })
   await row.getByRole('button', { name: /批量删除/ }).click()
-  const dialog = page.getByRole('dialog')
   await expect(dialog).toContainText('选中的 2 个模型')
   expect(await overflow()).toEqual([])
   await dialog.getByRole('button', { name: /删\s*除/ }).click()

@@ -5,7 +5,6 @@ import {
   App as AntApp,
   Button,
   Empty,
-  Input,
   Modal,
   Space,
   Spin,
@@ -27,6 +26,7 @@ import { backend, type SkillImportResult, type SkillStatus, type SkillView } fro
 import { actionError } from '../lib/errors'
 import { SCOPE_LABELS } from './adminShared'
 import { OverrideSelect, useExtensionControls } from './ExtensionControls'
+import SkillPackageEditor, { CreateSkillDialog } from './SkillPackageEditor'
 
 const { Text } = Typography
 
@@ -39,14 +39,6 @@ interface Props {
   /** 写入作用域；项目抽屉的全局分区只能修改本项目偏好。 */
   lockScope: SkillScope
 }
-
-interface SkillForm {
-  name: string
-  description: string
-  body: string
-}
-
-const EMPTY_FORM: SkillForm = { name: '', description: '', body: '' }
 
 /**
  * 技能管理面板：按作用域管理 SKILL.md 技能包，支持批量导入。
@@ -62,8 +54,8 @@ export default function SkillsPanel({ workDir, lockScope }: Props) {
   const [status, setStatus] = useState<SkillStatus | null>(null)
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState(false)
-  const [editing, setEditing] = useState<{ scope: SkillScope; original: string } | null>(null)
-  const [form, setForm] = useState<SkillForm>(EMPTY_FORM)
+  const [creating, setCreating] = useState(false)
+  const [editing, setEditing] = useState<string | null>(null)
   const [choosingSource, setChoosingSource] = useState(false)
   // 批量导入结果：非 null 时弹出结果清单。
   const [imported, setImported] = useState<SkillImportResult[] | null>(null)
@@ -90,50 +82,6 @@ export default function SkillsPanel({ workDir, lockScope }: Props) {
   })
   const skills = (status?.skills ?? []).filter(item => item.scope === source)
   const errors = status?.errors ?? []
-
-  const openCreate = (scope: SkillScope) => {
-    setForm(EMPTY_FORM)
-    setEditing({ scope, original: '' })
-  }
-
-  const openEdit = (skill: SkillView) => {
-    setForm({ name: skill.name, description: skill.description, body: skill.body })
-    setEditing({
-      scope: skill.scope === 'global' ? 'global' : 'project',
-      original: skill.name,
-    })
-  }
-
-  const submit = async () => {
-    if (!editing) return
-    const name = form.name.trim()
-    if (!name) {
-      message.warning('技能名必填')
-      return
-    }
-    if (!form.body.trim()) {
-      message.warning('技能正文必填：空技能不会有任何效果')
-      return
-    }
-
-    setBusy(true)
-    try {
-      await backend.saveSkill(
-        workDir,
-        editing.scope,
-        name,
-        form.description.trim(),
-        form.body,
-      )
-      await refresh()
-      setEditing(null)
-      message.success('已保存，下一次对话生效')
-    } catch (err) {
-      message.error(actionError('保存技能失败', err))
-    } finally {
-      setBusy(false)
-    }
-  }
 
   const toggle = async (skill: SkillView, enabled: boolean) => {
     setBusy(true)
@@ -247,7 +195,7 @@ export default function SkillsPanel({ workDir, lockScope }: Props) {
                 size="small"
                 type="primary"
                 icon={<PlusOutlined />}
-                onClick={() => openCreate(lockScope)}
+                onClick={() => setCreating(true)}
               >
                 新建技能
               </Button>
@@ -325,8 +273,9 @@ export default function SkillsPanel({ workDir, lockScope }: Props) {
                         size="small"
                         type="text"
                         icon={<EditOutlined />}
+                        aria-label={`编辑技能 ${skill.name}`}
                         disabled={busy}
-                        onClick={() => openEdit(skill)}
+                        onClick={() => setEditing(skill.directory)}
                       />
                     </Tooltip>
                     <Tooltip title="删除">
@@ -350,51 +299,16 @@ export default function SkillsPanel({ workDir, lockScope }: Props) {
         )}
       </div>
 
-      <Modal
-        open={editing !== null}
-        title={editing?.original ? `编辑技能「${editing.original}」` : '新建技能'}
-        okText="保存"
-        cancelText="取消"
-        confirmLoading={busy}
-        width={720}
-        onCancel={() => setEditing(null)}
-        onOk={() => void submit()}
-      >
-        {editing ? (
-          <Space direction="vertical" style={{ width: '100%' }} size={10}>
-            <div className="mcp-form-hint">
-              保存到{' '}
-              <code>
-                {editing.scope === 'global'
-                  ? `${status?.globalDir || '<数据目录>/skills'}/${form.name || '<名字>'}/SKILL.md`
-                  : `${status?.projectDir || '<工作目录>/.lathe/skills'}/${form.name || '<名字>'}/SKILL.md`}
-              </code>
-            </div>
-            <Input
-              addonBefore="名字"
-              value={form.name}
-              placeholder="小写字母、数字、连字符"
-              disabled={Boolean(editing.original)}
-              onChange={(e) => setForm((prev) => ({ ...prev, name: e.target.value }))}
-            />
-            <Input
-              addonBefore="描述"
-              value={form.description}
-              placeholder="一句话说明什么时候该用它，会进系统指令"
-              onChange={(e) => setForm((prev) => ({ ...prev, description: e.target.value }))}
-            />
-            <Input.TextArea
-              rows={16}
-              value={form.body}
-              placeholder="技能正文：模型调用 read_skill 时读到的全部内容"
-              onChange={(e) => setForm((prev) => ({ ...prev, body: e.target.value }))}
-            />
-            <Text style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-              正文超过 24K 字符会被截断；名字不可用路径分隔符，否则会写到技能目录之外。
-            </Text>
-          </Space>
-        ) : null}
-      </Modal>
+      {creating && <CreateSkillDialog workDir={workDir} scope={lockScope}
+        root={(lockScope === 'global' ? status?.globalDir : status?.projectDir) || 'skills'}
+        onClose={() => setCreating(false)}
+        onCreated={(directory) => {
+          setCreating(false)
+          setEditing(directory)
+          void refresh()
+        }} />}
+      {editing && <SkillPackageEditor key={editing} workDir={workDir} scope={lockScope} directory={editing}
+        onClose={() => setEditing(null)} onChanged={() => void refresh()} />}
 
       <Modal
         open={imported !== null}

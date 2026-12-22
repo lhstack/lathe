@@ -34,7 +34,13 @@ for (const [transport, width] of [['wails', 1440], ['web', 390]] as const) {
 
     // 协议支持 medium 和 persistent，但此模型不支持；旧默认值不能混进选项。
     await navigate(page, '供应商')
-    await page.locator('.model-row').filter({ hasText: 'glm-5.3' }).locator('.model-actions button').nth(1).click()
+    const row = page.locator('.model-row').filter({ has: page.getByText('glm-5.3', { exact: true }) })
+    if (width < 768) {
+      await row.getByRole('button', { name: 'glm-5.3 操作' }).click()
+      await page.getByRole('menuitem', { name: '编辑模型' }).click()
+    } else {
+      await row.getByRole('button', { name: '编辑模型' }).click()
+    }
     const dialog = page.getByRole('dialog')
     await expect(dialog).toContainText('原推理级别已不可用')
     await dialog.locator('.ant-select-selector').first().click()

@@ -509,7 +509,18 @@ export interface SkillView extends ExtensionState {
   /** global | project */
   active: boolean
   scope: string
+  directory: string
   path: string
+}
+
+export interface SkillPackageEntry {
+  path: string
+  kind: 'directory' | 'text' | 'file' | 'unsupported'
+}
+
+export interface SkillPackageText {
+  content: string
+  revision: string
 }
 
 /** 技能目录与清单，与 internal/chat.SkillStatus 一一对应。 */
@@ -830,6 +841,12 @@ declare global {
             description: string,
             body: string,
           ): Promise<void>
+          CreateSkillPackage(workDir: string, scope: string, directory: string, content: string): Promise<void>
+          ListSkillFiles(workDir: string, scope: string, directory: string): Promise<SkillPackageEntry[]>
+          ReadSkillFile(workDir: string, scope: string, directory: string, path: string): Promise<SkillPackageText>
+          SaveSkillFile(workDir: string, scope: string, directory: string, path: string, content: string, revision: string): Promise<string>
+          CreateSkillEntry(workDir: string, scope: string, directory: string, path: string, folder: boolean): Promise<void>
+          DeleteSkillEntry(workDir: string, scope: string, directory: string, path: string): Promise<void>
           DeleteSkill(workDir: string, scope: string, name: string): Promise<void>
           SetSkillEnabled(workDir: string, scope: string, name: string, enabled: boolean): Promise<void>
           ImportSkills(
@@ -1134,6 +1151,15 @@ export const backend = {
   skillStatus: (workDir: string) => app().SkillStatus(workDir),
   saveSkill: (workDir: string, scope: string, name: string, description: string, body: string) =>
     app().SaveSkill(workDir, scope, name, description, body),
+  createSkillPackage: (workDir: string, scope: string, directory: string, content: string) =>
+    app().CreateSkillPackage(workDir, scope, directory, content),
+  listSkillFiles: (workDir: string, scope: string, directory: string) => app().ListSkillFiles(workDir, scope, directory),
+  readSkillFile: (workDir: string, scope: string, directory: string, path: string) => app().ReadSkillFile(workDir, scope, directory, path),
+  saveSkillFile: (workDir: string, scope: string, directory: string, path: string, content: string, revision: string) =>
+    app().SaveSkillFile(workDir, scope, directory, path, content, revision),
+  createSkillEntry: (workDir: string, scope: string, directory: string, path: string, folder: boolean) =>
+    app().CreateSkillEntry(workDir, scope, directory, path, folder),
+  deleteSkillEntry: (workDir: string, scope: string, directory: string, path: string) => app().DeleteSkillEntry(workDir, scope, directory, path),
   deleteSkill: (workDir: string, scope: string, name: string) =>
     app().DeleteSkill(workDir, scope, name),
   setSkillEnabled: (workDir: string, scope: string, name: string, enabled: boolean) =>

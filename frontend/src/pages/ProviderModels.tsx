@@ -1,6 +1,6 @@
 import { memo, useCallback, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
-import { Button, Checkbox, Input, Modal, Tag, Tooltip } from 'antd'
-import { DeleteOutlined, EditOutlined, InfoCircleOutlined, SearchOutlined } from '@ant-design/icons'
+import { Button, Checkbox, Dropdown, Input, Modal, Tag, Tooltip } from 'antd'
+import { DeleteOutlined, EditOutlined, InfoCircleOutlined, MoreOutlined, SearchOutlined } from '@ant-design/icons'
 import type { ProviderModel } from '../api/backend'
 import { CAPABILITY_HINTS, CAPABILITY_LABELS, REASONING_LABELS } from '../components/labels'
 import { modelCapabilities } from '../lib/nativeTools'
@@ -32,6 +32,7 @@ export function ProviderModelTable({ models, ...actions }: ModelActions & { mode
       <ModelSelectionBar selection={selection}>
         <Button
           size="small"
+          className="model-batch-delete"
           danger
           icon={<DeleteOutlined />}
           disabled={!selected.length}
@@ -83,12 +84,13 @@ const ModelRow = memo(function ModelRow({ model, checked, choose, defaultOutputH
       >
         <code className="model-name" title={model.name}>{model.name}</code>
       </Checkbox>
-      <span className="model-label" title={model.label || model.name}>{model.label || model.name}</span>
-      <span className="model-ctx">{model.contextWindow > 0 ? model.contextWindow.toLocaleString() : '—'}</span>
+      <span className={`model-label${!model.label || model.label === model.name ? ' same-name' : ''}`} title={model.label || model.name}>{model.label || model.name}</span>
+      <span className="model-ctx"><span className="model-field-label">上下文</span>{model.contextWindow > 0 ? model.contextWindow.toLocaleString() : '—'}</span>
       <span className="model-out" title={output ? `${output} tokens，覆盖思考、正文与工具参数` : defaultOutputHint}>
-        {output || '默认'}
+        <span className="model-field-label">输出</span>{output || '默认'}
       </span>
       <span className="model-reasoning">
+        <span className="model-field-label">推理</span>
         {model.reasoning ? (
           <Tag bordered={false} style={{ fontSize: 10, marginInlineEnd: 0 }}>
             {REASONING_LABELS[model.reasoning] ?? model.reasoning}
@@ -96,18 +98,30 @@ const ModelRow = memo(function ModelRow({ model, checked, choose, defaultOutputH
         ) : '—'}
       </span>
       <span className="model-caps" title={capabilityTitle}>
+        <span className="model-field-label">模态</span>
         {capabilities.filter((item) => item !== 'text').map((item) => CAPABILITY_LABELS[item] ?? item).join('·') || '文本'}
       </span>
       <span className="model-actions">
-        <Tooltip title="详情">
-          <Button size="small" type="text" icon={<InfoCircleOutlined />} onClick={() => onDetail(model)} />
-        </Tooltip>
-        <Tooltip title="编辑">
-          <Button size="small" type="text" icon={<EditOutlined />} onClick={() => onEdit(model)} />
-        </Tooltip>
-        <Tooltip title="删除">
-          <Button size="small" type="text" danger icon={<DeleteOutlined />} onClick={() => onDelete(model)} />
-        </Tooltip>
+        <span className="model-actions-inline providers-wide-only">
+          <Tooltip title="详情">
+            <Button size="small" type="text" icon={<InfoCircleOutlined />} aria-label="模型详情" onClick={() => onDetail(model)} />
+          </Tooltip>
+          <Tooltip title="编辑">
+            <Button size="small" type="text" icon={<EditOutlined />} aria-label="编辑模型" onClick={() => onEdit(model)} />
+          </Tooltip>
+          <Tooltip title="删除">
+            <Button size="small" type="text" danger icon={<DeleteOutlined />} aria-label="删除模型" onClick={() => onDelete(model)} />
+          </Tooltip>
+        </span>
+        <span className="providers-compact-only">
+          <Dropdown trigger={['click']} menu={{ items: [
+            { key: 'detail', label: '模型详情', icon: <InfoCircleOutlined />, onClick: () => onDetail(model) },
+            { key: 'edit', label: '编辑模型', icon: <EditOutlined />, onClick: () => onEdit(model) },
+            { key: 'delete', label: '删除模型', icon: <DeleteOutlined />, danger: true, onClick: () => onDelete(model) },
+          ] }}>
+            <Button type="text" className="provider-touch-menu" icon={<MoreOutlined />} aria-label={`${model.name} 操作`} />
+          </Dropdown>
+        </span>
       </span>
     </div>
   )
@@ -217,7 +231,7 @@ function ModelSelectionBar({ selection, remote = false, disabled = false, childr
       >
         {query.trim() ? '全选结果' : '全选'}
       </Checkbox>
-      <Button size="small" type="text" disabled={disabled || !selected.length} onClick={() => choose(selected, false)}>
+      <Button size="small" className="model-clear-selection" type="text" disabled={disabled || !selected.length} onClick={() => choose(selected, false)}>
         全不选
       </Button>
       <Input

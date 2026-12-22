@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test'
+import { expect, test, type Locator, type Page } from '@playwright/test'
 import type { ProviderView, ResponsesOptions } from '../src/api/backend'
 
 async function openPage(page: Page, name: string) {
@@ -16,6 +16,15 @@ async function openPage(page: Page, name: string) {
   })
   expect(bounds.fits).toBe(true)
   expect(bounds.overflow).toBeLessThanOrEqual(1)
+}
+
+async function editModel(page: Page, row: Locator, mode: 'wails' | 'web') {
+  if (mode === 'web') {
+    await row.getByRole('button', { name: 'e2e-model 操作' }).click()
+    await page.getByRole('menuitem', { name: '编辑模型' }).click()
+  } else {
+    await row.getByRole('button', { name: '编辑模型' }).click()
+  }
 }
 
 for (const [mode, width] of [['wails', 1440], ['web', 390]] as const) {
@@ -75,7 +84,7 @@ for (const [mode, width] of [['wails', 1440], ['web', 390]] as const) {
     const dialog = page.getByRole('dialog')
     for (const action of ['add', 'edit']) {
       if (action === 'add') await row.getByText('手动添加').click()
-      else await row.locator('.model-actions button').nth(1).click()
+      else await editModel(page, row, mode)
       const option = dialog.locator('.capability-option').filter({ hasText: 'read_video' })
       await option.getByRole('checkbox').check()
       await expect(option).toContainText('单独计费')
@@ -159,7 +168,12 @@ for (const [mode, width] of [['wails', 1440], ['web', 390]] as const) {
     const row = page.locator('.provider-row').filter({ hasText: 'V4 测试' }).first()
     await expect(row.locator('.provider-protocol')).toHaveText('OpenAI Responses · WS')
     await expect(modal).not.toBeVisible()
-    await row.locator('.provider-row-actions button').nth(1).click()
+    if (mode === 'web') {
+      await row.getByRole('button', { name: '供应商操作' }).click()
+      await page.getByRole('menuitem', { name: '编辑供应商' }).click()
+    } else {
+      await row.getByRole('button', { name: '编辑供应商' }).click()
+    }
     await expect(modal.getByText('整段 · 12 小时')).toBeVisible()
     await expect(modal.getByRole('checkbox')).toBeChecked()
     await modal.getByText('SSE（默认）', { exact: true }).click()
@@ -170,7 +184,7 @@ for (const [mode, width] of [['wails', 1440], ['web', 390]] as const) {
     expect(calls[0]).toEqual(['V4 测试', '', 'fixture-only', '', 'openai-responses', { transport: 'ws', cacheTTL: '12h', diagnostics: true }])
     expect(calls[1]).toEqual(['new', 'V4 测试', 'https://api.example.test/v1', '', 'openai-responses', { transport: 'sse', cacheTTL: '12h', diagnostics: true }])
     await expect(modal).not.toBeVisible()
-    await row.locator('.model-actions button').nth(1).click()
+    await editModel(page, row, mode)
     await choose(0, '持久化推理')
     await expect(modal.locator('.ant-select-selection-item')).toContainText('24 小时')
     await modal.getByRole('button', { name: /保\s*存/ }).click()

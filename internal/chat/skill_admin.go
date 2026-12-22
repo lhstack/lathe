@@ -6,6 +6,7 @@ package chat
 
 import (
 	"context"
+	"path/filepath"
 	"strings"
 
 	"lathe/internal/skills"
@@ -13,13 +14,13 @@ import (
 
 // SkillView 是暴露给界面的一个技能包。
 //
-// Body 一并返回：技能正文就是需要用户编辑的内容，
-// 与 MCP 的凭据不同，这里没有需要隐藏的东西。
+// Body 是解析后的正文，保留在列表契约中；编辑器通过目录和相对路径另读原文件。
 type SkillView struct {
 	Name        string `json:"name"`
 	Description string `json:"description"`
 	Body        string `json:"body"`
 	Scope       string `json:"scope"`
+	Directory   string `json:"directory"`
 	Path        string `json:"path"`
 	Active      bool   `json:"active"`
 	extensionState
@@ -71,6 +72,7 @@ func (s *Service) SkillStatus(ctx context.Context, workDir string) (SkillStatus,
 			Description:    item.Description,
 			Body:           item.Body,
 			Scope:          item.Scope,
+			Directory:      filepath.Base(filepath.Dir(item.Path)),
 			Path:           item.Path,
 			Active:         active[item.Name] == item.Path,
 			extensionState: policy.skill(item),
@@ -85,6 +87,13 @@ func (s *Service) SkillStatus(ctx context.Context, workDir string) (SkillStatus,
 // SaveSkill 写入或更新一个技能包。
 func (s *Service) SaveSkill(ctx context.Context, workDir, scope, name, description, body string) error {
 	return skills.Save(s.cfg.DataDir, workDir, strings.TrimSpace(scope), name, description, body)
+}
+
+// SkillPackage resolves an editor target independently of the skill's logical name.
+func (s *Service) SkillPackage(workDir, scope, directory string) skills.PackageFiles {
+	return skills.PackageFiles{
+		DataDir: s.cfg.DataDir, WorkDir: workDir, Scope: strings.TrimSpace(scope), Directory: directory,
+	}
 }
 
 // SetSkillEnabled 更新开关；下一轮重新读取技能清单。

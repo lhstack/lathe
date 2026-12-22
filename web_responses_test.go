@@ -134,3 +134,46 @@ func TestWebProjectSkillOverridesRoundTrip(t *testing.T) {
 	check(b, "off", false)
 	check("", "inherit", true)
 }
+
+func TestWebSkillDirectoryEditorRoundTrip(t *testing.T) {
+	call := responsesWebCaller(t)
+	workDir := t.TempDir()
+	const folder = "review-pack"
+	const entry = "---\nname: code-review\ndescription: Review code\nextra: preserve\n---\n\n# Review\n"
+	call("CreateSkillPackage", workDir, "project", folder, entry)
+	var status struct {
+		Skills []struct{ Name, Directory string }
+	}
+	if err := json.Unmarshal(call("SkillStatus", workDir), &status); err != nil || len(status.Skills) != 1 ||
+		status.Skills[0].Name != "code-review" || status.Skills[0].Directory != folder {
+		t.Fatalf("unexpected skill status: %+v, %v", status, err)
+	}
+	call("CreateSkillEntry", workDir, "project", folder, "references", true)
+	call("CreateSkillEntry", workDir, "project", folder, "references/checks.md", false)
+	var files []struct{ Path, Kind string }
+	if err := json.Unmarshal(call("ListSkillFiles", workDir, "project", folder), &files); err != nil || len(files) != 3 ||
+		files[2].Path != "references/checks.md" || files[2].Kind != "text" {
+		t.Fatalf("unexpected file tree: %+v, %v", files, err)
+	}
+	read := func(path string) (file struct{ Content, Revision string }) {
+		t.Helper()
+		if err := json.Unmarshal(call("ReadSkillFile", workDir, "project", folder, path), &file); err != nil || file.Revision == "" {
+			t.Fatalf("read file %q: %v", path, err)
+		}
+		return file
+	}
+	asset := read("references/checks.md")
+	call("SaveSkillFile", workDir, "project", folder, "references/checks.md", "# Checks\n", asset.Revision)
+	if got := read("references/checks.md").Content; got != "# Checks\n" {
+		t.Fatalf("asset content = %q", got)
+	}
+	if got := read("SKILL.md").Content; got != entry {
+		t.Fatalf("asset edit changed entry: %q", got)
+	}
+	call("DeleteSkillEntry", workDir, "project", folder, "references/checks.md")
+	call("DeleteSkillEntry", workDir, "project", folder, "references")
+	files = nil
+	if err := json.Unmarshal(call("ListSkillFiles", workDir, "project", folder), &files); err != nil || len(files) != 1 || files[0].Path != "SKILL.md" {
+		t.Fatalf("unexpected file tree after deletion: %+v, %v", files, err)
+	}
+}
