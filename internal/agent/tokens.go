@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"encoding/json"
 	"unicode"
 
 	"github.com/cloudwego/eino/adk/middlewares/summarization"
@@ -29,33 +30,57 @@ func ContextTokens(msg *schema.Message) int {
 	return u.PromptTokens + EstimateMessageTokens(msg)
 }
 
+// EstimateRequest 诊断适配器收到的输入。此时工具返回的媒体已经注入；摘要输入
+// 已被去重和摘录，不能拿原对话的助手 usage 当作摘要请求的用量基准。
+func EstimateRequest(messages []*schema.Message, tools []*schema.ToolInfo, summary bool) (estimated, base, toolBytes int) {
+	tokens, size := toolDefinitionSize(tools)
+	if !summary {
+		if estimated, base := anchoredEstimate(messages, nil); base > 0 {
+			return estimated, base, size
+		}
+	}
+	return estimateMessagesTokens(messages, nil) + tokens, 0, size
+}
+
 // estimateContext 每次都从当前消息序列寻找用量锚点。压缩替换历史后，
 // 旧锚点随之消失；同一轮内多次调用模型也会自动切到最新的用量。
 func estimateContext(input *summarization.TokenCounterInput, pending func(string) []schema.MessageInputPart) (estimated, base int) {
 	if input == nil {
 		return 0, 0
 	}
-	for i := len(input.Messages) - 1; i >= 0; i-- {
-		if base := ContextTokens(input.Messages[i]); base > 0 {
-			return base + estimateMessagesTokens(input.Messages[i+1:], pending), base
+	if estimated, base := anchoredEstimate(input.Messages, pending); base > 0 {
+		return estimated, base
+	}
+	// 真实锚点已含工具定义，仅全量回退需要加这部分。
+	toolTokens, _ := toolDefinitionSize(input.Tools)
+	return estimateMessagesTokens(input.Messages, pending) + toolTokens, 0
+}
+
+func anchoredEstimate(messages []*schema.Message, pending func(string) []schema.MessageInputPart) (estimated, base int) {
+	for i := len(messages) - 1; i >= 0; i-- {
+		if base := ContextTokens(messages[i]); base > 0 {
+			return base + estimateMessagesTokens(messages[i+1:], pending), base
 		}
 	}
+	return 0, 0
+}
 
-	// 没有可靠用量时才全量估算，包括工具定义。
-	toolTokens := 0
-	for _, tool := range input.Tools {
+// ParamsOneOf 没有 String 方法；必须按模型使用的 JSON Schema 展开参数定义。
+func toolDefinitionSize(tools []*schema.ToolInfo) (tokens, size int) {
+	for _, tool := range tools {
 		if tool == nil {
 			continue
 		}
-		toolTokens += estimateTextTokens(tool.Name)
-		toolTokens += estimateTextTokens(tool.Desc)
-		// 参数 schema 的结构化描述同样占 token，按其文本长度估。
-		if params := tool.ParamsOneOf; params != nil {
-			toolTokens += estimateJSONTokens(params)
+		tokens += estimateTextTokens(tool.Name) + estimateTextTokens(tool.Desc)
+		size += len(tool.Name) + len(tool.Desc)
+		if params, err := tool.ParamsOneOf.ToJSONSchema(); err == nil && params != nil {
+			if raw, err := json.Marshal(params); err == nil {
+				tokens += estimateTextTokens(string(raw))
+				size += len(raw)
+			}
 		}
 	}
-
-	return estimateMessagesTokens(input.Messages, pending) + toolTokens, 0
+	return tokens, size
 }
 
 // estimateMessagesTokens 汇总一组消息的估算 token。
@@ -171,19 +196,6 @@ func isCJK(r rune) bool {
 	}
 	// 全角标点（，。；：「」等）同样各占约 1 token。
 	return (r >= 0x3000 && r <= 0x303F) || (r >= 0xFF00 && r <= 0xFFEF)
-}
-
-// estimateJSONTokens 估算一个结构化参数描述的 token。
-//
-// 没有直接可用的文本时返回 0：宁可低估工具描述，
-// 也不要为了一个估算值去引入序列化依赖并在热路径上做反射。
-func estimateJSONTokens(params any) int {
-	// ParamsOneOf 是 *schema.ParamsOneOf，其 String() 给出可读描述。
-	type stringer interface{ String() string }
-	if s, ok := params.(stringer); ok {
-		return estimateTextTokens(s.String())
-	}
-	return 0
 }
 
 // estimatorHint 返回本次估算采用的基准说明，用于日志排查。

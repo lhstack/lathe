@@ -5,7 +5,13 @@ import { humanizeError } from '../lib/errors'
 import WebLink from './WebLink'
 
 export const SEARCH_STATUS = {
-  running: '搜索中', ok: '完成', error: '失败', interrupted: '已中断', retried: '请求已重试',
+  running: '进行中', ok: '完成', error: '失败', interrupted: '已中断', retried: '请求已重试',
+}
+
+export function searchLabel(record: SearchRecord) {
+  const steps = record.steps ?? []
+  if (!steps.some(step => step.kind === 'read_link')) return '联网搜索'
+  return steps.some(step => step.kind !== 'read_link') ? '搜索与读取链接' : '读取链接'
 }
 
 export function searchSummary(record: SearchRecord) {
@@ -42,19 +48,19 @@ export function SearchDetail({ record }: { record: SearchRecord }) {
         <ol className="search-steps">
           {steps.map(({ kind, query, url }, i) => (
             <li key={i}>
-              <strong>{{ search: '搜索', open_page: '打开页面', find_in_page: '页内查找' }[kind]}</strong>
+              <strong>{{ search: '搜索', open_page: '打开页面', find_in_page: '页内查找', read_link: '读取链接' }[kind]}</strong>
               {query && <span>{query}</span>}
               {url && <WebLink href={url}>{url}</WebLink>}
             </li>
           ))}
         </ol>
       )}
-      {!steps.some((step) => step.kind === 'search') && (
-        <span>{record.status === 'running' ? '正在等待供应商返回搜索详情…' : '供应商未返回搜索词'}</span>
+      {steps.length === 0 && (
+        <span>{record.status === 'running' ? '正在等待供应商返回联网详情…' : '供应商未返回搜索词'}</span>
       )}
       <Sources label="候选页面" links={record.pages} />
       <Sources label="引用来源" links={record.citations} />
-      {record.error && <div className="msg-error">{humanizeError(record.error, '联网搜索失败')}</div>}
+      {record.error && <div className="msg-error">{humanizeError(record.error, '联网工具调用失败')}</div>}
     </div>
   )
 }
@@ -66,9 +72,11 @@ export default memo(function SearchCard({ record }: { record: SearchRecord }) {
       <button type="button" className="tool-group-head" aria-expanded={open} onClick={() => setOpen(!open)}>
         {open ? <CaretDownOutlined /> : <CaretRightOutlined />}
         <GlobalOutlined />
-        <span className="tool-group-title">联网搜索</span>
+        <span className="tool-group-title">{searchLabel(record)}</span>
         <span className="search-summary">{searchSummary(record)}</span>
-        <span className={`tool-badge ${record.status}`}>{SEARCH_STATUS[record.status]}</span>
+        <span className={`tool-badge ${record.status}`}>
+          {record.status === 'running' && record.steps?.some(s => s.kind === 'search') ? '搜索中' : SEARCH_STATUS[record.status]}
+        </span>
       </button>
       {open && <SearchDetail record={record} />}
     </div>

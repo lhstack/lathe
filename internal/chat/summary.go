@@ -7,6 +7,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/cloudwego/eino/adk"
 	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/schema"
 
@@ -15,6 +16,26 @@ import (
 	"lathe/internal/provider"
 	"lathe/internal/store"
 )
+
+// 与工具、任务通知和引导走同一条迭代器。生产端必须等前面的工具全部落库，
+// 并收到摘要提交回执，才可以继续发主请求。取消后消费端也不会阻塞。
+type summaryCommit struct {
+	text  string
+	reply chan error
+}
+
+func commitAutoSummary(ctx context.Context, text string) error {
+	commit := summaryCommit{text: text, reply: make(chan error, 1)}
+	if err := adk.SendEvent(ctx, &adk.AgentEvent{Action: &adk.AgentAction{CustomizedAction: commit}}); err != nil {
+		return err
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case err := <-commit.reply:
+		return err
+	}
+}
 
 func (s *Service) SetSessionCompactionSync(ctx context.Context, sessionID string, synchronous bool) error {
 	return s.store.SetSessionCompactionSync(ctx, sessionID, synchronous)

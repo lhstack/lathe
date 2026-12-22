@@ -13,6 +13,7 @@ type responseUsage struct {
 	counters       store.ResponseCounters
 	cachedReported bool
 	diagnostic     *store.CacheDiagnostic
+	nativeOutput   *NativeOutput
 }
 
 func reported(n int64, present bool) *int64 {
@@ -23,12 +24,12 @@ func reported(n int64, present bool) *int64 {
 }
 
 // 只从请求终态读取一次。搜索事件、查询词、引用和页面数都不是计费请求数。
-func responseUsageExtra(r *responses.Response) map[string]any {
+func responseUsageExtra(r *responses.Response, cachedReported bool, write *int64) map[string]any {
 	input := r.Usage.InputTokensDetails
 	ttl := input.CacheWriteTokensDetails
 	web := r.ToolUsage.WebSearch
-	u := responseUsage{cachedReported: input.JSON.CachedTokens.Valid(), counters: store.ResponseCounters{
-		CacheWriteTokens:  reported(input.CacheWriteTokens, input.JSON.CacheWriteTokens.Valid()),
+	u := responseUsage{cachedReported: cachedReported, counters: store.ResponseCounters{
+		CacheWriteTokens:  write,
 		CacheWrite30m:     reported(ttl.Ttl30mTokens, ttl.JSON.Ttl30mTokens.Valid()),
 		CacheWrite12h:     reported(ttl.Ttl12hTokens, ttl.JSON.Ttl12hTokens.Valid()),
 		WebSearchRequests: reported(web.NumRequests, web.JSON.NumRequests.Valid()),
@@ -46,13 +47,19 @@ func responseUsageExtra(r *responses.Response) map[string]any {
 	return map[string]any{responseUsageKey: u}
 }
 
-// WithResponseUsage 只复制白名单中的用量。普通 Eino 模型沿用各自既有的统计规则。
+// WithResponseUsage 只复制白名单中的用量。未上报的输入不参与命中率分母。
 func WithResponseUsage(row store.Message, msg *schema.Message) store.Message {
-	if u, ok := msg.Extra[responseUsageKey].(responseUsage); ok {
+	u, ok := msg.Extra[responseUsageKey].(responseUsage)
+	if ok {
 		row.ResponseCounters, row.CacheDiagnostic = u.counters, u.diagnostic
-		if !u.cachedReported {
-			row = row.WithoutCacheReport()
-		}
+	}
+	if row.CacheWriteTokens == nil && msg.ResponseMeta != nil && msg.ResponseMeta.Usage != nil {
+		write := msg.ResponseMeta.Usage.PromptTokenDetails.CacheWriteTokens
+		row.CacheWriteTokens = reported(int64(write), write > 0)
+	}
+	if (!u.cachedReported && row.CachedTokens == 0) || row.CachedTokens < 0 || row.CachedTokens > row.PromptTokens {
+		row.CachedTokens = 0
+		row = row.WithoutCacheReport()
 	}
 	return row
 }

@@ -28,7 +28,7 @@ import {
   CodeOutlined,
   FolderOpenOutlined,
 } from '@ant-design/icons'
-import { backend, type MessageHit, type ProviderView, type RuntimeInfo, type Session } from './api/backend'
+import { backend, type MessageHit, type NativeTool, type ProviderView, type RuntimeInfo, type Session } from './api/backend'
 import ChatPanel from './pages/ChatPanel'
 import TerminalPanel from './components/TerminalPanel'
 import TasksPanel from './pages/TasksPanel'
@@ -159,7 +159,7 @@ export default function App() {
 function AppShell() {
   const [view, setView] = useState<ViewKey>('chat')
   // 保存期间也按会话隔离，立即发送或切换面板时仍用刚选的值。
-  const [pendingWebSearch, setPendingWebSearch] = useState<Record<string, boolean>>({})
+  const [pendingTools, setPendingTools] = useState<Record<string, NativeTool[]>>({})
   const [sessions, setSessions] = useState<Session[]>([])
   const [projects, setProjects] = useState<SidebarProjects>({ dirs: [], removed: [] })
   const projectKey = useRef('')
@@ -172,7 +172,7 @@ function AppShell() {
   const providersRequest = useRef(0)
   const [activeId, setActiveId] = useState('')
   const liveStatus = useRef(new Map<string, { request: number; running: boolean; revision: number }>())
-  const savedSearch = useRef(new Map<string, { request: number; enabled: boolean }>())
+  const savedTools = useRef(new Map<string, { request: number; patch: Pick<Session, 'webSearch' | 'enabledNativeTools'> }>())
   const [lastRead, setLastRead] = useState<Record<string, number>>(() => {
     try { return JSON.parse(localStorage.getItem('lathe.session-read') || '{}') as Record<string, number> }
     catch { return {} }
@@ -268,12 +268,12 @@ function AppShell() {
       setProjects((prev) => mergeSessions(prev, list))
       // 保护请求发出后刚保存的开关和实时运行状态，标题、未读仍接受刷新。
       setSessions(list.map((session) => {
-        const saved = savedSearch.current.get(session.id)
+        const saved = savedTools.current.get(session.id)
         const status = liveStatus.current.get(session.id)
-        if (saved && saved.request < request) savedSearch.current.delete(session.id)
+        if (saved && saved.request < request) savedTools.current.delete(session.id)
         return {
           ...session,
-          webSearch: saved && saved.request >= request ? saved.enabled : session.webSearch,
+          ...(saved && saved.request >= request ? saved.patch : {}),
           running: status && status.request >= request ? status.running : session.running,
         }
       }))
@@ -615,16 +615,20 @@ function AppShell() {
     setRefreshKey((prev) => prev + 1)
   }, [])
 
-  const handleWebSearchChange = async (id: string, enabled: boolean) => {
-    setPendingWebSearch((prev) => ({ ...prev, [id]: enabled }))
+  const handleNativeToolsChange = async (session: Session, tools: NativeTool[]) => {
+    const { id } = session
+    const legacy = session.enabledNativeTools == null && !tools.includes('read_url')
+    const patch = { webSearch: tools.includes('web_search'), enabledNativeTools: legacy ? undefined : tools }
+    setPendingTools((prev) => ({ ...prev, [id]: tools }))
     try {
-      await backend.setSessionWebSearch(id, enabled)
-      savedSearch.current.set(id, { request: listRequest.current, enabled })
-      setSessions((prev) => prev.map((s) => s.id === id ? { ...s, webSearch: enabled } : s))
+      if (legacy) await backend.setSessionWebSearch(id, patch.webSearch)
+      else await backend.setSessionNativeTools(id, tools)
+      savedTools.current.set(id, { request: listRequest.current, patch })
+      setSessions((prev) => prev.map((s) => s.id === id ? { ...s, ...patch } : s))
     } catch (err) {
-      message.error(actionError('保存联网搜索设置失败', err))
+      message.error(actionError(legacy ? '保存联网搜索设置失败' : '保存联网工具设置失败', err))
     } finally {
-      setPendingWebSearch((prev) => {
+      setPendingTools((prev) => {
         const next = { ...prev }
         delete next[id]
         return next
@@ -1103,8 +1107,8 @@ function AppShell() {
             session={activeSession}
             providers={providers}
             onFinished={handleFinished}
-            pendingWebSearch={pendingWebSearch[activeSession.id]}
-            onWebSearchChange={handleWebSearchChange}
+            pendingTools={pendingTools[activeSession.id]}
+            onNativeToolsChange={handleNativeToolsChange}
             onSessionChanged={handleSessionChanged}
             onSelectSession={handleSelectSession}
             onCreateSession={() => void handleCreate()}

@@ -3,14 +3,18 @@ import { App as AntApp, Button, Input, Modal, Spin, Tooltip } from 'antd'
 import {
   ArrowUpOutlined,
   CheckOutlined,
+  DesktopOutlined,
+  FileOutlined,
   FolderAddOutlined,
   FolderOutlined,
   HomeOutlined,
   ReloadOutlined,
 } from '@ant-design/icons'
 import { isWeb } from '../api/web'
-import { backend, type DirTree } from '../api/backend'
+import { backend, type DirectoryFiles, type DirNode, type DirTree } from '../api/backend'
 import { actionError, humanizeError } from '../lib/errors'
+
+const desktopLabel = isWeb ? '服务器桌面' : '桌面'
 
 interface Props {
   open: boolean
@@ -24,6 +28,8 @@ interface Props {
   confirmErrorTitle?: string
   zIndex?: number
   defaultAction?: { hint: string; onClick: () => void }
+  /** 提供文件列表时进入文件选择模式，不调用系统选择框。 */
+  browseFiles?: (path: string) => Promise<DirectoryFiles>
 }
 
 /** 面包屑的一段：显示名 + 该段自己的绝对路径。 */
@@ -60,10 +66,12 @@ function pathCrumbs(path: string): Crumb[] {
     return crumbs
   }
 
-  // Windows：首段是盘符，它自己的绝对路径是 `D:\`。
-  const [drive, ...rest] = parts
-  let acc = rest.length > 0 ? `${drive}\\` : drive
-  crumbs.push({ name: drive, path: acc })
+  // Windows 桌面可能重定向到网络共享，\\服务器\共享名 必须作为一个完整的根。
+  const unc = path.startsWith('\\\\') && parts.length >= 2
+  const root = unc ? `\\\\${parts[0]}\\${parts[1]}` : parts[0]
+  const rest = parts.slice(unc ? 2 : 1)
+  let acc = `${root}\\`
+  crumbs.push({ name: root, path: acc })
   for (const part of rest) {
     // 第一段已经带尾部反斜杠，后续拼接时去掉多余的那个。
     acc = acc.endsWith('\\') ? `${acc}${part}` : `${acc}\\${part}`
@@ -73,7 +81,7 @@ function pathCrumbs(path: string): Crumb[] {
 }
 
 /**
- * 通用目录选择器。
+ * 通用目录及文件选择器。文件选择模式仅显示调用方返回的文件类型。
  *
  * 三种入口并存，按用户习惯自由切换：
  * - 面包屑：逐级回退，路径长时可读性最好；
@@ -93,8 +101,10 @@ export default function DirectoryPicker({
   confirmErrorTitle = '确认失败',
   zIndex,
   defaultAction,
+  browseFiles,
 }: Props) {
-  const [tree, setTree] = useState<DirTree | null>(null)
+  const [tree, setTree] = useState<(DirTree & Partial<DirectoryFiles>) | null>(null)
+  const [selectedFile, setSelectedFile] = useState<DirNode>()
   const [current, setCurrent] = useState('')
   const [manual, setManual] = useState('')
   const [loading, setLoading] = useState(false)
@@ -103,26 +113,34 @@ export default function DirectoryPicker({
   const { message, modal } = AntApp.useApp()
   // 关闭后到达的响应不该再改状态，避免下次打开闪现旧目录。
   const aliveRef = useRef(true)
+  const loadID = useRef(0)
+  const fileMode = browseFiles !== undefined
 
   const load = useCallback(
-    async (path: string) => {
+    async (target: string | (() => Promise<string>), errorTitle = '读取目录失败') => {
+      const id = ++loadID.current
+      const active = () => aliveRef.current && loadID.current === id
       setLoading(true)
       setError('')
       try {
-        const next = await backend.browseDirectories(path)
-        if (!aliveRef.current) return
+        // 路径解析和目录读取共用一次导航序号，避免慢响应覆盖之后的跳转。
+        const path = typeof target === 'string' ? target : await target()
+        if (!active()) return
+        const next = await (browseFiles ?? backend.browseDirectories)(path)
+        if (!active()) return
+        setSelectedFile(undefined)
         setTree(next)
         setCurrent(next.path)
         setManual(next.path)
       } catch (err) {
-        if (!aliveRef.current) return
+        if (!active()) return
         // 失败时保留上一个成功的位置，不要把用户丢进空白弹窗。
-        setError(actionError('读取目录失败', err))
+        setError(actionError(errorTitle, err))
       } finally {
-        if (aliveRef.current) setLoading(false)
+        if (active()) setLoading(false)
       }
     },
-    [],
+    [browseFiles],
   )
 
   useEffect(() => {
@@ -150,19 +168,23 @@ export default function DirectoryPicker({
 
   const cancel = () => { if (!confirming) onCancel() }
 
-  // 确认前先核实路径确实是个可读目录：
-  // 选错目录的反馈应该留在弹窗里，而不是关掉后到别处才报。
+  // 目录模式确认前校验手输路径；文件模式传回已选文件，读取由调用方负责。
   const confirm = async () => {
     if (loading || confirming) return
-    const path = manual.trim()
+    const path = fileMode ? selectedFile?.path : manual.trim()
     if (!path) {
-      setError('请先选择或输入一个目录')
+      setError(fileMode ? '请先选择一个文件' : '请先选择或输入一个目录')
       return
     }
     setConfirming(true)
     setError('')
     let verified = false
     try {
+      if (fileMode) {
+        verified = true
+        await onConfirm(path)
+        return
+      }
       const next = await backend.browseDirectories(path)
       if (!aliveRef.current) return
       // 顺手把用户输入统一成后端解析后的绝对路径。
@@ -217,6 +239,10 @@ export default function DirectoryPicker({
     })
   }
 
+  const goToDirectory = () => { if (manual.trim() && !confirming) void load(manual.trim()) }
+  const dirs = tree?.dirs ?? []
+  const files = fileMode ? tree?.files ?? [] : []
+
   return (
     <Modal
       open={open}
@@ -229,17 +255,17 @@ export default function DirectoryPicker({
       destroyOnClose
       footer={
         <div className="dir-picker-footer">
-          {defaultAction && (
+          {!fileMode && defaultAction && (
             <Tooltip title={defaultAction.hint}>
               <Button type="link" className="dir-picker-default" onClick={defaultAction.onClick}>
                 使用默认目录
               </Button>
             </Tooltip>
           )}
-          <Button disabled={loading || confirming || !current} icon={<FolderAddOutlined />} onClick={createFolder}>新建文件夹</Button>
-          {!isWeb && <Button disabled={confirming} onClick={() => void pickNative()}>系统选择框</Button>}
+          {!fileMode && <Button disabled={loading || confirming || !current} icon={<FolderAddOutlined />} onClick={createFolder}>新建文件夹</Button>}
+          {!fileMode && !isWeb && <Button disabled={confirming} onClick={() => void pickNative()}>系统选择框</Button>}
           <Button disabled={confirming} onClick={cancel}>取消</Button>
-          <Button type="primary" disabled={loading} loading={confirming} icon={<CheckOutlined />} onClick={() => void confirm()}>
+          <Button type="primary" disabled={loading || (fileMode && !selectedFile)} loading={confirming} icon={<CheckOutlined />} onClick={() => void confirm()}>
             {confirmText}
           </Button>
         </div>
@@ -263,9 +289,21 @@ export default function DirectoryPicker({
               disabled={confirming}
               type="button"
               className="dir-picker-crumb-btn"
+              aria-label="用户主目录"
               onClick={() => void load('')}
             >
               <HomeOutlined />
+            </button>
+          </Tooltip>
+          <Tooltip title={desktopLabel}>
+            <button
+              type="button"
+              className="dir-picker-crumb-btn"
+              aria-label={desktopLabel}
+              disabled={confirming}
+              onClick={() => void load(backend.desktopDirectory, `打开${desktopLabel}失败`)}
+            >
+              <DesktopOutlined aria-hidden="true" />
             </button>
           </Tooltip>
           <span className="dir-picker-crumb-list" title={current}>
@@ -278,6 +316,7 @@ export default function DirectoryPicker({
                     type="button"
                     className="dir-picker-crumb"
                     title={`跳到 ${crumb.path}`}
+                    disabled={confirming}
                     onClick={() => void load(crumb.path)}
                   >
                     {crumb.name}
@@ -308,36 +347,42 @@ export default function DirectoryPicker({
             <div className="dir-picker-loading">
               <Spin size="small" />
             </div>
-          ) : tree && (tree.dirs ?? []).length > 0 ? (
-            (tree.dirs ?? []).map((dir) => (
-              <button
-                key={dir.path}
-                type="button"
-                className="dir-picker-row"
-                title={dir.path}
-                disabled={confirming}
-                onClick={() => void load(dir.path)}
-              >
-                <FolderOutlined />
-                <span className="dir-picker-name">{dir.name}</span>
-              </button>
-            ))
+          ) : dirs.length || files.length ? (
+            <>
+              {dirs.map((dir) => (
+                <button key={dir.path} type="button" className="dir-picker-row" title={dir.path}
+                  disabled={confirming} onClick={() => void load(dir.path)}>
+                  <FolderOutlined aria-hidden="true" />
+                  <span className="dir-picker-name">{dir.name}</span>
+                </button>
+              ))}
+              {files.map((file) => (
+                <button key={file.path} type="button" className="dir-picker-row" title={file.path}
+                  disabled={confirming} aria-pressed={file.path === selectedFile?.path}
+                  onClick={() => { setSelectedFile(file); setError('') }}>
+                  <FileOutlined aria-hidden="true" />
+                  <span className="dir-picker-name">{file.name}</span>
+                </button>
+              ))}
+            </>
           ) : (
-            <div className="dir-picker-loading">没有子目录</div>
+            <div className="dir-picker-loading">{fileMode ? '没有子目录或可选文件' : '没有子目录'}</div>
           )}
-          {tree?.truncated ? (
-            <div className="dir-picker-hint">子目录过多，仅展示前 500 条</div>
-          ) : null}
+          {tree?.truncated && <div className="dir-picker-hint">子目录过多，仅展示前 500 条</div>}
+          {fileMode && tree?.filesTruncated && <div className="dir-picker-hint">匹配文件过多，仅展示前 500 条</div>}
         </div>
 
-        <Input
-          value={manual}
-          disabled={confirming}
-          onChange={(e) => setManual(e.target.value)}
-          onPressEnter={() => void confirm()}
-          placeholder="绝对路径，可直接输入"
-          prefix={<FolderOutlined style={{ color: 'var(--text-muted)', fontSize: 12 }} />}
-        />
+        <div className="dir-picker-path">
+          <Input
+            value={manual}
+            disabled={confirming}
+            onChange={(e) => setManual(e.target.value)}
+            onPressEnter={() => fileMode ? goToDirectory() : void confirm()}
+            placeholder="绝对路径，可直接输入"
+            prefix={<FolderOutlined style={{ color: 'var(--text-muted)', fontSize: 12 }} />}
+          />
+          {fileMode && <Button disabled={loading || confirming || !manual.trim()} onClick={goToDirectory}>前往目录</Button>}
+        </div>
       </div>
     </Modal>
   )

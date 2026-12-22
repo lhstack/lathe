@@ -2,6 +2,7 @@ package chat
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -14,7 +15,7 @@ import (
 // InitialModelReasoning 仅用于建供应商时同时登记首个模型的旧入口。
 // 仅在模型也支持时沿用原有的 none；SyncModels 导入和手动添加仍不指定默认档。
 func InitialModelReasoning(protocol, modelName string, presets []store.ModelCapabilityPreset) string {
-	if protocol == config.ProtocolGemini || protocol == config.ProtocolOpenAIResponses ||
+	if protocol == config.ProtocolGemini || config.IsResponsesProtocol(protocol) ||
 		!slices.Contains(ModelReasoningLevels(protocol, modelName, presets), config.ReasoningNone) {
 		return ""
 	}
@@ -42,11 +43,15 @@ func (s *Service) UpdateModel(ctx context.Context, model store.Model) error {
 	if err != nil {
 		return fmt.Errorf("读取待更新的模型：%w", err)
 	}
-	protocol, err := s.providerProtocol(ctx, current.ProviderID)
+	p, err := s.store.GetProvider(ctx, current.ProviderID)
 	if err != nil {
 		return fmt.Errorf("读取模型所属供应商的协议：%w", err)
 	}
-	if err := s.validateModelReasoning(ctx, protocol, current.Name, model.Reasoning); err != nil {
+	target := config.NativeToolsFor(p.Protocol, p.BaseURL)
+	if err := target.Validate(current.Name, config.DeclaredNativeTools(model.Capabilities)); err != nil {
+		return err
+	}
+	if err := s.validateModelReasoning(ctx, target.Protocol, current.Name, model.Reasoning); err != nil {
 		return err
 	}
 	return s.store.UpdateModel(ctx, model)
@@ -67,10 +72,38 @@ func (s *Service) validateModelReasoning(ctx context.Context, protocol, modelNam
 	return nil
 }
 
-// UpdateModelCapabilityPreset validates an edit to the catalog before persisting it.
+// CreateModelCapabilityPreset 仅新增；已有同 ID 预设时保留原数据。
+func (s *Service) CreateModelCapabilityPreset(ctx context.Context, p store.ModelCapabilityPreset) error {
+	if err := normalizeModelCapabilityPreset(&p); err != nil {
+		return err
+	}
+	err := s.store.CreateModelCapabilityPreset(ctx, p)
+	if errors.Is(err, store.ErrModelCapabilityPresetExists) {
+		return fmt.Errorf("模型 ID%s已存在，请编辑对应预设或使用批量导入更新", quoteValue(p.ModelID))
+	}
+	return err
+}
+
 func (s *Service) UpdateModelCapabilityPreset(ctx context.Context, p store.ModelCapabilityPreset) error {
+	if err := normalizeModelCapabilityPreset(&p); err != nil {
+		return err
+	}
+	err := s.store.UpdateModelCapabilityPreset(ctx, p)
+	if errors.Is(err, store.ErrNotFound) {
+		return errors.New("该预设已不存在，请刷新模型能力库后重试")
+	}
+	return err
+}
+
+func normalizeModelCapabilityPreset(p *store.ModelCapabilityPreset) error {
+	p.ModelID = strings.TrimSpace(p.ModelID)
+	p.Label = strings.TrimSpace(p.Label)
+	p.WebSearchProtocol = strings.TrimSpace(p.WebSearchProtocol)
 	if p.Label == "" || p.ModelID == "" {
 		return errors.New("模型 ID 和名称不能为空")
+	}
+	if strings.ContainsAny(p.ModelID, "\x00\r\n") {
+		return errors.New("模型 ID 不能包含换行或空字符")
 	}
 	if p.ContextWindow <= 0 {
 		return errors.New("上下文窗口必须大于 0")
@@ -78,17 +111,40 @@ func (s *Service) UpdateModelCapabilityPreset(ctx context.Context, p store.Model
 	if p.MaxOutputTokens < 0 || p.MaxOutputTokens > config.MaxOutputTokensLimit || p.MaxOutputTokens > p.ContextWindow {
 		return fmt.Errorf("输出预算必须在 0 到 %d 之间，且不能大于上下文窗口", config.MaxOutputTokensLimit)
 	}
-	switch p.WebSearchProtocol {
-	case "", config.ProtocolAnthropic, config.ProtocolOpenAIResponses:
-	default:
-		return errors.New("不支持该联网搜索协议")
+	rules, err := p.NativeTools.Rules(p.WebSearchProtocol)
+	if err != nil {
+		return err
+	}
+	for protocol, tools := range rules {
+		if !slices.Contains(config.Protocols(), protocol) || tools == 0 {
+			return errors.New("原生工具协议无效或未选择工具")
+		}
+		// 预设可供兼容网关使用；导入时再按实际端点和远端 ID 取交集。
+		target := config.NativeToolTarget{Protocol: protocol, Gateway: true}
+		if err := target.Validate(p.ModelID, tools); err != nil {
+			return err
+		}
+	}
+	// 旧模板同样转成按协议分组的 JSON；仅在单协议包含搜索时镜像旧字段。
+	encoded, err := json.Marshal(rules)
+	if err != nil {
+		return err
+	}
+	p.NativeTools = config.NativeToolMap(encoded)
+	p.WebSearchProtocol = ""
+	if len(rules) == 1 {
+		for protocol, tools := range rules {
+			if tools&config.NativeSearch != 0 {
+				p.WebSearchProtocol = protocol
+			}
+		}
 	}
 	caps, err := config.NormalizeCapabilities([]string{p.Capabilities})
 	if err != nil {
 		return err
 	}
-	if config.HasCapability(caps, config.CapabilityWebSearch) {
-		return errors.New("请单独设置联网搜索协议")
+	if config.DeclaredNativeTools(caps) != 0 {
+		return errors.New("请在原生工具中单独设置联网搜索和读取链接")
 	}
 	p.Capabilities = caps
 	p.Aliases = normalizeCatalogList(p.Aliases)
@@ -98,11 +154,7 @@ func (s *Service) UpdateModelCapabilityPreset(ctx context.Context, p store.Model
 			return fmt.Errorf("不支持的推理档位：%s", level)
 		}
 	}
-	err = s.store.UpdateModelCapabilityPreset(ctx, p)
-	if errors.Is(err, store.ErrNotFound) {
-		return errors.New("该预设已不存在，请刷新模型能力库后重试")
-	}
-	return err
+	return nil
 }
 
 // DeleteModelCapabilityPresets 只按明确指定的预设 ID 删除，不按导入规则匹配别名或子串。

@@ -1960,10 +1960,17 @@ test('interrupted text is replaced without dropping the preceding tool or replay
 })
 
 for (const transport of ['wails', 'web'] as const) {
-  test('raw text is literal and copyable for both roles (' + transport + ')', async ({page, context}) => {
+  test('raw text is literal and copyable for both roles (' + transport + ')', async ({page}) => {
     const errors: string[] = []
     page.on('pageerror', e => errors.push(e.message))
-    await context.grantPermissions(['clipboard-read', 'clipboard-write'])
+    // 验证传给剪贴板的原文，不读写系统剪贴板。避免并发用例相互覆盖和 Windows 换行转换。
+    await page.addInitScript(() => {
+      let copied = ''
+      Object.defineProperty(navigator, 'clipboard', { value: {
+        writeText: async (text: string) => { copied = text },
+        readText: async () => copied,
+      } })
+    })
     await openApp(page, { width: transport === 'web' ? 390 : 1440, height: 840 }, transport)
     const question = '诊断 **加粗**\n\n  空格\t中文 🐱'
     const answer = '# 小标题\n\n**正文**\n\n<em>标签</em> &amp;\n\n' + '代码\t  一行\n'.repeat(80) + '长行'.repeat(340) + '\n\n结尾'
@@ -2232,6 +2239,9 @@ for (const transport of ['wails', 'web'] as const) {
     await openApp(page, { width: 1280, height: 840 }, transport)
     await page.evaluate(() => {
       let failed = false
+      window.__e2eHandlers.BrowseDirectories = async () => ({ path: '/home/test', parent: '/', dirs: [] })
+      window.__e2eHandlers.SaveAttachmentDownload = async () => ({ path: '/home/test/notes.txt', conflictToken: 'notes' })
+      window.__e2eHandlers.ResolveDownloadConflict = async () => {}
       window.__e2eHandlers.ReadAttachment = async () => {
         if (failed) return `data:text/plain;base64,${btoa('line one\nline two\n')}`
         failed = true
@@ -2249,12 +2259,26 @@ for (const transport of ['wails', 'web'] as const) {
     await expect(download).toBeDisabled()
     await dialog.getByRole('button', { name: /重\s*试/ }).click()
     await expect(dialog.locator('.preview-code-text')).toHaveText(['line one', 'line two'])
-    const [file] = await Promise.all([page.waitForEvent('download'), download.click()])
-    expect(file.suggestedFilename()).toBe('notes.txt')
-    const stream = await file.createReadStream()
-    let contents = ''
-    for await (const chunk of stream) contents += chunk
-    expect(contents).toBe('line one\nline two\n')
+    if (transport === 'web') {
+      const [file] = await Promise.all([page.waitForEvent('download'), download.click()])
+      expect(file.suggestedFilename()).toBe('notes.txt')
+      const stream = await file.createReadStream()
+      let contents = ''
+      for await (const chunk of stream) contents += chunk
+      expect(contents).toBe('line one\nline two\n')
+      expect(await page.evaluate(() => window.__e2eCalls.filter(c => /Download/.test(c.method)))).toEqual([])
+    } else {
+      await download.click()
+      const picker = page.getByRole('dialog', { name: '选择下载目录' })
+      await picker.getByRole('button', { name: '保存到此目录' }).click()
+      await page.getByRole('button', { name: '确认覆盖' }).click()
+      await expect(picker).toBeHidden()
+      await expect(dialog.locator('.preview-modal-path')).toHaveText('notes.txt')
+      expect(await page.evaluate(() => window.__e2eCalls.filter(c => /Download/.test(c.method)))).toEqual([
+        { method: 'SaveAttachmentDownload', args: ['notes.txt', 'attachments/123.bin', '', '/home/test'] },
+        { method: 'ResolveDownloadConflict', args: ['notes', true] },
+      ])
+    }
     expect(await page.evaluate(() => window.__e2eCalls.filter(c => c.method === 'ReadAttachment').map(c => c.args)))
       .toEqual([['attachments/123.bin', 'text/plain'], ['attachments/123.bin', 'text/plain']])
     expect(errors).toEqual([])
@@ -2278,6 +2302,17 @@ for (const transport of ['wails', 'web'] as const) {
     await dialog.locator('.ant-modal-close').click()
     await page.getByRole('button', { name: '预览 unknown.bin' }).click()
     await expect(dialog.locator('.preview-unsupported')).toContainText('暂不支持预览')
+    if (transport === 'wails') {
+      await page.evaluate(() => {
+        window.__e2eHandlers.BrowseDirectories = async () => ({ path: '/home/test', parent: '/', dirs: [] })
+        window.__e2eHandlers.SaveAttachmentDownload = async () => ({ path: '/home/test/unknown.bin' })
+      })
+      await dialog.getByRole('button', { name: '下载' }).click()
+      await page.getByRole('button', { name: '保存到此目录' }).click()
+      await expect(page.getByRole('dialog', { name: '选择下载目录' })).toBeHidden()
+      expect(await page.evaluate(() => window.__e2eCalls.find(c => c.method === 'SaveAttachmentDownload')?.args))
+        .toEqual(['unknown.bin', '', 'data:application/octet-stream;base64,AP8A', '/home/test'])
+    }
     await dialog.locator('.ant-modal-close').click()
     await page.locator('.composer-draft-remove').last().click()
     await expect(dialog).toHaveCount(0)
@@ -3125,12 +3160,10 @@ for (const transport of ['wails', 'web'] as const) {
     await page.evaluate(() => {
       const api = window.__e2eHandlers
       api.BrowseDirectories = async (path) => ({ path: path || '/home/test', parent: '/', dirs: [{ name: 'Downloads', path: '/home/test/Downloads' }] })
-      api.SaveFileSystemDownload = async (_paths, directory) => {
-        if (directory === '/home/test') throw new Error('文件已存在')
-        return `${directory}/src.zip`
-      }
-      api.SaveWorkspaceDownload = async (_id, _paths, directory) => `${directory}/selected-items.zip`
-      api.SavePreviewDownload = async (_id, _path, directory) => `${directory}/README.md`
+      api.SaveFileSystemDownload = async (_paths, directory) => ({ path: `${directory}/src.zip`, conflictToken: directory === '/home/test' ? 'zip' : undefined })
+      api.ResolveDownloadConflict = async () => {}
+      api.SaveWorkspaceDownload = async (_id, _paths, directory) => ({ path: `${directory}/selected-items.zip` })
+      api.SavePreviewDownload = async (_id, path, directory) => ({ path: `${directory}/${path}` })
       api.FileSystemDownload = async () => ({ name: 'src.zip', mimeType: 'application/zip', data: btoa('fixture') })
       api.DownloadWorkspace = async () => ({ name: 'README.md', mimeType: 'text/plain', data: btoa('original workspace file') })
       api.DownloadPreviewWorkspace = async () => ({ name: 'README.md', mimeType: 'text/plain', data: btoa('original Markdown resource') })
@@ -3165,7 +3198,13 @@ for (const transport of ['wails', 'web'] as const) {
       expect(await calls()).toEqual([])
       await download(zip, 'src.zip')
       await save()
-      await expect(picker).toContainText('保存下载失败：文件已存在')
+      const conflict = page.getByRole('dialog').filter({ hasText: '文件已存在，是否覆盖？' })
+      await expect(conflict).toContainText('/home/test/src.zip')
+      await conflict.getByRole('button', { name: /取\s*消/ }).click()
+      await expect(conflict).toBeHidden()
+      await expect(picker.getByRole('textbox')).toHaveValue('/home/test')
+      await expect(picker.locator('.dir-picker-error')).toHaveCount(0)
+      await expect(page.getByText(/已保存到：/)).toHaveCount(0)
       await picker.getByRole('button', { name: /Downloads$/ }).click()
       await save()
       await expect(picker).toBeHidden()
@@ -3215,6 +3254,7 @@ for (const transport of ['wails', 'web'] as const) {
       await expect(picker).toBeHidden()
       expect(await calls()).toEqual([
         { method: 'SaveFileSystemDownload', args: [['/workspace/src'], '/home/test'] },
+        { method: 'ResolveDownloadConflict', args: ['zip', false] },
         { method: 'SaveFileSystemDownload', args: [['/workspace/src'], '/home/test/Downloads'] },
         { method: 'SaveWorkspaceDownload', args: ['e2e-session', ['README.md', 'src'], '/home/test/Downloads'] },
         { method: 'SavePreviewDownload', args: ['e2e-session', 'README.md', '/home/test/Downloads'] },

@@ -5,10 +5,12 @@ import "encoding/json"
 // ResponseCounters 的 nil 对应 SQL NULL（未上报），与明确上报 0 区分。
 // 写入是输入 token 的分类，不额外加到输入或总 token 里。
 type ResponseCounters struct {
-	CacheWriteTokens  *int64 `json:"cacheWriteTokens,omitempty"`
-	CacheWrite30m     *int64 `json:"cacheWrite30m,omitempty"`
-	CacheWrite12h     *int64 `json:"cacheWrite12h,omitempty"`
-	WebSearchRequests *int64 `json:"webSearchRequests,omitempty"`
+	CacheWriteTokens    *int64 `json:"cacheWriteTokens,omitempty"`
+	CacheWrite30m       *int64 `json:"cacheWrite30m,omitempty"`
+	CacheWrite12h       *int64 `json:"cacheWrite12h,omitempty"`
+	WebSearchRequests   *int64 `json:"webSearchRequests,omitempty"`
+	WebFetchRequests    *int64 `json:"webFetchRequests,omitempty"`
+	ImageSearchRequests *int64 `json:"imageSearchRequests,omitempty"`
 }
 
 type CacheDiagnostic struct {

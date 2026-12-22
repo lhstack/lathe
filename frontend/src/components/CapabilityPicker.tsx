@@ -6,17 +6,19 @@
 
 import { useState } from 'react'
 import { Checkbox, Space, Typography } from 'antd'
+import type { NativeTool } from '../api/backend'
 import { CAPABILITY_HINTS, CAPABILITY_LABELS } from './labels'
 
 interface Props {
   value: string[]
+  tools: NativeTool[]
   onChange: (next: string[]) => void
 }
 
 const OPTIONS = ['image', 'video', 'audio'] as const
 
 /** 能力选择器：文本常开，其余可选。 */
-export default function CapabilityPicker({ value, onChange }: Props) {
+export default function CapabilityPicker({ value, tools, onChange }: Props) {
   const toggle = (name: string, checked: boolean) => {
     if (checked) {
       onChange([...value, name])
@@ -44,8 +46,8 @@ export default function CapabilityPicker({ value, onChange }: Props) {
         {CAPABILITY_LABELS.text}
       </Checkbox>
       {OPTIONS.map(option)}
-      <Typography.Text style={{ fontSize: 12.5 }}>内置工具</Typography.Text>
-      {option('web_search')}
+      {tools.length > 0 && <Typography.Text style={{ fontSize: 12.5 }}>供应商原生工具</Typography.Text>}
+      {tools.map(option)}
     </Space>
   )
 }
@@ -59,14 +61,17 @@ export default function CapabilityPicker({ value, onChange }: Props) {
  */
 export function CapabilityField({
   initialValue,
+  tools,
   onChange,
 }: {
   initialValue: string[]
+  tools: NativeTool[]
   onChange: (next: string[]) => void
 }) {
   const [value, setValue] = useState<string[]>(initialValue)
   return (
     <CapabilityPicker
+      tools={tools}
       value={value}
       onChange={(next) => {
         setValue(next)

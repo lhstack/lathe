@@ -6,22 +6,27 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
 	"lathe/internal/config"
 )
 
-func TestWebResponsesOptionsRoundTrip(t *testing.T) {
+func responsesWebCaller(t *testing.T) func(string, ...any) []byte {
+	t.Helper()
 	app, _ := newTestApp(t)
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /api/call/{method}", webRPC(app))
-	call := func(method string, args ...any) []byte {
+	return func(method string, args ...any) []byte {
 		t.Helper()
 		if args == nil {
 			args = []any{}
 		}
-		body, _ := json.Marshal(args)
+		body, err := json.Marshal(args)
+		if err != nil {
+			t.Fatal(err)
+		}
 		rec := httptest.NewRecorder()
 		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/call/"+method, strings.NewReader(string(body))))
 		if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "fixture-never-return-key") {
@@ -29,6 +34,10 @@ func TestWebResponsesOptionsRoundTrip(t *testing.T) {
 		}
 		return rec.Body.Bytes()
 	}
+}
+
+func TestWebResponsesOptionsRoundTrip(t *testing.T) {
+	call := responsesWebCaller(t)
 	opts := config.ResponsesOptions{Transport: "ws", CacheTTL: "30m", Diagnostics: true}
 	var p ProviderView
 	if err := json.Unmarshal(call("CreateProviderWithOptions", "provider", "", "fixture-never-return-key", "", config.ProtocolOpenAIResponses, opts), &p); err != nil || p.Responses != opts {
@@ -39,5 +48,55 @@ func TestWebResponsesOptionsRoundTrip(t *testing.T) {
 	var views []ProviderView
 	if err := json.Unmarshal(call("ListProviders"), &views); err != nil || len(views) != 1 || views[0].Responses != opts || !views[0].HasAPIKey {
 		t.Fatalf("update: %+v %v", views, err)
+	}
+}
+
+func TestWebNativeToolsRoundTrip(t *testing.T) {
+	call := responsesWebCaller(t)
+	const protocol, model = config.ProtocolDeepSeekResponses, config.DeepSeekFlash
+	// 用浏览器端的对象和名称数组校验，不依赖 Go 自定义 JSON 类型往返自洽。
+	type rule struct {
+		Protocol      string
+		Models, Tools []string
+	}
+	var rules []rule
+	if err := json.Unmarshal(call("NativeToolRules"), &rules); err != nil || !slices.ContainsFunc(rules, func(r rule) bool {
+		return r.Protocol == protocol && slices.Contains(r.Models, model) && slices.Equal(r.Tools, []string{"web_search", "read_url"})
+	}) {
+		t.Fatalf("native tool rules: %+v, %v", rules, err)
+	}
+	call("UpdateModelCapabilityPreset", map[string]any{
+		"modelId": model, "label": "Flash", "contextWindow": 64000,
+		"nativeTools": map[string][]string{protocol: {"read_url"}},
+	})
+	type preset struct {
+		ModelID     string
+		NativeTools map[string][]string
+	}
+	var presets []preset
+	if err := json.Unmarshal(call("ListModelCapabilityPresets"), &presets); err != nil || !slices.ContainsFunc(presets, func(p preset) bool {
+		return p.ModelID == model && slices.Equal(p.NativeTools[protocol], []string{"read_url"})
+	}) {
+		t.Fatalf("native tool preset did not round-trip: %v", err)
+	}
+	var provider ProviderView
+	if err := json.Unmarshal(call("CreateProvider", "DeepSeek", "", "fixture-never-return-key", "", protocol), &provider); err != nil {
+		t.Fatal(err)
+	}
+	call("SyncModels", provider.ID, []string{model})
+	var session struct {
+		ID                 string
+		EnabledNativeTools []string
+		WebSearch          bool
+	}
+	if err := json.Unmarshal(call("CreateSession", "测试", ""), &session); err != nil || session.EnabledNativeTools == nil || len(session.EnabledNativeTools) != 0 {
+		t.Fatalf("new session: %+v, %v", session, err)
+	}
+	for _, want := range [][]string{{"read_url"}, {}} {
+		call("SetSessionNativeTools", session.ID, want)
+		session.EnabledNativeTools = nil
+		if err := json.Unmarshal(call("GetSession", session.ID), &session); err != nil || session.WebSearch || session.EnabledNativeTools == nil || !slices.Equal(session.EnabledNativeTools, want) {
+			t.Fatalf("want %v, got %+v, %v", want, session, err)
+		}
 	}
 }

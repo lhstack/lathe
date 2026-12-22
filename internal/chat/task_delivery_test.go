@@ -240,8 +240,17 @@ func TestTaskDeliveryBeforeNextModel(t *testing.T) {
 				}
 			}
 			history, err := s.loadHistory(ctx, id)
-			if err != nil || len(history) != 5 || strings.Count(history[3].Content, "report-") != 10 || !strings.Contains(history[3].Content, "cmd-finished!") {
+			notice := 3 // user + assistant + tool
+			if compact {
+				notice = 1 // 工具已压缩，之后投递的任务批次仍需单独回放。
+			}
+			if err != nil || len(history) != notice+2 || history[notice].Role != "user" ||
+				strings.Count(history[notice].Content, "report-") != 10 || strings.Count(history[notice].Content, "cmd-finished!") != 1 ||
+				history[notice+1].Content != "已汇总" {
 				t.Fatalf("replay: %v messages=%d", err, len(history))
+			}
+			if compact && (history[0].Role != "user" || !strings.Contains(history[0].Content, "已读目录")) {
+				t.Fatal("compressed tool batch was not replaced by a user-role handoff")
 			}
 		})
 	}

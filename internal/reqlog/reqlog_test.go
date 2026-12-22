@@ -71,6 +71,8 @@ func TestLoggerDisabledWritesNothing(t *testing.T) {
 	}
 	// 空操作不应 panic。
 	logger.Write(Entry{Kind: KindRun})
+	logger.WriteContext(ContextEntry{Phase: "request"})
+	(*Logger)(nil).WriteContext(ContextEntry{Phase: "request"})
 	if err := logger.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
@@ -135,4 +137,52 @@ func TestLoggerRestrictsOldFileBeforeWritingError(t *testing.T) {
 	if err != nil || strings.Count(string(data), "\n") != 2 || !strings.Contains(string(data), `"message":"unsupported option\ntry again"`) {
 		t.Fatalf("invalid JSONL: %s, %v", data, err)
 	}
+}
+
+func TestContextLogSeparateDailyFiles(t *testing.T) {
+	dir := t.TempDir()
+	l := New(dir)
+	l.Write(Entry{Kind: KindRun, Phase: "request", Detail: "ordinary-log-only"})
+	l.WriteContext(ContextEntry{Phase: "request", Input: &ContextInput{ToolResultBytes: 300}})
+	l.WriteContext(ContextEntry{Phase: "result", Usage: &ContextUsage{Reported: true, PromptTokens: 11}})
+	for _, prefix := range []string{"context", "requests"} {
+		files, err := filepath.Glob(filepath.Join(dir, prefix+"-????-??-??.log"))
+		if err != nil || len(files) == 0 {
+			t.Fatalf("%s: %v", prefix, err)
+		}
+		var lines int
+		for _, path := range files {
+			if runtime.GOOS != "windows" {
+				if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0600 {
+					t.Fatalf("insecure file %s: %v", path, err)
+				}
+			}
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+				lines++
+				var e ContextEntry
+				if err := json.Unmarshal([]byte(line), &e); err != nil || len(e.Time) < 10 || !strings.HasSuffix(path, prefix+"-"+e.Time[:10]+".log") {
+					t.Fatalf("time/file mismatch: %s %v", line, err)
+				}
+				if (prefix == "requests") != strings.Contains(line, "ordinary-log-only") || (prefix == "context") != (e.Usage != nil || e.Input != nil) {
+					t.Fatalf("mixed log: %s", line)
+				}
+			}
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if prefix == "requests" && lines != 1 || prefix == "context" && lines != 2 {
+			t.Fatalf("%s: %d lines", prefix, lines)
+		}
+	}
+	// 模拟日志位置不可写，不得使请求失败。
+	bad := filepath.Join(dir, "not-a-directory")
+	if err := os.WriteFile(bad, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	New(bad).WriteContext(ContextEntry{Phase: "request"})
 }

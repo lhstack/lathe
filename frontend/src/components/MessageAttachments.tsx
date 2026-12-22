@@ -16,6 +16,7 @@ import { backend } from '../api/backend'
 import { actionError } from '../lib/errors'
 import { formatBytes } from '../lib/images'
 import { AttachmentPreviewButton, attachmentKind } from './AttachmentPreview'
+import { useDownload } from './DownloadProvider'
 import type { AttachmentView } from '../types/chat'
 import AttachmentContextMenu, {
   attachmentMenuItems,
@@ -36,6 +37,7 @@ function Thumb({ item, onError }: { item: AttachmentView; onError?: (message: st
   // 预览层的当前缩放/旋转由 antd 自己管，这里只需要知道「当前是不是这张图」。
   const [previewOpen, setPreviewOpen] = useState(false)
   const { message } = AntApp.useApp()
+  const requestDownload = useDownload()
 
   useEffect(() => {
     if (item.dataUrl) {
@@ -89,12 +91,12 @@ function Thumb({ item, onError }: { item: AttachmentView; onError?: (message: st
             aria-label="复制图片到剪贴板"
             onClick={(event) => {
               event.stopPropagation()
-              runAttachmentAction('copy-image', item, src, reportError)
+              runAttachmentAction('copy-image', item, src, reportError, requestDownload)
             }}
             onKeyDown={(event) => {
               if (event.key === 'Enter' || event.key === ' ') {
                 event.preventDefault()
-                runAttachmentAction('copy-image', item, src, reportError)
+                runAttachmentAction('copy-image', item, src, reportError, requestDownload)
               }
             }}
           >
@@ -105,7 +107,7 @@ function Thumb({ item, onError }: { item: AttachmentView; onError?: (message: st
     }),
     // src 变化时要重建：动作闭包拿的是当前这张图的 data URL。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [item, src, onError],
+    [item, src, onError, requestDownload],
   )
 
   if (failed) {
@@ -124,7 +126,7 @@ function Thumb({ item, onError }: { item: AttachmentView; onError?: (message: st
         onClick: ({ key, domEvent }) => {
           // 遮罩本身有「点一下关闭」的行为，右键动作不应顺带关掉预览。
           domEvent.stopPropagation()
-          runAttachmentAction(key as AttachmentActionKey, item, src, reportError)
+          runAttachmentAction(key as AttachmentActionKey, item, src, reportError, requestDownload)
         },
       }}
     >

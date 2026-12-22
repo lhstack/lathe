@@ -27,15 +27,15 @@ type turnModel struct {
 	client      model.ToolCallingChatModel
 }
 
-func (s *Service) prepareTurnModel(ctx context.Context, session store.Session, reasoning string, webSearch bool) (*turnModel, error) {
+func (s *Service) prepareTurnModel(ctx context.Context, session store.Session, reasoning string, tools config.NativeTools) (*turnModel, error) {
 	creds, selected, err := s.credentials(ctx, session.ProviderID, session.ModelID, reasoning)
 	if err != nil {
 		return nil, err
 	}
-	if webSearch && !config.HasCapability(selected.Capabilities, config.CapabilityWebSearch) {
-		return nil, fmt.Errorf("当前模型未声明联网搜索能力")
+	if err := validateTurnTools(config.NativeToolsFor(creds.Protocol, creds.BaseURL), selected, tools); err != nil {
+		return nil, err
 	}
-	creds.WebSearch = webSearch
+	creds.SetNativeTools(tools)
 	// 时钟只交给主客户端。保留干净的凭据，供独立的托管媒体请求复用。
 	clientCreds := creds
 	var clock *reasoningClock

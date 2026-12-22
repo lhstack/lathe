@@ -25,11 +25,76 @@ func newWebSources(ctx context.Context) webSources {
 	return webSources{observe: observe}
 }
 
+func newResponseSources(ctx context.Context, deepSeek bool) webSources {
+	s := newWebSources(ctx)
+	if deepSeek {
+		s.calls = make(map[int64]*webSources)
+		s.byID = make(map[string]*webSources)
+	}
+	return s
+}
+
+// DeepSeek 的多个调用可能先全部 added，再交错返回结果。一个调用里的
+// 多个查询词是步骤；不同 output_index 即使查的是同一个词也不能合并。
+func (s *webSources) responseItem(index int64, item responses.ResponseOutputItemUnion) {
+	if s.calls == nil || item.Type != "web_search_call" {
+		s.responses([]responses.ResponseOutputItemUnion{item})
+		return
+	}
+	// completed 可能是省略部分输出项的紧凑数组，优先按已知 ID 归并。
+	call := s.byID[item.ID]
+	if call == nil {
+		call = s.calls[index]
+		// 压紧后的另一个调用可能占用这个旧索引。只有一边缺 ID 时才能按索引归并。
+		if call != nil && call.hasCallID && item.ID != "" {
+			call = nil
+		}
+	}
+	if call == nil {
+		raw := gjson.Parse(item.RawJSON())
+		action := raw.Get("action.type").String()
+		// 深搜自行打开页面/页内查找仍属于之前的搜索，而非用户指定链接。
+		if raw.Get("kind").String() != "read_link" && (action == "open_page" || action == "find_in_page") {
+			call = s.lastSearch
+		}
+		if call == nil {
+			call = &webSources{observe: s.observe}
+			if len(s.ordered) == 0 {
+				// 只有终态才包含调用详情时，沿用先到的进度/引用卡，而非多算一次。
+				call.SearchRecord, s.SearchRecord = s.SearchRecord, events.SearchRecord{}
+				s.searched = false
+			}
+			s.ordered = append(s.ordered, call)
+			if raw.Get("kind").String() != "read_link" {
+				s.lastSearch = call
+			}
+		}
+		s.calls[index] = call
+	}
+	if item.ID != "" {
+		call.hasCallID = true
+		s.byID[item.ID] = call
+	}
+	call.responses([]responses.ResponseOutputItemUnion{item})
+	call.publish("running")
+}
+
+func (s *webSources) snapshot(items []responses.ResponseOutputItemUnion) {
+	for i, item := range items {
+		s.responseItem(int64(i), item)
+	}
+}
+
 // 每个供应商响应分别累积结构化搜索记录，不改写模型正文。
 type webSources struct {
 	events.SearchRecord
-	observe  func(events.SearchRecord)
-	searched bool
+	observe    func(events.SearchRecord)
+	searched   bool
+	hasCallID  bool
+	calls      map[int64]*webSources
+	byID       map[string]*webSources
+	ordered    []*webSources
+	lastSearch *webSources
 }
 
 // 列表只追加。按完整协议事件发布，避免一批结果逐条推送或重复发送最终快照。
@@ -110,15 +175,32 @@ func (s *webSources) responses(items []responses.ResponseOutputItemUnion) {
 			}
 		case "web_search_call":
 			s.searched = true
-			action := gjson.Get(item.RawJSON(), "action")
-			switch kind := action.Get("type").String(); kind {
-			case "open_page", "find_in_page":
+			raw := gjson.Parse(item.RawJSON())
+			action := raw.Get("action")
+			page := raw.Get("page")
+			if page.IsObject() {
+				s.page(page.Get("title").String(), page.Get("url").String(), explicitRef(page))
+			}
+			kind := action.Get("type").String()
+			switch {
+			case raw.Get("kind").String() == "read_link":
+				// 有些网关只在 page 中返回读取地址，不能误归为搜索。
+				address := action.Get("url").String()
+				if address == "" {
+					address = page.Get("url").String()
+				}
+				s.step("read_link", "", address)
+			case kind == "open_page" || kind == "find_in_page":
 				s.step(kind, action.Get("pattern").String(), action.Get("url").String())
 			default:
 				s.queries(action)
 			}
 			if item.Status == "failed" {
-				s.Error = "联网搜索失败"
+				if raw.Get("kind").String() == "read_link" {
+					s.Error = "网页读取失败"
+				} else {
+					s.Error = "联网搜索失败"
+				}
 			}
 			for _, page := range action.Get("sources").Array() {
 				s.page(page.Get("title").String(), page.Get("url").String(), explicitRef(page))
@@ -134,6 +216,24 @@ func (s *webSources) annotation(a responses.ResponseOutputTextAnnotationAddedEve
 }
 
 func (s *webSources) cite(title, address, ref string) {
+	if len(s.ordered) != 0 {
+		// 同一注解可能先流式到达，再出现在 message 和 completed 中。
+		// 优先保留原归属，其次匹配来源 URL；无候选页时挂到最近一次调用。
+		owner := s.ordered[len(s.ordered)-1]
+		matches := func(link events.SearchLink) bool { return link.URL == address }
+		for _, call := range s.ordered {
+			if slices.ContainsFunc(call.Citations, matches) {
+				owner = call
+				break
+			}
+			if slices.ContainsFunc(call.Pages, matches) {
+				owner = call
+			}
+		}
+		owner.cite(title, address, ref)
+		owner.publish("running")
+		return
+	}
 	s.Citations = addLink(s.Citations, title, address, ref)
 }
 
@@ -186,6 +286,9 @@ func addLink(links []events.SearchLink, title, address, ref string) []events.Sea
 }
 
 func (s *webSources) finish() {
+	for _, call := range s.ordered {
+		call.finish()
+	}
 	if s.Error != "" {
 		s.publish("error")
 	} else {

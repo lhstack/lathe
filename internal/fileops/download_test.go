@@ -3,6 +3,8 @@ package fileops
 import (
 	"archive/zip"
 	"bytes"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -47,6 +49,14 @@ func TestSaveArchiveInsideSourceSkipsTemporaryOutput(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var saver DownloadSaver
+	conflict, err := saver.Save(ZipDownload("notes.zip", []string{source}, false, 0, 0), source)
+	if err != nil || conflict.ConflictToken == "" {
+		t.Fatalf("archive conflict: %+v, %v", conflict, err)
+	}
+	if err := saver.Resolve(conflict.ConflictToken, true); err != nil {
+		t.Fatal(err)
+	}
 	archive, err := zip.OpenReader(path)
 	if err != nil {
 		t.Fatal(err)
@@ -78,5 +88,91 @@ func TestFailedDownloadLeavesNoPartialFile(t *testing.T) {
 	entries, err := os.ReadDir(dest)
 	if err != nil || len(entries) != 0 {
 		t.Fatalf("destination entries = %v, err = %v", entries, err)
+	}
+}
+
+func TestDownloadConfirmationProtectsOriginalAndRechecksAtPublish(t *testing.T) {
+	var saver DownloadSaver
+	dir := t.TempDir()
+	path := filepath.Join(dir, "report.md")
+	if err := os.WriteFile(path, []byte("original"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	check := func(want string) {
+		t.Helper()
+		if got, err := os.ReadFile(path); err != nil || string(got) != want {
+			t.Fatalf("got %q, want %q, err=%v", got, want, err)
+		}
+		if files, err := os.ReadDir(dir); err != nil || len(files) != 1 {
+			t.Fatalf("leftovers: %v, %v", files, err)
+		}
+	}
+	confirm := func(d Download) string {
+		t.Helper()
+		result, err := saver.Save(d, dir)
+		if err != nil || result.ConflictToken == "" || result.Path != path {
+			t.Fatalf("conflict: %+v, %v", result, err)
+		}
+		return result.ConflictToken
+	}
+	d := TextDownload("report.md", "text/plain", "new")
+	stale := confirm(d)
+	token := confirm(d)
+	if err := saver.Resolve(stale, true); err == nil {
+		t.Fatal("old token was accepted")
+	}
+	if err := saver.Resolve(token, false); err != nil {
+		t.Fatal(err)
+	}
+	check("original")
+	failed := confirm(StreamDownload("report.md", "", func(w io.Writer) error {
+		_, _ = io.WriteString(w, "partial")
+		return errors.New("failed")
+	}))
+	if err := saver.Resolve(failed, true); err == nil {
+		t.Fatal("failed writer reported success")
+	}
+	check("original")
+	token = confirm(d)
+	if err := os.WriteFile(path, []byte("changed before confirm"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := saver.Resolve(token, true); !errors.Is(err, errDownloadChanged) {
+		t.Fatalf("changed file: %v", err)
+	}
+	check("changed before confirm")
+	token = confirm(StreamDownload("report.md", "", func(w io.Writer) error {
+		return os.WriteFile(path, []byte("newer"), 0o600)
+	}))
+	if err := saver.Resolve(token, true); !errors.Is(err, errDownloadChanged) {
+		t.Fatalf("changed during write: %v", err)
+	}
+	check("newer")
+	if err := saver.Resolve(confirm(d), true); err != nil {
+		t.Fatal(err)
+	}
+	check("new")
+}
+
+func TestDownloadRejectsSelfDirectoryAndSymlink(t *testing.T) {
+	var saver DownloadSaver
+	dir := t.TempDir()
+	path := filepath.Join(dir, "source")
+	if err := os.WriteFile(path, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "folder"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range []Download{FileDownload(path, 0), ZipDownload("source", []string{path}, false, 0, 0), TextDownload("folder", "", "x")} {
+		if result, err := saver.Save(d, dir); err == nil || result.ConflictToken != "" {
+			t.Fatalf("unexpected confirmation: %+v, %v", result, err)
+		}
+	}
+	if err := os.Symlink(path, filepath.Join(dir, "link")); err != nil {
+		t.Skip(err)
+	}
+	if _, err := saver.Save(TextDownload("link", "", "x"), dir); err == nil {
+		t.Fatal("accepted symlink")
 	}
 }

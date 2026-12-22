@@ -40,6 +40,9 @@ export interface FileSystemDownload {
   data: string
 }
 
+/** 桌面下载待确认时只返回一次性标识与目标路径，尚未写入。 */
+export interface SaveResult { path: string; conflictToken?: string }
+
 export interface TerminalSnapshot {
   id: string
   shellId: string
@@ -51,6 +54,16 @@ export interface TerminalSnapshot {
   exitText?: string
 }
 
+export type NativeTool = 'web_search' | 'read_url'
+export type NativeToolMap = Record<string, NativeTool[]>
+export interface NativeToolRule {
+  protocol: string
+  models?: string[]
+  gatewayOnly?: boolean
+  tools: NativeTool[]
+}
+export type TurnToolSelection = { nativeTools: NativeTool[] } | { webSearch: boolean }
+
 interface StoredModel {
   id: string
   providerId: string
@@ -60,7 +73,7 @@ interface StoredModel {
   /** 单次回复的输出预算（思考 + 正文 + 工具参数共享），0 表示不指定。 */
   maxOutputTokens: number
   reasoning: string
-  /** 模型能力，逗号分隔（text,image,video,audio,web_search）。 */
+  /** 模型能力，逗号分隔（text,image,video,audio,web_search,read_url）。 */
   capabilities: string
   createdAt: number
 }
@@ -68,6 +81,8 @@ interface StoredModel {
 export interface ProviderModel extends StoredModel {
   /** 供应商视图按模型预设和协议计算的可选档位；空数组表示只可跟随默认。 */
   reasoningLevels: string[]
+  supportedNativeTools?: NativeTool[]
+  nativeToolsOnly?: boolean
 }
 
 export interface ModelCapabilityPreset {
@@ -79,6 +94,12 @@ export interface ModelCapabilityPreset {
   capabilities: string
   reasoningLevels: string
   webSearchProtocol: string
+  nativeTools?: NativeToolMap
+}
+
+export interface ModelCapabilityImportResult {
+  added: number
+  updated: number
 }
 
 /** 附件元信息，与 internal/store.Attachment 一一对应。 */
@@ -112,8 +133,9 @@ export interface ProviderView {
   id: string
   name: string
   baseURL: string
-  /** 请求协议：openai-chat | openai-responses | anthropic | gemini。 */
+  /** 请求协议：openai-chat | openai-responses | deepseek-responses | anthropic | gemini。 */
   protocol: string
+  nativeToolGateway?: boolean
   hasAPIKey: boolean
   apiKeyPreview: string
   models: ProviderModel[] | null
@@ -126,6 +148,7 @@ export interface Session {
   modelId: string
   reasoning: string
   webSearch: boolean
+  enabledNativeTools?: NativeTool[]
   /** 审批档位：suggest | auto-edit | full-auto。 */
   approval: string
   /** 创建时快照的工作目录；会话创建后不可更改。 */
@@ -168,6 +191,8 @@ interface ResponseCounters {
   cacheWrite30m?: number
   cacheWrite12h?: number
   webSearchRequests?: number
+  webFetchRequests?: number
+  imageSearchRequests?: number
 }
 
 export interface CacheDiagnostic {
@@ -383,6 +408,11 @@ export interface DirTree {
   truncated: boolean
 }
 
+export interface DirectoryFiles extends DirTree {
+  files: DirNode[] | null
+  filesTruncated: boolean
+}
+
 export interface MessageToolCall {  id: string
   name: string
   arguments: string
@@ -510,7 +540,14 @@ declare global {
           ClearProviderKey(providerId: string): Promise<void>
           TestProvider(providerId: string): Promise<string[] | null>
           SyncModels(providerId: string, modelNames: string[]): Promise<StoredModel[] | null>
+          NativeToolRules(): Promise<NativeToolRule[]>
           ListModelCapabilityPresets(): Promise<ModelCapabilityPreset[] | null>
+          SyncModelCapabilityPresets(): Promise<ModelCapabilityImportResult>
+          CreateModelCapabilityPreset(preset: ModelCapabilityPreset): Promise<void>
+          ImportModelCapabilityPresets(csvText: string): Promise<ModelCapabilityImportResult>
+          ImportModelCapabilityPresetFile(path: string): Promise<ModelCapabilityImportResult>
+          DownloadModelCapabilityTemplate(): Promise<WorkspaceDownload>
+          SaveModelCapabilityTemplateDownload(directory: string): Promise<SaveResult>
           UpdateModelCapabilityPreset(preset: ModelCapabilityPreset): Promise<void>
           DeleteModelCapabilityPresets(modelIds: string[]): Promise<void>
           CreateModel(
@@ -576,7 +613,7 @@ declare global {
             reasoning: string,
             localId: string,
             files: AttachmentInput[] | null,
-            options: { webSearch: boolean; steer?: boolean; steerRunId?: number },
+            options: TurnToolSelection & { steer?: boolean; steerRunId?: number },
           ): Promise<void>
           SendTrackedQueuedMessage(
             sessionId: string,
@@ -636,6 +673,7 @@ declare global {
           ReasoningLevelsForProtocol(protocol: string): Promise<string[]>
           ApprovalModes(): Promise<string[]>
           SetSessionWebSearch(sessionId: string, enabled: boolean): Promise<void>
+          SetSessionNativeTools(sessionId: string, tools: NativeTool[]): Promise<void>
           SetSessionApproval(sessionId: string, approval: string): Promise<void>
           ResolveApproval(
             requestId: string,
@@ -662,15 +700,19 @@ declare global {
           DownloadWorkspace(sessionId: string, path: string): Promise<WorkspaceDownload>
           WorkspacePathInfo(sessionId: string, path: string): Promise<WorkspacePathInfo>
           DownloadPreviewWorkspace(sessionId: string, path: string): Promise<WorkspaceDownload>
-          SaveFileSystemDownload(paths: string[], directory: string): Promise<string>
-          SaveWorkspaceDownload(sessionId: string, paths: string[], directory: string): Promise<string>
-          SavePreviewDownload(sessionId: string, path: string, directory: string): Promise<string>
+          SaveFileSystemDownload(paths: string[], directory: string): Promise<SaveResult>
+          SaveWorkspaceDownload(sessionId: string, paths: string[], directory: string): Promise<SaveResult>
+          SavePreviewDownload(sessionId: string, path: string, directory: string): Promise<SaveResult>
+          SaveAttachmentDownload(name: string, path: string, dataURL: string, directory: string): Promise<SaveResult>
+          ResolveDownloadConflict(token: string, overwrite: boolean): Promise<void>
           RevealWorkspace(sessionId: string, path: string): Promise<void>
           /** 仅桌面端：将已点击的 HTTP(S) 链接交给系统浏览器。 */
           OpenExternalURL(url: string): Promise<void>
           /** 仅桌面端：在父目录中定位工作区条目，不进入被选中的文件夹。 */
           RevealWorkspaceEntry(sessionId: string, path: string): Promise<void>
+          DesktopDirectory(): Promise<string>
           BrowseDirectories(path: string): Promise<DirTree>
+          BrowseModelCapabilityCSV(path: string): Promise<DirectoryFiles>
           CreateDirectory(parentPath: string, name: string): Promise<string>
           PickDirectory(): Promise<string>
           /** 粘贴事件缺少图片文件时获取系统位图，无位图返回空串。 */
@@ -692,10 +734,10 @@ declare global {
 
           // 重新生成与内容检索
           RegenerateMessage(sessionId: string): Promise<void>
-          RegenerateMessageWithOptions(sessionId: string, options: { webSearch: boolean; expectedUserId: string }): Promise<void>
+          RegenerateMessageWithOptions(sessionId: string, options: TurnToolSelection & { expectedUserId: string }): Promise<void>
           SearchMessages(keyword: string, limit: number): Promise<MessageHit[] | null>
           DownloadSessionMarkdown(sessionId: string): Promise<WorkspaceDownload>
-          SaveSessionMarkdownDownload(sessionId: string, directory: string): Promise<string>
+          SaveSessionMarkdownDownload(sessionId: string, directory: string): Promise<SaveResult>
 
           // 消息评价与分支会话
           SetMessageFeedback(messageId: string, feedback: string): Promise<void>
@@ -799,6 +841,10 @@ function app() {
   return bound
 }
 
+function hasNativeTools(selection: TurnToolSelection) {
+  return 'nativeTools' in selection ? selection.nativeTools.length > 0 : selection.webSearch
+}
+
 export const backend = {
   listProviders: async () => (await app().ListProviders()) ?? [],
   createProvider: (name: string, baseURL: string, apiKey: string, modelName: string, protocol: string, responses?: ResponsesOptions) =>
@@ -814,7 +860,14 @@ export const backend = {
   testProvider: async (providerId: string) => (await app().TestProvider(providerId)) ?? [],
   syncModels: async (providerId: string, modelNames: string[]) =>
     (await app().SyncModels(providerId, modelNames)) ?? [],
+  nativeToolRules: async () => (await app().NativeToolRules()) ?? [],
   listModelCapabilityPresets: async () => (await app().ListModelCapabilityPresets()) ?? [],
+  syncModelCapabilityPresets: () => app().SyncModelCapabilityPresets(),
+  createModelCapabilityPreset: (preset: ModelCapabilityPreset) => app().CreateModelCapabilityPreset(preset),
+  importModelCapabilityPresets: (csvText: string) => app().ImportModelCapabilityPresets(csvText),
+  importModelCapabilityPresetFile: (path: string) => app().ImportModelCapabilityPresetFile(path),
+  downloadModelCapabilityTemplate: () => app().DownloadModelCapabilityTemplate(),
+  saveModelCapabilityTemplateDownload: (directory: string) => app().SaveModelCapabilityTemplateDownload(directory),
   updateModelCapabilityPreset: (preset: ModelCapabilityPreset) => app().UpdateModelCapabilityPreset(preset),
   deleteModelCapabilityPresets: (modelIds: string[]) => app().DeleteModelCapabilityPresets(modelIds),
   createModel: (
@@ -857,9 +910,9 @@ export const backend = {
     reasoning: string,
     localId: string,
     files: AttachmentInput[] | null,
-    webSearch = false,
-  ) => webSearch
-    ? app().SendTrackedMessageWithOptions(sessionId, content, reasoning, localId, files, { webSearch })
+    selection: TurnToolSelection,
+  ) => hasNativeTools(selection)
+    ? app().SendTrackedMessageWithOptions(sessionId, content, reasoning, localId, files, selection)
     : app().SendTrackedMessage(sessionId, content, reasoning, localId, files),
   sendTrackedQueuedMessage: (
     sessionId: string,
@@ -868,10 +921,10 @@ export const backend = {
     localId: string,
     files: AttachmentInput[] | null,
     steer: boolean,
-    webSearch = false,
+    selection: TurnToolSelection,
     steerRunId?: number,
-  ) => webSearch || steerRunId
-    ? app().SendTrackedMessageWithOptions(sessionId, content, reasoning, localId, files, { webSearch, steer, steerRunId })
+  ) => hasNativeTools(selection) || steerRunId
+    ? app().SendTrackedMessageWithOptions(sessionId, content, reasoning, localId, files, { ...selection, steer, steerRunId })
     : app().SendTrackedQueuedMessage(sessionId, content, reasoning, localId, files, steer),
   sendQueuedMessage: (
     sessionId: string,
@@ -912,8 +965,8 @@ export const backend = {
     app().CancelToolCall(sessionId, callId),
   quit: () => app().Quit(),
   setNativeAppearance: (mode: 'light' | 'dark') => app().SetNativeAppearance(mode),
-  regenerateMessage: (sessionId: string, webSearch: boolean, expectedUserId: string) =>
-    app().RegenerateMessageWithOptions(sessionId, { webSearch, expectedUserId }),
+  regenerateMessage: (sessionId: string, selection: TurnToolSelection, expectedUserId: string) =>
+    app().RegenerateMessageWithOptions(sessionId, { ...selection, expectedUserId }),
   searchMessages: async (keyword: string, limit: number) =>
     (await app().SearchMessages(keyword, limit)) ?? [],
   downloadSessionMarkdown: (sessionId: string) => app().DownloadSessionMarkdown(sessionId),
@@ -927,6 +980,8 @@ export const backend = {
   approvalModes: async () => (await app().ApprovalModes()) ?? [],
   setSessionWebSearch: (sessionId: string, enabled: boolean) =>
     app().SetSessionWebSearch(sessionId, enabled),
+  setSessionNativeTools: (sessionId: string, tools: NativeTool[]) =>
+    app().SetSessionNativeTools(sessionId, tools),
   setSessionApproval: (sessionId: string, approval: string) =>
     app().SetSessionApproval(sessionId, approval),
   resolveApproval: (
@@ -957,7 +1012,9 @@ export const backend = {
     app().SaveWorkspaceText(sessionId, path, content, expectedRevision),
   readWorkspaceBinary: (sessionId: string, path: string) =>
     app().ReadWorkspaceBinary(sessionId, path),
+  desktopDirectory: () => app().DesktopDirectory(),
   browseDirectories: (path: string) => app().BrowseDirectories(path),
+  browseModelCapabilityCSV: (path: string) => app().BrowseModelCapabilityCSV(path),
   deleteWorkspace: (sessionId: string, paths: string[]) => app().DeleteWorkspace(sessionId, paths),
   renameWorkspace: (sessionId: string, path: string, name: string) => app().RenameWorkspace(sessionId, path, name),
   moveWorkspace: (sessionId: string, paths: string[], destination: string) => app().MoveWorkspace(sessionId, paths, destination),
@@ -966,6 +1023,8 @@ export const backend = {
   saveFileSystemDownload: (paths: string[], directory: string) => app().SaveFileSystemDownload(paths, directory),
   saveWorkspaceDownload: (sessionId: string, paths: string[], directory: string) => app().SaveWorkspaceDownload(sessionId, paths, directory),
   savePreviewDownload: (sessionId: string, path: string, directory: string) => app().SavePreviewDownload(sessionId, path, directory),
+  saveAttachmentDownload: (name: string, path: string, dataURL: string, directory: string) => app().SaveAttachmentDownload(name, path, dataURL, directory),
+  resolveDownloadConflict: (token: string, overwrite: boolean) => app().ResolveDownloadConflict(token, overwrite),
   workspacePathInfo: (sessionId: string, path: string) => app().WorkspacePathInfo(sessionId, path),
   revealWorkspace: (sessionId: string, path: string) => app().RevealWorkspace(sessionId, path),
   revealWorkspaceEntry: (sessionId: string, path: string) => app().RevealWorkspaceEntry(sessionId, path),

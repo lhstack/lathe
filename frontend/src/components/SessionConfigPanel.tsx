@@ -9,18 +9,14 @@ import {
   Modal,
   Select,
   Space,
-  Tooltip,
   Typography,
 } from 'antd'
 import {
   CaretRightOutlined,
   LoadingOutlined,
   PlusOutlined,
-  ReloadOutlined,
   RobotOutlined,
   ScissorOutlined,
-  StopOutlined,
-  ThunderboltOutlined,
 } from '@ant-design/icons'
 import {
   backend,
@@ -28,9 +24,9 @@ import {
   type Session,
   type SubAgentView,
 } from '../api/backend'
-import { formatDuration, type SubagentLink } from '../types/chat'
+import type { SubagentLink } from '../types/chat'
 import { actionError } from '../lib/errors'
-import { shellLabel } from './labels'
+import BackgroundTasks from './BackgroundTasks'
 
 const { Text } = Typography
 
@@ -55,7 +51,6 @@ export default function SessionConfigPanel({ session, commands, providers, onCha
   const [enabled, setEnabled] = useState<string[]>([])
   const [editing, setEditing] = useState<SubAgentView | null>(null)
   const [saving, setSaving] = useState(false)
-  const { tasks } = commands
   const { message } = AntApp.useApp()
 
   const sessionId = session?.id ?? ''
@@ -314,59 +309,7 @@ export default function SessionConfigPanel({ session, commands, providers, onCha
         )}
       </section>
 
-      <section className="context-section">
-        <div className="context-head">
-          <ThunderboltOutlined /> 后台任务
-          <Tooltip title="刷新">
-            <button type="button" className="icon-btn" aria-label="刷新后台任务" style={{ marginLeft: 'auto' }} onClick={commands.refresh}>
-              <ReloadOutlined />
-            </button>
-          </Tooltip>
-        </div>
-        {tasks.length === 0 ? (
-          <div className="context-hint">
-            暂无后台命令。命令结束后，结果会发回发起会话，主模型将自动继续。
-          </div>
-        ) : (
-          <div className="bg-tasks">
-            {tasks.map((task) => (
-              <div key={task.id} className={`bg-task ${task.status}`}>
-                <div className="bg-task-head">
-                  <span className="bg-task-command" title={task.command}>
-                    {task.command}
-                  </span>
-                  <span className={`tool-badge ${task.status === 'running' ? 'running' : task.status === 'success' ? 'ok' : task.status === 'stopped' ? 'cancelled' : 'error'}`}>
-                    {task.status === 'running' ? '运行中' : task.status === 'stopped' ? '已停止' : `退出 ${task.exitCode}`}
-                  </span>
-                </div>
-                <div className="bg-task-meta">
-                  {task.startedAt ? new Date(task.startedAt).toLocaleTimeString('zh-CN') : ''}
-                  {task.finishedAt && task.startedAt
-                    ? ` · ${formatDuration(task.finishedAt - task.startedAt)}`
-                    : ''}
-                  {/* 方言随设置变：同一条命令在改设置前后执行者不同，
-                      不标出来就无法解释「昨天能跑今天不行」。 */}
-                  {task.shellId ? ` · ${shellLabel(task.shellId)}` : ''}
-                  {task.status === 'running' ? (
-                    <Button
-                      size="small"
-                      type="text"
-                      danger
-                      icon={<StopOutlined />}
-                      disabled={commands.stopping.has(task.id)}
-                      loading={commands.stopping.has(task.id)}
-                      onClick={() => void commands.stop(task.id)}
-                    >
-                      停止
-                    </Button>
-                  ) : null}
-                </div>
-                {task.output ? <pre className="bg-task-output">{task.output}</pre> : null}
-              </div>
-            ))}
-          </div>
-        )}
-      </section>
+      <BackgroundTasks commands={commands} />
 
       <SubAgentEditor
         draft={editing}

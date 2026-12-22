@@ -1,6 +1,6 @@
 // 事件订阅：与 internal/events 的事件名和载荷保持一致。
 
-import type { MessageAttachment } from './backend'
+import type { MessageAttachment, NativeTool } from './backend'
 
 export const EVENT_DELTA = 'agent:delta'
 export const EVENT_USER = 'agent:user'
@@ -37,7 +37,7 @@ export interface SearchRecord {
   segment?: number
   revision: number
   status: 'running' | 'ok' | 'error' | 'interrupted' | 'retried'
-  steps?: { kind: 'search' | 'open_page' | 'find_in_page'; query?: string; url?: string }[]
+  steps?: { kind: 'search' | 'open_page' | 'find_in_page' | 'read_link'; query?: string; url?: string }[]
   pages?: SearchLink[]
   citations?: SearchLink[]
   error?: string
@@ -231,6 +231,8 @@ export interface ApprovalPayload {
 export interface UsagePayload {
   totalCacheWriteTokens?: number
   totalWebSearchRequests?: number
+  totalWebFetchRequests?: number
+  totalImageSearchRequests?: number
   sessionId: string
   promptTokens: number
   completionTokens: number
@@ -279,6 +281,7 @@ export interface PersistentReasoning {
 export interface SteeringTarget {
   runId: number
   webSearch: boolean
+  nativeTools?: NativeTool[]
 }
 
 /** 消息已进入排队、开始执行或队列变化，等当前回合结束后执行。 */
@@ -303,6 +306,7 @@ export interface QueuedPayload {
 export interface QueuedItem {
   steering?: boolean
   webSearch?: boolean
+  nativeTools?: NativeTool[]
   localId?: string
   content: string
   /** 附件元数据；列表快照不带 dataUrl，取详情时才有。 */

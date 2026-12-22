@@ -33,6 +33,7 @@ type App struct {
 	store      *store.Store
 	service    *chat.Service
 	webEvents  chat.Emitter
+	downloads  fileops.DownloadSaver
 	terminalMu sync.Mutex
 	terminals  *terminal.Manager
 	// quit 是宿主注册的「真正退出」入口。
@@ -159,20 +160,23 @@ func (a *App) Emit(name string, payload any) {
 
 // ProviderView 是暴露给前端的供应商视图，不包含凭据明文。
 type ProviderView struct {
-	Responses     config.ResponsesOptions `json:"responses"`
-	ID            string                  `json:"id"`
-	Name          string                  `json:"name"`
-	BaseURL       string                  `json:"baseURL"`
-	Protocol      string                  `json:"protocol"`
-	HasAPIKey     bool                    `json:"hasAPIKey"`
-	APIKeyPreview string                  `json:"apiKeyPreview"`
-	Models        []ProviderModelView     `json:"models"`
+	Responses         config.ResponsesOptions `json:"responses"`
+	ID                string                  `json:"id"`
+	Name              string                  `json:"name"`
+	BaseURL           string                  `json:"baseURL"`
+	Protocol          string                  `json:"protocol"`
+	HasAPIKey         bool                    `json:"hasAPIKey"`
+	APIKeyPreview     string                  `json:"apiKeyPreview"`
+	Models            []ProviderModelView     `json:"models"`
+	NativeToolGateway bool                    `json:"nativeToolGateway,omitempty"`
 }
 
 // ProviderModelView 的档位随当前能力库和供应商协议计算，不属于持久化模型字段。
 type ProviderModelView struct {
 	store.Model
-	ReasoningLevels []string `json:"reasoningLevels"`
+	ReasoningLevels      []string           `json:"reasoningLevels"`
+	SupportedNativeTools config.NativeTools `json:"supportedNativeTools"`
+	NativeToolsOnly      bool               `json:"nativeToolsOnly"`
 }
 
 // ListProviders 返回供应商及其模型列表。
@@ -197,20 +201,24 @@ func (a *App) ListProviders() ([]ProviderView, error) {
 }
 
 func providerView(p store.Provider, models []store.Model, presets []store.ModelCapabilityPreset) ProviderView {
+	target := config.NativeToolsFor(p.Protocol, p.BaseURL)
 	view := ProviderView{
-		ID:            p.ID,
-		Name:          p.Name,
-		BaseURL:       p.BaseURL,
-		Protocol:      config.Protocol(p.Protocol),
-		Responses:     p.Responses,
-		HasAPIKey:     strings.TrimSpace(p.APIKey) != "",
-		APIKeyPreview: maskKey(p.APIKey),
+		ID:                p.ID,
+		Name:              p.Name,
+		BaseURL:           p.BaseURL,
+		Protocol:          target.Protocol,
+		NativeToolGateway: target.Gateway,
+		Responses:         p.Responses,
+		HasAPIKey:         strings.TrimSpace(p.APIKey) != "",
+		APIKeyPreview:     maskKey(p.APIKey),
 	}
 	for _, m := range models {
 		if m.ProviderID == p.ID {
 			view.Models = append(view.Models, ProviderModelView{
-				Model:           m,
-				ReasoningLevels: chat.ModelReasoningLevels(view.Protocol, m.Name, presets),
+				Model:                m,
+				ReasoningLevels:      chat.ModelReasoningLevels(view.Protocol, m.Name, presets),
+				SupportedNativeTools: target.Supported(m.Name),
+				NativeToolsOnly:      config.NativeToolsOnly(view.Protocol, m.Name),
 			})
 		}
 	}
@@ -249,6 +257,8 @@ func (a *App) CreateProviderWithOptions(name, baseURL, apiKey, modelName, protoc
 			baseURL = config.DefaultGeminiBaseURL
 		case config.ProtocolAnthropic:
 			baseURL = config.DefaultAnthropicBaseURL
+		case config.ProtocolDeepSeekResponses:
+			baseURL = config.DefaultDeepSeekBaseURL
 		default:
 			baseURL = config.DefaultBaseURL
 		}
@@ -257,7 +267,7 @@ func (a *App) CreateProviderWithOptions(name, baseURL, apiKey, modelName, protoc
 		return ProviderView{}, errors.New("app: api key is required")
 	}
 
-	if protocol == config.ProtocolOpenAIResponses {
+	if config.IsResponsesProtocol(protocol) {
 		if err := config.ValidateResponsesURL(baseURL); err != nil {
 			return ProviderView{}, err
 		}
@@ -337,7 +347,7 @@ func (a *App) UpdateProviderWithOptions(providerID, name, baseURL, apiKey, proto
 		return fmt.Errorf("app: 不支持的协议%q，可选：%s",
 			protocol, strings.Join(config.Protocols(), "|"))
 	}
-	if config.Protocol(protocol) == config.ProtocolOpenAIResponses {
+	if config.IsResponsesProtocol(protocol) {
 		if err := config.ValidateResponsesURL(baseURL); err != nil {
 			return err
 		}
@@ -384,15 +394,34 @@ func (a *App) SyncModels(providerID string, modelNames []string) ([]store.Model,
 	return a.service.SyncModels(a.ctx, providerID, modelNames)
 }
 
+// NativeToolRules 供预设编辑器及手动添加模型时按协议和真实模型 ID 过滤选项。
+func (a *App) NativeToolRules() []config.NativeToolRule { return config.NativeToolRules() }
+
 // ListModelCapabilityPresets returns the application-owned import catalog.
 func (a *App) ListModelCapabilityPresets() ([]store.ModelCapabilityPreset, error) {
 	return a.store.ListModelCapabilityPresets(a.ctx)
 }
 
+// CreateModelCapabilityPreset 新增预设，不覆盖相同模型 ID 的现有预设。
+func (a *App) CreateModelCapabilityPreset(p store.ModelCapabilityPreset) error {
+	return a.service.CreateModelCapabilityPreset(a.ctx, p)
+}
+
+// SyncModelCapabilityPresets 只从当前应用内置预设同步，不接收前端提交的数据。
+func (a *App) SyncModelCapabilityPresets() (store.ModelCapabilityImportResult, error) {
+	return a.store.SyncModelCapabilityPresets(a.ctx)
+}
+
+func (a *App) ImportModelCapabilityPresets(csvText string) (store.ModelCapabilityImportResult, error) {
+	return a.service.ImportModelCapabilityPresets(a.ctx, csvText)
+}
+
+func (a *App) DownloadModelCapabilityTemplate() (fileops.DownloadContent, error) {
+	return chat.PlanModelCapabilityTemplateDownload().Content()
+}
+
 // UpdateModelCapabilityPreset saves a local edit to an import preset.
 func (a *App) UpdateModelCapabilityPreset(p store.ModelCapabilityPreset) error {
-	p.ModelID = strings.TrimSpace(p.ModelID)
-	p.Label = strings.TrimSpace(p.Label)
 	return a.service.UpdateModelCapabilityPreset(a.ctx, p)
 }
 
@@ -427,6 +456,15 @@ func (a *App) CreateModel(
 	normalized, err := config.NormalizeCapabilities(capabilities)
 	if err != nil {
 		return store.Model{}, err
+	}
+	if tools := config.DeclaredNativeTools(normalized); tools != 0 {
+		p, err := a.store.GetProvider(a.ctx, providerID)
+		if err != nil {
+			return store.Model{}, err
+		}
+		if err := config.NativeToolsFor(p.Protocol, p.BaseURL).Validate(modelName, tools); err != nil {
+			return store.Model{}, err
+		}
 	}
 	return a.store.CreateModel(a.ctx, store.Model{
 		ID:              uuid.NewString(),
@@ -1062,6 +1100,14 @@ func (a *App) SetSessionWebSearch(sessionID string, enabled bool) error {
 	return service.SetSessionWebSearch(a.ctx, strings.TrimSpace(sessionID), enabled)
 }
 
+func (a *App) SetSessionNativeTools(sessionID string, tools config.NativeTools) error {
+	service, err := a.chatService()
+	if err != nil {
+		return err
+	}
+	return service.SetSessionNativeTools(a.ctx, strings.TrimSpace(sessionID), tools)
+}
+
 // SetSessionApproval 切换会话的审批模式。
 func (a *App) SetSessionApproval(sessionID, approval string) error {
 	service, err := a.chatService()
@@ -1422,6 +1468,11 @@ func (a *App) ReadWorkspaceBinary(sessionID, path string) (tools.BinaryContent, 
 // 它只返回目录名与路径，不读取文件内容。
 func (a *App) BrowseDirectories(path string) (tools.DirTree, error) {
 	return tools.BrowseDirectories(path)
+}
+
+// DesktopDirectory 只解析宿主用户的桌面路径，目录和文件列表仍通过各自的浏览接口读取。
+func (a *App) DesktopDirectory() (string, error) {
+	return tools.DesktopDirectory()
 }
 
 // CreateDirectory 在指定父目录下新建子目录，返回新目录的绝对路径。

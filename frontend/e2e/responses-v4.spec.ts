@@ -19,6 +19,45 @@ async function openPage(page: Page, name: string) {
 }
 
 for (const [mode, width] of [['wails', 1440], ['web', 390]] as const) {
+  test(`${mode}: cache hit rate excludes unreported input and refreshes after background usage`, async ({ page }, info) => {
+    const errors: string[] = []
+    page.on('pageerror', error => errors.push(error.message))
+    await page.setViewportSize({ width, height: 860 })
+    await page.goto(`/e2e/app.html?fourTurns=short&transport=${mode}`)
+    await expect(page.locator('.msg-assistant').first()).toBeVisible()
+    await page.evaluate(() => {
+      const api = window.__e2eHandlers
+      const base = { promptTokens: 100, completionTokens: 10, cachedTokens: 0, cacheInputTokens: 0, messages: 2, updatedAt: Date.now() }
+      api.UsageTotals = async () => ({ ...base, promptTokens: 300, cachedTokens: 40, cacheInputTokens: 200 })
+      api.UsageBySession = async () => [
+        { ...base, sessionId: 'a', title: '命中', cacheInputTokens: 100, cachedTokens: 40 },
+        { ...base, sessionId: 'b', title: '未上报' },
+        { ...base, sessionId: 'c', title: '零命中', cacheInputTokens: 100 },
+      ]
+    })
+    await openPage(page, '用量')
+    const hit = page.locator('.usage-card').filter({ hasText: '缓存命中率' })
+    const write = page.locator('.usage-card').filter({ hasText: '缓存写入 token' })
+    await expect(hit).toContainText('20.0%')
+    await expect(hit).toContainText('40 命中 / 200 已知输入')
+    await expect(hit).toHaveAttribute('title', /100 输入 token 未上报/)
+    await expect(write).toContainText('未上报缓存写入量')
+    await expect(page.locator('.usage-cache')).toHaveText([/40\.0%.*40 \/ 100/, /—.*未上报/, /0\.0%.*0 \/ 100/])
+    await page.screenshot({ path: info.outputPath('cache-usage.png') })
+    await page.evaluate(() => {
+      const api = window.__e2eHandlers
+      const totals = { promptTokens: 400, completionTokens: 50, cachedTokens: 90, cacheInputTokens: 300, cacheWriteTokens: 0 }
+      api.UsageTotals = async () => totals
+      api.UsageBySession = async () => [{ ...totals, sessionId: 'd', title: '后台更新', messages: 4, updatedAt: Date.now() }]
+      for (let i = 0; i < 3; i++) window.__e2eEmit('agent:usage', { sessionId: 'd', contextUsed: 1000 })
+    })
+    await expect(hit).toContainText('30.0%')
+    await expect(write.locator('.usage-card-value')).toHaveText('0')
+    await expect(page.locator('.usage-cache')).toContainText('30.0%')
+    expect(await page.locator('.usage-body').evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
+    expect(errors).toEqual([])
+  })
+
   test(`${mode}: video capability stays aligned when adding and editing a model`, async ({ page }, testInfo) => {
     const errors: string[] = []
     page.on('pageerror', err => errors.push(err.message))
@@ -90,7 +129,7 @@ for (const [mode, width] of [['wails', 1440], ['web', 390]] as const) {
         providers.find(p => p.id === id)!.responses = options as ResponsesOptions
       }
       const usage = { promptTokens: 5000, completionTokens: 1000, cachedTokens: 2500, cacheInputTokens: 5000,
-        cacheWriteTokens: 450, cacheWrite30m: 150, cacheWrite12h: 300, webSearchRequests: 3 }
+        cacheWriteTokens: 450, cacheWrite30m: 150, cacheWrite12h: 300, webSearchRequests: 3, webFetchRequests: 2, imageSearchRequests: 0 }
       api.UsageTotals = async () => ({ ...usage, sessionCount: 7, usedSessionCount: 5 })
       api.UsageBySession = async () => [{ ...usage, sessionId: 'one', title: '视频与检索', messages: 8, updatedAt: Date.now(),
         cacheDiagnostic: { type: 'cache_miss', reason: 'tools_changed', missedTokens: 80, reusableTokens: 3100 } }]
@@ -139,6 +178,10 @@ for (const [mode, width] of [['wails', 1440], ['web', 390]] as const) {
     await openPage(page, '用量')
     await expect(page.locator('.usage-report')).toContainText('缓存写入 450 token')
     await expect(page.locator('.usage-report')).toContainText('联网搜索 3 次')
+    await expect(page.locator('.usage-report')).toContainText('网页抓取 2 次')
+    await expect(page.locator('.usage-report')).toContainText('图片搜索 0 次')
+    await expect(page.locator('.usage-card').filter({ hasText: '网页抓取' })).toContainText('2 次')
+    await expect(page.locator('.usage-card').filter({ hasText: '图片搜索' })).toContainText('0 次')
     await expect(page.locator('.usage-report')).toContainText('工具列表变化 · 未命中 80 token · 对比前缀可复用 3100 token')
     await expect(page.locator('.usage-cards')).toContainText('50.0%')
     await expect(page.locator('.usage-cards')).toContainText('30 分钟 150 · 12 小时 300')

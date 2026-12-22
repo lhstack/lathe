@@ -21,6 +21,7 @@ func (s *Service) SyncModels(ctx context.Context, providerID string, modelNames 
 	if err != nil {
 		return nil, err
 	}
+	target := config.NativeToolsFor(p.Protocol, p.BaseURL)
 	models := make([]store.Model, 0, len(modelNames))
 	seen := make(map[string]struct{}, len(modelNames))
 	for _, name := range modelNames {
@@ -43,7 +44,10 @@ func (s *Service) SyncModels(ctx context.Context, providerID string, modelNames 
 		if preset := matchModelPreset(name, presets); preset != nil {
 			m.ContextWindow = preset.ContextWindow
 			m.MaxOutputTokens = preset.MaxOutputTokens
-			m.Capabilities = importCapabilities(*preset, config.Protocol(p.Protocol))
+			m.Capabilities, err = importCapabilities(*preset, target, name)
+			if err != nil {
+				return nil, err
+			}
 		}
 		models = append(models, m)
 	}
@@ -80,20 +84,28 @@ func matchModelPreset(name string, presets []store.ModelCapabilityPreset) *store
 	return best
 }
 
-func importCapabilities(preset store.ModelCapabilityPreset, protocol string) string {
+func importCapabilities(preset store.ModelCapabilityPreset, target config.NativeToolTarget, modelName string) (string, error) {
 	caps := []string{config.CapabilityText}
 	if config.HasCapability(preset.Capabilities, config.CapabilityImage) {
 		caps = append(caps, config.CapabilityImage)
 	}
-	if protocol == config.ProtocolOpenAIResponses {
+	if target.Protocol == config.ProtocolOpenAIResponses {
 		for _, kind := range []string{config.CapabilityVideo, config.CapabilityAudio} {
 			if config.HasCapability(preset.Capabilities, kind) {
 				caps = append(caps, kind)
 			}
 		}
 	}
-	if preset.WebSearchProtocol == protocol {
-		caps = append(caps, config.CapabilityWebSearch)
+	rules, err := preset.NativeTools.Rules(preset.WebSearchProtocol)
+	if err != nil {
+		return "", err
 	}
-	return strings.Join(caps, ",")
+	tools := rules[target.Protocol] & target.Supported(modelName)
+	// V4 Pro 预设的标准搜索不是 Flash 工具。网关自定义 ID 需匹配自己的 Flash 预设，
+	// 不能仅凭名称包含 deepseek-v4-pro 把标准搜索换成另一种请求。
+	if target.Gateway && preset.ModelID == config.DeepSeekPro && modelName != config.DeepSeekPro {
+		tools = 0
+	}
+	caps = append(caps, tools.Names()...)
+	return strings.Join(caps, ","), nil
 }

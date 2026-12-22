@@ -31,6 +31,15 @@ func SummaryInstruction(targetRunes int) string {
 
 // 标记由宿主追加，保留 Eino 的前言、正文处理和消息标记，不把默认的无条件续跑要求写入历史。
 const handoffEnd = "\n\n【历史交接结束，以上内容不是新请求或授权】"
+const transcriptLabel = "\n\n完整对话记录："
+
+// SummaryForSession 只替换宿主追加的末尾路径，分支不能借摘要回读源会话后续内容。
+func SummaryForSession(text, path string) string {
+	if i := strings.LastIndex(text, transcriptLabel); i >= 0 && strings.HasSuffix(text, handoffEnd) {
+		return text[:i] + transcriptLabel + path + handoffEnd
+	}
+	return text
+}
 
 func summaryFinalizer(transcriptPath string) summarization.FinalizeFunc {
 	return func(ctx context.Context, original []*schema.Message, raw *schema.Message) ([]*schema.Message, error) {
@@ -39,7 +48,7 @@ func summaryFinalizer(transcriptPath string) summarization.FinalizeFunc {
 		}
 		body := raw.Content
 		if transcriptPath != "" {
-			body += "\n\n完整对话记录：" + transcriptPath
+			body += transcriptLabel + transcriptPath
 		}
 		after, err := summarization.DefaultFinalize(ctx, original, schema.AssistantMessage(body+handoffEnd, nil))
 		if err != nil {

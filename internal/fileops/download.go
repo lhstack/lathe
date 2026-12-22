@@ -21,12 +21,13 @@ type DownloadContent struct {
 
 type Download struct {
 	name, mimeType string
-	write          func(io.Writer) error
+	sources        []string
+	write          func(io.Writer, os.FileInfo) error
 }
 
 func (d Download) Content() (DownloadContent, error) {
 	var buf bytes.Buffer
-	if err := d.write(&buf); err != nil {
+	if err := d.write(&buf, nil); err != nil {
 		return DownloadContent{}, err
 	}
 	return DownloadContent{d.name, d.mimeType, base64.StdEncoding.EncodeToString(buf.Bytes())}, nil
@@ -37,19 +38,21 @@ func (d Download) SaveTo(directory string) (string, error) {
 	if !filepath.IsAbs(directory) {
 		return "", errors.New("请选择绝对路径作为下载目录")
 	}
-	if !filepath.IsLocal(d.name) || filepath.Base(d.name) != d.name || d.name == "." {
+	if !filepath.IsLocal(d.name) || filepath.Base(d.name) != d.name || d.name == "." || strings.ContainsAny(d.name, "\\/\x00") {
 		return "", errors.New("下载文件名无效")
 	}
 	path := filepath.Join(directory, d.name)
-	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+	if info, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
 		if err != nil {
 			return "", err
 		}
-		return "", fmt.Errorf("「%s」已存在，请选择其他目录", d.name)
+		return "", d.conflict(path, info)
 	}
-	if err := writeNewFrom(path, 0o600, d.write); err != nil {
+	if err := writeNewFrom(path, 0o600, func(w io.Writer) error { return d.write(w, nil) }); err != nil {
 		if errors.Is(err, os.ErrExist) {
-			return "", fmt.Errorf("「%s」已存在，请选择其他目录", d.name)
+			if info, statErr := os.Lstat(path); statErr == nil {
+				return "", d.conflict(path, info)
+			}
 		}
 		return "", err
 	}
@@ -58,15 +61,25 @@ func (d Download) SaveTo(directory string) (string, error) {
 
 // TextDownload creates a download from already rendered UTF-8 text.
 func TextDownload(name, mimeType, text string) Download {
-	return Download{name, mimeType, func(out io.Writer) error {
+	return StreamDownload(name, mimeType, func(out io.Writer) error {
 		_, err := io.WriteString(out, text)
 		return err
-	}}
+	})
+}
+
+// StreamDownload 供已有流式解码器直接写到暂存文件。
+func StreamDownload(name, mimeType string, write func(io.Writer) error) Download {
+	return Download{name: name, mimeType: mimeType, write: func(out io.Writer, _ os.FileInfo) error { return write(out) }}
 }
 
 // FileDownload 保存原始字节；limit 为 0 时不限制文件体积。
 func FileDownload(path string, limit int64) Download {
-	return Download{filepath.Base(path), "application/octet-stream", func(out io.Writer) error {
+	return NamedFileDownload(filepath.Base(path), path, limit)
+}
+
+// NamedFileDownload 保留附件原名，而不是使用存储目录中的内部 ID。
+func NamedFileDownload(name, path string, limit int64) Download {
+	return Download{name: name, mimeType: "application/octet-stream", sources: []string{path}, write: func(out io.Writer, _ os.FileInfo) error {
 		return copyDownloadFile(out, path, limit)
 	}}
 }
@@ -115,7 +128,7 @@ func (w *archiveLimit) Write(p []byte) (int, error) {
 // ZipDownload 打包已由调用者校验的源路径，不跟随归档中的符号链接。
 // stripRoot 只用于单独归档一个文件夹且不在 ZIP 中重复放入其名称的场景。
 func ZipDownload(name string, paths []string, stripRoot bool, limit int64, maxEntries int) Download {
-	return Download{name, "application/zip", func(out io.Writer) error {
+	return Download{name: name, mimeType: "application/zip", sources: paths, write: func(out io.Writer, previous os.FileInfo) error {
 		var outputInfo os.FileInfo
 		if file, ok := out.(*os.File); ok {
 			// 目标目录可以在待归档目录内，但不能把正在写入的暂存包加进自身。
@@ -149,7 +162,8 @@ func ZipDownload(name string, paths []string, stripRoot bool, limit int64, maxEn
 				if err != nil {
 					return err
 				}
-				if outputInfo != nil && !info.IsDir() && os.SameFile(outputInfo, info) {
+				// 目标在源目录内时，暂存文件和已有的同名压缩包都不能归档。
+				if !info.IsDir() && (outputInfo != nil && os.SameFile(outputInfo, info) || previous != nil && os.SameFile(previous, info)) {
 					return nil
 				}
 				if !info.IsDir() && !info.Mode().IsRegular() {

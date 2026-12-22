@@ -136,23 +136,22 @@ func (l *Logger) Write(entry Entry) {
 	if !l.Enabled() {
 		return
 	}
-	entry.Time = time.Now().Format("2006-01-02 15:04:05.000")
+	now := time.Now()
+	entry.Time = now.Format("2006-01-02 15:04:05.000")
 
 	line, err := json.Marshal(entry)
 	if err != nil {
 		return
 	}
-	if err := l.append(line, entry.ErrorDetail != nil); err != nil {
-		return
-	}
+	_ = l.append("requests", now, line, entry.ErrorDetail != nil)
 }
 
 // append 把一行写入当天的文件。
-func (l *Logger) append(line []byte, private bool) error {
+func (l *Logger) append(prefix string, now time.Time, line []byte, private bool) error {
 	if err := os.MkdirAll(l.dir, 0o700); err != nil {
 		return fmt.Errorf("reqlog: create log dir: %w", err)
 	}
-	path := filepath.Join(l.dir, "requests-"+time.Now().Format("2006-01-02")+".log")
+	path := filepath.Join(l.dir, prefix+"-"+now.Format("2006-01-02")+".log")
 	file, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
 		return fmt.Errorf("reqlog: open log file: %w", err)

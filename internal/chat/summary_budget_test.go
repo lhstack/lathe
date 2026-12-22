@@ -156,7 +156,7 @@ func TestMidTurnSummaryResumesTwice(t *testing.T) {
 		}
 	}
 	doc, err := db.LoadSummary(ctx, id)
-	if err != nil || doc.SummarizedUntil != 2 || !strings.Contains(doc.Summary, "已完成步骤2") || strings.Contains(doc.Summary, resume) {
+	if err != nil || doc.SummarizedUntil != 2 || doc.CoveredUntil() != 7 || !strings.Contains(doc.Summary, "已完成步骤2") || strings.Contains(doc.Summary, resume) {
 		t.Fatalf("bad saved handoff: %v", err)
 	}
 	rows, err := db.ListMessages(ctx, id)
@@ -167,6 +167,21 @@ func TestMidTurnSummaryResumesTwice(t *testing.T) {
 		if strings.Contains(row.Content, resume) {
 			t.Fatal("runtime instruction persisted as dialogue")
 		}
+	}
+	history, err := s.loadHistory(ctx, id)
+	if err != nil || len(history) != 4 || history[0].Role != "user" || history[0].Content != doc.Summary ||
+		history[1].Role != "assistant" || len(history[1].ToolCalls) != 1 || history[1].ToolCalls[0].ID != "step-3" ||
+		history[2].Role != "tool" || history[2].ToolCallID != "step-3" || history[3].Content != rows[9].Content {
+		t.Fatalf("replayed covered steps or lost the later tool batch: len=%d err=%v", len(history), err)
+	}
+	branch, err := s.BranchSession(ctx, id, rows[9].Seq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	branchHistory, err := s.loadHistory(ctx, branch.ID)
+	want := strings.Replace(doc.Summary, s.transcriptPath(id), s.transcriptPath(branch.ID), 1)
+	if err != nil || len(branchHistory) != len(history) || want == doc.Summary || branchHistory[0].Content != want {
+		t.Fatalf("branch lost its handoff or still points at the source transcript: len=%d err=%v", len(branchHistory), err)
 	}
 	t.Logf("main=%d, compactions=%d, approvals=1, new user turns=1, final replies=1", chats.Load(), summaries.Load())
 }

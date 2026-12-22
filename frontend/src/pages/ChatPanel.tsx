@@ -7,14 +7,15 @@ import {
   ClearOutlined,
   ExportOutlined,
   FolderOutlined,
-  GlobalOutlined,
   PictureOutlined,
   PlusOutlined,
   RedoOutlined,
   LoadingOutlined,
   StopOutlined,
 } from '@ant-design/icons'
-import { backend, type Message, type ProviderView, type Session } from '../api/backend'
+import { backend, type Message, type NativeTool, type ProviderView, type Session, type TurnToolSelection } from '../api/backend'
+import { modelTools } from '../lib/nativeTools'
+import NativeToolsButton from '../components/NativeToolsButton'
 import {
   EVENT_APPROVAL,
   EVENT_APPROVAL_CLOSED,
@@ -100,8 +101,8 @@ interface Props {
   session: Session
   providers: ProviderView[]
   onFinished: (title?: string) => void
-  pendingWebSearch?: boolean
-  onWebSearchChange: (sessionId: string, enabled: boolean) => void
+  pendingTools?: NativeTool[]
+  onNativeToolsChange: (session: Session, tools: NativeTool[]) => void
   onSessionChanged: () => void
   /** 分支会话创建后切换到新会话。 */
   onSelectSession: (sessionId: string) => void
@@ -220,8 +221,8 @@ export default function ChatPanel({
   session,
   providers,
   onFinished,
-  pendingWebSearch,
-  onWebSearchChange,
+  pendingTools,
+  onNativeToolsChange,
   onSessionChanged,
   onSelectSession,
   onCreateSession,
@@ -355,13 +356,16 @@ export default function ChatPanel({
   const persistentMode = running ? Boolean(persistent) : activeProvider?.protocol === 'openai-responses'
     && activeModel?.reasoningLevels.includes('persistent')
     && (session.reasoning || activeModel?.reasoning) === 'persistent'
-  const searchAvailable = activeModel?.capabilities?.split(',').includes('web_search') ?? false
-  const searchOnly = activeProvider?.protocol === 'openai-chat' ||
-    (activeProvider?.protocol === 'gemini' && /^(models\/)?gemini-2/.test(activeModel?.name ?? ''))
-  const webSearch = searchAvailable && (pendingWebSearch ?? session.webSearch)
-  const searchHint = running
-    ? '下一轮的联网搜索（引导沿用本轮设置）'
-    : searchOnly ? '联网搜索（需搜索模型，开启后本轮不使用本地工具）' : '联网搜索（由模型按需搜索）'
+  const availableTools = useMemo(() => {
+    const declared = activeModel?.capabilities?.split(',') ?? []
+    return modelTools(activeModel).filter(tool => declared.includes(tool))
+  }, [activeModel])
+  const enabledTools = useMemo(() => {
+    const selected = pendingTools ?? session.enabledNativeTools ?? (session.webSearch ? ['web_search'] : [])
+    return availableTools.filter(tool => selected.includes(tool))
+  }, [availableTools, pendingTools, session.enabledNativeTools, session.webSearch])
+  const turnTools = useMemo<TurnToolSelection>(() => session.enabledNativeTools == null && !enabledTools.includes('read_url')
+    ? { webSearch: enabledTools.includes('web_search') } : { nativeTools: enabledTools }, [session.enabledNativeTools, enabledTools])
   const messageScrollRef = useRef<((index: number, align?: 'start' | 'end') => void) | null>(null)
   const inputRef = useRef<HTMLTextAreaElement | null>(null)
   // 当前轮的起始时间，用于计算「用时」。
@@ -1303,10 +1307,10 @@ export default function ChatPanel({
 
       try {
         if (steer && busy) {
-          // 引导只绑定当前执行；搜索偏好仅在没有执行、需要独立开一轮时使用。
-          await backend.sendTrackedQueuedMessage(sessionId, text, '', localUserId, files, true, webSearch, steeringTarget.current?.runId)
+          // 引导绑定当前执行；仅在需要独立开一轮时使用这条消息的授权快照。
+          await backend.sendTrackedQueuedMessage(sessionId, text, '', localUserId, files, true, turnTools, steeringTarget.current?.runId)
         } else {
-          await backend.sendTrackedMessage(sessionId, text, '', localUserId, files, webSearch)
+          await backend.sendTrackedMessage(sessionId, text, '', localUserId, files, turnTools)
         }
         // 进入执行态：空闲时后端会立即开始，首条 delta 之前也要能看到停止按钮。
         // 忙时这次只是排队，不置 running（真正的开始信号来自 delta 或队列变化）。
@@ -1329,7 +1333,7 @@ export default function ChatPanel({
         message.error(actionError('发送失败', err))
       }
     },
-    [input, drafts, sessionId, message, running, pending, webSearch, scrollToBottom, readingAttachments],
+    [input, drafts, sessionId, message, running, pending, turnTools, scrollToBottom, readingAttachments],
   )
 
   const handleMoveQueued = useCallback(async (item: QueuedItem, direction: -1 | 1) => {
@@ -1540,7 +1544,7 @@ export default function ChatPanel({
     turnStartedAtRef.current = Date.now()
     stoppedRef.current = false
     try {
-      await backend.regenerateMessage(sessionId, webSearch, question.id)
+      await backend.regenerateMessage(sessionId, turnTools, question.id)
     } catch (err) {
       // 准备失败后队列可能已接手另一轮，不能把它一起停掉。
       if (activeTurnUserSeqRef.current === question.seq) {
@@ -1552,7 +1556,7 @@ export default function ChatPanel({
       void loadHistory()
       message.error(actionError('重新生成失败', err))
     }
-  }, [running, canRegenerate, lastInput, question, sessionId, message, resetTypewriter, loadHistory, webSearch])
+  }, [running, canRegenerate, lastInput, question, sessionId, message, resetTypewriter, loadHistory, turnTools])
 
   /** 记录用户对一条回复的评价；同一评价再点一次视为撤销。 */
   const handleFeedback = useCallback(
@@ -2084,15 +2088,12 @@ export default function ChatPanel({
                   : 'Shift+Enter 换行 · / 命令 · @ 文件 · 可粘贴或添加附件'}
               </span>
               <div className="composer-actions">
-                {searchAvailable && (
-                  <Tooltip title={`${webSearch ? '关闭' : '开启'}${searchHint}`}>
-                    <button type="button" className="composer-icon-btn" aria-label="联网搜索"
-                      aria-pressed={webSearch} disabled={pendingWebSearch !== undefined}
-                      onClick={() => onWebSearchChange(sessionId, !webSearch)}>
-                      <GlobalOutlined />
-                    </button>
-                  </Tooltip>
-                )}
+                <NativeToolsButton key={session.modelId} available={availableTools} enabled={enabledTools}
+                  saving={pendingTools !== undefined} running={running}
+                  nativeOnly={activeModel?.nativeToolsOnly ?? activeProvider?.protocol === 'openai-chat'}
+                  deepSeek={activeProvider?.protocol === 'deepseek-responses'}
+                  reasoning={session.reasoning || activeModel?.reasoning || ''}
+                  onChange={tools => onNativeToolsChange(session, tools)} />
                 <input
                   ref={fileInputRef}
                   type="file"

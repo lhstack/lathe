@@ -49,9 +49,13 @@ export function startsDisplayTurn(role: string): role is 'user' {
   return role === 'user'
 }
 
+export const TASK_STATUS_LABELS = {
+  running: '运行中', success: '已完成', failed: '执行失败', stopped: '已停止',
+}
+
 export function taskLabel(task: TaskNotice | SubagentRun | CommandCard): string {
   const label = 'kind' in task && task.kind === 'command' ? '后台命令' : '子代理'
-  return `${label}${{ running: '运行中', success: '已完成', failed: '执行失败', stopped: '已停止' }[task.status]}`
+  return `${label}${TASK_STATUS_LABELS[task.status]}`
 }
 
 /** 用户对一条回复的评价。 */

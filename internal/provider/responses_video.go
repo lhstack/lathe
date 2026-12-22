@@ -60,7 +60,7 @@ func ReadResponseVideo(ctx context.Context, creds Credentials, mime, focus strin
 			}}},
 		}},
 	}
-	creds.WebSearch = false
+	creds.SetNativeTools(0)
 	m := newResponsesModel(creds)
 	msg, err = m.generate(ctx, req)
 	if err != nil {

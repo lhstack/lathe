@@ -136,7 +136,7 @@ func TestProviderModelLevelsFollowCurrentCatalogWithoutReimport(t *testing.T) {
 	app, st := newTestApp(t)
 	const protocol = config.ProtocolOpenAIResponses
 	p, err := app.CreateProvider("Gateway", "", "fixture", "GW/DEEPSEEK-V4.1-latest", protocol)
-	if err != nil || len(p.Models) != 1 || !slices.Equal(p.Models[0].ReasoningLevels, []string{"low", "high", "max"}) {
+	if err != nil || len(p.Models) != 1 || !slices.Equal(p.Models[0].ReasoningLevels, []string{"none", "low", "high", "max"}) {
 		t.Fatalf("model created through alias: %+v, %v", p, err)
 	}
 	manual, err := app.CreateModel(p.ID, "GW/GLM-5.3-FLASHX-latest", "gpt-6.3-astra", 123000, 0, []string{"text"})

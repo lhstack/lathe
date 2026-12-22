@@ -38,7 +38,7 @@ const schemaVersion = 18
 //     （Anthropic 走服务端/窗口兜底，OpenAI 分支不下发该参数）。
 //   - sessions 记住供应商、模型、推理级别、审批模式与工作目录，切换后下一轮生效；
 //   - sessions.work_dir 是创建时快照的工作目录，为空时回落全局默认值；
-//   - sessions.summary 保存最近一次 LLM 摘要，摘要边界用 summarized_until 记录；
+//   - summarized_until 是完整轮次边界；summary_through 另记交接实际替换的前缀；
 //   - sessions.compaction_provider_id / compaction_model_id 记录压缩摘要专用的模型，
 //     空值表示与当前会话模型一致；
 //   - subagents 是可复用的子代理定义（各自的供应商、模型与系统提示词）；
@@ -81,6 +81,19 @@ CREATE TABLE IF NOT EXISTS models (
 );
 
 CREATE INDEX IF NOT EXISTS idx_models_provider ON models (provider_id);
+CREATE TABLE IF NOT EXISTS model_capability_catalog (
+	model_id TEXT NOT NULL PRIMARY KEY COLLATE NOCASE,
+	label TEXT NOT NULL,
+	aliases TEXT NOT NULL DEFAULT '',
+	context_window INTEGER NOT NULL DEFAULT 252000,
+	max_output_tokens INTEGER NOT NULL DEFAULT 32768,
+	capabilities TEXT NOT NULL,
+	reasoning_levels TEXT NOT NULL DEFAULT '',
+	web_search_protocol TEXT NOT NULL DEFAULT '',
+	native_tools TEXT NOT NULL DEFAULT '',
+	edited INTEGER NOT NULL DEFAULT 0,
+	deleted INTEGER NOT NULL DEFAULT 0
+);
 
 CREATE TABLE IF NOT EXISTS sessions (
 	id               TEXT PRIMARY KEY,
@@ -90,12 +103,14 @@ CREATE TABLE IF NOT EXISTS sessions (
 	reasoning        TEXT NOT NULL DEFAULT '',
 	approval         TEXT NOT NULL DEFAULT 'suggest',
 	web_search       INTEGER NOT NULL DEFAULT 0,
+	enabled_native_tools TEXT NOT NULL DEFAULT '',
 	work_dir         TEXT NOT NULL DEFAULT '',
 	use_default_dir  INTEGER NOT NULL DEFAULT 0,
 	pinned           INTEGER NOT NULL DEFAULT 0,
 	archived         INTEGER NOT NULL DEFAULT 0,
 	summary          TEXT NOT NULL DEFAULT '',
 	summarized_until INTEGER NOT NULL DEFAULT 0,
+	summary_through  INTEGER NOT NULL DEFAULT 0,
 	compaction_provider_id TEXT NOT NULL DEFAULT '',
 	compaction_model_id    TEXT NOT NULL DEFAULT '',
 	compaction_sync        INTEGER NOT NULL DEFAULT 0,
@@ -131,11 +146,14 @@ CREATE TABLE IF NOT EXISTS messages (
 	error             TEXT NOT NULL DEFAULT '',
 	prompt_tokens     INTEGER NOT NULL DEFAULT 0,
 	completion_tokens INTEGER NOT NULL DEFAULT 0,
+	context_tokens    INTEGER,
 	cached_tokens     INTEGER,
 	cache_write_tokens INTEGER,
 	cache_write_30m INTEGER,
 	cache_write_12h INTEGER,
 	web_search_requests INTEGER,
+	web_fetch_requests INTEGER,
+	image_search_requests INTEGER,
 	cache_diagnostic TEXT NOT NULL DEFAULT '',
 	usage_inherited INTEGER NOT NULL DEFAULT 0,
 	created_at        INTEGER NOT NULL,
@@ -205,6 +223,7 @@ var columnAdditions = []columnAddition{
 	{table: "providers", column: "responses_diagnostics", def: "INTEGER NOT NULL DEFAULT 0"},
 	{table: "models", column: "capabilities", def: "TEXT NOT NULL DEFAULT ''"},
 	{table: "model_capability_catalog", column: "deleted", def: "INTEGER NOT NULL DEFAULT 0"},
+	{table: "model_capability_catalog", column: "native_tools", def: "TEXT NOT NULL DEFAULT ''"},
 	{table: "messages", column: "searches", def: "TEXT NOT NULL DEFAULT '[]'"},
 	{table: "messages", column: "task_notice", def: "TEXT NOT NULL DEFAULT ''"},
 	{table: "subagents", column: "allow_bash", def: "INTEGER NOT NULL DEFAULT 0"},
@@ -216,10 +235,13 @@ var columnAdditions = []columnAddition{
 	{table: "sessions", column: "compaction_model_id", def: "TEXT NOT NULL DEFAULT ''"},
 	{table: "sessions", column: "compaction_sync", def: "INTEGER NOT NULL DEFAULT 0"},
 	{table: "sessions", column: "web_search", def: "INTEGER NOT NULL DEFAULT 0"},
+	{table: "sessions", column: "enabled_native_tools", def: "TEXT NOT NULL DEFAULT ''"},
 	{table: "sessions", column: "use_default_dir", def: "INTEGER NOT NULL DEFAULT 0"},
 	// 上下文占用需要单独存：累计 prompt_tokens 是历史总和，压缩后不会回落，
 	// 用它当占用水位会让用户看到压完不变。
 	{table: "sessions", column: "context_used", def: "INTEGER NOT NULL DEFAULT 0"},
+	{table: "sessions", column: "summary_through", def: "INTEGER NOT NULL DEFAULT 0"},
+	{table: "messages", column: "context_tokens", def: "INTEGER"},
 	// 旧库的历史消息无法回溯「当时是否被停止」，统一按未停止处理。
 	{table: "messages", column: "stopped", def: "INTEGER NOT NULL DEFAULT 0"},
 	{table: "messages", column: "continued", def: "INTEGER NOT NULL DEFAULT 0"},
@@ -231,6 +253,8 @@ var columnAdditions = []columnAddition{
 	{table: "messages", column: "cache_write_30m", def: "INTEGER"},
 	{table: "messages", column: "cache_write_12h", def: "INTEGER"},
 	{table: "messages", column: "web_search_requests", def: "INTEGER"},
+	{table: "messages", column: "web_fetch_requests", def: "INTEGER"},
+	{table: "messages", column: "image_search_requests", def: "INTEGER"},
 	{table: "messages", column: "response_tail", def: "TEXT NOT NULL DEFAULT ''"},
 	{table: "messages", column: "cache_diagnostic", def: "TEXT NOT NULL DEFAULT ''"},
 	{table: "messages", column: "usage_inherited", def: "INTEGER NOT NULL DEFAULT 0"},
@@ -308,7 +332,7 @@ func repairSummarizedBoundary(ctx context.Context, db *sql.DB, sessionID string,
 		return nil
 	}
 	// 第一轮中间的坏边界没有更早的合法位置：回放全部原文，不能同时保留重复摘要。
-	if _, err := tx.ExecContext(ctx, `UPDATE sessions SET summarized_until=?, summary=CASE WHEN ?=0 THEN '' ELSE summary END, context_used=0 WHERE id=?`, fixed, fixed, sessionID); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE sessions SET summarized_until=?, summary_through=0, summary=CASE WHEN ?=0 THEN '' ELSE summary END, context_used=0 WHERE id=?`, fixed, fixed, sessionID); err != nil {
 		return fmt.Errorf("store: repair summary boundary: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -418,14 +442,15 @@ func Open(dataDir string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("store: apply schema: %w", err)
 	}
-	if _, err := db.Exec(modelCapabilityCatalogSQL); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("store: initialize model capability catalog: %w", err)
-	}
 	// 旧库的 CREATE TABLE IF NOT EXISTS 不会补列，需要逐列对齐一次。
 	if err := ensureColumns(context.Background(), db, columnAdditions); err != nil {
 		db.Close()
 		return nil, err
+	}
+	// 预设的 UPSERT 使用新增字段，必须在旧库补列之后运行。
+	if _, err := db.Exec(modelCapabilityCatalogSQL, false); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("store: initialize model capability catalog: %w", err)
 	}
 	// 旧版本的压缩边界可能停在轮次中间，回放会被上游以协议错误拒绝。
 	if err := repairSummarizedBoundaries(context.Background(), db); err != nil {
@@ -483,13 +508,14 @@ type Model struct {
 
 // Session 是会话元信息。
 type Session struct {
-	ID         string `json:"id"`
-	Title      string `json:"title"`
-	ProviderID string `json:"providerId"`
-	ModelID    string `json:"modelId"`
-	Reasoning  string `json:"reasoning"`
-	Approval   string `json:"approval"`
-	WebSearch  bool   `json:"webSearch"`
+	ID                 string             `json:"id"`
+	Title              string             `json:"title"`
+	ProviderID         string             `json:"providerId"`
+	ModelID            string             `json:"modelId"`
+	Reasoning          string             `json:"reasoning"`
+	Approval           string             `json:"approval"`
+	WebSearch          bool               `json:"webSearch"`
+	EnabledNativeTools config.NativeTools `json:"enabledNativeTools"`
 	// CompactionProviderID / CompactionModelID 是压缩摘要专用的模型。
 	// 同时为空表示跟随会话当前模型（而不是“没有模型”）。
 	CompactionProviderID string `json:"compactionProviderId"`
@@ -559,6 +585,7 @@ type ToolCall struct {
 
 // ToolReplay 仅保留工具续调所需的字段，不持久化任意 SDK Extra。
 type ToolReplay struct {
+	Protocol        string                  `json:"protocol,omitempty"`
 	GeminiSignature []byte                  `json:"geminiSignature,omitempty"`
 	ResponseItemID  string                  `json:"responseItemId,omitempty"`
 	Reasoning       []ResponseReasoningItem `json:"reasoning,omitempty"`
@@ -566,14 +593,15 @@ type ToolReplay struct {
 
 // ResponseReasoningItem 按原顺序记录密文、时钟与助手消息分段。旧记录无 type，仍表示密文。
 type ResponseReasoningItem struct {
-	ID        string `json:"id"`
-	Type      string `json:"type,omitempty"`
-	Encrypted string `json:"encrypted,omitempty"`
-	CallID    string `json:"callId,omitempty"`
-	Time      string `json:"time,omitempty"`
-	Reason    string `json:"reason,omitempty"`
-	Phase     string `json:"phase,omitempty"`
-	TextBytes int    `json:"textBytes,omitempty"` // 只记录在助手正文中的长度，不复制正文。
+	ID              string          `json:"id"`
+	Type            string          `json:"type,omitempty"`
+	Encrypted       string          `json:"encrypted,omitempty"`
+	CallID          string          `json:"callId,omitempty"`
+	Time            string          `json:"time,omitempty"`
+	Reason          string          `json:"reason,omitempty"`
+	Phase           string          `json:"phase,omitempty"`
+	TextBytes       int             `json:"textBytes,omitempty"`       // 只记录在助手正文中的长度，不复制正文。
+	DeepSeekPayload json.RawMessage `json:"deepSeekPayload,omitempty"` // DeepSeek 续调需要的完整推理或网页输出项。
 }
 
 type storedToolCall struct {
@@ -608,8 +636,11 @@ type Message struct {
 	Feedback string `json:"feedback"`
 	// PromptTokens 是模型回报的输入 token 数，0 表示未回报。
 	PromptTokens int64 `json:"promptTokens"`
-	CachedTokens int64 `json:"cachedTokens"`
-	cacheUnknown bool
+	// ContextTokens 仅供模型回放：NULL 兼容旧库，用输入/输出还原；0 明确没有有效锚点。
+	// 独立于累计费用，既能保留单独上报的 total，也能在删除可见历史后作废。
+	ContextTokens *int  `json:"-"`
+	CachedTokens  int64 `json:"cachedTokens"`
+	cacheUnknown  bool
 	ResponseCounters
 	CacheDiagnostic *CacheDiagnostic `json:"cacheDiagnostic,omitempty"`
 	inheritedUsage  bool             // 分支保留原请求用量供历史估算，但不重复计费。
@@ -946,12 +977,20 @@ func (s *Store) createSessionTx(ctx context.Context, tx *sql.Tx, sess Session) (
 	now := time.Now().UnixMilli()
 	sess.CreatedAt = now
 	sess.UpdatedAt = now
+	if sess.WebSearch {
+		sess.EnabledNativeTools |= config.NativeSearch
+	}
+	sess.WebSearch = sess.EnabledNativeTools&config.NativeSearch != 0
+	tools, err := json.Marshal(sess.EnabledNativeTools)
+	if err != nil {
+		return Session{}, err
+	}
 	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO sessions (id, title, provider_id, model_id, reasoning, approval, web_search, work_dir, use_default_dir,
+		`INSERT INTO sessions (id, title, provider_id, model_id, reasoning, approval, web_search, enabled_native_tools, work_dir, use_default_dir,
 		                      compaction_provider_id, compaction_model_id, compaction_sync, context_used,
 		                      created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		sess.ID, sess.Title, sess.ProviderID, sess.ModelID, sess.Reasoning, sess.Approval, sess.WebSearch,
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		sess.ID, sess.Title, sess.ProviderID, sess.ModelID, sess.Reasoning, sess.Approval, sess.WebSearch, string(tools),
 		sess.WorkDir, sess.UseDefaultDir, sess.CompactionProviderID, sess.CompactionModelID, sess.CompactionSync, sess.ContextUsed,
 		sess.CreatedAt, sess.UpdatedAt); err != nil {
 		return Session{}, fmt.Errorf("store: create session: %w", err)
@@ -967,7 +1006,7 @@ func (s *Store) createSessionTx(ctx context.Context, tx *sql.Tx, sess Session) (
 // 同一毫秒创建（批量导入）时用 id 兜底，保证顺序稳定可重复。
 func (s *Store) ListSessions(ctx context.Context) ([]Session, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, title, provider_id, model_id, reasoning, approval, web_search, work_dir, use_default_dir, pinned, archived,
+		`SELECT id, title, provider_id, model_id, reasoning, approval, web_search, enabled_native_tools, work_dir, use_default_dir, pinned, archived,
 		        compaction_provider_id, compaction_model_id, compaction_sync, context_used, created_at, updated_at,
 		        COALESCE((SELECT created_at FROM messages WHERE session_id = sessions.id AND role = 'assistant' ORDER BY seq DESC LIMIT 1), 0)
 		 FROM sessions ORDER BY pinned DESC, created_at DESC, id DESC`)
@@ -979,11 +1018,15 @@ func (s *Store) ListSessions(ctx context.Context) ([]Session, error) {
 	var out []Session
 	for rows.Next() {
 		var sess Session
+		var tools string
 		if err := rows.Scan(&sess.ID, &sess.Title, &sess.ProviderID, &sess.ModelID,
-			&sess.Reasoning, &sess.Approval, &sess.WebSearch, &sess.WorkDir, &sess.UseDefaultDir, &sess.Pinned, &sess.Archived,
+			&sess.Reasoning, &sess.Approval, &sess.WebSearch, &tools, &sess.WorkDir, &sess.UseDefaultDir, &sess.Pinned, &sess.Archived,
 			&sess.CompactionProviderID, &sess.CompactionModelID, &sess.CompactionSync, &sess.ContextUsed,
 			&sess.CreatedAt, &sess.UpdatedAt, &sess.LastReplyAt); err != nil {
 			return nil, fmt.Errorf("store: scan session: %w", err)
+		}
+		if err := sess.decodeNativeTools(tools); err != nil {
+			return nil, err
 		}
 		out = append(out, sess)
 	}
@@ -996,11 +1039,12 @@ func (s *Store) ListSessions(ctx context.Context) ([]Session, error) {
 // GetSession 读取单个会话。
 func (s *Store) GetSession(ctx context.Context, sessionID string) (Session, error) {
 	var sess Session
+	var tools string
 	err := s.db.QueryRowContext(ctx,
-		`SELECT id, title, provider_id, model_id, reasoning, approval, web_search, work_dir, use_default_dir, pinned, archived,
+		`SELECT id, title, provider_id, model_id, reasoning, approval, web_search, enabled_native_tools, work_dir, use_default_dir, pinned, archived,
 		        compaction_provider_id, compaction_model_id, compaction_sync, context_used, created_at, updated_at
 		 FROM sessions WHERE id = ?`, sessionID).Scan(&sess.ID, &sess.Title, &sess.ProviderID,
-		&sess.ModelID, &sess.Reasoning, &sess.Approval, &sess.WebSearch, &sess.WorkDir, &sess.UseDefaultDir, &sess.Pinned, &sess.Archived,
+		&sess.ModelID, &sess.Reasoning, &sess.Approval, &sess.WebSearch, &tools, &sess.WorkDir, &sess.UseDefaultDir, &sess.Pinned, &sess.Archived,
 		&sess.CompactionProviderID, &sess.CompactionModelID, &sess.CompactionSync, &sess.ContextUsed,
 		&sess.CreatedAt, &sess.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -1008,6 +1052,9 @@ func (s *Store) GetSession(ctx context.Context, sessionID string) (Session, erro
 	}
 	if err != nil {
 		return Session{}, fmt.Errorf("store: get session: %w", err)
+	}
+	if err := sess.decodeNativeTools(tools); err != nil {
+		return Session{}, err
 	}
 	return sess, nil
 }
@@ -1047,13 +1094,44 @@ func (s *Store) SetSessionApproval(ctx context.Context, sessionID, approval stri
 
 // SetSessionWebSearch 只保存当前会话的搜索偏好，不改变会话排序。
 func (s *Store) SetSessionWebSearch(ctx context.Context, sessionID string, enabled bool) error {
-	res, err := s.db.ExecContext(ctx, `UPDATE sessions SET web_search = ? WHERE id = ?`, enabled, sessionID)
+	sess, err := s.GetSession(ctx, sessionID)
 	if err != nil {
-		return fmt.Errorf("store: set session web search: %w", err)
+		return err
+	}
+	tools := sess.EnabledNativeTools &^ config.NativeSearch
+	if enabled {
+		tools |= config.NativeSearch
+	}
+	return s.SetSessionNativeTools(ctx, sessionID, tools)
+}
+
+func (sess *Session) decodeNativeTools(raw string) error {
+	if raw == "" {
+		// 仅旧库空串回落到单一搜索开关；显式 [] 永远表示全部关闭。
+		if sess.WebSearch {
+			sess.EnabledNativeTools = config.NativeSearch
+		}
+		return nil
+	}
+	if err := json.Unmarshal([]byte(raw), &sess.EnabledNativeTools); err != nil {
+		return fmt.Errorf("store: decode session native tools: %w", err)
+	}
+	sess.WebSearch = sess.EnabledNativeTools&config.NativeSearch != 0
+	return nil
+}
+
+func (s *Store) SetSessionNativeTools(ctx context.Context, sessionID string, tools config.NativeTools) error {
+	raw, err := json.Marshal(tools)
+	if err != nil {
+		return err
+	}
+	res, err := s.db.ExecContext(ctx, `UPDATE sessions SET web_search = ?, enabled_native_tools = ? WHERE id = ?`, tools&config.NativeSearch != 0, string(raw), sessionID)
+	if err != nil {
+		return fmt.Errorf("store: set session native tools: %w", err)
 	}
 	n, err := res.RowsAffected()
 	if err != nil {
-		return fmt.Errorf("store: check session web search: %w", err)
+		return fmt.Errorf("store: check session native tools: %w", err)
 	}
 	if n == 0 {
 		return fmt.Errorf("store: session %q: %w", sessionID, ErrNotFound)
@@ -1150,7 +1228,7 @@ func (s *Store) ClearMessages(ctx context.Context, sessionID string) (int, error
 		return 0, fmt.Errorf("store: clear messages: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx,
-		`UPDATE sessions SET summary = '', summarized_until = 0, context_used = 0, updated_at = ? WHERE id = ?`,
+		`UPDATE sessions SET summary = '', summarized_until = 0, summary_through = 0, context_used = 0, updated_at = ? WHERE id = ?`,
 		time.Now().UnixMilli(), sessionID); err != nil {
 		return 0, fmt.Errorf("store: reset summary on clear: %w", err)
 	}
@@ -1276,7 +1354,7 @@ func (s *Store) AppendTurnBatch(ctx context.Context, messages []Message, continu
 func (s *Store) appendMessageTx(ctx context.Context, tx *sql.Tx, msg Message) (Message, error) {
 	if msg.Seq <= 0 {
 		if err := tx.QueryRowContext(ctx,
-			`SELECT MAX(summarized_until, COALESCE(
+			`SELECT MAX(summarized_until, summary_through, COALESCE(
 			    (SELECT MAX(seq) FROM messages WHERE session_id = sessions.id), 0)) + 1
 			 FROM sessions WHERE id = ?`,
 			msg.SessionID).Scan(&msg.Seq); err != nil {
@@ -1323,13 +1401,15 @@ func (s *Store) appendMessageTx(ctx context.Context, tx *sql.Tx, msg Message) (M
 	}
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO messages (id, session_id, seq, role, content, reasoning, tool_name, tool_call_id,
-		                       tool_calls, attachments, searches, task_notice, feedback, stopped, continued, error, prompt_tokens, completion_tokens, cached_tokens,
-		                       cache_write_tokens, cache_write_30m, cache_write_12h, web_search_requests, cache_diagnostic, usage_inherited, response_tail, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		                       tool_calls, attachments, searches, task_notice, feedback, stopped, continued, error, prompt_tokens, completion_tokens, context_tokens, cached_tokens,
+		                       cache_write_tokens, cache_write_30m, cache_write_12h, web_search_requests, web_fetch_requests, image_search_requests,
+		                       cache_diagnostic, usage_inherited, response_tail, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		msg.ID, msg.SessionID, msg.Seq, msg.Role, msg.Content, msg.Reasoning,
 		msg.ToolName, msg.ToolCallID, encodedToolCalls, encodedAttachments, searches, notice, msg.Feedback, msg.Stopped, msg.Continued,
-		msg.Error, msg.PromptTokens, msg.CompletionTokens, cached,
-		msg.CacheWriteTokens, msg.CacheWrite30m, msg.CacheWrite12h, msg.WebSearchRequests, msg.CacheDiagnostic.encode(), msg.inheritedUsage, tail, msg.CreatedAt); err != nil {
+		msg.Error, msg.PromptTokens, msg.CompletionTokens, msg.ContextTokens, cached,
+		msg.CacheWriteTokens, msg.CacheWrite30m, msg.CacheWrite12h, msg.WebSearchRequests, msg.WebFetchRequests, msg.ImageSearchRequests,
+		msg.CacheDiagnostic.encode(), msg.inheritedUsage, tail, msg.CreatedAt); err != nil {
 		return Message{}, fmt.Errorf("store: append message: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx,
@@ -1366,6 +1446,24 @@ func decodeSearches(raw string, msg *Message) error {
 	}
 	if err := json.Unmarshal([]byte(raw), &msg.Searches); err != nil {
 		return fmt.Errorf("store: decode searches: %w", err)
+	}
+	return nil
+}
+
+// AddFailedToolUsage 在回合收尾时仅补记没有完整助手消息的请求，保留 NULL 与 0 的区别。
+func (s *Store) AddFailedToolUsage(ctx context.Context, sessionID string, seq int64, c ResponseCounters) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE messages SET
+		web_search_requests = COALESCE(COALESCE(web_search_requests,0) + ?, web_search_requests),
+		web_fetch_requests = COALESCE(COALESCE(web_fetch_requests,0) + ?, web_fetch_requests),
+		image_search_requests = COALESCE(COALESCE(image_search_requests,0) + ?, image_search_requests)
+		WHERE session_id = ? AND seq = ?`, c.WebSearchRequests, c.WebFetchRequests, c.ImageSearchRequests, sessionID, seq)
+	if err != nil {
+		return fmt.Errorf("store: add failed tool usage: %w", err)
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return ErrNotFound
 	}
 	return nil
 }
@@ -1545,8 +1643,9 @@ func (s *Store) ListMessagesPage(ctx context.Context, sessionID string, beforeSe
 }
 
 const messageColumns = `id, session_id, seq, role, content, reasoning, tool_name, tool_call_id, tool_calls,
- attachments, searches, task_notice, feedback, stopped, continued, error, prompt_tokens, completion_tokens, cached_tokens,
- cache_write_tokens, cache_write_30m, cache_write_12h, web_search_requests, cache_diagnostic, usage_inherited, response_tail, created_at`
+ attachments, searches, task_notice, feedback, stopped, continued, error, prompt_tokens, completion_tokens, context_tokens, cached_tokens,
+ cache_write_tokens, cache_write_30m, cache_write_12h, web_search_requests, web_fetch_requests, image_search_requests,
+ cache_diagnostic, usage_inherited, response_tail, created_at`
 
 func scanMessageRows(rows *sql.Rows) ([]Message, error) {
 	var out []Message
@@ -1560,8 +1659,9 @@ func scanMessageRows(rows *sql.Rows) ([]Message, error) {
 		var diagnosis, tail string
 		if err := rows.Scan(&msg.ID, &msg.SessionID, &msg.Seq, &msg.Role, &msg.Content,
 			&msg.Reasoning, &msg.ToolName, &msg.ToolCallID, &toolCall, &attachments, &searches, &notice, &msg.Feedback,
-			&msg.Stopped, &msg.Continued, &msg.Error, &msg.PromptTokens, &msg.CompletionTokens, &cached,
-			&msg.CacheWriteTokens, &msg.CacheWrite30m, &msg.CacheWrite12h, &msg.WebSearchRequests, &diagnosis, &msg.inheritedUsage, &tail, &msg.CreatedAt); err != nil {
+			&msg.Stopped, &msg.Continued, &msg.Error, &msg.PromptTokens, &msg.CompletionTokens, &msg.ContextTokens, &cached,
+			&msg.CacheWriteTokens, &msg.CacheWrite30m, &msg.CacheWrite12h, &msg.WebSearchRequests, &msg.WebFetchRequests, &msg.ImageSearchRequests,
+			&diagnosis, &msg.inheritedUsage, &tail, &msg.CreatedAt); err != nil {
 			return nil, fmt.Errorf("store: scan message: %w", err)
 		}
 		msg.CachedTokens, msg.cacheUnknown = cached.Int64, !cached.Valid
@@ -1661,6 +1761,9 @@ func (s *Store) DeleteMessage(ctx context.Context, sessionID, messageID string) 
 	if err != nil {
 		return 0, err
 	}
+	if err := invalidateDeletedContext(ctx, tx, sessionID, start, end); err != nil {
+		return 0, err
+	}
 	deleted, err := deleteTurnTx(ctx, tx, sessionID, messageID, start, end)
 	if err != nil {
 		return 0, err
@@ -1751,11 +1854,23 @@ func deleteTurnTx(
 // 用于「重新生成」：丢弃上一轮的所有输出（含工具结果）后重跑，
 // 因此这些消息携带的 token 用量也会随之消失，累计统计会相应回退。
 func (s *Store) DeleteMessagesAfter(ctx context.Context, sessionID string, seq int64) error {
-	if _, err := s.db.ExecContext(ctx,
-		`DELETE FROM messages WHERE session_id = ? AND seq > ?`, sessionID, seq); err != nil {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	// 即使调用方预检后边界发生变化，也不能把已经交接的轮次截成半轮。
+	var through int64
+	if err := tx.QueryRowContext(ctx, `SELECT MAX(summarized_until,summary_through) FROM sessions WHERE id=?`, sessionID).Scan(&through); err != nil {
+		return err
+	}
+	if seq < through {
+		return errors.New("store: cannot truncate summarized history")
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM messages WHERE session_id = ? AND seq > ?`, sessionID, seq); err != nil {
 		return fmt.Errorf("store: delete messages after %d: %w", seq, err)
 	}
-	return nil
+	return tx.Commit()
 }
 
 // BranchSession 把 sourceID 的前 untilSeq 条消息复制成一个新会话，返回新会话 ID。
@@ -1803,6 +1918,9 @@ func (s *Store) BranchSession(ctx context.Context, sourceID, newID, title string
 	}
 	if closeErr != nil {
 		return Session{}, fmt.Errorf("store: close branch messages: %w", closeErr)
+	}
+	if err := copySummaryTx(ctx, tx, sourceID, newID, copies); err != nil {
+		return Session{}, err
 	}
 	inputIDs := make(map[string]string)
 	for i := range copies {
@@ -1930,14 +2048,24 @@ func truncateRunes(runes []rune, limit int) string {
 type SessionSummary struct {
 	Summary         string
 	SummarizedUntil int64
+	// SummaryThrough 可以落在工具批次之后，但绝不随该轮后续写入而推进。
+	SummaryThrough int64
+}
+
+func (s SessionSummary) CoveredUntil() int64 {
+	return max(s.SummarizedUntil, s.SummaryThrough)
 }
 
 // LoadSummary 读取会话摘要。
 func (s *Store) LoadSummary(ctx context.Context, sessionID string) (SessionSummary, error) {
+	return scanSummary(s.db.QueryRowContext(ctx, summaryQuery, sessionID))
+}
+
+const summaryQuery = `SELECT summary, summarized_until, summary_through FROM sessions WHERE id = ?`
+
+func scanSummary(row *sql.Row) (SessionSummary, error) {
 	var out SessionSummary
-	if err := s.db.QueryRowContext(ctx,
-		`SELECT summary, summarized_until FROM sessions WHERE id = ?`,
-		sessionID).Scan(&out.Summary, &out.SummarizedUntil); err != nil {
+	if err := row.Scan(&out.Summary, &out.SummarizedUntil, &out.SummaryThrough); err != nil {
 		return SessionSummary{}, fmt.Errorf("store: load summary: %w", err)
 	}
 	return out, nil
@@ -1948,11 +2076,18 @@ func (s *Store) LoadSummary(ctx context.Context, sessionID string) (SessionSumma
 // 边界与摘要在同一事务内写入；在 summaryBoundaryTx 的保守边界上识别已结束的工具轮。
 // 返回本次覆盖到的最大消息序号。
 //
-// 找不到安全边界（只有 0）时**不写库**并返回 0，而不是报错也不要写 0：
-// 回调返回错误会让整个回合失败（eino 把 Callback 的错误当成 Summarize 失败），
-// 而边界 0 等于「摘要生效但一条原文也没盖住」。不写就是真实状态。
-// 可达场景只有一个：整段历史就是一条还没答完的提问。
+// 找不到安全边界（只有 0）时不写库。轮内交接另走 MarkAutoSummary。
 func (s *Store) MarkSummarized(ctx context.Context, sessionID, summary string) (int64, error) {
+	return s.markSummarized(ctx, sessionID, summary, nil)
+}
+
+// MarkSummarySnapshot 用于手动和回合末压缩。只提交与模型输入快照完全一致的
+// 整轮边界；截断至更早一轮会使未覆盖的尾部既在新摘要中又出现在下次请求里。
+func (s *Store) MarkSummarySnapshot(ctx context.Context, sessionID, summary string, through int64) (int64, error) {
+	return s.markSummarized(ctx, sessionID, summary, &through)
+}
+
+func (s *Store) markSummarized(ctx context.Context, sessionID, summary string, expected *int64) (int64, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, fmt.Errorf("store: begin mark summarized: %w", err)
@@ -1962,6 +2097,9 @@ func (s *Store) MarkSummarized(ctx context.Context, sessionID, summary string) (
 	lastSeq, err := maxSeqTx(ctx, tx, sessionID, 0)
 	if err != nil {
 		return 0, err
+	}
+	if expected != nil && *expected != lastSeq {
+		return 0, errors.New("store: summary input changed")
 	}
 	if lastSeq == 0 {
 		return 0, nil
@@ -1985,15 +2123,10 @@ func (s *Store) MarkSummarized(ctx context.Context, sessionID, summary string) (
 			boundary = lastSeq
 		}
 	}
-	if boundary == 0 {
+	if boundary == 0 || (expected != nil && boundary != lastSeq) {
 		return 0, nil
 	}
-	if _, err := tx.ExecContext(ctx,
-		`UPDATE sessions SET summary = ?, summarized_until = ?, updated_at = ? WHERE id = ?`,
-		summary, boundary, time.Now().UnixMilli(), sessionID); err != nil {
-		return 0, fmt.Errorf("store: mark summarized: %w", err)
-	}
-	if err := tx.Commit(); err != nil {
+	if err := commitSummaryTx(ctx, tx, sessionID, SessionSummary{Summary: summary, SummarizedUntil: boundary}); err != nil {
 		return 0, fmt.Errorf("store: commit mark summarized: %w", err)
 	}
 	return boundary, nil
@@ -2001,7 +2134,7 @@ func (s *Store) MarkSummarized(ctx context.Context, sessionID, summary string) (
 
 // summaryBoundaryTx 求出摘要边界的最大合法取值。
 //
-// 回放只取 seq > boundary 的消息，因此边界必须落在轮次边界上，
+// 常规摘要只取 seq > boundary 的消息，因此边界必须落在轮次边界上，
 // 让边界之后的第一个消息是用户的提问。停在 tool 或 assistant 行上会让
 // 回放以 assistant / tool 开头：上游协议要求第一条非 system 消息是 user
 // （Anthropic 适配器直接拒绝整条请求，OpenAI 侧则是一个找不到上下文的孤立回答）。
@@ -2119,10 +2252,10 @@ func (s *Store) UsageTotals(ctx context.Context, sessionID string) (SessionUsage
 	if err := s.db.QueryRowContext(ctx,
 		`SELECT COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(completion_tokens), 0), COALESCE(SUM(cached_tokens), 0)
 		 , COALESCE(SUM(prompt_tokens) FILTER (WHERE cached_tokens IS NOT NULL), 0)
-   , SUM(cache_write_tokens),SUM(cache_write_30m),SUM(cache_write_12h),SUM(web_search_requests)
+   , SUM(cache_write_tokens), SUM(cache_write_30m), SUM(cache_write_12h), SUM(web_search_requests), SUM(web_fetch_requests), SUM(image_search_requests)
 		 FROM messages WHERE session_id = ? AND usage_inherited = 0`, sessionID).
 		Scan(&out.PromptTokens, &out.CompletionTokens, &out.CachedTokens, &out.CacheInputTokens,
-			&out.CacheWriteTokens, &out.CacheWrite30m, &out.CacheWrite12h, &out.WebSearchRequests); err != nil {
+			&out.CacheWriteTokens, &out.CacheWrite30m, &out.CacheWrite12h, &out.WebSearchRequests, &out.WebFetchRequests, &out.ImageSearchRequests); err != nil {
 		return SessionUsage{}, fmt.Errorf("store: usage totals: %w", err)
 	}
 	return out, nil
@@ -2134,11 +2267,12 @@ func (s *Store) UsageTotalsAll(ctx context.Context) (SessionUsage, error) {
 	if err := s.db.QueryRowContext(ctx,
 		`SELECT COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(completion_tokens), 0), COALESCE(SUM(cached_tokens), 0)
 		 , COALESCE(SUM(prompt_tokens) FILTER (WHERE cached_tokens IS NOT NULL), 0)
-   , SUM(cache_write_tokens),SUM(cache_write_30m),SUM(cache_write_12h),SUM(web_search_requests)
+   , SUM(cache_write_tokens), SUM(cache_write_30m), SUM(cache_write_12h), SUM(web_search_requests), SUM(web_fetch_requests), SUM(image_search_requests)
 		 , (SELECT COUNT(*) FROM sessions), COUNT(DISTINCT session_id) FILTER (WHERE prompt_tokens > 0 OR completion_tokens > 0)
  FROM messages WHERE usage_inherited = 0`).
 		Scan(&out.PromptTokens, &out.CompletionTokens, &out.CachedTokens, &out.CacheInputTokens,
-			&out.CacheWriteTokens, &out.CacheWrite30m, &out.CacheWrite12h, &out.WebSearchRequests, &out.SessionCount, &out.UsedSessionCount); err != nil {
+			&out.CacheWriteTokens, &out.CacheWrite30m, &out.CacheWrite12h, &out.WebSearchRequests, &out.WebFetchRequests, &out.ImageSearchRequests,
+			&out.SessionCount, &out.UsedSessionCount); err != nil {
 		return SessionUsage{}, fmt.Errorf("store: usage totals all: %w", err)
 	}
 	return out, nil
@@ -2164,6 +2298,7 @@ func (s *Store) UsageBySession(ctx context.Context, limit int) ([]SessionUsageRo
 	                 COALESCE(SUM(m.prompt_tokens), 0), COALESCE(SUM(m.completion_tokens), 0),
 	                 COALESCE(SUM(m.prompt_tokens) FILTER (WHERE m.cached_tokens IS NOT NULL), 0),
 	                 COALESCE(SUM(m.cached_tokens), 0), SUM(m.cache_write_tokens), SUM(m.cache_write_30m), SUM(m.cache_write_12h), SUM(m.web_search_requests),
+	                 SUM(m.web_fetch_requests), SUM(m.image_search_requests),
                   COALESCE((SELECT cache_diagnostic FROM messages WHERE session_id=s.id AND usage_inherited=0 AND cache_diagnostic <> '' ORDER BY seq DESC LIMIT 1), ''),
                   (SELECT COUNT(*) FROM messages WHERE session_id=s.id), s.updated_at
            FROM sessions s LEFT JOIN messages m ON m.session_id = s.id AND m.usage_inherited=0
@@ -2185,7 +2320,8 @@ func (s *Store) UsageBySession(ctx context.Context, limit int) ([]SessionUsageRo
 		var row SessionUsageRow
 		var diagnosis string
 		if err := rows.Scan(&row.SessionID, &row.Title, &row.PromptTokens, &row.CompletionTokens,
-			&row.CacheInputTokens, &row.CachedTokens, &row.CacheWriteTokens, &row.CacheWrite30m, &row.CacheWrite12h, &row.WebSearchRequests, &diagnosis, &row.Messages, &row.UpdatedAt); err != nil {
+			&row.CacheInputTokens, &row.CachedTokens, &row.CacheWriteTokens, &row.CacheWrite30m, &row.CacheWrite12h, &row.WebSearchRequests,
+			&row.WebFetchRequests, &row.ImageSearchRequests, &diagnosis, &row.Messages, &row.UpdatedAt); err != nil {
 			return nil, fmt.Errorf("store: scan usage row: %w", err)
 		}
 		row.CacheDiagnostic = decodeDiagnostic(diagnosis)
@@ -2568,7 +2704,8 @@ func (s *Store) SetMessageStopped(ctx context.Context, messageID string, stopped
 // SetEmptyTurnOutcome 在首个助手片段之前就结束时，状态归属本轮提问。
 // 不额外插入 assistant 消息，避免空内容进入下次请求的模型上下文。
 func (s *Store) SetEmptyTurnOutcome(ctx context.Context, sessionID string, userSeq int64, stopped, continued bool, failure string) error {
-	res, err := s.db.ExecContext(ctx, `UPDATE messages SET stopped = ?, continued = ?, error = ?, searches = '[]'
+	res, err := s.db.ExecContext(ctx, `UPDATE messages SET stopped = ?, continued = ?, error = ?, searches = '[]',
+		web_search_requests = NULL, web_fetch_requests = NULL, image_search_requests = NULL
 		WHERE session_id = ? AND seq = ? AND role IN ('user', 'task')`, stopped, continued, failure, sessionID, userSeq)
 	if err != nil {
 		return fmt.Errorf("store: set empty turn outcome: %w", err)

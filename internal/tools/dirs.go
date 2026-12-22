@@ -31,54 +31,77 @@ type DirTree struct {
 	Truncated bool `json:"truncated"`
 }
 
+// DirectoryFiles 供桌面文件选择器使用。目录和匹配文件独立限制条数。
+type DirectoryFiles struct {
+	DirTree
+	Files          []DirNode `json:"files"`
+	FilesTruncated bool      `json:"filesTruncated"`
+}
+
 // BrowseDirectories 列出指定路径下的子目录。
 //
 // 与工具的工作区沙箱不同，这里刻意允许任意绝对路径：
 // 用户要选的就是一个尚未成为工作区的目录，限制在某处就选不出来了。
 // 因此它只返回目录名与路径，绝不读取文件内容。
 func BrowseDirectories(rawPath string) (DirTree, error) {
+	result, err := browseDirectory(rawPath, "")
+	return result.DirTree, err
+}
+
+// BrowseDirectoryFiles 只列出指定扩展名的普通文件，不打开或读取文件内容。
+func BrowseDirectoryFiles(rawPath, extension string) (DirectoryFiles, error) {
+	return browseDirectory(rawPath, extension)
+}
+
+func browseDirectory(rawPath, extension string) (DirectoryFiles, error) {
 	path := strings.TrimSpace(rawPath)
 	if path == "" {
 		home, err := os.UserHomeDir()
 		if err != nil {
-			return DirTree{}, fmt.Errorf("tools: resolve home dir: %w", err)
+			return DirectoryFiles{}, fmt.Errorf("tools: resolve home dir: %w", err)
 		}
 		path = home
 	}
 
 	abs, err := filepath.Abs(path)
 	if err != nil {
-		return DirTree{}, fmt.Errorf("tools: resolve %q: %w", path, err)
+		return DirectoryFiles{}, fmt.Errorf("tools: resolve %q: %w", path, err)
 	}
 	info, err := os.Stat(abs)
 	if err != nil {
-		return DirTree{}, err
+		return DirectoryFiles{}, err
 	}
 	if !info.IsDir() {
-		return DirTree{}, fmt.Errorf("%s is not a directory", abs)
+		return DirectoryFiles{}, fmt.Errorf("%s is not a directory", abs)
 	}
 
 	entries, err := os.ReadDir(abs)
 	if err != nil {
-		return DirTree{}, err
+		return DirectoryFiles{}, err
 	}
 	sort.SliceStable(entries, func(i, j int) bool {
 		return strings.ToLower(entries[i].Name()) < strings.ToLower(entries[j].Name())
 	})
 
-	tree := DirTree{Path: abs, Parent: parentDirOf(abs), Dirs: make([]DirNode, 0, len(entries))}
+	tree := DirectoryFiles{DirTree: DirTree{Path: abs, Parent: parentDirOf(abs), Dirs: make([]DirNode, 0, min(len(entries), maxDirectoryEntries))}}
 	for _, entry := range entries {
-		if !entry.IsDir() {
-			continue
+		name := entry.Name()
+		if entry.IsDir() {
+			if len(tree.Dirs) == maxDirectoryEntries {
+				tree.Truncated = true
+				if extension == "" {
+					break
+				}
+				continue
+			}
+			tree.Dirs = append(tree.Dirs, DirNode{Name: name, Path: filepath.Join(abs, name)})
+		} else if extension != "" && entry.Type().IsRegular() && strings.EqualFold(filepath.Ext(name), extension) {
+			if len(tree.Files) == maxDirectoryEntries {
+				tree.FilesTruncated = true
+				continue
+			}
+			tree.Files = append(tree.Files, DirNode{Name: name, Path: filepath.Join(abs, name)})
 		}
-		if len(tree.Dirs) >= maxDirectoryEntries {
-			tree.Truncated = true
-			break
-		}
-		tree.Dirs = append(tree.Dirs, DirNode{
-			Name: entry.Name(),
-			Path: filepath.Join(abs, entry.Name()),
-		})
 	}
 	return tree, nil
 }

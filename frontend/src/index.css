@@ -1600,7 +1600,7 @@ body {
   white-space: nowrap;
 }
 
-/* 工具卡、执行轨迹和后台任务共用状态样式，命令和参数仍用等宽字体。 */
+/* 工具卡和执行轨迹共用状态样式，命令和参数仍用等宽字体。 */
 .tool-duration,
 .trace-duration,
 .trace-turn,
@@ -2280,6 +2280,32 @@ body {
   color: var(--text-primary);
 }
 
+.native-tools-btn { position: relative; }
+.native-tools-btn > span[aria-hidden] {
+  position: absolute;
+  top: -4px;
+  right: -4px;
+  min-width: 14px;
+  border-radius: 8px;
+  background: var(--accent);
+  color: var(--bg-panel);
+  font: 600 10px/14px sans-serif;
+}
+.native-tools-menu {
+  width: min(244px, calc(100vw - 56px));
+  display: grid;
+  gap: 10px;
+  font-size: 13px;
+}
+.native-tools-menu small, .native-tools-tip {
+  display: block;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text-secondary);
+}
+.native-tools-row { display: flex; align-items: center; justify-content: space-between; }
+.native-tools-tip { margin: 0; padding: 7px 9px; border-radius: var(--radius-sm); background: var(--accent-soft); }
+
 .stop-btn {
   display: inline-flex;
   flex: none;
@@ -2947,6 +2973,16 @@ button.dir-picker-crumb:hover {
   background: var(--bg-hover);
   color: var(--text-primary);
 }
+
+.dir-picker-row[aria-pressed='true'] {
+  background: var(--accent-soft);
+  color: var(--accent-hover);
+  box-shadow: inset 2px 0 var(--accent);
+}
+
+.dir-picker-path { display: flex; gap: 8px; min-width: 0; }
+.dir-picker-path > .ant-input-affix-wrapper { min-width: 0; }
+.dir-picker-path > .ant-btn { flex: none; }
 
 .dir-picker-name {
   overflow: hidden;
@@ -3855,13 +3891,11 @@ button.dir-picker-crumb:hover {
   color: var(--text-muted);
 }
 
-.subagent-links,
-.bg-tasks {
+.subagent-links {
   display: flex;
   flex-direction: column;
   gap: 6px;
   margin-top: 6px;
-  /* 后台任务带命令与部分输出，条目最高，上限按「约 2 条可见」定。 */
   max-height: 168px;
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -3908,58 +3942,128 @@ button.dir-picker-crumb:hover {
 }
 .subagent-link strong { color: var(--text-primary); font-weight: 500; }
 
-.bg-task {
-  padding: 6px 8px;
+.bg-task-count {
+  padding: 0 5px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-hover);
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+  line-height: 16px;
+}
+
+/* 一行一条任务，只有命令列可收缩。输出只在详情里挂载。 */
+.bg-tasks {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  min-height: 0;
+  max-height: 168px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-sm);
   background: var(--bg-panel);
 }
 
-.bg-task-head {
-  display: flex;
+.bg-task {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr) auto;
   align-items: center;
-  gap: 6px;
+  gap: 7px;
+  padding: 4px 5px 4px 8px;
+  color: var(--text-secondary);
 }
 
+.bg-task + .bg-task { border-top: 1px solid var(--border-subtle); }
+.bg-task.running { color: var(--text-primary); background: var(--accent-soft); }
+.bg-task:is(:hover, :focus-within) { background: var(--bg-hover); }
+
+.bg-task-status {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  font-size: 13px;
+  white-space: nowrap;
+}
+.bg-task-status.running { color: var(--accent); }
+.bg-task-status.stopping { color: var(--warning); }
+.bg-task-status.success { color: var(--success); }
+.bg-task-status.failed { color: var(--danger); }
+.bg-task-status.stopped { color: var(--text-secondary); }
+
 .bg-task-command {
-  flex: 1;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   font-family: var(--mono);
-  font-size: 11px;
+  font-size: 12px;
+}
+
+.bg-task-actions { display: flex; gap: 2px; }
+.bg-task-actions .icon-btn,
+.bg-task-detail .icon-btn {
+  width: 24px;
+  height: 24px;
+  font-size: 14px;
   color: var(--text-secondary);
 }
+.bg-task-actions .icon-btn:hover,
+.bg-task-detail .icon-btn:hover { color: var(--accent-hover); }
+.icon-btn.bg-task-stop { color: var(--danger); }
+.icon-btn.bg-task-stop:hover { color: var(--danger); background: var(--danger-soft); }
+.icon-btn.bg-task-stop:disabled { opacity: .5; cursor: not-allowed; }
 
-.bg-task-meta {
+.bg-task-meta,
+.bg-task-label {
   display: flex;
   align-items: center;
-  gap: 6px;
-  margin-top: 2px;
-  font-size: 10.5px;
-  color: var(--text-muted);
+  gap: 4px 12px;
+  flex-wrap: wrap;
+  min-height: 24px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
 }
-
-.bg-task-meta .ant-btn {
-  margin-left: auto;
-  height: 20px;
-  padding-inline: 4px;
-  font-size: 11px;
+.bg-task-meta .bg-task-stop { margin-left: auto; }
+.bg-task-label {
+  justify-content: space-between;
+  margin: 12px 0 4px;
+  font-weight: 500;
+  color: var(--text-primary);
 }
+.bg-task-label > span { color: var(--text-secondary); font-weight: 400; }
 
-.bg-task-output {
-  margin: 6px 0 0;
-  max-height: 120px;
+.bg-task-detail pre {
+  margin: 0;
   overflow: auto;
-  padding: 6px 8px;
-  border-radius: var(--radius-xs);
-  background: var(--bg-root);
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+  padding: 10px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
   font-family: var(--mono);
-  font-size: 11px;
-  line-height: 1.55;
+  font-size: 12px;
+  line-height: 1.6;
   white-space: pre-wrap;
-  word-break: break-word;
+}
+.bg-task-script {
+  max-height: min(16dvh, 120px);
+  background: var(--bg-input);
+  color: var(--text-primary);
+}
+.bg-task-output {
+  height: clamp(140px, 40dvh, 420px);
+  background: var(--code-bg);
+  color: var(--code-fg);
+  overflow-anchor: none;
+}
+.bg-task-output > span { display: block; }
+.bg-task-id {
+  margin-top: 10px;
+  overflow-wrap: anywhere;
+  font-size: 11px;
   color: var(--text-muted);
 }
 
@@ -5933,6 +6037,9 @@ code.detail-value {
   .ant-drawer .ant-drawer-content-wrapper { max-width: 100%; max-height: 100%; }
   .ant-drawer.ant-drawer-open { bottom: auto; height: var(--app-viewport-height, 100dvh); }
   .context-toggle-btn, .sidebar .icon-btn { width: 32px; height: 32px; }
+  .bg-task { padding-block: 3px; }
+  .bg-task-actions .icon-btn, .bg-task-detail .icon-btn { width: 34px; height: 34px; font-size: 16px; }
+  .bg-task-label { min-height: 34px; }
   .session-row { min-height: 42px; flex-wrap: wrap; }
   .session-row .session-row-actions { display: flex; }
   .session-row .session-row-time { display: none; }

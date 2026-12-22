@@ -9,12 +9,16 @@ import (
 	"net/http"
 	"reflect"
 	"strings"
+
+	"lathe/internal/chat"
 )
 
 // 对照 frontend/src/api/backend.ts 显式授权；宿主生命周期、事件注入、剪贴板和系统对话框不对外开放。
 const webMethods = `
 ListProviders CreateProvider UpdateProvider CreateProviderWithOptions UpdateProviderWithOptions DeleteProvider ClearProviderKey TestProvider SyncModels CreateModel UpdateModel DeleteModel DeleteModels
-ListModelCapabilityPresets UpdateModelCapabilityPreset DeleteModelCapabilityPresets
+ListModelCapabilityPresets CreateModelCapabilityPreset UpdateModelCapabilityPreset DeleteModelCapabilityPresets ImportModelCapabilityPresets DownloadModelCapabilityTemplate
+SyncModelCapabilityPresets
+NativeToolRules SetSessionNativeTools
 CreateSession ListSessions GetSession ListMessages ListMessagePage RenameSession DeleteSession SetSessionModel SetSessionWebSearch SetSessionPinned SetSessionArchived
 SendMessage SendTrackedMessage SendTrackedMessageWithOptions SendQueuedMessage SendTrackedQueuedMessage SteerQueuedMessage MoveQueuedMessage CancelQueuedMessage EditQueuedMessage QueuedMessageDetail
 SteerQueuedMessageWithOptions
@@ -27,6 +31,7 @@ FileSystemList FileSystemPreview FileSystemSaveText FileSystemDelete FileSystemM
 ReasoningLevels Protocols ProtocolReasoningLevels ReasoningLevelsForProtocol ApprovalModes SetSessionApproval ResolveApproval ListApprovals
 SessionUsage UsageTotals UsageBySession WorkDir GetSettings SaveSettings ShellCatalog RuntimeInfo BrowseDir WorkspaceFilePaths ReadWorkspaceFile
 GetDefaultSessionModel SaveDefaultSessionModel
+DesktopDirectory
 ReadWorkspaceBinary BrowseDirectories CreateDirectory DeleteWorkspace RenameWorkspace MoveWorkspace DownloadWorkspace DownloadPreviewWorkspace WorkspacePathInfo CreateWorkspaceFile CreateWorkspaceDirectory SaveWorkspaceText SessionTodos MCPStatus SaveMCPServer DeleteMCPServer SkillStatus SaveSkill DeleteSkill ImportSkills`
 
 // 200 MiB 的文件编码成 base64 后约 267 MiB；另外给 JSON 和正文留出余量。
@@ -37,6 +42,9 @@ func webRPCBodyLimit(method string) int64 {
 	case "SendMessage", "SendTrackedMessage", "SendTrackedMessageWithOptions",
 		"SendQueuedMessage", "SendTrackedQueuedMessage", "EditQueuedMessage":
 		return webAttachmentRequestBytes
+	case "ImportModelCapabilityPresets":
+		// JSON 中单个字节最多可写成六字节转义，再给数组和引号留余量。
+		return chat.ModelCapabilityCSVMaxBytes*6 + 1024
 	default:
 		return 128 << 20
 	}

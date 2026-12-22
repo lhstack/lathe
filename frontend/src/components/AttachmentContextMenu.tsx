@@ -13,6 +13,7 @@ import {
 import { isWeb } from '../api/web'
 import { backend } from '../api/backend'
 import type { AttachmentView } from '../types/chat'
+import { attachmentDownload, useDownload } from './DownloadProvider'
 
 /** 把 data URL 解成二进制，供剪贴板写入。 */
 async function dataUrlToBlob(dataUrl: string): Promise<Blob> {
@@ -57,16 +58,6 @@ export async function copyAttachmentPath(item: AttachmentView): Promise<void> {
   await navigator.clipboard.writeText(abs)
 }
 
-/** 另存为：用浏览器下载通道落一份到用户选择的位置。 */
-export function saveAttachment(item: Pick<AttachmentView, 'name'>, dataUrl: string): void {
-  const link = document.createElement('a')
-  link.href = dataUrl
-  link.download = item.name || 'attachment'
-  document.body.appendChild(link)
-  link.click()
-  document.body.removeChild(link)
-}
-
 /** 在系统文件管理器中定位附件。 */
 export async function revealAttachment(item: AttachmentView): Promise<void> {
   await backend.revealAttachment(item.path)
@@ -94,6 +85,7 @@ export function runAttachmentAction(
   item: AttachmentView,
   dataUrl: string,
   onError: (message: string) => void,
+  requestDownload: ReturnType<typeof useDownload>,
 ): void {
   const run = (task: () => Promise<void> | void) => {
     void Promise.resolve()
@@ -106,7 +98,7 @@ export function runAttachmentAction(
   if (key === 'copy-image') run(() => copyImage(item, dataUrl))
   if (key === 'copy-path') run(() => copyAttachmentPath(item))
   if (key === 'reveal') run(() => revealAttachment(item))
-  if (key === 'save') run(() => saveAttachment(item, dataUrl))
+  if (key === 'save') requestDownload(attachmentDownload(item, dataUrl))
 }
 
 /** 右键菜单的四项；缩略图与预览层共用同一份定义。 */
@@ -147,13 +139,14 @@ export default function AttachmentContextMenu({
   children,
   onError,
 }: ContextMenuProps) {
+  const requestDownload = useDownload()
   return (
     <Dropdown
       trigger={['contextMenu']}
       menu={{
         items: attachmentMenuItems(dataUrl),
         onClick: ({ key }) =>
-          runAttachmentAction(key as AttachmentActionKey, item, dataUrl, onError),
+          runAttachmentAction(key as AttachmentActionKey, item, dataUrl, onError, requestDownload),
       }}
     >
       {children}

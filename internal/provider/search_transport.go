@@ -22,10 +22,6 @@ type searchTransport struct {
 	base     http.RoundTripper
 }
 
-func searchClient(protocol string, base http.RoundTripper) *http.Client {
-	return &http.Client{Transport: searchTransport{protocol, base}}
-}
-
 func (t searchTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if req.Method != http.MethodPost {
 		return t.base.RoundTrip(req)

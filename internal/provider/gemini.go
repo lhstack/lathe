@@ -35,7 +35,7 @@ func newGeminiModel(ctx context.Context, creds Credentials) (model.ToolCallingCh
 	if err != nil {
 		return nil, fmt.Errorf("provider: create Gemini model: %w", err)
 	}
-	return cm, nil
+	return &cacheUsageModel{cm}, nil
 }
 
 // 2.5 使用 token 预算而非 level；最小档也要满足 Pro 的 128 token 下限。
@@ -185,9 +185,7 @@ func geminiClient(ctx context.Context, creds Credentials) (*genai.Client, error)
 		APIKey: creds.APIKey, Backend: genai.BackendGeminiAPI,
 		HTTPOptions: genai.HTTPOptions{BaseURL: base + "/", APIVersion: version},
 	}
-	if creds.WebSearch {
-		cfg.HTTPClient = searchClient(config.ProtocolGemini, http.DefaultTransport)
-	}
+	cfg.HTTPClient = modelHTTPClient(config.ProtocolGemini, creds.WebSearch, http.DefaultTransport)
 	client, err := genai.NewClient(ctx, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("provider: create Gemini client: %w", err)

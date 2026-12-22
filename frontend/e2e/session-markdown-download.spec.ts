@@ -12,7 +12,11 @@ for (const transport of ['wails', 'web'] as const) {
     await page.evaluate(({ filename, data }) => {
       const api = window.__e2eHandlers
       api.DownloadSessionMarkdown = async () => ({ name: filename, mimeType: 'text/markdown;charset=utf-8', data })
-      api.SaveSessionMarkdownDownload = async (_id, directory) => `${directory}/${filename}`
+      api.SaveSessionMarkdownDownload = async (_id, directory) => ({ path: `${directory}/${filename}`, conflictToken: 'md' })
+      let first = true
+      api.ResolveDownloadConflict = async () => {
+        if (first) { first = false; throw new Error('目标文件已变更') }
+      }
       api.BrowseDirectories = async (path) => ({
         path: path || '/home/test', parent: '/', dirs: [{ name: 'Downloads', path: '/home/test/Downloads' }],
       })
@@ -29,9 +33,16 @@ for (const transport of ['wails', 'web'] as const) {
       await button.click()
       await picker.getByRole('button', { name: /Downloads$/ }).click()
       await picker.getByRole('button', { name: '保存到此目录' }).click()
+      const confirm = page.getByRole('button', { name: '确认覆盖' })
+      await confirm.click()
+      await expect(picker).toContainText('保存下载失败：目标文件已变更')
+      await expect(picker.getByRole('textbox')).toHaveValue('/home/test/Downloads')
+      await picker.getByRole('button', { name: '保存到此目录' }).click()
+      await confirm.click()
       await expect(picker).toBeHidden()
       await expect(page.getByText(`已保存到：/home/test/Downloads/${filename}`)).toBeVisible()
-      expect(await calls()).toEqual([{ method: 'SaveSessionMarkdownDownload', args: ['e2e-session', '/home/test/Downloads'] }])
+      expect(await calls()).toEqual(Array(2).fill({ method: 'SaveSessionMarkdownDownload', args: ['e2e-session', '/home/test/Downloads'] }))
+      expect(await page.evaluate(() => window.__e2eCalls.filter(c => c.method === 'ResolveDownloadConflict').map(c => c.args))).toEqual([['md', true], ['md', true]])
     } else {
       const [download] = await Promise.all([page.waitForEvent('download'), button.click()])
       expect(download.suggestedFilename()).toBe(filename)

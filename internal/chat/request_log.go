@@ -41,7 +41,7 @@ func (t *requestTrace) configure(providerID string, creds provider.Credentials) 
 	t.Protocol, t.Model, t.Stream = creds.Protocol, creds.ModelName, &stream
 	t.ConfiguredMaxTokens, t.MaxTokens = creds.MaxOutputTokens, creds.OutputBudget()
 	t.redact = logRedactor(creds.APIKey, creds.BaseURL)
-	if creds.Protocol == config.ProtocolOpenAIResponses {
+	if config.IsResponsesProtocol(creds.Protocol) {
 		transport := creds.Responses.Transport
 		if transport == "" {
 			transport = config.TransportSSE
@@ -57,6 +57,7 @@ func (t *requestTrace) configure(providerID string, creds provider.Credentials) 
 func (s *Service) trackRequests(policy *provider.RetryPolicy, entry *requestTrace, providerID string, creds provider.Credentials) {
 	entry.configure(providerID, creds)
 	entry.Phase = "request"
+	policy.Observe = s.observeContext(entry.SessionID, creds.Protocol, entry.Detail, !creds.NonStreaming)
 	policy.OnAttempt = func(attempt int) {
 		entry.Attempt = attempt
 		s.recorder.Write(entry.Entry)

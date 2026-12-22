@@ -10,7 +10,7 @@ Agent 内核使用 `cloudwego/eino` 的 ADK 部分，供应商实现来自 `clou
 右栏只在这七个视图中的对话下出现。供应商与模型、MCP 服务器、技能包均在界面内管理，
 每个会话独立记录自己使用的供应商、模型与推理级别。
 
-**不提供数据库迁移**：旧库只做增量补列，不重建（`schemaVersion` 仅作记录，当前为 `13`）。
+**不提供数据库迁移**：旧库只做增量补列，不重建（`schemaVersion` 仅作记录，当前为 `18`）。
 表结构：`providers`、`models`、`sessions`（含 `pinned` / `archived` / `approval` / `work_dir` / 压缩字段）、
 `messages`、`approvals`。
 
@@ -444,7 +444,10 @@ profile 或 PID 定向清理进程，**不得批量 `Stop-Process msedge`**。
 - 「模型能力库」是独立导航页（含手机「更多」和 Ctrl+K），可按名称、模型 ID、别名做中英文不区分大小写的包含搜索，并分页、编辑预设。
 - SQLite `model_capability_catalog` 随应用初始化，用户编辑优先于内置预设。`SyncModels` 按模型 ID 不区分大小写匹配：精确 ID 优先，其次用远端 ID 包含的最长预设 ID 或别名；不改写远端 ID，也不覆盖已有 `models`。
   导入不受推理档位限制，命中预设只预填预算及当前协议可用的能力，不自动指定默认档。
-  编辑或删除预设后刷新供应商视图，已有模型的可选推理档位随之重新匹配，无需重新导入，不回写模型或历史会话。
+  新增只在模型 ID 未被可见预设占用时写入；批量导入按模型 ID（不区分大小写）新增或更新整条预设，不按别名匹配。UTF-8 CSV 必须保留导出模板的表头，整批校验后再在一个事务内写入；显式新增或导入可以恢复已删除的预设。
+  预设变更后刷新供应商视图，已有模型的可选推理档位随之重新匹配，无需重新导入，不回写模型或历史会话。CSV 模板与会话 Markdown 复用下载入口，桌面选目录且不覆盖同名文件，Web 直接下载。
+  模型 CSV 模板带一条填写完整的示例。桌面导入沿用 `DirectoryPicker` 的应用内文件模式，先选本机 CSV，再明确确认导入；取消不读取文件，不调用系统文件选择框。Web 仍由浏览器选取用户本机文件，不开放桌面文件路径绑定。
+  `native_tools` 列为按协议分组的工具名数组 JSON，例如 `{"deepseek-responses":["web_search","read_url"]}`。旧 `web_search_protocol` 列只补搜索；空对象表示明确不预填。预设只影响新导入，实际模型 ID 还要与 `config.NativeToolRules()` 取交集，不能因命中别名给网关模型加工具。
 
 - 供应商页（`pages/ProvidersPage.tsx`）是独立导航项，不是设置页的一节，布局是**可展开的列表**（不是左右两栏）：
   - 第一层 `.provider-row`：行首箭头 + 供应商名 + 模型数徒标 + Base URL host + 密钥状态；
@@ -499,6 +502,19 @@ profile 或 PID 定向清理进程，**不得批量 `Stop-Process msedge`**。
 - Anthropic 同步 `Generate` 显式设置 SDK 请求超时（默认 20 分钟），避免 SDK 按 `max_tokens`
   预估耗时而在发送前拒绝请求。外层取消和摘要总时限仍生效，不因同步模式降低预算。
 - OpenAI Chat Completions 使用 `max_completion_tokens`，Responses 使用 `max_output_tokens`。预算为 0 时沿用服务端默认值。
+
+### 供应商原生工具
+
+- `models.capabilities` 独立声明 `web_search` / `read_url`；原生工具还需通过协议和真实模型 ID 校验。`NativeToolRules` 用于新建模型和预设，`ProviderModelView` 提供 `supportedNativeTools` 和 `nativeToolsOnly`。不向前端提供密钥或协议回放原文。
+- 会话 `enabled_native_tools` 是名称数组 JSON，空串仅兼容旧 `web_search`，`[]` 表示全部关闭。新会话默认关闭。一个可用工具直接切换，多个工具共用入口、独立开关；切换模型只发送当前可用的交集。
+- `SetSessionNativeTools` 保存后续偏好；`TurnOptions.nativeTools` 按值固定发送、排队和重做的授权，旧 `webSearch` 只代表搜索。引导按执行 ID 沿用当前轮，排队编辑不改授权。摘要、子代理、媒体子请求和任务自动续跑不继承主轮工具。
+
+### DeepSeek 官方 Responses
+
+- 供应商使用 `deepseek-responses`，默认 `https://api.deepseek.com`，复用 OpenAI Go SDK 的 HTTP 与 SSE；不下发 OpenAI 的缓存扩展、加密推理或 WebSocket 选项。
+- `deepseek-flash` 按本轮授权分别声明 `deepseek_web_search`、`deepseek_read_url`，`deepseek-v4-pro` 只声明 `web_search`。任一原生工具开启时不注册本地函数；全部关闭时保留普通函数工具。
+- Flash 开启推理且同时声明两项时提示深度搜索；只读指定链接可关闭搜索、保留读取，不自动调整用户选择。网页由供应商处理，不在本地抓取或解码；`web_search_call` 和签名只在 SQLite 保存并按同一协议回放，界面只取步骤、页面和引用。
+- 只按终态 `usage.server_tool_use` 中的 `tool_search`、`tool_fetch`、`tool_image_search` 分别统计搜索、网页抓取与图片搜索；不根据步骤或引用推算，不把未上报算为零。失败和截断回合补记实际报告的次数。
 
 ## 离线 Mock 供应商约定
 
@@ -777,7 +793,7 @@ PowerShell 里写 `ls -la`、在 cmd 里写 `$(...)`：两边都跑不起来，�
 
 ## 多模态约定（元数据 + 动态工具 + 中间件注入）
 
-以下约定适用于启用本地工具的普通对话，不改变「仅联网搜索」模式。**不要把 base64 拼进消息正文**。
+以下约定适用于启用本地工具的普通对话，不改变仅使用供应商原生联网工具的模式。**不要把 base64 拼进消息正文**。
 
 普通文件与媒体都先发清单，只有媒体需要中间件注入：
 
@@ -1319,7 +1335,7 @@ Web 附件 RPC 另设 320 MiB 的整请求上限（包含 Base64、JSON 和正�
 ## 排队、引导与挂起交互
 
 - **普通 Enter 忙时排队，⌘/Ctrl+Enter 忙时直接引导**，空闲时都立即发送。引导一次提交，
-  联网搜索授权随消息保留。已有等待项仍可点「引导」调用 `SteerQueuedMessage`。
+  原生工具授权快照随消息保留。已有等待项仍可点「引导」调用 `SteerQueuedMessage`。
   两种引导都在同一把锁内先插到队首并标记当前回合停止，再解锁取消该回合。
 - **队列快照必须随事件推全量**：`events.Queued.Items` 带内容与 `localId`，
   前端才能渲染可展开的排队列表（只给 `pending` 数字无法渲染）。
@@ -1366,7 +1382,7 @@ Web 附件 RPC 另设 320 MiB 的整请求上限（包含 Base64、JSON 和正�
   删完必须 `emitQueue` 重推快照（队列是纯内存态，不同步会留着已删条目）。
 - **编辑是原地替换，不是删了重发**：`chat.Service.EditQueued`（→ `App.EditQueuedMessage`）
   只换 `Content` 与 `Files`，`LocalID` / `CreatedAt` / `Steer` 全部保留——
-  保留原来的队列位置和本轮联网搜索选项。
+  保留原来的队列位置和本轮原生工具授权快照。
   附件是**整组替换**而非增量合并：用户删掉的图不能因「后端没收到删除信号」而复活。
   与首次发送一样，正文和附件至少提供一项。入队、引导和编辑都要先用 `attachments.Validate` 校验编码、非空和单文件大小，
   校验失败不得改队列或打断当前回合。

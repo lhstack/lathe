@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -11,6 +12,7 @@ import (
 func TestLoadDefaultsToPrivateHomeDirectory(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home) // os.UserHomeDir 在 Windows 使用 USERPROFILE。
 	t.Setenv("AGENT_DATA_DIR", "")
 	t.Setenv("AGENT_WORK_DIR", "")
 	cfg, err := Load()
@@ -30,7 +32,8 @@ func TestLoadDefaultsToPrivateHomeDirectory(t *testing.T) {
 	if err != nil {
 		t.Fatalf("default work dir was not created: %v", err)
 	}
-	if got := info.Mode().Perm(); got != 0o700 {
+	// Windows 的 os.FileMode 不表示 POSIX 目录权限。
+	if got := info.Mode().Perm(); runtime.GOOS != "windows" && got != 0o700 {
 		t.Fatalf("default work dir mode = %04o, want 0700", got)
 	}
 	override := filepath.Join(home, "existing-lathe")
@@ -60,7 +63,7 @@ func TestProtocolNormalizesEmptyToOpenAIChat(t *testing.T) {
 
 // TestIsValidProtocol 验证协议是白名单：只有明确登记的取值合法。
 func TestIsValidProtocol(t *testing.T) {
-	for _, protocol := range []string{"", ProtocolOpenAIChat, ProtocolAnthropic, ProtocolOpenAIResponses, ProtocolGemini} {
+	for _, protocol := range []string{"", ProtocolOpenAIChat, ProtocolAnthropic, ProtocolOpenAIResponses, ProtocolDeepSeekResponses, ProtocolGemini} {
 		if !IsValidProtocol(protocol) {
 			t.Fatalf("IsValidProtocol(%q) = false, want true", protocol)
 		}

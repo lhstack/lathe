@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import {
   Input,
   Checkbox,
@@ -27,25 +27,53 @@ import {
   CloudDownloadOutlined,
   InfoCircleOutlined,
 } from '@ant-design/icons'
-import { backend, type ProviderModel, type ProviderView, type ResponsesOptions } from '../api/backend'
+import { backend, type NativeToolRule, type ProviderModel, type ProviderView, type ResponsesOptions } from '../api/backend'
+import { matchingTools, modelCapabilities, modelTools, supportedCapabilities } from '../lib/nativeTools'
 import { actionError } from '../lib/errors'
 import {
   REASONING_LABELS,
   CAPABILITY_LABELS,
   PROTOCOL_HINTS,
   PROTOCOL_LABELS,
-  parseCapabilities,
   protocolLabel,
   reasoningHint,
 } from '../components/labels'
-import { CapabilityField } from '../components/CapabilityPicker'
+import CapabilityPicker, { CapabilityField } from '../components/CapabilityPicker'
 import { ProviderModelTable, RemoteModelModal, type ModelChoice } from './ProviderModels'
 
 const { Text } = Typography
 
+// confirm 的 content 是静态节点。ID 和工具必须由同一个子组件维护，避免改 ID 后仍提交隐藏的权限。
+function NewModelFields({ protocol, gateway, rules, onChange, children }: {
+  gateway: boolean
+  protocol: string
+  rules: NativeToolRule[]
+  onChange: (names: string[], caps: string[]) => void
+  children: ReactNode
+}) {
+  const [ids, setIds] = useState<string[]>([])
+  const [caps, setCaps] = useState(['text'])
+  const update = (names: string[], values: string[]) => {
+    const next = supportedCapabilities(values, matchingTools(rules, protocol, names, gateway))
+    setIds(names)
+    setCaps(next)
+    onChange(names, next)
+  }
+  return <Space direction="vertical" style={{ width: '100%' }} size={8}>
+    <Input.TextArea autoFocus rows={4} aria-label="模型 ID"
+      placeholder={'模型 ID，一行一个，例如\ngpt-4o-mini\ngpt-4o'}
+      onChange={e => update(e.target.value.split('\n').map(name => name.trim()).filter(Boolean), caps)} />
+    {children}
+    {ids.length > 1 && <Text type="secondary">仅列出所有输入模型都支持的原生工具。</Text>}
+    {gateway && <Text type="secondary">自定义 ID 使用 DeepSeek Flash 工具格式，请仅勾选网关支持的工具。</Text>}
+    <CapabilityPicker value={caps} tools={matchingTools(rules, protocol, ids, gateway)} onChange={next => update(ids, next)} />
+  </Space>
+}
+
 const protocolURLs: Record<string, string> = {
   'openai-chat': 'https://api.openai.com/v1',
   'openai-responses': 'https://api.openai.com/v1',
+  'deepseek-responses': 'https://api.deepseek.com',
   anthropic: 'https://api.anthropic.com',
   gemini: 'https://generativelanguage.googleapis.com',
 }
@@ -212,7 +240,7 @@ export default function ProvidersPage({ onChanged }: Props) {
         <Space direction="vertical" style={{ width: '100%' }} size={8}>
           <Input
             autoFocus
-            placeholder="名称，例如 OpenAI / Gemini / 本地 Ollama / Anthropic"
+            placeholder="名称，例如 DeepSeek / OpenAI / Gemini / Anthropic"
             onChange={(e) => {
               name = e.target.value
             }}
@@ -482,8 +510,15 @@ export default function ProvidersPage({ onChanged }: Props) {
    * 一个端点常有同族多个模型（如 gpt-4o / gpt-4o-mini），
    * 一次一个弹窗加太慢，这里按行拆分逐个创建。
    */
-  const handleAddModels = (provider: ProviderView) => {
-    let raw = ''
+  const handleAddModels = async (provider: ProviderView) => {
+    let rules: NativeToolRule[]
+    try {
+      rules = await backend.nativeToolRules()
+    } catch (err) {
+      message.error(actionError('加载原生工具选项失败', err))
+      return
+    }
+    let names: string[] = []
     let label = ''
     let contextWindow = 64000
     // 保留 0，由后端根据协议选择默认预算。
@@ -494,15 +529,10 @@ export default function ProvidersPage({ onChanged }: Props) {
       title: `为「${provider.name}」添加模型`,
       width: 540,
       content: (
-        <Space direction="vertical" style={{ width: '100%' }} size={8}>
-          <Input.TextArea
-            autoFocus
-            rows={4}
-            placeholder={'模型 ID，一行一个，例如\ngpt-4o-mini\ngpt-4o'}
-            onChange={(e) => {
-              raw = e.target.value
-            }}
-          />
+        <NewModelFields protocol={provider.protocol} gateway={!!provider.nativeToolGateway} rules={rules} onChange={(ids, next) => {
+          names = ids
+          capabilities = next
+        }}>
           <Input
             placeholder="显示名称（可选，留空则与模型 ID 相同）"
             onChange={(e) => {
@@ -531,21 +561,11 @@ export default function ProvidersPage({ onChanged }: Props) {
           <Text style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
             {outputBudgetHint(provider.protocol)}输出预算是思考、正文与工具参数共享的总额。
           </Text>
-          <CapabilityField
-            initialValue={capabilities}
-            onChange={(next) => {
-              capabilities = next
-            }}
-          />
-        </Space>
+        </NewModelFields>
       ),
       okText: '添加',
       cancelText: '取消',
       onOk: async () => {
-        const names = raw
-          .split('\n')
-          .map((item) => item.trim())
-          .filter(Boolean)
         if (names.length === 0) {
           message.warning('模型 ID 必填')
           throw new Error('model name required')
@@ -574,7 +594,7 @@ export default function ProvidersPage({ onChanged }: Props) {
     let contextWindow = model.contextWindow
     let maxOutputTokens = model.maxOutputTokens
     let reasoning = model.reasoning
-    let capabilities = parseCapabilities(model.capabilities)
+    let capabilities = modelCapabilities(model)
     const levels = model.reasoningLevels
     const invalidReasoning = !!reasoning && !levels.includes(reasoning)
     modal.confirm({
@@ -628,7 +648,9 @@ export default function ProvidersPage({ onChanged }: Props) {
               reasoning = value
             }}
           />
+          {provider.nativeToolGateway && <Text type="secondary">自定义 ID 使用 DeepSeek Flash 工具格式，请仅勾选网关支持的工具。</Text>}
           <CapabilityField
+            tools={modelTools(model)}
             initialValue={capabilities}
             onChange={(next) => {
               capabilities = next
@@ -727,9 +749,9 @@ export default function ProvidersPage({ onChanged }: Props) {
             </span>
           </div>
           <div className="detail-row">
-            <span className="detail-key">输入模态</span>
+            <span className="detail-key">模型能力</span>
             <span className="detail-value">
-              {parseCapabilities(model.capabilities)
+              {modelCapabilities(model)
                 .map((item) => CAPABILITY_LABELS[item] ?? item)
                 .join(' · ') || '文本'}
             </span>

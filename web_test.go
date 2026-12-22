@@ -52,7 +52,15 @@ func TestWebHandlerScopesAPIToTokenAndOrigin(t *testing.T) {
 	if err := json.Unmarshal([]byte(body), &protocols); err != nil || len(protocols) == 0 {
 		t.Fatalf("Protocols body=%q err=%v", body, err)
 	}
-	for _, method := range []string{"Quit", "RevealWorkspace", "RevealWorkspaceEntry", "OpenExternalURL", "SaveFileSystemDownload", "SaveWorkspaceDownload", "SavePreviewDownload", "SaveSessionMarkdownDownload"} {
+	// 目录快捷入口只返回宿主路径，不开放桌面版的文件读取接口。
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	status, body = call("https://"+host, "Bearer secret", "DesktopDirectory")
+	var desktop string
+	if status != http.StatusOK || json.Unmarshal([]byte(body), &desktop) != nil || desktop == "" {
+		t.Fatalf("DesktopDirectory did not return a path, status=%d", status)
+	}
+	for _, method := range []string{"Quit", "RevealWorkspace", "RevealWorkspaceEntry", "OpenExternalURL", "SaveFileSystemDownload", "SaveWorkspaceDownload", "SavePreviewDownload", "SaveSessionMarkdownDownload", "SaveModelCapabilityTemplateDownload", "SaveAttachmentDownload", "ResolveDownloadConflict", "BrowseModelCapabilityCSV", "ImportModelCapabilityPresetFile"} {
 		if status, _ := call("https://"+host, "Bearer secret", method); status != http.StatusNotFound {
 			t.Fatalf("%s must not be exposed, status=%d", method, status)
 		}
@@ -271,5 +279,54 @@ func TestWebMarkdownDownloadReturnsUTF8Content(t *testing.T) {
 	if err != nil || download.Name != "会话_摘要.md" || download.MimeType != "text/markdown;charset=utf-8" ||
 		!strings.Contains(string(got), "## 助手\n\n你好") || strings.Contains(string(got), "内部思考") {
 		t.Fatalf("download: name = %q, mime = %q, content = %q, err = %v", download.Name, download.MimeType, got, err)
+	}
+}
+
+func TestWebModelCapabilityPresetsCreateImportAndDownload(t *testing.T) {
+	app, _ := newTestApp(t)
+	handler, err := webHandler(app, "secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := func(method, token string, args []any, want int) []byte {
+		t.Helper()
+		body, err := json.Marshal(args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "https://lathe.example/api/call/"+method, strings.NewReader(string(body)))
+		req.Header.Set("Origin", "https://lathe.example")
+		req.Header.Set("Authorization", "Bearer "+token)
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		if w.Code != want {
+			t.Fatalf("%s: HTTP %d, want %d: %s", method, w.Code, want, w.Body.String())
+		}
+		return w.Body.Bytes()
+	}
+	var download struct{ Name, MimeType, Data string }
+	if err := json.Unmarshal(call("DownloadModelCapabilityTemplate", "secret", []any{}, 200), &download); err != nil {
+		t.Fatal(err)
+	}
+	data, err := base64.StdEncoding.DecodeString(download.Data)
+	if err != nil || !strings.HasPrefix(string(data), "\ufeffmodel_id,") || download.Name != "model-capability-template.csv" {
+		t.Fatalf("unexpected template: %+v, %v", download, err)
+	}
+	args := []any{store.ModelCapabilityPreset{ModelID: "web-example", Label: "新增", ContextWindow: 64000}}
+	call("CreateModelCapabilityPreset", "wrong", args, 401)
+	call("CreateModelCapabilityPreset", "secret", args, 200)
+	if got := call("CreateModelCapabilityPreset", "secret", args, 400); !strings.Contains(string(got), "已存在") {
+		t.Fatalf("unexpected duplicate error: %s", got)
+	}
+	var result store.ModelCapabilityImportResult
+	csv := string(data) + "web-example,更新,,64000,,,,\nadded,新增,,64000,,,,\n"
+	if err := json.Unmarshal(call("ImportModelCapabilityPresets", "secret", []any{csv}, 200), &result); err != nil ||
+		result != (store.ModelCapabilityImportResult{Added: 2, Updated: 1}) {
+		t.Fatalf("unexpected import: %+v, %v", result, err)
+	}
+	call("DeleteModelCapabilityPresets", "secret", []any{[]string{"deepseek-flash"}}, 200)
+	call("SyncModelCapabilityPresets", "wrong", []any{}, 401)
+	if err := json.Unmarshal(call("SyncModelCapabilityPresets", "secret", []any{}, 200), &result); err != nil || result.Added != 1 || result.Updated < 1 {
+		t.Fatalf("unexpected default preset sync: %+v, %v", result, err)
 	}
 }

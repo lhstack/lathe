@@ -97,6 +97,9 @@ func responseAssistantInput(msg *schema.Message, persistent bool) []responses.Re
 	}
 	for _, call := range msg.ToolCalls {
 		meta, _ := call.Extra[responseReplayKey].(store.ToolReplay)
+		if meta.Protocol != "" {
+			meta = store.ToolReplay{}
+		}
 		replay(meta.Reasoning)
 		item := responses.ResponseInputItemParamOfFunctionCall(call.Function.Arguments, call.ID, call.Function.Name)
 		if meta.ResponseItemID != "" {
@@ -285,14 +288,15 @@ func responseMessage(result *responses.Response, persistent bool) (*schema.Messa
 		}
 	}
 	msg.ReasoningContent = strings.Join(summaries, "\n")
-	msg.Extra = responseUsageExtra(result)
+	read, write := responseCache(result.Usage)
+	msg.Extra = responseUsageExtra(result, read != nil, write)
 	if persistent && len(pending) != 0 {
 		msg.Extra[responseTailKey] = pending
 	}
 	usage := result.Usage
 	msg.ResponseMeta = &schema.ResponseMeta{FinishReason: "stop", Usage: &schema.TokenUsage{
 		PromptTokens: int(usage.InputTokens), CompletionTokens: int(usage.OutputTokens), TotalTokens: int(usage.TotalTokens),
-		PromptTokenDetails:      schema.PromptTokenDetails{CachedTokens: int(usage.InputTokensDetails.CachedTokens)},
+		PromptTokenDetails:      promptDetails(read, write),
 		CompletionTokensDetails: schema.CompletionTokensDetails{ReasoningTokens: int(usage.OutputTokensDetails.ReasoningTokens)},
 	}}
 	if len(msg.ToolCalls) > 0 {

@@ -100,6 +100,53 @@ func TestSessionWebSearchSurvivesReopen(t *testing.T) {
 	}
 }
 
+func TestNativeToolUpgradeDoesNotGrantReadURL(t *testing.T) {
+	ctx, dir := t.Context(), t.TempDir()
+	st, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := st.CreateSession(ctx, Session{ID: "old", WebSearch: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.ExecContext(ctx, `ALTER TABLE sessions DROP COLUMN enabled_native_tools`); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	upgraded, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upgraded.Close()
+	check := func(want config.NativeTools) {
+		t.Helper()
+		sess, err := upgraded.GetSession(ctx, "old")
+		if err != nil || sess.EnabledNativeTools != want || sess.WebSearch != (want&config.NativeSearch != 0) {
+			t.Fatalf("session = %+v, %v", sess, err)
+		}
+		list, err := upgraded.ListSessions(ctx)
+		if err != nil || len(list) != 1 || list[0].EnabledNativeTools != want {
+			t.Fatalf("list = %+v, %v", list, err)
+		}
+	}
+	check(config.NativeSearch)
+	if err := upgraded.SetSessionNativeTools(ctx, "old", config.NativeReadURL); err != nil {
+		t.Fatal(err)
+	}
+	check(config.NativeReadURL)
+	if err := upgraded.SetSessionNativeTools(ctx, "old", 0); err != nil {
+		t.Fatal(err)
+	}
+	// 显式 [] 优先于旧字段，即使旧客户端把旧列写回 1。
+	if _, err := upgraded.db.ExecContext(ctx, `UPDATE sessions SET web_search=1 WHERE id='old'`); err != nil {
+		t.Fatal(err)
+	}
+	check(0)
+}
+
 // newTestStore 在临时目录创建独立数据库。
 func newTestStore(t *testing.T) *Store {
 	t.Helper()
@@ -831,7 +878,7 @@ func TestResponsesLegacyMessagesKeepHistoryAndUnknownUsage(t *testing.T) {
 		t.Fatal(err)
 	}
 	// 只在测试临时库中构造旧表，模拟已有历史后升级。
-	for _, column := range []string{"cache_write_tokens", "cache_write_30m", "cache_write_12h", "web_search_requests", "cache_diagnostic", "usage_inherited", "response_tail"} {
+	for _, column := range []string{"cache_write_tokens", "cache_write_30m", "cache_write_12h", "web_search_requests", "web_fetch_requests", "image_search_requests", "cache_diagnostic", "usage_inherited", "response_tail"} {
 		if _, err := st.db.ExecContext(ctx, "ALTER TABLE messages DROP COLUMN "+column); err != nil {
 			t.Fatal(err)
 		}
@@ -849,8 +896,39 @@ func TestResponsesLegacyMessagesKeepHistoryAndUnknownUsage(t *testing.T) {
 		t.Fatalf("legacy history: %+v, %v", rows, err)
 	}
 	u, err := upgraded.UsageTotalsAll(ctx)
-	if err != nil || u.PromptTokens != 14 || u.WebSearchRequests != nil || u.CacheWriteTokens != nil || u.CacheWrite30m != nil || u.CacheWrite12h != nil {
+	if err != nil || u.PromptTokens != 14 || u.WebSearchRequests != nil || u.WebFetchRequests != nil || u.ImageSearchRequests != nil || u.CacheWriteTokens != nil || u.CacheWrite30m != nil || u.CacheWrite12h != nil {
 		t.Fatalf("legacy usage: %+v, %v", u, err)
+	}
+	search, fetch, image := int64(2), int64(5), int64(0)
+	counts := ResponseCounters{WebSearchRequests: &search, WebFetchRequests: &fetch, ImageSearchRequests: &image}
+	if _, err := upgraded.AppendMessage(ctx, Message{ID: "after", SessionID: "s", Role: "assistant", Content: "网页", ResponseCounters: counts}); err != nil {
+		t.Fatal(err)
+	}
+	check := func(c ResponseCounters) {
+		t.Helper()
+		if c.WebSearchRequests == nil || *c.WebSearchRequests != search || c.WebFetchRequests == nil || *c.WebFetchRequests != fetch || c.ImageSearchRequests == nil || *c.ImageSearchRequests != image {
+			t.Fatalf("unexpected counters: %+v", c)
+		}
+	}
+	if rows, err := upgraded.ListMessages(ctx, "s"); err != nil || len(rows) != 2 {
+		t.Fatalf("messages: %v, %v", rows, err)
+	} else {
+		check(rows[1].ResponseCounters)
+	}
+	if session, err := upgraded.UsageTotals(ctx, "s"); err != nil {
+		t.Fatal(err)
+	} else {
+		check(session.ResponseCounters)
+	}
+	if all, err := upgraded.UsageTotalsAll(ctx); err != nil {
+		t.Fatal(err)
+	} else {
+		check(all.ResponseCounters)
+	}
+	if bySession, err := upgraded.UsageBySession(ctx, 0); err != nil || len(bySession) != 1 {
+		t.Fatalf("by session: %v, %v", bySession, err)
+	} else {
+		check(bySession[0].ResponseCounters)
 	}
 }
 

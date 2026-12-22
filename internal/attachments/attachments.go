@@ -22,6 +22,7 @@ import (
 	"github.com/google/uuid"
 
 	"lathe/internal/config"
+	"lathe/internal/fileops"
 	"lathe/internal/store"
 )
 
@@ -126,6 +127,29 @@ func (s *Store) DataURL(item store.Attachment) (string, error) {
 		return "", err
 	}
 	return "data:" + item.MimeType + ";base64," + base64.StdEncoding.EncodeToString(data), nil
+}
+
+// PlanDownload 历史附件从存储路径流式复制，只有草稿和待发送附件才从 data URL 解码。
+func (s *Store) PlanDownload(name, rel, dataURL string) (fileops.Download, error) {
+	if rel == "" {
+		return fileops.StreamDownload(name, "application/octet-stream", func(out io.Writer) error {
+			_, err := decodeBase64To(out, dataURL)
+			return err
+		}), nil
+	}
+	abs, err := s.absPath(rel)
+	if err != nil || filepath.Dir(abs) != filepath.Join(s.dataDir, "attachments") || dataURL != "" {
+		return fileops.Download{}, errors.New("附件路径无效")
+	}
+	dir, err := os.Lstat(filepath.Dir(abs))
+	if err != nil || !dir.IsDir() {
+		return fileops.Download{}, errors.New("附件目录不可用")
+	}
+	info, err := os.Lstat(abs)
+	if err != nil || !info.Mode().IsRegular() {
+		return fileops.Download{}, errors.New("附件文件不可用")
+	}
+	return fileops.NamedFileDownload(name, abs, config.MaxAttachmentBytes), nil
 }
 
 // Remove 删除一个附件的文件。文件已不存在不算错误：删除消息时允许重复清理。

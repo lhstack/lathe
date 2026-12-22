@@ -31,6 +31,18 @@
           { ...model, id: 'test-claude-id', providerId: 'p2', name: 'claude-test-model', label: 'Claude 测试', reasoningLevels: ['none', 'low', 'medium', 'high'] },
         ] })
       }
+      const nativeMode = new URLSearchParams(location.search).get('nativeTools')
+      if (nativeMode) {
+        providers[0].protocol = 'deepseek-responses'
+        providers[0].nativeToolGateway = true
+        Object.assign(model, {
+          name: nativeMode === 'pro' ? 'deepseek-v4-pro' : 'deepseek-flash',
+          reasoning: 'high', reasoningLevels: ['none', 'low', 'high', 'max'],
+          capabilities: nativeMode === 'none' ? 'text' : nativeMode === 'read' ? 'text,read_url' : 'text,web_search,read_url',
+          supportedNativeTools: nativeMode === 'pro' ? ['web_search'] : ['web_search', 'read_url'], nativeToolsOnly: true,
+        })
+        Object.assign(session, { reasoning: 'high', enabledNativeTools: [] })
+      }
       const sessions = [session]
       if (new URLSearchParams(location.search).has('switchSessions')) {
         sessions.push({ ...session, id: 'second-session', title: '另一段长对话', updatedAt: now - 60000 })
@@ -166,6 +178,19 @@
       }
       const handlers = {
         ListProviders: async () => providers,
+        NativeToolRules: async () => [
+          ...['openai-chat', 'openai-responses', 'anthropic', 'gemini'].map(protocol => ({ protocol, tools: ['web_search'] })),
+          { protocol: 'deepseek-responses', models: ['deepseek-flash'], tools: ['web_search', 'read_url'] },
+          { protocol: 'deepseek-responses', models: ['deepseek-v4-pro'], tools: ['web_search'] },
+          { protocol: 'deepseek-responses', gatewayOnly: true, tools: ['web_search', 'read_url'] },
+        ],
+        SetSessionNativeTools: async (id, tools) => {
+          if (new URLSearchParams(location.search).has('failSearchSave')) throw new Error('无法写入会话')
+          const item = sessions.find(entry => entry.id === id)
+          if (!item) throw new Error('会话不存在')
+          item.enabledNativeTools = [...tools]
+          item.webSearch = tools.includes('web_search')
+        },
         ListSessions: async () => sessions.map((item) => ({ ...item })),
         SetSessionWebSearch: async (id, enabled) => {
           if (new URLSearchParams(location.search).has('failSearchSave')) throw new Error('无法写入会话')

@@ -5,17 +5,40 @@ import (
 	"sync"
 
 	"lathe/internal/events"
+	"lathe/internal/store"
 )
 
 // searchTurn 只属于一次 run。同一问题重新生成时也会新建，旧流的迟到回调不能串轮。
 type searchTurn struct {
-	mu        sync.Mutex
-	sessionID string
-	userSeq   int64
-	emitter   Emitter
-	records   []events.SearchRecord
-	segment   int
-	closed    bool
+	mu          sync.Mutex
+	sessionID   string
+	userSeq     int64
+	emitter     Emitter
+	records     []events.SearchRecord
+	failedUsage store.ResponseCounters
+	segment     int
+	closed      bool
+}
+
+// 失败/截断也可能有已完成的供应商调用，重试撤回文字不应撤回这些次数。
+func (t *searchTurn) observeFailedUsage(c store.ResponseCounters) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closed {
+		return
+	}
+	add := func(total **int64, value *int64) {
+		if value == nil {
+			return
+		}
+		if *total == nil {
+			*total = new(int64)
+		}
+		**total += *value
+	}
+	add(&t.failedUsage.WebSearchRequests, c.WebSearchRequests)
+	add(&t.failedUsage.WebFetchRequests, c.WebFetchRequests)
+	add(&t.failedUsage.ImageSearchRequests, c.ImageSearchRequests)
 }
 
 func (t *searchTurn) event(record events.SearchRecord) events.Search {

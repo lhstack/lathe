@@ -2,7 +2,8 @@ import { memo, useCallback, useLayoutEffect, useRef, useState, type ReactNode } 
 import { Button, Checkbox, Input, Modal, Tag, Tooltip } from 'antd'
 import { DeleteOutlined, EditOutlined, InfoCircleOutlined, SearchOutlined } from '@ant-design/icons'
 import type { ProviderModel } from '../api/backend'
-import { CAPABILITY_HINTS, CAPABILITY_LABELS, REASONING_LABELS, parseCapabilities } from '../components/labels'
+import { CAPABILITY_HINTS, CAPABILITY_LABELS, REASONING_LABELS } from '../components/labels'
+import { modelCapabilities } from '../lib/nativeTools'
 
 interface ModelActions {
   defaultOutputHint: string
@@ -68,7 +69,7 @@ const ModelRow = memo(function ModelRow({ model, checked, choose, defaultOutputH
   checked: boolean
   choose: (models: ModelChoice[], checked: boolean) => void
 }) {
-  const capabilities = parseCapabilities(model.capabilities)
+  const capabilities = modelCapabilities(model)
   const capabilityTitle = capabilities
     .map((item) => `${CAPABILITY_LABELS[item] ?? item}：${CAPABILITY_HINTS[item] ?? ''}`)
     .join('\n') || '未声明'

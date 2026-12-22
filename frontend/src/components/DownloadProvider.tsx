@@ -1,12 +1,12 @@
 import { createContext, useCallback, useContext, useState, type ReactNode } from 'react'
 import { App as AntApp } from 'antd'
-import { backend, type WorkspaceDownload } from '../api/backend'
+import { backend, type SaveResult, type WorkspaceDownload } from '../api/backend'
 import { isWeb } from '../api/web'
 import { actionError } from '../lib/errors'
 import DirectoryPicker from './DirectoryPicker'
 
 interface DownloadJob {
-  save: (directory: string) => Promise<string>
+  save: (directory: string) => Promise<SaveResult>
   browser: () => Promise<void>
 }
 
@@ -17,13 +17,17 @@ function downloadInBrowser({ name, mimeType, data }: WorkspaceDownload) {
   const bytes = new Uint8Array(raw.length)
   for (let i = 0; i < raw.length; i += 1) bytes[i] = raw.charCodeAt(i)
   const url = URL.createObjectURL(new Blob([bytes], { type: mimeType || 'application/octet-stream' }))
+  clickDownload(name, url)
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
+function clickDownload(name: string, url: string) {
   const anchor = document.createElement('a')
   anchor.href = url
   anchor.download = name || 'download'
   document.body.appendChild(anchor)
   anchor.click()
   anchor.remove()
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
 export function fileSystemDownload(paths: string[]): DownloadJob {
@@ -59,9 +63,25 @@ export function sessionMarkdownDownload(sessionId: string): DownloadJob {
   }
 }
 
+export function modelCapabilityTemplateDownload(): DownloadJob {
+  return {
+    save: (directory) => backend.saveModelCapabilityTemplateDownload(directory),
+    browser: async () => downloadInBrowser(await backend.downloadModelCapabilityTemplate()),
+  }
+}
+
+export function attachmentDownload(item: { name?: string; path?: string }, dataUrl: string): DownloadJob {
+  const name = item.name || 'attachment'
+  const path = item.path || ''
+  return {
+    save: directory => backend.saveAttachmentDownload(name, path, path ? '' : dataUrl, directory),
+    browser: async () => clickDownload(name, dataUrl),
+  }
+}
+
 /** 整个桌面应用只挂一个目录弹窗；来源菜单或虚拟消息行卸载不影响已发起的下载。 */
 export function DownloadProvider({ children }: { children: ReactNode }) {
-  const { message } = AntApp.useApp()
+  const { message, modal } = AntApp.useApp()
   const [job, setJob] = useState<DownloadJob | null>(null)
   const [lastDirectory, setLastDirectory] = useState('')
   const request = useCallback((next: DownloadJob) => {
@@ -84,7 +104,20 @@ export function DownloadProvider({ children }: { children: ReactNode }) {
       confirmErrorTitle="保存下载失败"
       onCancel={() => setJob(null)}
       onConfirm={async (directory) => {
-        const path = await job.save(directory)
+        const { path, conflictToken } = await job.save(directory)
+        if (conflictToken) {
+          const overwrite = await modal.confirm({
+            title: '文件已存在，是否覆盖？',
+            centered: true, zIndex: 1210, width: 480,
+            content: <>
+              <p style={{ overflowWrap: 'anywhere', maxHeight: '30dvh', overflowY: 'auto' }}>{path}</p>
+              覆盖将替换原文件，无法撤销。取消后可选择其他目录。
+            </>,
+            okText: '确认覆盖', okButtonProps: { danger: true }, cancelText: '取消', autoFocusButton: 'cancel',
+          })
+          await backend.resolveDownloadConflict(conflictToken, overwrite)
+          if (!overwrite) return
+        }
         setLastDirectory(directory)
         setJob(null)
         message.success(`已保存到：${path}`)

@@ -20,6 +20,7 @@ export const APPROVAL_HINTS: Record<string, string> = {
 export const PROTOCOL_LABELS: Record<string, string> = {
   'openai-chat': 'OpenAI 兼容（chat completions）',
   'openai-responses': 'OpenAI Responses',
+  'deepseek-responses': 'DeepSeek Responses',
   gemini: 'Google Gemini',
   anthropic: 'Anthropic Messages',
 }
@@ -28,6 +29,7 @@ export const PROTOCOL_LABELS: Record<string, string> = {
 export const PROTOCOL_HINTS: Record<string, string> = {
   'openai-chat': '适配 OpenAI 与绝大多数兼容网关，推理用 reasoning_effort',
   'openai-responses': '使用 /responses，推理用 reasoning.effort，历史由本地管理',
+  'deepseek-responses': '官方或兼容网关的 /responses（SSE）。第三方自定义模型 ID 可按 Flash 格式配置联网工具，请先确认网关支持',
   gemini: '原生 Gemini API（默认 v1beta），使用 API Key，不是 OpenAI 兼容端点',
   anthropic: '官方 Anthropic 端点，推理是「thinking 开关 + output_config.effort」',
 }
@@ -89,6 +91,7 @@ export const CAPABILITY_LABELS: Record<string, string> = {
   video: '视频',
   audio: '音频',
   web_search: '联网搜索',
+  read_url: '读取链接',
 }
 
 /** 模态的功能说明，供模型弹窗提示。 */
@@ -96,7 +99,8 @@ export const CAPABILITY_HINTS: Record<string, string> = {
   text: '纯文本输入，所有模型都具备',
   image: 'read_img：按需查看附件或工作区图片',
   video: 'read_video：Responses 会临时上传 MP4，单独计费，分析后请求删除',
-  web_search: '在输入框按需开启，需模型与服务商支持，可能额外计费',
+  web_search: '允许模型按需搜索网页，需在会话中另行开启',
+  read_url: '允许模型读取消息中的链接，需在会话中另行开启',
   audio: 'read_audio：按需收听附件或工作区音频',
 }
 
@@ -141,6 +145,7 @@ export function protocolLabel(protocol: string): string {
 
 /** 返回某个协议下推理级别的说明。 */
 export function reasoningHint(protocol: string, level: string): string {
+  if (protocol === 'deepseek-responses' && !level) return '不指定，由 DeepSeek 决定（默认开启推理）'
   if (protocol === 'gemini' && level) {
     const budgets: Record<string, number> = { minimal: 128, low: 1024, medium: 4096, high: 8192, xhigh: 16384, max: 24576 }
     if (level === 'xhigh' || level === 'max') {

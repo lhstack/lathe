@@ -18,11 +18,13 @@ func ResponseTail(msg *schema.Message) []store.ResponseReasoningItem {
 
 // RestoreAssistantReplay 不把旧协议的时钟、密文或签名交给其他协议。
 func RestoreAssistantReplay(protocol string, msg *schema.Message, row store.Message) {
-	if protocol == config.ProtocolOpenAIResponses && len(row.ResponseTail) > 0 {
-		if msg.Extra == nil {
-			msg.Extra = make(map[string]any)
+	if config.IsResponsesProtocol(protocol) && len(row.ResponseTail) > 0 {
+		if tail := filterResponseTail(row.ResponseTail, protocol == config.ProtocolDeepSeekResponses); len(tail) > 0 {
+			if msg.Extra == nil {
+				msg.Extra = make(map[string]any)
+			}
+			msg.Extra[responseTailKey] = tail
 		}
-		msg.Extra[responseTailKey] = row.ResponseTail
 	}
 	for i, call := range row.ToolCalls {
 		msg.ToolCalls[i].Extra = ReplayExtra(protocol, call.Replay)
@@ -50,8 +52,12 @@ func ReplayExtra(protocol string, replay *store.ToolReplay) map[string]any {
 		if len(replay.GeminiSignature) > 0 {
 			return map[string]any{"gemini_thought_signature": replay.GeminiSignature}
 		}
+	case config.ProtocolDeepSeekResponses:
+		if replay.Protocol == protocol {
+			return map[string]any{responseReplayKey: *replay}
+		}
 	case config.ProtocolOpenAIResponses:
-		if replay.ResponseItemID != "" || len(replay.Reasoning) > 0 {
+		if replay.Protocol == "" && (replay.ResponseItemID != "" || len(replay.Reasoning) > 0) {
 			return map[string]any{responseReplayKey: *replay}
 		}
 	}

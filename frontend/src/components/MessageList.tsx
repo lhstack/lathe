@@ -20,7 +20,7 @@ import {
 import { wheelScroll } from '../lib/wheelScroll'
 import { hideCitations } from '../lib/citations'
 import Markdown from './Markdown'
-import SearchCard, { SEARCH_STATUS } from './SearchCard'
+import SearchCard, { SEARCH_STATUS, searchLabel } from './SearchCard'
 import MessageAttachments from './MessageAttachments'
 import ToolCard from './ToolCard'
 import { copyImage } from './AttachmentContextMenu'
@@ -488,8 +488,20 @@ function ActivityHeader({ label, summary, open, onToggle }: {
 }
 
 function SearchGroup({ records }: { records: ChatItem['searches'] }) {
-  const [open, setOpen] = useState(false)
   if (!records?.length) return null
+  // 按首次出现的顺序展示两类操作。旧版合并记录无法反推调用次数，保留原卡片。
+  const groups = new Map<string, typeof records>()
+  for (const record of records) {
+    const label = searchLabel(record)
+    const group = groups.get(label)
+    if (group) group.push(record)
+    else groups.set(label, [record])
+  }
+  return <>{Array.from(groups, ([label, items]) => <SearchCards key={label} label={label} records={items} />)}</>
+}
+
+function SearchCards({ label, records }: { label: string; records: NonNullable<ChatItem['searches']> }) {
+  const [open, setOpen] = useState(false)
   if (records.length === 1) return <SearchCard key={records[0].id} record={records[0]} />
   const citations = records.reduce((sum, record) => sum + (record.citations?.length ?? 0), 0)
   const summary: string[] = []
@@ -503,7 +515,7 @@ function SearchGroup({ records }: { records: ChatItem['searches'] }) {
   }
   return (
     <div className="tool-group search-group">
-      <ActivityHeader label={`${records.length} 次联网搜索`} summary={summary.join(' · ')} open={open} onToggle={() => setOpen(!open)} />
+      <ActivityHeader label={`${records.length} 次${label}`} summary={summary.join(' · ')} open={open} onToggle={() => setOpen(!open)} />
       {open && <div className="msg-tools activity-items">
         {records.map(record => <SearchCard key={record.id} record={record} />)}
       </div>}
@@ -745,6 +757,40 @@ function UserContent({ item }: { item: Pick<ChatItem, 'attachments' | 'content'>
     {item.content ? <div className="msg-user-bubble">{item.content}</div> : null}
   </>
 }
+
+// 逐字输出只更新末尾的助手消息，不为每个历史提问重绘附件、搜索组和操作栏。
+const UserMessage = memo(function UserMessage({ item, index, time, continuesWithTask, onDelete }: {
+  item: ChatItem
+  index: number
+  time: string
+  continuesWithTask: boolean
+  onDelete?: Props['onDelete']
+}) {
+  return (
+    <div className="msg-user" data-index={index}>
+      <div className="msg-user-stack">
+        <UserContent item={item} />
+        <SearchGroup records={item.searches} />
+        {item.error ? <div className="msg-error">{item.error}</div> : null}
+        {item.error || item.stopped || item.continued ? (
+          <span className={`turn-status ${turnStatus(item)}`}>{statusText(item, continuesWithTask)}</span>
+        ) : null}
+        <div className="msg-user-actions">
+          {time ? <span className="msg-actions-time">{time}</span> : null}
+          <MessageTextActions text={item.content} />
+          {item.attachments.filter((att) => kindOf(att.mimeType) === 'image').map((att) => (
+            <CopyImageButton key={`${item.id}-copy-${att.id}`} item={att} />
+          ))}
+          {onDelete ? (
+            <Tooltip title={item.seq > 0 ? '删除这一轮（提问与全部回复）' : '这条消息还没落库'}>
+              <button type="button" className="msg-action danger" disabled={item.seq <= 0} onClick={() => onDelete(item)}><DeleteOutlined /></button>
+            </Tooltip>
+          ) : null}
+        </div>
+      </div>
+    </div>
+  )
+})
 
 function SteeringBubble({ input }: { input: SteeringInput }) {
   return (
@@ -1070,28 +1116,8 @@ function MessageList({
         if (item.role === 'assistant') return assistant(item, relativeIndex)
         const card = standalone.get(relativeIndex)
         const input = item.task ? (card ? taskRow(card) : null) : (
-          <div key={item.id} className="msg-user" data-index={relativeIndex}>
-            <div className="msg-user-stack">
-              <UserContent item={item} />
-              <SearchGroup records={item.searches} />
-              {item.error ? <div className="msg-error">{item.error}</div> : null}
-              {item.error || item.stopped || item.continued ? (
-                <span className={`turn-status ${turnStatus(item)}`}>{statusText(item, items[relativeIndex + 1]?.role === 'task')}</span>
-              ) : null}
-              <div className="msg-user-actions">
-                {item.createdAt ? <span className="msg-actions-time">{formatRelativeTime(item.createdAt)}</span> : null}
-                <MessageTextActions text={item.content} />
-                {item.attachments.filter((att) => kindOf(att.mimeType) === 'image').map((att) => (
-                  <CopyImageButton key={`${item.id}-copy-${att.id}`} item={att} />
-                ))}
-                {onDelete ? (
-                  <Tooltip title={item.seq > 0 ? '删除这一轮（提问与全部回复）' : '这条消息还没落库'}>
-                    <button type="button" className="msg-action danger" disabled={item.seq <= 0} onClick={() => onDelete(item)}><DeleteOutlined /></button>
-                  </Tooltip>
-                ) : null}
-              </div>
-            </div>
-          </div>
+          <UserMessage key={item.id} item={item} index={relativeIndex} time={formatRelativeTime(item.createdAt)}
+            continuesWithTask={items[relativeIndex + 1]?.role === 'task'} onDelete={onDelete} />
         )
         // 任务从末尾转成轮首时仍须是同一层、同一个 key，不能用额外的父节点包裹。
         if (answered.has(item.seq) || !item.steering?.length) return input

@@ -66,6 +66,14 @@ func automaticSummary(base adk.ChatModelAgentMiddleware, opts Options) (*autoSum
 		limit: limit, pending: opts.PendingMedia, started: opts.OnSummaryStarted, finished: opts.OnSummaryFinished, commit: opts.OnSummarized}, nil
 }
 
+type pendingInputsKey struct{}
+
+// WithPendingInputs 仅用于自然回复后重新运行 Runner 的一批引导。批内每条都是
+// 尚未发给模型的独立用户输入；不能靠连续 user 的数量猜，前面可能还有交接消息。
+func WithPendingInputs(ctx context.Context, count int) context.Context {
+	return context.WithValue(ctx, pendingInputsKey{}, count)
+}
+
 func (m *autoSummary) BeforeModelRewriteState(ctx context.Context, state *adk.ChatModelAgentState, _ *adk.ModelContext) (resultCtx context.Context, result *adk.ChatModelAgentState, resultErr error) {
 	if err := ctx.Err(); err != nil {
 		return ctx, nil, err
@@ -78,10 +86,15 @@ func (m *autoSummary) BeforeModelRewriteState(ctx context.Context, state *adk.Ch
 
 	prefix := *state
 	msgs := state.Messages
-	var question *schema.Message
+	var questions []*schema.Message
 	if n := len(msgs); n > 0 && msgs[n-1].Role == schema.User {
-		question = msgs[n-1]
-		prefix.Messages = msgs[: n-1 : n-1]
+		count, _ := ctx.Value(pendingInputsKey{}).(int)
+		start := n - 1
+		for start > 0 && n-start < count && msgs[start-1].Role == schema.User {
+			start--
+		}
+		questions = msgs[start:]
+		prefix.Messages = msgs[:start:start]
 		// 没有任何更早的对话可压缩，不能用摘要替用户改写第一条问题。
 		if len(prefix.Messages) == 0 || prefix.Messages[len(prefix.Messages)-1].Role == schema.System {
 			return ctx, state, m.checkLimit(used)
@@ -113,8 +126,8 @@ func (m *autoSummary) BeforeModelRewriteState(ctx context.Context, state *adk.Ch
 		return ctx, nil, err
 	}
 	summary, added := newMessageContent(prefix.Messages, messages)
-	if question != nil {
-		messages = append(messages, question)
+	if len(questions) > 0 {
+		messages = append(messages, questions...)
 	} else if len(msgs) > 0 && msgs[len(msgs)-1].Role == schema.Tool {
 		// 仅本次请求使用副本，持久化摘要不得含有临时恢复指令。
 		messages = withResumeInstruction(messages)
@@ -124,9 +137,6 @@ func (m *autoSummary) BeforeModelRewriteState(ctx context.Context, state *adk.Ch
 	after := *state
 	after.Messages = messages
 	tokens := EstimateState(&after, m.pending)
-	_ = adk.SendEvent(ctx, &adk.AgentEvent{Action: &adk.AgentAction{CustomizedAction: EstimateEvent{
-		Estimated: tokens, Messages: len(messages), Threshold: CompactionThreshold(m.limit),
-	}}})
 	if err := m.checkLimit(tokens); err != nil {
 		return ctx, nil, err
 	}
@@ -138,6 +148,9 @@ func (m *autoSummary) BeforeModelRewriteState(ctx context.Context, state *adk.Ch
 			return ctx, nil, fmt.Errorf("%w：%w", ErrAutoSummary, err)
 		}
 	}
+	_ = adk.SendEvent(ctx, &adk.AgentEvent{Action: &adk.AgentAction{CustomizedAction: EstimateEvent{
+		Estimated: tokens, Messages: len(messages), Threshold: CompactionThreshold(m.limit),
+	}}})
 	return ctx, &after, nil
 }
 

@@ -5,7 +5,7 @@ import { looksLikeDiff } from './DiffBlock'
 import DiffBlock from './DiffBlock'
 import type { SearchRecord } from '../api/events'
 import { hideCitations } from '../lib/citations'
-import { SEARCH_STATUS, SearchDetail, searchSummary } from './SearchCard'
+import { SEARCH_STATUS, SearchDetail, searchLabel, searchSummary } from './SearchCard'
 import {
   formatDuration,
   isTurnInput,
@@ -214,7 +214,7 @@ function buildRows(items: ChatItem[], earlierTurns: number): TraceRow[] {
         key: `search-${search.id}`,
         turn,
         kind: 'search',
-        title: '联网搜索',
+        title: searchLabel(search),
         subtitle: searchSummary(search),
         status: search.status,
         durationMs: 0,

@@ -145,8 +145,14 @@ for (const transport of ['wails', 'web']) {
     await expect(card).not.toContainText('退出码')
     await card.locator('.msg-task-head').click()
     await expect(card.locator('pre')).toHaveText('正在构建')
-    await expect(page.locator('.bg-task')).toHaveCount(1)
-    await expect(page.locator('.bg-task-output')).toHaveText('正在构建')
+    const row = page.locator('.bg-task')
+    await expect(row).toHaveText('make test')
+    const details = row.getByRole('button', { name: '查看任务详情' })
+    await details.click()
+    const dialog = page.getByRole('dialog', { name: '后台任务详情' })
+    await expect(dialog.locator('.bg-task-output')).toHaveText('正在构建')
+    await dialog.locator('.ant-modal-close').click()
+    await expect(dialog).not.toBeVisible()
     await card.screenshot({ path: testInfo.outputPath('running-bash.png') })
     // 在同一事件循环内打断打字机，工具还在执行；后到的结果必须回到已展开的原位。
     await page.evaluate(({ sessionId }) => {
@@ -164,7 +170,8 @@ for (const transport of ['wails', 'web']) {
     await reply.locator('.tool-group-head').click()
     await expect(reply.locator('.tool-card')).toHaveCount(2)
     await card.getByRole('button', { name: '取消后台命令' }).click()
-    await expect(page.locator('.bg-task button')).toBeDisabled()
+    await expect(row.getByRole('button', { name: '停止后台任务' })).toBeDisabled()
+    await expect(details).toBeEnabled()
     expect(await page.evaluate(() => window.__e2eCalls.filter(c => c.method === 'StopBackgroundTask').map(c => c.args)))
       .toEqual([[command.sessionId, command.id]])
     await page.evaluate(command => {

@@ -41,7 +41,8 @@ for (const transport of ['wails', 'web'] as const) {
     const option = (name: string) => page.locator('.ant-select-dropdown:visible .ant-select-item-option-content').getByText(name, { exact: true })
     const modelPicker = card.getByRole('combobox', { name: '新会话默认模型' })
     const reasoning = card.getByRole('combobox', { name: '新会话推理级别' })
-    const save = card.getByRole('button', { name: /^保\s*存$/ })
+    // 保存后图标淡出期间，可访问名称会带 loading 前缀。
+    const save = card.getByRole('button', { name: /保\s*存$/ })
     await expect(reasoning).toBeDisabled()
     await modelPicker.fill('claude-test-model')
     await option('Claude 测试').click()
@@ -53,6 +54,7 @@ for (const transport of ['wails', 'web'] as const) {
     await option('高').click()
     await save.click()
     await expect(page.getByText('新会话默认模型已保存')).toBeVisible()
+    await expect(reasoning).toBeEnabled()
     await expect(save).toBeDisabled()
     expect(await page.evaluate(() => window.__e2eCalls.filter(call => call.method === 'SaveDefaultSessionModel'))).toEqual([
       { method: 'SaveDefaultSessionModel', args: [{ modelId: 'test-claude-id', reasoning: 'high' }] },

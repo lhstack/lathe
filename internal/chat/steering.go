@@ -29,7 +29,7 @@ func (s *Service) steeringRunID(id string) uint64 {
 }
 
 // 引导只追加输入，不会重建模型或工具。只按正在执行的模型校验附件，
-// 不改消息原有的搜索选项，避免准备失败后交接到新一轮时带出本轮授权。
+// 不改消息原有的工具选项，避免准备失败后交接到新一轮时带出本轮授权。
 func (run *runningSession) validateSteeringFiles(files []Attachment) error {
 	if len(files) == 0 {
 		return nil
@@ -37,8 +37,8 @@ func (run *runningSession) validateSteeringFiles(files []Attachment) error {
 	if run.searchModel != nil {
 		return validateSearchFiles(*run.searchModel, files)
 	}
-	if run.target.WebSearch && run.searches == nil {
-		return errors.New("本轮搜索模型正在准备中，请稍后再提交附件")
+	if (run.target.NativeTools != 0 || run.target.WebSearch) && run.searches == nil {
+		return errors.New("本轮联网工具正在准备中，请稍后再提交附件")
 	}
 	return nil
 }
@@ -110,6 +110,7 @@ type steeringDelivery struct {
 	searches    *searchTurn
 	// 仅由消费迭代器的 goroutine 在成功提交引导后推进，不改变模型和工具的执行。
 	turn                     *assistantTurn
+	batchStartSeq            int64
 	contentPos, reasoningPos int
 }
 
@@ -202,6 +203,7 @@ func (d *steeringDelivery) appendInputs(ctx context.Context, seq int64, batch []
 	if err != nil {
 		return nil, fmt.Errorf("保存引导失败：%w", err)
 	}
+	d.batchStartSeq = stored[0].Seq
 	d.searches.advanceSegment(len(stored))
 	for i, row := range stored {
 		if d.files != nil {

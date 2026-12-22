@@ -65,6 +65,18 @@ func TestEstimatorCountsToolInfos(t *testing.T) {
 	if withTools < 500 {
 		t.Fatalf("工具描述 500 个汉字应至少估为 500 token，got=%d", withTools)
 	}
+	tools[0].ParamsOneOf = schema.NewParamsOneOfByParams(map[string]*schema.ParameterInfo{
+		"path": {Type: schema.String, Desc: strings.Repeat("参", 300)},
+	})
+	withParams, _ := estimateContext(&summarization.TokenCounterInput{Tools: tools}, nil)
+	if withParams < withTools+300 {
+		t.Fatalf("parameter schema not counted: got=%d", withParams)
+	}
+	last := schema.AssistantMessage("ok", nil)
+	last.ResponseMeta = &schema.ResponseMeta{Usage: &schema.TokenUsage{TotalTokens: 100}}
+	if got, base, size := EstimateRequest([]*schema.Message{last}, tools, false); got != 100 || base != 100 || size < 2400 {
+		t.Fatalf("tool definitions counted over real usage or omitted from diagnostics: %d %d %d", got, base, size)
+	}
 }
 
 // TestSummarizeHandlerReportsEstimate 守住「估算结果会回调给宿主」与「阈值传递正确」。

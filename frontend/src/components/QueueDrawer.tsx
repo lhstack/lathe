@@ -148,7 +148,7 @@ export default function QueueDrawer({ sessionId, items, onSteer, onEdit, onCance
                   type="button"
                   className="queue-steer"
                   disabled={item.steering}
-                  title="当前工具完成后追加到本轮，沿用本轮的联网搜索设置"
+                  title="当前工具完成后追加到本轮，沿用本轮的联网工具设置"
                   onClick={() => onSteer(item)}
                 >
                   <ThunderboltOutlined /> {item.steering ? '待引导' : '引导'}

@@ -36,16 +36,17 @@ const (
 // 空值一律按 OpenAI chat completions 处理（旧库的存量行就是这个含义）。
 const (
 	// ProtocolOpenAIChat 是 OpenAI / 兼容网关的 chat completions 协议。
-	ProtocolOpenAIChat      = "openai-chat"
-	ProtocolOpenAIResponses = "openai-responses"
-	ProtocolGemini          = "gemini"
+	ProtocolOpenAIChat        = "openai-chat"
+	ProtocolOpenAIResponses   = "openai-responses"
+	ProtocolDeepSeekResponses = "deepseek-responses"
+	ProtocolGemini            = "gemini"
 	// ProtocolAnthropic 是 Anthropic Messages 协议。
 	ProtocolAnthropic = "anthropic"
 )
 
 // Protocols 返回当前支持的协议。
 func Protocols() []string {
-	return []string{ProtocolOpenAIChat, ProtocolOpenAIResponses, ProtocolAnthropic, ProtocolGemini}
+	return []string{ProtocolOpenAIChat, ProtocolOpenAIResponses, ProtocolDeepSeekResponses, ProtocolAnthropic, ProtocolGemini}
 }
 
 // Protocol 把空值归一为默认协议。
@@ -61,6 +62,19 @@ func Protocol(raw string) string {
 func IsValidProtocol(raw string) bool {
 	return slices.Contains(Protocols(), Protocol(raw))
 }
+
+// IsResponsesProtocol 表示使用 HTTP Responses API 的协议，不代表支持同一组扩展。
+func IsResponsesProtocol(raw string) bool {
+	switch Protocol(raw) {
+	case ProtocolOpenAIResponses, ProtocolDeepSeekResponses:
+		return true
+	default:
+		return false
+	}
+}
+
+// DefaultDeepSeekBaseURL 不含 /v1 或 /responses，模型探测与对话共用。
+const DefaultDeepSeekBaseURL = "https://api.deepseek.com"
 
 // DefaultAnthropicBaseURL 是 Anthropic 协议的默认端点。
 const DefaultAnthropicBaseURL = "https://api.anthropic.com"
@@ -126,6 +140,8 @@ func ReasoningLevelsFor(protocol string) []string {
 	switch Protocol(protocol) {
 	case ProtocolOpenAIResponses:
 		return append(ReasoningLevels(), ReasoningPersistent)
+	case ProtocolDeepSeekResponses:
+		return []string{ReasoningNone, ReasoningLow, ReasoningHigh, ReasoningMax}
 	case ProtocolGemini:
 		return []string{ReasoningMinimal, ReasoningLow, ReasoningMedium, ReasoningHigh, ReasoningXHigh, ReasoningMax}
 	case ProtocolAnthropic:
@@ -219,6 +235,7 @@ const (
 	CapabilityAudio = "audio"
 	// CapabilityWebSearch 允许用户在单轮对话中启用供应商原生搜索。
 	CapabilityWebSearch = "web_search"
+	CapabilityReadURL   = "read_url"
 )
 
 // DefaultCapabilities 是新建模型时的默认能力：只支持文本。
@@ -226,7 +243,7 @@ const DefaultCapabilities = CapabilityText
 
 // Capabilities 返回全部合法的模型能力。
 func Capabilities() []string {
-	return []string{CapabilityText, CapabilityImage, CapabilityVideo, CapabilityAudio, CapabilityWebSearch}
+	return []string{CapabilityText, CapabilityImage, CapabilityVideo, CapabilityAudio, CapabilityWebSearch, CapabilityReadURL}
 }
 
 // NormalizeCapabilities 校验并归一化模型能力列表。

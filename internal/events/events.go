@@ -3,6 +3,8 @@
 // 前端不接触 eino 类型，只消费这里的结构。
 package events
 
+import "lathe/internal/config"
+
 // 事件名，与前端订阅保持一一对应。
 const (
 	NameAgentDelta          = "agent:delta"
@@ -79,7 +81,7 @@ type SearchRecord struct {
 }
 
 type SearchStep struct {
-	Kind  string `json:"kind"` // search / open_page / find_in_page
+	Kind  string `json:"kind"` // search / open_page / find_in_page / read_link
 	Query string `json:"query,omitempty"`
 	URL   string `json:"url,omitempty"`
 }
@@ -284,8 +286,9 @@ type Done struct {
 
 // SteeringTarget 标识可接收引导的这一次执行。重做会复用轮首序号，但不会复用 RunID。
 type SteeringTarget struct {
-	RunID     uint64 `json:"runId"`
-	WebSearch bool   `json:"webSearch"`
+	RunID       uint64             `json:"runId"`
+	WebSearch   bool               `json:"webSearch"`
+	NativeTools config.NativeTools `json:"nativeTools,omitempty"`
 }
 
 // PersistentReasoning 随队列快照和结束回执交接。只暴露本轮时钟，不包含回放 ID、密文或工具内容。
@@ -322,8 +325,9 @@ type Queued struct {
 
 // QueuedItem 是队列中的一条消息快照。
 type QueuedItem struct {
-	Steering  bool `json:"steering,omitempty"`
-	WebSearch bool `json:"webSearch,omitempty"`
+	Steering    bool               `json:"steering,omitempty"`
+	WebSearch   bool               `json:"webSearch,omitempty"`
+	NativeTools config.NativeTools `json:"nativeTools,omitempty"`
 	// LocalID 是前端发送时生成的占位 id，用于把列表项与气泡对应起来。
 	// 队列里存的都是尚未落库的消息，因此这里就是它的唯一身份。
 	LocalID string `json:"localId,omitempty"`
@@ -452,11 +456,13 @@ type Approval struct {
 
 // Usage 报告本轮模型回报的 token 用量。
 type Usage struct {
-	TotalCacheWriteTokens  *int64 `json:"totalCacheWriteTokens,omitempty"`
-	TotalWebSearchRequests *int64 `json:"totalWebSearchRequests,omitempty"`
-	SessionID              string `json:"sessionId"`
-	PromptTokens           int64  `json:"promptTokens"`
-	CompletionTokens       int64  `json:"completionTokens"`
+	TotalCacheWriteTokens    *int64 `json:"totalCacheWriteTokens,omitempty"`
+	TotalWebSearchRequests   *int64 `json:"totalWebSearchRequests,omitempty"`
+	TotalWebFetchRequests    *int64 `json:"totalWebFetchRequests,omitempty"`
+	TotalImageSearchRequests *int64 `json:"totalImageSearchRequests,omitempty"`
+	SessionID                string `json:"sessionId"`
+	PromptTokens             int64  `json:"promptTokens"`
+	CompletionTokens         int64  `json:"completionTokens"`
 	// TotalPromptTokens 与 TotalCompletionTokens 是会话累计值。
 	TotalPromptTokens     int64 `json:"totalPromptTokens"`
 	TotalCompletionTokens int64 `json:"totalCompletionTokens"`

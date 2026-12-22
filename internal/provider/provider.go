@@ -60,6 +60,12 @@ type Credentials struct {
 	PromptCacheKey string
 	// WebSearch 仅在本轮主模型请求中启用，不从模型能力自动推导。
 	WebSearch bool
+	ReadURL   bool
+}
+
+func (c *Credentials) SetNativeTools(tools config.NativeTools) {
+	c.WebSearch = tools&config.NativeSearch != 0
+	c.ReadURL = tools&config.NativeReadURL != 0
 }
 
 // OutputBudget 返回实际请求采用的输出上限，0 表示未指定。
@@ -77,9 +83,7 @@ func (c Credentials) OutputBudget() int {
 
 // SearchOnly 表示原生搜索与本地函数不能混用的请求。
 func (c Credentials) SearchOnly() bool {
-	protocol := config.Protocol(c.Protocol)
-	return c.WebSearch && (protocol == config.ProtocolOpenAIChat ||
-		(protocol == config.ProtocolGemini && strings.HasPrefix(strings.TrimPrefix(c.ModelName, "models/"), "gemini-2")))
+	return (c.WebSearch || c.ReadURL) && config.NativeToolsOnly(c.Protocol, c.ModelName)
 }
 
 // FromStore 把持久化的供应商与模型组合成构造参数。
@@ -122,7 +126,14 @@ func NewChatModel(ctx context.Context, creds Credentials) (model.ToolCallingChat
 	}
 
 	protocol := config.Protocol(creds.Protocol)
-	if protocol == config.ProtocolGemini || protocol == config.ProtocolOpenAIResponses {
+	target := config.NativeToolsFor(protocol, creds.BaseURL)
+	if creds.ReadURL && target.Supported(creds.ModelName)&config.NativeReadURL == 0 {
+		return nil, fmt.Errorf("provider: 当前协议或模型不支持读取链接")
+	}
+	if creds.WebSearch && target.Supported(creds.ModelName)&config.NativeSearch == 0 {
+		return nil, fmt.Errorf("provider: 当前协议或模型不支持联网搜索")
+	}
+	if protocol == config.ProtocolGemini || config.IsResponsesProtocol(protocol) {
 		creds.Reasoning = strings.TrimSpace(creds.Reasoning)
 		if !config.IsValidReasoningFor(protocol, creds.Reasoning) {
 			return nil, fmt.Errorf("provider: 推理级别 %q 不适用于 %s，可选：%s",
@@ -132,7 +143,7 @@ func NewChatModel(ctx context.Context, creds Credentials) (model.ToolCallingChat
 	switch protocol {
 	case config.ProtocolGemini:
 		return newGeminiModel(ctx, creds)
-	case config.ProtocolOpenAIResponses:
+	case config.ProtocolOpenAIResponses, config.ProtocolDeepSeekResponses:
 		if err := config.ValidateResponsesURL(creds.BaseURL); err != nil {
 			return nil, err
 		}
@@ -167,13 +178,13 @@ func newOpenAIChatModel(ctx context.Context, creds Credentials) (model.ToolCalli
 		Model:           creds.ModelName,
 		ReasoningEffort: effort,
 		ExtraFields:     make(map[string]any),
+		HTTPClient:      modelHTTPClient(config.ProtocolOpenAIChat, creds.WebSearch, http.DefaultTransport),
 	}
 	if creds.PromptCacheKey != "" {
 		cfg.ExtraFields["prompt_cache_key"] = creds.PromptCacheKey
 	}
 	if creds.WebSearch {
 		cfg.ExtraFields["web_search_options"] = map[string]any{}
-		cfg.HTTPClient = searchClient(config.ProtocolOpenAIChat, http.DefaultTransport)
 		if creds.Reasoning == config.ReasoningNone {
 			cfg.ReasoningEffort = ""
 		}
@@ -186,7 +197,7 @@ func newOpenAIChatModel(ctx context.Context, creds Credentials) (model.ToolCalli
 	if err != nil {
 		return nil, fmt.Errorf("provider: create chat model for %s: %w", creds.ProviderName, err)
 	}
-	return cm, nil
+	return &cacheUsageModel{cm}, nil
 }
 
 // newAnthropicModel 构造 Anthropic Messages 模型。
@@ -215,21 +226,18 @@ func newAnthropicModel(ctx context.Context, creds Credentials) (model.ToolCallin
 	if baseURL := anthropicBaseURL(creds.BaseURL); baseURL != "" {
 		cfg.BaseURL = &baseURL
 	}
-	cfg.HTTPClient = &http.Client{Transport: anthropicModelTransport{}}
+	cfg.HTTPClient = modelHTTPClient(config.ProtocolAnthropic, creds.WebSearch, anthropicModelTransport{})
 	if level != "" && level != config.ReasoningNone {
 		cfg.AdditionalRequestFields = map[string]any{
 			"output_config": map[string]any{"effort": level},
 		}
 	}
 
-	if creds.WebSearch {
-		cfg.HTTPClient = searchClient(config.ProtocolAnthropic, anthropicModelTransport{})
-	}
 	cm, err := claudemodel.NewChatModel(ctx, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("provider: create claude model for %s: %w", creds.ProviderName, err)
 	}
-	return &anthropicModel{cm}, nil
+	return &cacheUsageModel{&anthropicModel{cm}}, nil
 }
 
 // anthropicModelTransport 把对话与摘要的 HTTP 错误直接交给宿主的重试策略。
@@ -283,7 +291,7 @@ func NewReasoningOption(level string) (*model.Option, error) {
 // ProbeModels 列出供应商提供的模型 ID。
 //
 // Gemini 需要单独处理分页和模型名，其他协议共用 data[].id 解析：
-//   - 两种 OpenAI 协议：Authorization: Bearer <key>，GET {base}/models；
+//   - OpenAI 与 DeepSeek Responses：Authorization: Bearer <key>，GET {base}/models；
 //   - anthropic：x-api-key + anthropic-version，GET {base}/v1/models。
 func ProbeModels(ctx context.Context, protocol, baseURL, apiKey string) ([]string, error) {
 	if strings.TrimSpace(apiKey) == "" {
@@ -300,12 +308,12 @@ func ProbeModels(ctx context.Context, protocol, baseURL, apiKey string) ([]strin
 		return probeGeminiModels(reqCtx, base, strings.TrimSpace(apiKey))
 	case config.ProtocolAnthropic:
 		endpoint = anthropicBaseURL(base) + "/v1/models"
-	case config.ProtocolOpenAIResponses:
+	case config.ProtocolOpenAIResponses, config.ProtocolDeepSeekResponses:
 		if err := config.ValidateResponsesURL(base); err != nil {
 			return nil, err
 		}
 		// 探测和实际请求使用同一套认证、HTTPS/回环地址校验与脱敏策略。
-		api := openaisdk.NewModelService(responseOptions(Credentials{BaseURL: base, APIKey: strings.TrimSpace(apiKey)})...)
+		api := openaisdk.NewModelService(responseOptions(Credentials{Protocol: protocol, BaseURL: base, APIKey: strings.TrimSpace(apiKey)})...)
 		page, err := api.List(reqCtx)
 		if err != nil {
 			return nil, fmt.Errorf("provider: Responses probe: %w", err)

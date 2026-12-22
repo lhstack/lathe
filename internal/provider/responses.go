@@ -29,7 +29,10 @@ type responsesModel struct {
 	effort         string
 	maxTokens      int
 	tools          []*schema.ToolInfo
+	deepSeek       bool
+	nativeTarget   config.NativeToolTarget
 	webSearch      bool
+	readURL        bool
 	compaction     bool
 	promptCacheKey string
 }
@@ -40,6 +43,9 @@ func responseOptions(creds Credentials) []option.RequestOption {
 	base := strings.TrimRight(strings.TrimSpace(creds.BaseURL), "/")
 	if base == "" {
 		base = config.DefaultBaseURL
+		if config.Protocol(creds.Protocol) == config.ProtocolDeepSeekResponses {
+			base = config.DefaultDeepSeekBaseURL
+		}
 	}
 	// 直接构造 service，不让环境变量中的组织、项目和凭据污染自定义网关。
 	opts := []option.RequestOption{option.WithBaseURL(base + "/"), option.WithAPIKey(creds.APIKey),
@@ -57,7 +63,10 @@ func newResponsesModel(creds Credentials) *responsesModel {
 		clock:          creds.Clock,
 		comparison:     newCacheComparison(creds),
 		api:            responses.NewResponseService(responseOptions(creds)...),
+		deepSeek:       config.Protocol(creds.Protocol) == config.ProtocolDeepSeekResponses,
+		nativeTarget:   config.NativeToolsFor(creds.Protocol, creds.BaseURL),
 		webSearch:      creds.WebSearch,
+		readURL:        creds.ReadURL,
 		name:           creds.ModelName,
 		effort:         creds.Reasoning,
 		maxTokens:      creds.MaxOutputTokens,
@@ -103,13 +112,23 @@ func (m *responsesModel) generate(ctx context.Context, req responses.ResponseNew
 	if err != nil {
 		return nil, fmt.Errorf("provider: Responses generate: %w", err)
 	}
-	msg, err := m.requestClock(req).message(result, req.Reasoning.Experimental.Persistent.Deadline != "", false)
+	var msg *schema.Message
+	if m.deepSeek {
+		msg, err = deepSeekResponseMessage(result)
+		if err != nil {
+			m.reportFailedToolUsage(ctx, result)
+		}
+	} else {
+		msg, err = m.requestClock(req).message(result, req.Reasoning.Experimental.Persistent.Deadline != "", false)
+	}
 	if err == nil {
 		m.comparison.remember(result.ID)
+	} else {
+		observeFailedResponse(ctx, result)
 	}
-	if err == nil && m.webSearch {
-		refs := newWebSources(ctx)
-		refs.responses(result.Output)
+	if err == nil && (m.webSearch || m.readURL) {
+		refs := newResponseSources(ctx, m.deepSeek)
+		refs.snapshot(result.Output)
 		refs.finish()
 	}
 	return msg, err
@@ -117,14 +136,15 @@ func (m *responsesModel) generate(ctx context.Context, req responses.ResponseNew
 
 func (m *responsesModel) request(messages []*schema.Message, opts []model.Option) (responses.ResponseNewParams, error) {
 	options := model.GetCommonOptions(&model.Options{Model: &m.name, MaxTokens: &m.maxTokens, Tools: m.tools}, opts...)
-	req := responses.ResponseNewParams{
-		Model: *options.Model, Store: param.NewOpt(false),
-		Include: []responses.ResponseIncludable{responses.ResponseIncludableReasoningEncryptedContent},
+	req := responses.ResponseNewParams{Model: *options.Model}
+	if !m.deepSeek {
+		req.Store = param.NewOpt(false)
+		req.Include = []responses.ResponseIncludable{responses.ResponseIncludableReasoningEncryptedContent}
 	}
 	if len(options.Stop) > 0 {
 		return req, fmt.Errorf("provider: Responses 不支持 stop")
 	}
-	if m.promptCacheKey != "" {
+	if !m.deepSeek && m.promptCacheKey != "" {
 		req.PromptCacheKey = param.NewOpt(m.promptCacheKey)
 	}
 	if m.effort == config.ReasoningPersistent {
@@ -132,7 +152,7 @@ func (m *responsesModel) request(messages []*schema.Message, opts []model.Option
 		req.Reasoning.Summary = "auto"
 	} else if m.effort != "" {
 		req.Reasoning.Effort = shared.ReasoningEffort(m.effort)
-		if m.effort != config.ReasoningNone {
+		if !m.deepSeek && m.effort != config.ReasoningNone {
 			req.Reasoning.Summary = "auto"
 		}
 	}
@@ -145,18 +165,48 @@ func (m *responsesModel) request(messages []*schema.Message, opts []model.Option
 	if options.TopP != nil {
 		req.TopP = param.NewOpt(float64(*options.TopP))
 	}
+	if m.deepSeek && (m.webSearch || m.readURL) {
+		// 即使调用方重复绑定了本地函数，联网回合也只向供应商声明已授权的原生工具。
+		if len(options.AllowedToolNames) > 0 || (options.ToolChoice != nil && *options.ToolChoice == schema.ToolChoiceForced) {
+			return req, fmt.Errorf("provider: DeepSeek 联网时不能指定本地函数")
+		}
+		options.Tools = nil
+	}
 	if err := setResponseTools(&req, options); err != nil {
 		return req, err
 	}
 	if m.effort == config.ReasoningPersistent {
 		req.Tools = append(req.Tools, responses.ToolUnionParam{OfClock: &responses.ClockToolParam{}})
 	}
-	if m.webSearch && len(options.AllowedToolNames) == 0 &&
-		(options.ToolChoice == nil || *options.ToolChoice == schema.ToolChoiceAllowed) {
-		req.Tools = append(req.Tools, responses.ToolParamOfWebSearch(responses.WebSearchToolTypeWebSearch))
-		req.Include = append(req.Include, responses.ResponseIncludableWebSearchCallActionSources)
+	allowSearch := (m.webSearch || m.readURL) && len(options.AllowedToolNames) == 0 &&
+		(options.ToolChoice == nil || *options.ToolChoice == schema.ToolChoiceAllowed)
+	if allowSearch {
+		if m.deepSeek {
+			// 使用实际请求的模型 ID（包括调用选项覆盖的 ID）判断工具格式，绝不重写网关 ID。
+			supported := m.nativeTarget.Supported(req.Model)
+			if m.readURL && supported&config.NativeReadURL == 0 || m.webSearch && supported&config.NativeSearch == 0 {
+				return req, fmt.Errorf("provider: DeepSeek 联网工具未适配模型 %q", req.Model)
+			}
+			if req.Model == config.DeepSeekPro {
+				req.Tools = append(req.Tools, responses.ToolParamOfWebSearch(responses.WebSearchToolTypeWebSearch))
+			} else {
+				if m.webSearch {
+					req.Tools = append(req.Tools, deepSeekWebTool("deepseek_web_search"))
+				}
+				if m.readURL {
+					req.Tools = append(req.Tools, deepSeekWebTool("deepseek_read_url"))
+				}
+			}
+		} else {
+			req.Tools = append(req.Tools, responses.ToolParamOfWebSearch(responses.WebSearchToolTypeWebSearch))
+			req.Include = append(req.Include, responses.ResponseIncludableWebSearchCallActionSources)
+		}
 	}
 	for _, msg := range messages {
+		if m.deepSeek && msg.Role == schema.Assistant {
+			req.Input.OfMediaInputItemList = append(req.Input.OfMediaInputItemList, deepSeekAssistantInput(msg)...)
+			continue
+		}
 		items, err := responseInput(msg, m.effort == config.ReasoningPersistent)
 		if err != nil {
 			return req, fmt.Errorf("provider: Responses input: %w", err)
@@ -166,7 +216,9 @@ func (m *responsesModel) request(messages []*schema.Message, opts []model.Option
 	if m.effort == config.ReasoningPersistent && m.clock != nil && m.clock.Begin(followsToolResults(messages)) {
 		req.Input.OfMediaInputItemList = append(req.Input.OfMediaInputItemList, renewalItem(""))
 	}
-	m.configureCache(&req)
+	if !m.deepSeek {
+		m.configureCache(&req)
+	}
 	return req, nil
 }
 

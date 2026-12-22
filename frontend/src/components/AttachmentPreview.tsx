@@ -5,7 +5,7 @@ import { actionError } from '../lib/errors'
 import { formatBytes, kindOf } from '../lib/images'
 import { previewKind } from '../lib/previewKind'
 import type { AttachmentDraft, AttachmentView } from '../types/chat'
-import { saveAttachment } from './AttachmentContextMenu'
+import { attachmentDownload, useDownload } from './DownloadProvider'
 import { PreviewBody, PreviewModal, TextBody } from './FilePreview'
 
 type PreviewFile = Pick<AttachmentView, 'mimeType'> & Partial<AttachmentView>
@@ -51,6 +51,7 @@ type PreviewState = { dataUrl?: string; error?: string }
 /** 草稿、本地回显和历史消息共用。关闭时卸载播放器，迟到的读取结果不能重新打开弹窗。 */
 export function AttachmentPreviewButton({ item, read, className, children }: TriggerProps) {
   const [preview, setPreview] = useState<PreviewState>()
+  const requestDownload = useDownload()
   const name = item.name || item.mimeType || '附件'
   const label = `预览 ${name}`
   const open = async () => {
@@ -75,7 +76,7 @@ export function AttachmentPreviewButton({ item, read, className, children }: Tri
       {preview && (
         <PreviewModal path={name} width={attachmentKind(item) === 'audio' ? 540 : 860}
           onClose={() => setPreview(undefined)}
-          onDownload={dataUrl ? () => saveAttachment({ name }, dataUrl) : undefined}>
+          onDownload={dataUrl ? () => requestDownload(attachmentDownload(item, dataUrl)) : undefined}>
           {preview.error ? (
             <div className="preview-unsupported" role="alert">
               <p>{preview.error}</p>

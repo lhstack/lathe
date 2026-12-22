@@ -13,6 +13,11 @@ func TestSaveReplacesTextAndPreservesPermissions(t *testing.T) {
 	if err := os.WriteFile(path, original, 0o640); err != nil {
 		t.Fatal(err)
 	}
+	// Windows 和进程的 umask 都可能改变创建时的权限，以保存前的实际值为准。
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	revision, err := Save(path, "class Main { /* edited */ }\n", Revision(original))
 	if err != nil {
@@ -23,8 +28,11 @@ func TestSaveReplacesTextAndPreservesPermissions(t *testing.T) {
 		t.Fatalf("saved content = %q, err = %v", got, err)
 	}
 	info, err := os.Stat(path)
-	if err != nil || info.Mode().Perm() != 0o640 {
-		t.Fatalf("saved permissions = %v, err = %v", info, err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := info.Mode().Perm(), before.Mode().Perm(); got != want {
+		t.Fatalf("saved permissions = %#o, want %#o", got, want)
 	}
 	if revision != Revision(got) {
 		t.Fatalf("revision = %q, want hash of saved content %q", revision, Revision(got))

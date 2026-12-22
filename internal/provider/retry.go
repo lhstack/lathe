@@ -21,6 +21,7 @@ type RetryPolicy struct {
 	Delay time.Duration
 	// OnAttempt 在实际调用模型前触发，含首次请求，序号从 1 开始。
 	OnAttempt func(attempt int)
+	Observe   ObserveAttempt
 	// OnRetry 在等待前调用，用于上报「即将第 attempt 次重试」。
 	OnRetry func(attempt, max int, err error, wait time.Duration)
 	// RetryInput 可在等待结束后为下一次尝试调整输入。默认原样重发，不能修改原消息。
@@ -51,6 +52,7 @@ type RetryPolicy struct {
 type retryableModel struct {
 	inner  model.ToolCallingChatModel
 	policy RetryPolicy
+	tools  []*schema.ToolInfo
 }
 
 // WithRetry 包装一个模型，使其按 policy 重试，并将无输出的流视为失败。
@@ -72,7 +74,9 @@ func (m *retryableModel) Generate(
 		if m.policy.OnAttempt != nil {
 			m.policy.OnAttempt(attempt + 1)
 		}
-		out, err := m.inner.Generate(ctx, input, opts...)
+		observer := m.observe(attempt+1, input, opts)
+		out, err := m.inner.Generate(observer.withContext(ctx), input, opts...)
+		observer.add(out)
 		if err == nil && out != nil && m.policy.CheckOutput != nil && replayableText(out) {
 			err = m.policy.CheckOutput(out)
 		}
@@ -81,6 +85,7 @@ func (m *retryableModel) Generate(
 		} else if err == nil {
 			err = checkFinish(out)
 		}
+		observer.finish(err)
 		if err == nil {
 			m.recovered(attempt)
 			return out, nil
@@ -107,7 +112,7 @@ func (m *retryableModel) Stream(ctx context.Context, input []*schema.Message, op
 		if m.policy.OnAttempt != nil {
 			m.policy.OnAttempt(attempt + 1)
 		}
-		reader, err := m.openStream(ctx, input, opts...)
+		reader, err := m.openStream(ctx, m.observe(attempt+1, input, opts), input, opts...)
 		if err == nil {
 			m.recovered(attempt)
 			return reader, nil
@@ -140,8 +145,9 @@ func (m *retryableModel) Stream(ctx context.Context, input []*schema.Message, op
 var errEmptyModelStream = errors.New("provider: 模型返回的流没有正文、思考或工具调用")
 
 // 重试窗口只保留合并后的文本批次。工具调用开始即移交剩余流，禁止重放。
-func (m *retryableModel) openStream(ctx context.Context, input []*schema.Message, opts ...model.Option) (*schema.StreamReader[*schema.Message], error) {
-	reader, err := m.inner.Stream(ctx, input, opts...)
+func (m *retryableModel) openStream(ctx context.Context, observer *attemptObserver, input []*schema.Message, opts ...model.Option) (_ *schema.StreamReader[*schema.Message], resultErr error) {
+	defer func() { observer.finish(resultErr) }()
+	reader, err := m.inner.Stream(observer.withContext(ctx), input, opts...)
 	if err != nil {
 		return nil, err
 	}
@@ -195,6 +201,7 @@ func (m *retryableModel) openStream(ctx context.Context, input []*schema.Message
 		if chunk == nil {
 			continue
 		}
+		observer.add(chunk)
 		if m.policy.CheckComplete == nil {
 			if err := checkFinish(chunk); err != nil {
 				reader.Close()
@@ -216,7 +223,10 @@ func (m *retryableModel) openStream(ctx context.Context, input []*schema.Message
 		if hasModelStreamOutput(chunk) {
 			if (m.policy.Max <= 0 && m.policy.CheckComplete == nil) || !replayableText(chunk) {
 				flush()
-				return prependStream(append(prefix, chunk), reader), nil
+				// 交给实时消费路径后，由它在真正的流尾结算这一次尝试。
+				tail := observer
+				observer = nil
+				return prependStream(append(prefix, chunk), reader, tail), nil
 			}
 			seen = true
 			if m.policy.OnPreview != nil {
@@ -237,11 +247,13 @@ func (m *retryableModel) openStream(ctx context.Context, input []*schema.Message
 }
 
 // 工具参数等后续片段仍按到达顺序实时消费，读端退出时关闭上游。
-func prependStream(prefix []*schema.Message, reader *schema.StreamReader[*schema.Message]) *schema.StreamReader[*schema.Message] {
+func prependStream(prefix []*schema.Message, reader *schema.StreamReader[*schema.Message], observer *attemptObserver) *schema.StreamReader[*schema.Message] {
 	output, writer := schema.Pipe[*schema.Message](0)
 	go func() {
 		defer writer.Close()
 		defer reader.Close()
+		var outcome error = context.Canceled // 下游提前关闭
+		defer func() { observer.finish(outcome) }()
 		for _, msg := range prefix {
 			if writer.Send(msg, nil) {
 				return
@@ -249,10 +261,18 @@ func prependStream(prefix []*schema.Message, reader *schema.StreamReader[*schema
 		}
 		for {
 			msg, err := reader.Recv()
+			observer.add(msg)
 			if err == nil {
 				err = checkFinish(msg)
 			}
-			if errors.Is(err, io.EOF) || writer.Send(msg, err) || err != nil {
+			if errors.Is(err, io.EOF) {
+				outcome = nil
+				return
+			}
+			if writer.Send(msg, err) || err != nil {
+				if err != nil {
+					outcome = err
+				}
 				return
 			}
 		}
@@ -303,7 +323,7 @@ func (m *retryableModel) WithTools(tools []*schema.ToolInfo) (model.ToolCallingC
 	if err != nil {
 		return nil, err
 	}
-	return &retryableModel{inner: inner, policy: m.policy}, nil
+	return &retryableModel{inner: inner, policy: m.policy, tools: tools}, nil
 }
 
 // recovered 在「重试过且这次成功」时通知上层。
