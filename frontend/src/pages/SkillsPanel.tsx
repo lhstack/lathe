@@ -26,6 +26,7 @@ import {
 import { backend, type SkillImportResult, type SkillStatus, type SkillView } from '../api/backend'
 import { actionError } from '../lib/errors'
 import { SCOPE_LABELS } from './adminShared'
+import { OverrideSelect, useExtensionControls } from './ExtensionControls'
 
 const { Text } = Typography
 
@@ -33,10 +34,10 @@ const { Text } = Typography
 export type SkillScope = 'global' | 'project'
 
 interface Props {
-  /** 目标工作目录；空串表示用默认目录（仅在全局页允许）。 */
+  /** 目标工作目录；全局页传空串。 */
   workDir: string
-  /** 只允许这一个作用域；不传表示两个作用域都允许切换。 */
-  lockScope?: SkillScope
+  /** 写入作用域；项目抽屉的全局分区只能修改本项目偏好。 */
+  lockScope: SkillScope
 }
 
 interface SkillForm {
@@ -63,6 +64,7 @@ export default function SkillsPanel({ workDir, lockScope }: Props) {
   const [busy, setBusy] = useState(false)
   const [editing, setEditing] = useState<{ scope: SkillScope; original: string } | null>(null)
   const [form, setForm] = useState<SkillForm>(EMPTY_FORM)
+  const [choosingSource, setChoosingSource] = useState(false)
   // 批量导入结果：非 null 时弹出结果清单。
   const [imported, setImported] = useState<SkillImportResult[] | null>(null)
   const { message, modal } = AntApp.useApp()
@@ -83,9 +85,10 @@ export default function SkillsPanel({ workDir, lockScope }: Props) {
     void refresh()
   }, [refresh])
 
-  // 锁定作用域时只展示该作用域的技能：项目抽屉里混进全局技能，
-  // 用户会以为删掉它影响的是这个项目。
-  const skills = (status?.skills ?? []).filter((item) => !lockScope || item.scope === lockScope)
+  const { source, inherited, tabs, save } = useExtensionControls({
+    workDir, scope: lockScope, section: 'skills', disabled: busy || loading, setBusy, refresh,
+  })
+  const skills = (status?.skills ?? []).filter(item => item.scope === source)
   const errors = status?.errors ?? []
 
   const openCreate = (scope: SkillScope) => {
@@ -183,33 +186,13 @@ export default function SkillsPanel({ workDir, lockScope }: Props) {
    * 重名一律跳过、不覆盖（覆盖已在用的技能是破坏性的），
    * 因此结果里必须把「跳过」和「失败」分开呈现，不能让用户以为全成功了。
    */
-  const [choosingSource, setChoosingSource] = useState(false)
-  const importBatch = async (picked?: string) => {
-    if (!lockScope) {
-      message.warning('批量导入需要先确定作用域：从侧栏的项目分组进入，或使用全局技能页')
-      return
-    }
-    if (isWeb && !picked) {
-      setChoosingSource(true)
-      return
-    }
-    let source = ''
-    try {
-      source = picked ?? await backend.pickSkillSourceDir()
-    } catch (err) {
-      message.error(actionError('打开目录选择框失败', err))
-      return
-    }
-    // 取消选择不是失败，直接返回。
-    if (!source) return
-
+  const importBatch = async (sourceDir: string) => {
     setBusy(true)
     try {
-      const results = await backend.importSkills(workDir, lockScope, source)
+      const results = await backend.importSkills(workDir, lockScope, sourceDir)
+      setChoosingSource(false)
       setImported(results)
       await refresh()
-    } catch (err) {
-      message.error(actionError('批量导入失败', err))
     } finally {
       setBusy(false)
     }
@@ -227,13 +210,14 @@ export default function SkillsPanel({ workDir, lockScope }: Props) {
       {choosingSource && <DirectoryPicker
         open
         title="选择技能来源目录"
+        hint={`请选择${isWeb ? '服务器' : '本机'}上的技能目录或其上级目录。每个技能目录需包含 SKILL.md，重名技能会跳过。`}
+        confirmText={lockScope === 'project' ? '导入到当前项目' : '导入到全局'}
+        confirmErrorTitle="批量导入失败"
         initialPath={workDir}
         onCancel={() => setChoosingSource(false)}
-        onConfirm={(path) => {
-          setChoosingSource(false)
-          return importBatch(path)
-        }}
+        onConfirm={importBatch}
       />}
+      {tabs}
       <div className="admin-panel-head">
         <div className="admin-panel-sub">
           {status
@@ -249,13 +233,13 @@ export default function SkillsPanel({ workDir, lockScope }: Props) {
           >
             刷新
           </Button>
-          {lockScope ? (
+          {!inherited && (
             <>
               <Button
                 size="small"
                 icon={<CloudUploadOutlined />}
                 loading={busy}
-                onClick={() => void importBatch()}
+                onClick={() => setChoosingSource(true)}
               >
                 批量导入
               </Button>
@@ -266,20 +250,6 @@ export default function SkillsPanel({ workDir, lockScope }: Props) {
                 onClick={() => openCreate(lockScope)}
               >
                 新建技能
-              </Button>
-            </>
-          ) : (
-            <>
-              <Button size="small" icon={<PlusOutlined />} onClick={() => openCreate('project')}>
-                新建（项目）
-              </Button>
-              <Button
-                size="small"
-                type="primary"
-                icon={<PlusOutlined />}
-                onClick={() => openCreate('global')}
-              >
-                新建（全局）
               </Button>
             </>
           )}
@@ -297,7 +267,7 @@ export default function SkillsPanel({ workDir, lockScope }: Props) {
             </span>
           ) : null}
           {lockScope === 'project' ? (
-            <span className="skills-dirs-note">已启用的同名技能以项目为准</span>
+            <span className="skills-dirs-note">同名技能以项目为准，停用后也不回落到全局</span>
           ) : null}
         </div>
 
@@ -337,34 +307,40 @@ export default function SkillsPanel({ workDir, lockScope }: Props) {
                 <span className="skill-row-desc">
                   {skill.description || <em>（无描述：模型难以判断何时使用）</em>}
                 </span>
-                <Space size={2} className="mcp-row-actions">
-                  <Switch
-                    size="small"
-                    aria-label={`启用技能 ${skill.name}`}
-                    checked={skill.enabled}
-                    disabled={busy || loading}
-                    onChange={(enabled) => void toggle(skill, enabled)}
-                  />
-                  <Tooltip title="编辑">
-                    <Button
+                {inherited ? (
+                  <OverrideSelect label={`本项目使用技能 ${skill.name}`} state={skill}
+                    disabled={loading || busy || !skill.active}
+                    onChange={mode => void save({ kind: 'skill', names: [skill.name], mode })} />
+                ) : (
+                  <Space size={2} className="mcp-row-actions">
+                    <Switch
                       size="small"
-                      type="text"
-                      icon={<EditOutlined />}
-                      disabled={busy}
-                      onClick={() => openEdit(skill)}
+                      aria-label={`启用技能 ${skill.name}`}
+                      checked={skill.enabled}
+                      disabled={busy || loading}
+                      onChange={(enabled) => void toggle(skill, enabled)}
                     />
-                  </Tooltip>
-                  <Tooltip title="删除">
-                    <Button
-                      size="small"
-                      type="text"
-                      danger
-                      icon={<DeleteOutlined />}
-                      disabled={busy}
-                      onClick={() => remove(skill)}
-                    />
-                  </Tooltip>
-                </Space>
+                    <Tooltip title="编辑">
+                      <Button
+                        size="small"
+                        type="text"
+                        icon={<EditOutlined />}
+                        disabled={busy}
+                        onClick={() => openEdit(skill)}
+                      />
+                    </Tooltip>
+                    <Tooltip title="删除">
+                      <Button
+                        size="small"
+                        type="text"
+                        danger
+                        icon={<DeleteOutlined />}
+                        disabled={busy}
+                        onClick={() => remove(skill)}
+                      />
+                    </Tooltip>
+                  </Space>
+                )}
               </div>
               <div className="skill-row-meta">
                 正文 {skill.body.length.toLocaleString()} 字符 · <code>{skill.path}</code>
@@ -436,7 +412,7 @@ export default function SkillsPanel({ workDir, lockScope }: Props) {
             <div className="mcp-form-hint">{importSummary(imported)}</div>
             {imported.length === 0 ? (
               <Text style={{ fontSize: 12 }}>
-                来源目录下没有找到技能：每个技能应当是一个含 SKILL.md 的子目录。
+                未找到技能，请检查所选目录或其直接子目录中是否有 SKILL.md。
               </Text>
             ) : (
               <div className="import-results">

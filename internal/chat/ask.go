@@ -164,14 +164,13 @@ func (a *asker) resolve(requestID, answer string) error {
 
 // askTool 构造问答选项式的 function calling 工具。
 //
-// 模型在需要用户决策时调用它，界面弹出选项；用户选中后工具的返回值就是答案。
-// 没有选项时退化为自由输入，仍然走同一个事件。
+// 用户可选预设选项、自由输入或提交内置跳过答案，三者都按普通回答处理。
 func askTool(asker *asker, sessionID string) agent.Tool {
 	return agent.Tool{
 		Name: "ask_user",
-		Description: "向用户提一个带选项的问题，并等待用户选择。" +
+		Description: "向用户提一个问题，可提供选项。用户也可以自填答案或跳过。" +
 			"适合在多个可行方向之间需要用户拍板时使用；不要在能自行判断的地方滥用。" +
-			"options 为空表示让用户自由输入。",
+			"跳过表示未提供答案，不代表同意或授权，不要重复询问同一问题。",
 		Policy: agent.PolicyRead,
 		Params: mustSchema(`{
 			"type": "object",
@@ -179,7 +178,7 @@ func askTool(asker *asker, sessionID string) agent.Tool {
 				"question": {"type": "string", "description": "要问用户的问题"},
 				"options": {
 					"type": "array",
-					"description": "可选项，最多 6 个；留空则让用户自由输入",
+					"description": "建议选项，最多 6 个；界面始终提供自定义输入和跳过，不必重复列出",
 					"items": {"type": "string"}
 				}
 			},

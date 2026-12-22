@@ -48,7 +48,12 @@ func (s *Service) UpdateModel(ctx context.Context, model store.Model) error {
 		return fmt.Errorf("读取模型所属供应商的协议：%w", err)
 	}
 	target := config.NativeToolsFor(p.Protocol, p.BaseURL)
-	if err := target.Validate(current.Name, config.DeclaredNativeTools(model.Capabilities)); err != nil {
+	declared := config.DeclaredNativeTools(model.Capabilities)
+	if err := target.Validate(current.Name, declared); err != nil {
+		return err
+	}
+	model.NativeTools, err = current.NativeTools.WithProtocol(target.Protocol, declared)
+	if err != nil {
 		return err
 	}
 	if err := s.validateModelReasoning(ctx, target.Protocol, current.Name, model.Reasoning); err != nil {

@@ -35,7 +35,15 @@ func managementFixture(t *testing.T, workDir string) (*Service, []agent.Tool) {
 	if err != nil {
 		t.Fatalf("create session: %v", err)
 	}
-	return service, service.managementTools(ctx, session.ID)
+	policy, err := service.extensionPolicy(ctx, workDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	items, errs := service.loadSkills(workDir, policy)
+	if len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	return service, service.managementTools(ctx, session.ID, policy, items)
 }
 
 // TestManagementToolsAreWritePolicy 验证管理工具全部按写策略注册。

@@ -76,6 +76,7 @@ CREATE TABLE IF NOT EXISTS models (
 	max_output_tokens INTEGER NOT NULL DEFAULT 0,
 	reasoning      TEXT NOT NULL DEFAULT '',
 	capabilities   TEXT NOT NULL DEFAULT '',
+	native_tools   TEXT NOT NULL DEFAULT '',
 	created_at     INTEGER NOT NULL,
 	UNIQUE (provider_id, model_name)
 );
@@ -183,6 +184,17 @@ CREATE TABLE IF NOT EXISTS settings (
 	value TEXT NOT NULL DEFAULT ''
 );
 
+-- 个人偏好不写入第三方配置或项目仓库；空目录表示全局默认，缺行表示继承。
+CREATE TABLE IF NOT EXISTS extension_preferences (
+	work_dir TEXT NOT NULL,
+	source TEXT NOT NULL,
+	kind TEXT NOT NULL,
+	server TEXT NOT NULL,
+	name TEXT NOT NULL,
+	enabled INTEGER NOT NULL CHECK(enabled IN (0, 1)),
+	PRIMARY KEY (work_dir, source, kind, server, name)
+);
+
 CREATE TABLE IF NOT EXISTS subagents (
 	id          TEXT PRIMARY KEY,
 	name        TEXT NOT NULL,
@@ -222,6 +234,7 @@ var columnAdditions = []columnAddition{
 	{table: "providers", column: "responses_cache_ttl", def: "TEXT NOT NULL DEFAULT ''"},
 	{table: "providers", column: "responses_diagnostics", def: "INTEGER NOT NULL DEFAULT 0"},
 	{table: "models", column: "capabilities", def: "TEXT NOT NULL DEFAULT ''"},
+	{table: "models", column: "native_tools", def: "TEXT NOT NULL DEFAULT ''"},
 	{table: "model_capability_catalog", column: "deleted", def: "INTEGER NOT NULL DEFAULT 0"},
 	{table: "model_capability_catalog", column: "native_tools", def: "TEXT NOT NULL DEFAULT ''"},
 	{table: "messages", column: "searches", def: "TEXT NOT NULL DEFAULT '[]'"},
@@ -452,6 +465,16 @@ func Open(dataDir string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
+	// 旧模型只有一份声明（包括用户明确关闭的空集），只归属升级时的协议。
+	if _, err := db.Exec(`UPDATE models SET native_tools = json_object(
+		COALESCE(NULLIF(trim(p.protocol), ''), ?),
+		json((SELECT json_group_array(value) FROM json_each(json_array(?, ?))
+		 WHERE instr(',' || replace(models.capabilities, ' ', '') || ',', ',' || value || ',') > 0)))
+		FROM providers p WHERE p.id = models.provider_id AND models.native_tools = ''`,
+		config.ProtocolOpenAIChat, config.CapabilityWebSearch, config.CapabilityReadURL); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("store: bind legacy native tools to protocol: %w", err)
+	}
 	// 预设的 UPSERT 使用新增字段，必须在旧库补列之后运行。
 	if _, err := db.Exec(modelCapabilityCatalogSQL, false); err != nil {
 		db.Close()
@@ -508,7 +531,9 @@ type Model struct {
 	// image_url 部分发给模型；没勾就只发文本，避免给不支持的模型
 	// 塞图片而只拿到一个来自服务端的 400。
 	Capabilities string `json:"capabilities"`
-	CreatedAt    int64  `json:"createdAt"`
+	// NativeTools 单独保存各协议的声明；界面只接收本协议投影后的 Capabilities。
+	NativeTools config.NativeToolMap `json:"-"`
+	CreatedAt   int64                `json:"createdAt"`
 }
 
 // Session 是会话元信息。
@@ -826,9 +851,9 @@ func (s *Store) CountProviders(ctx context.Context) (int, error) {
 func (s *Store) CreateModel(ctx context.Context, m Model) (Model, error) {
 	m.CreatedAt = time.Now().UnixMilli()
 	if _, err := s.db.ExecContext(ctx,
-		`INSERT INTO models (id, provider_id, model_name, label, context_window, max_output_tokens, reasoning, capabilities, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		m.ID, m.ProviderID, m.Name, m.Label, m.ContextWindow, m.MaxOutputTokens, m.Reasoning, m.Capabilities, m.CreatedAt); err != nil {
+		`INSERT INTO models (id, provider_id, model_name, label, context_window, max_output_tokens, reasoning, capabilities, native_tools, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		m.ID, m.ProviderID, m.Name, m.Label, m.ContextWindow, m.MaxOutputTokens, m.Reasoning, m.Capabilities, m.NativeTools, m.CreatedAt); err != nil {
 		return Model{}, fmt.Errorf("store: create model: %w", err)
 	}
 	return m, nil
@@ -837,8 +862,8 @@ func (s *Store) CreateModel(ctx context.Context, m Model) (Model, error) {
 // UpdateModel 更新模型参数。
 func (s *Store) UpdateModel(ctx context.Context, m Model) error {
 	if _, err := s.db.ExecContext(ctx,
-		`UPDATE models SET label = ?, context_window = ?, max_output_tokens = ?, reasoning = ?, capabilities = ? WHERE id = ?`,
-		m.Label, m.ContextWindow, m.MaxOutputTokens, m.Reasoning, m.Capabilities, m.ID); err != nil {
+		`UPDATE models SET label = ?, context_window = ?, max_output_tokens = ?, reasoning = ?, capabilities = ?, native_tools = ? WHERE id = ?`,
+		m.Label, m.ContextWindow, m.MaxOutputTokens, m.Reasoning, m.Capabilities, m.NativeTools, m.ID); err != nil {
 		return fmt.Errorf("store: update model: %w", err)
 	}
 	return nil
@@ -906,9 +931,9 @@ func (s *Store) DeleteModels(ctx context.Context, providerID string, modelIDs []
 func (s *Store) GetModel(ctx context.Context, modelID string) (Model, error) {
 	var m Model
 	err := s.db.QueryRowContext(ctx,
-		`SELECT id, provider_id, model_name, label, context_window, max_output_tokens, reasoning, capabilities, created_at
+		`SELECT id, provider_id, model_name, label, context_window, max_output_tokens, reasoning, capabilities, native_tools, created_at
 		 FROM models WHERE id = ?`, modelID).Scan(
-		&m.ID, &m.ProviderID, &m.Name, &m.Label, &m.ContextWindow, &m.MaxOutputTokens, &m.Reasoning, &m.Capabilities, &m.CreatedAt)
+		&m.ID, &m.ProviderID, &m.Name, &m.Label, &m.ContextWindow, &m.MaxOutputTokens, &m.Reasoning, &m.Capabilities, &m.NativeTools, &m.CreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Model{}, fmt.Errorf("store: model %q: %w", modelID, ErrNotFound)
 	}
@@ -921,7 +946,7 @@ func (s *Store) GetModel(ctx context.Context, modelID string) (Model, error) {
 // ListModels 返回某个供应商下的模型。
 func (s *Store) ListModels(ctx context.Context, providerID string) ([]Model, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, provider_id, model_name, label, context_window, max_output_tokens, reasoning, capabilities, created_at
+		`SELECT id, provider_id, model_name, label, context_window, max_output_tokens, reasoning, capabilities, native_tools, created_at
 		 FROM models WHERE provider_id = ? ORDER BY created_at ASC`, providerID)
 	if err != nil {
 		return nil, fmt.Errorf("store: list models: %w", err)
@@ -933,7 +958,7 @@ func (s *Store) ListModels(ctx context.Context, providerID string) ([]Model, err
 // ListAllModels 返回全部模型，按供应商聚合使用。
 func (s *Store) ListAllModels(ctx context.Context) ([]Model, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, provider_id, model_name, label, context_window, max_output_tokens, reasoning, capabilities, created_at
+		`SELECT id, provider_id, model_name, label, context_window, max_output_tokens, reasoning, capabilities, native_tools, created_at
 		 FROM models ORDER BY created_at ASC`)
 	if err != nil {
 		return nil, fmt.Errorf("store: list all models: %w", err)
@@ -948,7 +973,7 @@ func scanModels(rows *sql.Rows) ([]Model, error) {
 	for rows.Next() {
 		var m Model
 		if err := rows.Scan(&m.ID, &m.ProviderID, &m.Name, &m.Label,
-			&m.ContextWindow, &m.MaxOutputTokens, &m.Reasoning, &m.Capabilities, &m.CreatedAt); err != nil {
+			&m.ContextWindow, &m.MaxOutputTokens, &m.Reasoning, &m.Capabilities, &m.NativeTools, &m.CreatedAt); err != nil {
 			return nil, fmt.Errorf("store: scan model: %w", err)
 		}
 		out = append(out, m)

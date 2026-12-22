@@ -41,20 +41,40 @@ func (s *Service) SyncModels(ctx context.Context, providerID string, modelNames 
 			ContextWindow: config.DefaultContextTokens,
 			Capabilities:  config.DefaultCapabilities,
 		}
-		if preset := matchModelPreset(name, presets); preset != nil {
+		preset := matchModelPreset(name, presets)
+		if preset != nil {
 			m.ContextWindow = preset.ContextWindow
 			m.MaxOutputTokens = preset.MaxOutputTokens
-			m.Capabilities, err = importCapabilities(*preset, target, name)
-			if err != nil {
-				return nil, err
-			}
+			m.Capabilities = importModalities(*preset, target)
+		}
+		// 保存当前协议的声明，不将端点或工具开关造成的临时过滤写回声明。
+		declared, err := presetNativeTools(name, target.Protocol, preset)
+		if err != nil {
+			return nil, err
+		}
+		m.NativeTools, err = m.NativeTools.WithProtocol(target.Protocol, declared)
+		if err != nil {
+			return nil, err
+		}
+		if tools := declared & target.Supported(name); tools != 0 {
+			m.Capabilities += "," + strings.Join(tools.Names(), ",")
 		}
 		models = append(models, m)
 	}
 	if err := s.store.AddMissingModels(ctx, providerID, models); err != nil {
 		return nil, err
 	}
-	return s.store.ListModels(ctx, providerID)
+	stored, err := s.store.ListModels(ctx, providerID)
+	if err != nil {
+		return nil, err
+	}
+	for i := range stored {
+		stored[i].Capabilities, err = ModelCapabilities(target, stored[i], presets)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return stored, nil
 }
 
 func matchModelPreset(name string, presets []store.ModelCapabilityPreset) *store.ModelCapabilityPreset {
@@ -84,7 +104,7 @@ func matchModelPreset(name string, presets []store.ModelCapabilityPreset) *store
 	return best
 }
 
-func importCapabilities(preset store.ModelCapabilityPreset, target config.NativeToolTarget, modelName string) (string, error) {
+func importModalities(preset store.ModelCapabilityPreset, target config.NativeToolTarget) string {
 	caps := []string{config.CapabilityText}
 	if config.HasCapability(preset.Capabilities, config.CapabilityImage) {
 		caps = append(caps, config.CapabilityImage)
@@ -96,16 +116,5 @@ func importCapabilities(preset store.ModelCapabilityPreset, target config.Native
 			}
 		}
 	}
-	rules, err := preset.NativeTools.Rules(preset.WebSearchProtocol)
-	if err != nil {
-		return "", err
-	}
-	tools := rules[target.Protocol] & target.Supported(modelName)
-	// V4 Pro 预设的标准搜索不是 Flash 工具。网关自定义 ID 需匹配自己的 Flash 预设，
-	// 不能仅凭名称包含 deepseek-v4-pro 把标准搜索换成另一种请求。
-	if target.Gateway && preset.ModelID == config.DeepSeekPro && modelName != config.DeepSeekPro {
-		tools = 0
-	}
-	caps = append(caps, tools.Names()...)
-	return strings.Join(caps, ","), nil
+	return strings.Join(caps, ",")
 }

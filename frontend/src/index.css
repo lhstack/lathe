@@ -1998,6 +1998,8 @@ body {
   flex-direction: column;
   gap: 8px;
   padding-top: 8px;
+  max-height: 40vh;
+  overflow-y: auto;
 }
 
 /* 抽屉内的提问卡不再自带外边距：间距由列表统一给。 */
@@ -2529,6 +2531,7 @@ body {
 .ask-question {
   flex: 1;
   min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .ask-options {
@@ -2538,6 +2541,8 @@ body {
 }
 
 .ask-option {
+  max-width: 100%;
+  overflow-wrap: anywhere;
   padding: 5px 12px;
   border: 1px solid var(--border-default);
   border-radius: 999px;
@@ -5033,13 +5038,22 @@ button.dir-picker-crumb:hover {
 .provider-host {
   flex: 1;
   min-width: 0;
-  font-family: var(--mono);
-  font-size: 10.5px;
+  display: block;
+  padding: 0;
+  border: 0;
+  background: transparent;
   color: var(--text-muted);
+  font: 10.5px var(--mono);
+  text-align: left;
+  cursor: pointer;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.provider-host:hover { color: var(--text-primary); }
+.provider-host:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 2px; }
+.provider-host:hover { color: var(--text-primary); }
+.provider-host:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 2px; }
 
 .provider-flag {
   flex-shrink: 0;
@@ -5507,6 +5521,7 @@ code.detail-value {
 
 .mcp-row,
 .skill-row {
+  flex-shrink: 0;
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius);
   background: var(--bg-panel);
@@ -5519,6 +5534,7 @@ code.detail-value {
   align-items: center;
   gap: 7px;
   min-height: 24px;
+  flex-wrap: wrap;
 }
 
 .mcp-row-name,
@@ -5527,6 +5543,8 @@ code.detail-value {
   align-items: center;
   gap: 5px;
   flex-shrink: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
   font-size: 12.5px;
   font-weight: 600;
   color: var(--text-primary);
@@ -5585,6 +5603,36 @@ code.detail-value {
   color: var(--text-secondary);
 }
 
+.extension-tabs, .mcp-tool-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.extension-tabs {
+  flex-shrink: 0;
+  padding: 10px 14px 0;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.mcp-tool-list {
+  margin-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+  padding-top: 7px;
+}
+
+.mcp-tool-list summary {
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.mcp-tool-actions { margin-top: 8px; }
+.mcp-tool-actions .ant-input-affix-wrapper { flex: 1 1 190px; min-width: 0; }
+.mcp-tool-info { flex: 1 1 110px; min-width: 0; overflow-wrap: anywhere; }
+
 .mcp-tools {
   margin-top: 7px;
   padding-top: 6px;
@@ -5592,11 +5640,15 @@ code.detail-value {
   display: flex;
   flex-direction: column;
   gap: 3px;
+  max-height: min(45vh, 420px);
+  overflow-y: auto;
 }
 
 .mcp-tool-row {
   display: flex;
-  align-items: baseline;
+  align-items: center;
+  padding: 4px 2px;
+  flex-shrink: 0;
   gap: 8px;
   min-width: 0;
 }
@@ -5691,14 +5743,24 @@ code.detail-value {
 }
 
 /* 抽屉标题：主标题 + 目标目录，目录可能很长，必须能截断。 */
+.project-config-drawer .ant-drawer-header-title,
+.project-config-drawer .ant-drawer-title,
+.project-panel-title { min-width: 0; }
+
 .project-panel-title {
   display: flex;
   align-items: baseline;
   gap: 8px;
-  min-width: 0;
+  width: 100%;
+  overflow: hidden;
+  white-space: nowrap;
 }
 
+.project-panel-title-label { flex: none; white-space: nowrap; }
+
 .project-panel-title code {
+  flex: 1;
+  width: 0;
   min-width: 0;
   font-family: var(--mono);
   font-size: 10.5px;
@@ -6146,11 +6208,38 @@ code.detail-value {
   .settings-enum-row { align-items: flex-start; }
   .settings-actions, .settings-card .ant-space { flex-wrap: wrap; }
   .settings-card :is(.ant-space-item, .ant-input-number-group-wrapper, .ant-select) { min-width: 0; max-width: 100%; }
-  .provider-row-head { flex-wrap: wrap; padding-right: 6px; }
-  .provider-row-main { flex: 1 1 calc(100% - 28px); flex-wrap: wrap; gap: 5px; }
-  .provider-host { flex-basis: 100%; order: 1; }
-  .provider-name { max-width: min(38vw, 180px); }
-  .provider-row-actions { margin-left: auto; }
+  .provider-row-head {
+    display: grid;
+    grid-template-columns: 20px minmax(0, 1fr) auto;
+    grid-template-rows: auto auto;
+    align-items: center;
+    gap: 0 4px;
+    padding-right: 8px;
+  }
+  .provider-toggle { grid-column: 1; grid-row: 1; }
+  .provider-row-main {
+    grid-column: 2 / -1;
+    grid-row: 1;
+    flex: none;
+    flex-wrap: wrap;
+    gap: 5px;
+    padding-block: 7px 3px;
+  }
+  .provider-name { flex-shrink: 1; max-width: min(30vw, 120px); }
+  .provider-protocol { flex-shrink: 1; min-width: 0; max-width: min(38vw, 145px); overflow: hidden; text-overflow: ellipsis; }
+  .provider-flag { white-space: nowrap; }
+  .provider-host {
+    grid-column: 2;
+    grid-row: 2;
+    width: 100%;
+    margin: 2px 0 8px;
+  }
+  .provider-row-actions {
+    grid-column: 3;
+    grid-row: 2;
+    align-self: center;
+    margin: 0 0 4px;
+  }
   .provider-row-body { padding: 8px 9px 10px; }
   .model-table { min-width: 0; }
   .model-selection-bar .model-search { order: -1; width: 100%; }

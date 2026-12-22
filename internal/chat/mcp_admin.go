@@ -28,14 +28,15 @@ const mcpProbeTimeout = 90 * time.Second
 // 凭据一律不回传：Env 与 Headers 只给出键名，值留在配置文件里。
 // 界面因此无法展示明文，也就不可能把它写回日志或别处。
 type MCPServerView struct {
-	Name       string   `json:"name"`
-	Transport  string   `json:"transport"`
-	Command    string   `json:"command"`
-	Args       []string `json:"args"`
-	URL        string   `json:"url"`
-	Scope      string   `json:"scope"`
-	Source     string   `json:"source"`
-	Enabled    bool     `json:"enabled"`
+	Name      string   `json:"name"`
+	Transport string   `json:"transport"`
+	Command   string   `json:"command"`
+	Args      []string `json:"args"`
+	URL       string   `json:"url"`
+	Scope     string   `json:"scope"`
+	Source    string   `json:"source"`
+	extensionState
+	Shadowed   bool     `json:"shadowed"`
 	Active     bool     `json:"active"`
 	EnvKeys    []string `json:"envKeys"`
 	HeaderKeys []string `json:"headerKeys"`
@@ -43,6 +44,7 @@ type MCPServerView struct {
 
 // MCPToolView 是一台服务器提供的工具。
 type MCPToolView struct {
+	extensionState
 	Server      string `json:"server"`
 	Name        string `json:"name"`
 	ExposedName string `json:"exposedName"`
@@ -68,7 +70,11 @@ type MCPStatus struct {
 // retry 为 true 时清掉失败缓存重新试：「重新连接」按钮必须走这里，
 // 只重新调一次 Tools() 是不够的——失败一旦被记住，就直接返回缓存的那一条。
 func (s *Service) MCPStatus(ctx context.Context, workDir string, retry bool) (MCPStatus, error) {
-	connections, inventory, errs := s.acquireMCPInventory(workDir)
+	policy, err := s.extensionPolicy(ctx, workDir)
+	if err != nil {
+		return MCPStatus{}, err
+	}
+	connections, inventory, errs := s.acquireMCPInventory(workDir, policy)
 	defer s.releaseMCP(workDir, connections)
 	status := MCPStatus{
 		WorkDir:      workDir,
@@ -83,8 +89,12 @@ func (s *Service) MCPStatus(ctx context.Context, workDir string, retry bool) (MC
 	for _, conn := range connections {
 		active[conn.config.Name] = conn.config.Scope
 	}
+	seen := make(map[string]bool)
 	for _, item := range inventory {
-		status.Servers = append(status.Servers, mcpServerView(item, active[item.Name] == item.Scope))
+		view := mcpServerView(item, active[item.Name] == item.Scope, policy)
+		view.Shadowed = seen[item.Name]
+		seen[item.Name] = true
+		status.Servers = append(status.Servers, view)
 	}
 
 	// 列工具会真的去连服务器，而界面不能被一台坏服务器拖死：
@@ -102,10 +112,11 @@ func (s *Service) MCPStatus(ctx context.Context, workDir string, retry bool) (MC
 		}
 		for _, info := range infos {
 			status.Tools = append(status.Tools, MCPToolView{
-				Server:      info.Server,
-				Name:        info.Name,
-				ExposedName: info.Exposed,
-				Description: info.Description,
+				extensionState: policy.tool(conn.config, info.Name),
+				Server:         info.Server,
+				Name:           info.Name,
+				ExposedName:    info.Exposed,
+				Description:    info.Description,
 			})
 		}
 	}
@@ -113,19 +124,19 @@ func (s *Service) MCPStatus(ctx context.Context, workDir string, retry bool) (MC
 }
 
 // mcpServerView 把带作用域的配置转成界面视图，剥掉凭据值。
-func mcpServerView(item mcps.ScopedConfig, active bool) MCPServerView {
+func mcpServerView(item mcps.ScopedConfig, active bool, policy extensionPolicy) MCPServerView {
 	return MCPServerView{
-		Name:       item.Name,
-		Transport:  item.Transport,
-		Command:    item.Command,
-		Args:       item.Args,
-		URL:        item.URL,
-		Scope:      string(item.Scope),
-		Source:     item.Source,
-		Enabled:    item.IsEnabled(),
-		Active:     active,
-		EnvKeys:    sortedKeys(item.Env),
-		HeaderKeys: sortedKeys(item.Headers),
+		Name:           item.Name,
+		Transport:      item.Transport,
+		Command:        item.Command,
+		Args:           item.Args,
+		URL:            item.URL,
+		Scope:          string(item.Scope),
+		Source:         item.Source,
+		extensionState: policy.server(item),
+		Active:         active,
+		EnvKeys:        sortedKeys(item.Env),
+		HeaderKeys:     sortedKeys(item.Headers),
 	}
 }
 

@@ -148,7 +148,7 @@ func TestMCPProjectOverrideAndDisableDoNotRegister(t *testing.T) {
 	if active, _ := mcps.Load(service.cfg.DataDir, dir); len(active) != 0 {
 		t.Fatalf("disabled project override must mask global server: %#v", active)
 	}
-	connections, errs := service.acquireMCP(dir)
+	connections, errs := service.acquireMCP(dir, extensionPolicy{})
 	if len(errs) != 0 || len(connections) != 0 {
 		t.Fatalf("disabled MCP was registered: connections=%d errors=%v", len(connections), errs)
 	}
@@ -167,8 +167,8 @@ func TestMCPRemovedConnectionClosesAfterLastUser(t *testing.T) {
 	}, string(mcps.ScopeGlobal)); err != nil {
 		t.Fatal(err)
 	}
-	first, firstErrs := service.acquireMCP(dir)
-	second, secondErrs := service.acquireMCP(dir)
+	first, firstErrs := service.acquireMCP(dir, extensionPolicy{})
+	second, secondErrs := service.acquireMCP(dir, extensionPolicy{})
 	if len(firstErrs)+len(secondErrs) != 0 || len(first) != 1 || len(second) != 1 || first[0] != second[0] {
 		t.Fatalf("expected both users to share the same running connection, errors: %v, %v", firstErrs, secondErrs)
 	}
@@ -179,7 +179,7 @@ func TestMCPRemovedConnectionClosesAfterLastUser(t *testing.T) {
 	if err := service.DeleteMCPServer(ctx, "", "global", string(mcps.ScopeGlobal)); err != nil {
 		t.Fatal(err)
 	}
-	latest, errs := service.acquireMCP(dir)
+	latest, errs := service.acquireMCP(dir, extensionPolicy{})
 	service.releaseMCP(dir, latest)
 	if len(latest)+len(errs) != 0 {
 		t.Fatalf("removed server is still available to new turns: %v, %v", latest, errs)
@@ -200,10 +200,10 @@ type localMCP struct {
 	closes atomic.Int32
 }
 
-func newLocalMCP(t *testing.T, toolName string) *localMCP {
+func newLocalMCP(t *testing.T, toolNames ...string) *localMCP {
 	t.Helper()
 	local := &localMCP{}
-	server := mcp.NewServer(&mcp.Implementation{Name: "test-mcp", Version: "1"}, nil)
+	server := mcp.NewServer(&mcp.Implementation{Name: "test-mcp", Version: "1"}, &mcp.ServerOptions{PageSize: 1})
 	server.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
 		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
 			if method == "initialize" {
@@ -212,10 +212,12 @@ func newLocalMCP(t *testing.T, toolName string) *localMCP {
 			return next(ctx, method, req)
 		}
 	})
-	server.AddTool(&mcp.Tool{Name: toolName, InputSchema: map[string]any{"type": "object"}},
-		func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "ok"}}}, nil
-		})
+	for _, toolName := range toolNames {
+		server.AddTool(&mcp.Tool{Name: toolName, InputSchema: map[string]any{"type": "object"}},
+			func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+				return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "ok"}}}, nil
+			})
+	}
 	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server },
 		&mcp.StreamableHTTPOptions{JSONResponse: true})
 	httpServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

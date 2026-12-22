@@ -38,7 +38,7 @@ func (s *Service) resolveTurnModel(ctx context.Context, session store.Session, r
 	if err := s.validateModelReasoning(ctx, creds.Protocol, selected.Name, creds.Reasoning); err != nil {
 		return nil, err
 	}
-	if err := validateTurnTools(config.NativeToolsFor(creds.Protocol, creds.BaseURL), selected, tools); err != nil {
+	if err := s.validateTurnTools(ctx, config.NativeToolsFor(creds.Protocol, creds.BaseURL), selected, tools); err != nil {
 		return nil, err
 	}
 	creds.SetNativeTools(tools)

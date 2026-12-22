@@ -165,3 +165,35 @@ custom-dsf,自定义 Flash,route-x,64000,0,text,high,"{""deepseek-responses"":["
 		}
 	}
 }
+
+func TestProviderSwitchProjectsOnlyCurrentToolDeclarations(t *testing.T) {
+	app, _ := newTestApp(t)
+	p, err := app.CreateProvider("Gateway", "https://gateway.example.test/v1", "fixture", "", config.ProtocolDeepSeekResponses)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := app.CreateModel(p.ID, config.DeepSeekFlash, "custom", 64000, 3000, []string{"image", "read_url", "web_search"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(protocol, want string) {
+		t.Helper()
+		if err := app.UpdateProvider(p.ID, p.Name, p.BaseURL, "", protocol); err != nil {
+			t.Fatal(err)
+		}
+		views, err := app.ListProviders()
+		if err != nil || len(views) != 1 || len(views[0].Models) != 1 {
+			t.Fatalf("views: %+v, %v", views, err)
+		}
+		got := views[0].Models[0]
+		if got.ID != m.ID || got.Capabilities != want || got.MaxOutputTokens != m.MaxOutputTokens || got.ContextWindow != m.ContextWindow || got.Label != m.Label {
+			t.Fatalf("%s: %+v, want %s", protocol, got, want)
+		}
+	}
+	check(config.ProtocolOpenAIResponses, "text,image")
+	if err := app.UpdateModel(m.ID, m.Label, m.ContextWindow, m.MaxOutputTokens, "", []string{"image", "web_search"}); err != nil {
+		t.Fatal(err)
+	}
+	check(config.ProtocolDeepSeekResponses, "text,image,web_search,read_url")
+	check(config.ProtocolOpenAIResponses, "text,image,web_search")
+}

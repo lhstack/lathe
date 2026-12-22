@@ -100,3 +100,37 @@ func TestWebNativeToolsRoundTrip(t *testing.T) {
 		}
 	}
 }
+
+func TestWebProjectSkillOverridesRoundTrip(t *testing.T) {
+	call := responsesWebCaller(t)
+	a, b := t.TempDir(), t.TempDir()
+	call("SaveSkill", "", "global", "review", "Review", "Review changes")
+	check := func(dir, mode string, enabled bool) {
+		t.Helper()
+		var status struct {
+			Skills []struct {
+				Name, Scope, Mode       string
+				Enabled, DefaultEnabled bool
+			}
+		}
+		if err := json.Unmarshal(call("SkillStatus", dir), &status); err != nil || len(status.Skills) != 1 {
+			t.Fatalf("SkillStatus(%q): %+v, %v", dir, status, err)
+		}
+		skill := status.Skills[0]
+		if skill.Name != "review" || skill.Scope != "global" || skill.Mode != mode || skill.Enabled != enabled || !skill.DefaultEnabled {
+			t.Fatalf("unexpected skill state in %q: %+v", dir, skill)
+		}
+	}
+	change := map[string]any{
+		"scope": "project", "source": "global", "kind": "skill", "names": []string{"review"}, "mode": "off",
+	}
+	call("SetExtensionPreference", a, change)
+	check(a, "off", false)
+	check(b, "inherit", true)
+	check("", "inherit", true)
+	call("SetExtensionPreference", b, change)
+	call("ResetProjectOverrides", a, "skills")
+	check(a, "inherit", true)
+	check(b, "off", false)
+	check("", "inherit", true)
+}

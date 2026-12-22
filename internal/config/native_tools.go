@@ -160,3 +160,17 @@ func (m NativeToolMap) Rules(legacy string) (map[string]NativeTools, error) {
 	}
 	return rules, nil
 }
+
+// WithProtocol 只替换当前协议的声明；空数组表示明确关闭，不能回退到预设。
+func (m NativeToolMap) WithProtocol(protocol string, tools NativeTools) (NativeToolMap, error) {
+	rules, err := m.Rules("")
+	if err != nil {
+		return "", err
+	}
+	rules[Protocol(protocol)] = tools
+	encoded, err := json.Marshal(rules)
+	if err != nil {
+		return "", fmt.Errorf("编码模型原生工具配置：%w", err)
+	}
+	return NativeToolMap(encoded), nil
+}

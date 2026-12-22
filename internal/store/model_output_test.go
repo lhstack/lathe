@@ -139,3 +139,29 @@ func TestOpenAddsOutputBudgetColumnToLegacyDatabase(t *testing.T) {
 		t.Fatalf("MaxOutputTokens = %d, want 0", model.MaxOutputTokens)
 	}
 }
+
+func TestLegacyNativeToolsStayWithOriginalProtocol(t *testing.T) {
+	dir := t.TempDir()
+	st, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.Exec(`ALTER TABLE models DROP COLUMN native_tools;
+		INSERT INTO providers (id,name,base_url,api_key,protocol,created_at,updated_at) VALUES ('p','p','url','','deepseek-responses',1,1);
+		INSERT INTO models (id,provider_id,model_name,capabilities,created_at)
+		VALUES ('a','p','flash','text,web_search,read_url',1), ('b','p','closed','text',2)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	st, err = Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	items, err := st.ListModels(t.Context(), "p")
+	if err != nil || len(items) != 2 || items[0].NativeTools != `{"deepseek-responses":["web_search","read_url"]}` || items[1].NativeTools != `{"deepseek-responses":[]}` {
+		t.Fatalf("legacy declarations: %+v, %v", items, err)
+	}
+}

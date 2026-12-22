@@ -194,12 +194,16 @@ func (a *App) ListProviders() ([]ProviderView, error) {
 	}
 	views := make([]ProviderView, 0, len(providers))
 	for _, p := range providers {
-		views = append(views, providerView(p, models, presets))
+		view, err := providerView(p, models, presets)
+		if err != nil {
+			return nil, err
+		}
+		views = append(views, view)
 	}
 	return views, nil
 }
 
-func providerView(p store.Provider, models []store.Model, presets []store.ModelCapabilityPreset) ProviderView {
+func providerView(p store.Provider, models []store.Model, presets []store.ModelCapabilityPreset) (ProviderView, error) {
 	target := config.NativeToolsFor(p.Protocol, p.BaseURL)
 	view := ProviderView{
 		ID:                p.ID,
@@ -213,6 +217,11 @@ func providerView(p store.Provider, models []store.Model, presets []store.ModelC
 	}
 	for _, m := range models {
 		if m.ProviderID == p.ID {
+			caps, err := chat.ModelCapabilities(target, m, presets)
+			if err != nil {
+				return ProviderView{}, fmt.Errorf("读取模型「%s」的联网工具：%w", m.Name, err)
+			}
+			m.Capabilities = caps
 			view.Models = append(view.Models, ProviderModelView{
 				Model:                m,
 				ReasoningLevels:      chat.ModelReasoningLevels(view.Protocol, m.Name, presets),
@@ -220,7 +229,7 @@ func providerView(p store.Provider, models []store.Model, presets []store.ModelC
 			})
 		}
 	}
-	return view
+	return view, nil
 }
 
 // CreateProvider 新建供应商，模型的登记交给调用方另行添加。
@@ -272,9 +281,14 @@ func (a *App) CreateProviderWithOptions(name, baseURL, apiKey, modelName, protoc
 	}
 	modelName = strings.TrimSpace(modelName)
 	var presets []store.ModelCapabilityPreset
+	var declarations config.NativeToolMap
 	if modelName != "" || isMock {
 		var err error
 		presets, err = a.store.ListModelCapabilityPresets(a.ctx)
+		if err != nil {
+			return ProviderView{}, err
+		}
+		declarations, err = declarations.WithProtocol(protocol, 0)
 		if err != nil {
 			return ProviderView{}, err
 		}
@@ -313,6 +327,7 @@ func (a *App) CreateProviderWithOptions(name, baseURL, apiKey, modelName, protoc
 			Label:         name,
 			ContextWindow: config.DefaultContextTokens,
 			Capabilities:  config.DefaultCapabilities,
+			NativeTools:   declarations,
 			Reasoning:     chat.InitialModelReasoning(protocol, name, presets),
 		})
 		if err != nil {
@@ -321,7 +336,7 @@ func (a *App) CreateProviderWithOptions(name, baseURL, apiKey, modelName, protoc
 		created = append(created, model)
 	}
 
-	return providerView(p, created, presets), nil
+	return providerView(p, created, presets)
 }
 
 // UpdateProvider 更新供应商。apiKey 为空表示保留原凭据。
@@ -455,14 +470,17 @@ func (a *App) CreateModel(
 	if err != nil {
 		return store.Model{}, err
 	}
-	if tools := config.DeclaredNativeTools(normalized); tools != 0 {
-		p, err := a.store.GetProvider(a.ctx, providerID)
-		if err != nil {
-			return store.Model{}, err
-		}
-		if err := config.NativeToolsFor(p.Protocol, p.BaseURL).Validate(modelName, tools); err != nil {
-			return store.Model{}, err
-		}
+	p, err := a.store.GetProvider(a.ctx, providerID)
+	if err != nil {
+		return store.Model{}, err
+	}
+	tools := config.DeclaredNativeTools(normalized)
+	if err := config.NativeToolsFor(p.Protocol, p.BaseURL).Validate(modelName, tools); err != nil {
+		return store.Model{}, err
+	}
+	declarations, err := config.NativeToolMap("").WithProtocol(p.Protocol, tools)
+	if err != nil {
+		return store.Model{}, err
 	}
 	return a.store.CreateModel(a.ctx, store.Model{
 		ID:              uuid.NewString(),
@@ -472,6 +490,7 @@ func (a *App) CreateModel(
 		ContextWindow:   contextWindow,
 		MaxOutputTokens: maxOutputTokens,
 		Capabilities:    normalized,
+		NativeTools:     declarations,
 	})
 }
 
@@ -1486,7 +1505,7 @@ func (a *App) CreateDirectory(parentPath, name string) (string, error) {
 // 取消时返回空串且不报错：取消是用户的正常操作，不是失败。
 func (a *App) PickDirectory() (string, error) {
 	path, err := runtime.OpenDirectoryDialog(a.ctx, runtime.OpenDialogOptions{
-		Title: "选择工作目录",
+		Title: "选择目录",
 	})
 	if err != nil {
 		return "", fmt.Errorf("打开目录选择框失败: %w", err)
@@ -1570,6 +1589,24 @@ func (a *App) resolveProjectDir(workDir string) (string, error) {
 		return "", errors.New("尚未确定工作目录：先在设置里指定默认目录，或从侧栏的项目分组进入")
 	}
 	return info.WorkDir, nil
+}
+
+// SetExtensionPreference 设置独立工具开关或本项目对全局资源的偏好。
+func (a *App) SetExtensionPreference(workDir string, change chat.ExtensionChange) error {
+	service, err := a.chatService()
+	if err != nil {
+		return err
+	}
+	return service.SetExtensionPreference(a.ctx, strings.TrimSpace(workDir), change)
+}
+
+// ResetProjectOverrides 仅恢复所选项目中对应分区的全局继承。
+func (a *App) ResetProjectOverrides(workDir, section string) error {
+	service, err := a.chatService()
+	if err != nil {
+		return err
+	}
+	return service.ResetProjectOverrides(a.ctx, strings.TrimSpace(workDir), section)
 }
 
 // MCPStatus 返回某个工作目录下的 MCP 服务器、工具与故障。
@@ -1712,19 +1749,6 @@ func (a *App) ImportSkills(workDir, scope, sourceDir string) ([]chat.SkillImport
 		return nil, err
 	}
 	return service.ImportSkills(a.ctx, dir, scope, sourceDir)
-}
-
-// PickSkillSourceDir 调起系统原生目录选择框，用于挑选技能来源目录。
-//
-// 取消时返回空串且不报错：取消是用户的正常操作，不是失败。
-func (a *App) PickSkillSourceDir() (string, error) {
-	path, err := runtime.OpenDirectoryDialog(a.ctx, runtime.OpenDialogOptions{
-		Title: "选择技能来源目录（其下的每个子目录应含 SKILL.md）",
-	})
-	if err != nil {
-		return "", fmt.Errorf("打开目录选择框失败: %w", err)
-	}
-	return path, nil
 }
 
 // maskKey 生成凭据的展示用摘要，绝不返回完整明文。

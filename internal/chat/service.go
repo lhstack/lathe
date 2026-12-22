@@ -26,6 +26,7 @@ import (
 	"lathe/internal/config"
 	"lathe/internal/events"
 	"lathe/internal/fileops"
+	"lathe/internal/mcps"
 	"lathe/internal/media"
 	"lathe/internal/process"
 	"lathe/internal/provider"
@@ -1824,14 +1825,26 @@ func (s *Service) verifyTurnOptions(ctx context.Context, session store.Session, 
 	if err != nil {
 		return err
 	}
-	return validateTurnTools(config.NativeToolsFor(p.Protocol, p.BaseURL), m, opts.tools())
+	if m.ProviderID != p.ID {
+		return errors.New("会话模型不属于当前供应商，请重新选择模型")
+	}
+	return s.validateTurnTools(ctx, config.NativeToolsFor(p.Protocol, p.BaseURL), m, opts.tools())
 }
 
-func validateTurnTools(target config.NativeToolTarget, m store.Model, tools config.NativeTools) error {
+func (s *Service) validateTurnTools(ctx context.Context, target config.NativeToolTarget, m store.Model, tools config.NativeTools) error {
+	if tools == 0 {
+		return nil
+	}
 	if err := target.Validate(m.Name, tools); err != nil {
 		return err
 	}
-	missing := tools &^ config.DeclaredNativeTools(m.Capabilities)
+	available, err := availableNativeTools(target, m, func() ([]store.ModelCapabilityPreset, error) {
+		return s.store.ListModelCapabilityPresets(ctx)
+	})
+	if err != nil {
+		return fmt.Errorf("读取模型联网工具配置失败：%w", err)
+	}
+	missing := tools &^ available
 	if missing&config.NativeReadURL != 0 {
 		return errors.New("当前模型未声明读取链接能力，请在供应商设置中启用")
 	}
@@ -2166,7 +2179,12 @@ func (s *Service) run(
 	if prepared.clock != nil {
 		prepared.clock.start()
 	}
-	mcpConnections, configErrs := s.acquireMCP(workDir)
+	policy, err := s.extensionPolicy(ctx, workDir)
+	if err != nil {
+		runErr = err
+		return
+	}
+	mcpConnections, configErrs := s.acquireMCP(workDir, policy)
 	defer s.releaseMCP(workDir, mcpConnections)
 	for _, configErr := range configErrs {
 		s.emitError(sessionID, configErr)
@@ -2184,7 +2202,7 @@ func (s *Service) run(
 		ctx = provider.WithFailedToolUsage(ctx, searches.observeFailedUsage)
 	}
 	usage.video = &prepared.videoUsage
-	a, err := s.buildAgent(ctx, session, reasoning, workDir, mcpConnections, input, prepared, searches, steering)
+	a, err := s.buildAgent(ctx, session, reasoning, workDir, mcpConnections, policy, input, prepared, searches, steering)
 	if err != nil {
 		runErr = err
 		return
@@ -2990,7 +3008,7 @@ func (s *Service) ShellCatalog(ctx context.Context) (shell.Catalog, error) {
 }
 
 // buildAgent 按会话选择的供应商与模型装配 Agent。
-func (s *Service) buildAgent(ctx context.Context, session store.Session, reasoning, workDir string, mcpConnections []*mcpConnection, input store.Message, prepared *turnModel, searches *searchTurn, steering *steeringDelivery) (adk.Agent, error) {
+func (s *Service) buildAgent(ctx context.Context, session store.Session, reasoning, workDir string, mcpConnections []*mcpConnection, policy extensionPolicy, input store.Message, prepared *turnModel, searches *searchTurn, steering *steeringDelivery) (adk.Agent, error) {
 	userSeq := input.Seq
 	creds, model, chatModel := prepared.creds, prepared.model, prepared.client
 	// 对话与摘要都只重试失败的模型请求，不重跑整个回合或压缩流程。
@@ -3044,10 +3062,11 @@ func (s *Service) buildAgent(ctx context.Context, session store.Session, reasoni
 		OnTodosChanged: func(items []tools.TodoItem) { s.emitTodos(session.ID, items) },
 	})
 	for _, connection := range mcpConnections {
-		agentTools = append(agentTools, connection.registry.AgentTools(ctx)...)
+		enabled := func(info mcps.ToolInfo) bool { return policy.tool(connection.config, info.Name).Enabled }
+		agentTools = append(agentTools, connection.registry.FilteredAgentTools(ctx, enabled)...)
 	}
 
-	skillList, skillErrs := s.loadSkills(workDir)
+	skillList, skillErrs := s.loadSkills(workDir, policy)
 	if len(skillErrs) > 0 {
 		// 坏技能只跳过它自己，但必须让用户看见，不能静静失效。
 		for _, skillErr := range skillErrs {
@@ -3061,7 +3080,7 @@ func (s *Service) buildAgent(ctx context.Context, session store.Session, reasoni
 
 	// 管理端工具：让模型自己增删改 MCP 配置与技能包（含整块导入）。
 	// 它们改的是用户环境里的配置，因此全部按 PolicyWrite 走审批。
-	agentTools = append(agentTools, s.managementTools(ctx, session.ID)...)
+	agentTools = append(agentTools, s.managementTools(ctx, session.ID, policy, skillList)...)
 
 	// 后台命令：与 bash 共用审批档位与同一个 shell，但不阻塞本轮对话。
 	target := s.taskTargetFor(session.ID, input.ID)
@@ -3188,9 +3207,12 @@ func (s *Service) processManagerFor(sessionID string) *process.Manager {
 //
 // 技能不缓存：用户编辑 SKILL.md 后应该下一轮就生效，
 // 读盘开销远小于一次模型调用。
-func (s *Service) loadSkills(workDir string) ([]skills.Skill, []error) {
-	items, errs := skills.Load(s.cfg.DataDir, workDir)
-	return items, errs
+func (s *Service) loadSkills(workDir string, policy extensionPolicy) ([]skills.Skill, []error) {
+	items, errs := skills.LoadConfigured(s.cfg.DataDir, workDir)
+	for i, item := range items {
+		items[i].Disabled = !policy.skill(item).Enabled
+	}
+	return skills.Active(items), errs
 }
 
 // workspaceReader 把工作区文件暴露给 read_img/read_video/read_audio。

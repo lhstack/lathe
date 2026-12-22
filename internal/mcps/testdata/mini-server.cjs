@@ -32,6 +32,15 @@ const tools = [
     description: '总是返回工具级错误',
     inputSchema: { type: 'object', properties: {} },
   },
+  {
+    name: '搜索文档',
+    description: '按关键字搜索中文文档',
+    inputSchema: {
+      type: 'object',
+      properties: { query: { type: 'string' } },
+      required: ['query'],
+    },
+  },
 ]
 
 const rl = readline.createInterface({ input: process.stdin })
@@ -75,6 +84,11 @@ rl.on('line', (line) => {
           isError: true,
           content: [{ type: 'text', text: '故意失败' }],
         })
+        return
+      }
+      if (name === '搜索文档') {
+        const value = params?.arguments?.query ?? ''
+        reply(id, { content: [{ type: 'text', text: `search: ${value}` }] })
         return
       }
       replyError(id, -32602, `未知工具 ${name}`)

@@ -174,3 +174,35 @@ test('native tools: editing and multi-ID manual creation restrict tools by proto
     .toEqual([['gateway/custom-dsf', ['text', 'web_search']], ['deepseek-v4-pro', ['text', 'web_search']]])
   expect(errors).toEqual([])
 })
+
+test('changing the provider protocol refreshes the same session before the next send', async ({ page }) => {
+  const errors = await openChat(page, 'wails', 'flash')
+  await page.getByRole('button', { name: /^联网工具，已开启/ }).click()
+  await page.getByRole('switch', { name: '读取链接' }).click()
+  await page.getByRole('switch', { name: '联网搜索' }).click()
+  await page.getByRole('button', { name: /^联网工具，已开启/ }).click()
+  await page.evaluate(() => {
+    const api = window.__e2eHandlers
+    const list = api.ListProviders
+    api.UpdateProviderWithOptions = async (_id, _name, _url, _key, protocol) => {
+      const [p] = await list() as { models: object[] }[]
+      api.ListProviders = async () => [{ ...p, protocol, models: [{ ...p.models[0], capabilities: 'text,web_search', supportedNativeTools: ['web_search'] }] }]
+    }
+  })
+  await page.getByRole('button', { name: '供应商', exact: true }).click()
+  await page.locator('.provider-row-actions .anticon-edit').click()
+  const dialog = page.getByRole('dialog')
+  await dialog.locator('.ant-select').filter({ has: page.getByRole('combobox', { name: '请求协议' }) }).click()
+  await page.getByRole('option', { name: 'OpenAI Responses', exact: true }).click()
+  await dialog.getByRole('button', { name: /^保\s*存$/ }).click()
+  await expect(dialog).toBeHidden()
+  await page.getByRole('button', { name: '对话', exact: true }).click()
+  await expect(page.getByRole('button', { name: '联网搜索', exact: true })).toHaveAttribute('aria-pressed', 'true')
+  await expect(page.getByRole('button', { name: /^联网工具，已开启/ })).toHaveCount(0)
+  const input = page.locator('.composer textarea')
+  await input.fill('只使用新协议')
+  await input.press('Enter')
+  await expect.poll(() => page.evaluate(() => window.__e2eCalls.find(c => c.method === 'SendTrackedMessageWithOptions')?.args[5]))
+    .toEqual({ nativeTools: ['web_search'] })
+  expect(errors).toEqual([])
+})

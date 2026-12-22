@@ -111,7 +111,7 @@ function ProtocolFields({ initial, url, onProtocol, onURL, responses, onResponse
       />
       <Text style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
         {PROTOCOL_HINTS[protocol]}。
-        {url && protocol !== initial && '切换协议不会自动更改地址或密钥，请核对端点和模型推理档位。'}
+        {url && protocol !== initial && '切换协议不会自动更改地址或密钥。联网工具按协议独立设置，请核对端点、模型能力和推理档位。'}
       </Text>
       <Input
         defaultValue={url}
@@ -148,7 +148,7 @@ function ProtocolFields({ initial, url, onProtocol, onURL, responses, onResponse
 
 interface Props {
   /** 供应商列表变化时通知外层刷新选择器。 */
-  onChanged: () => void
+  onChanged: (updated?: ProviderView[]) => void
 }
 
 /** 供应商行的第二列摘要：只显示 host，完整 URL 走 title。 */
@@ -201,6 +201,7 @@ export default function ProvidersPage({ onChanged }: Props) {
         initialExpandDone.current = true
         setExpanded([list[0].id])
       }
+      return list
     } catch (err) {
       message.error(actionError('加载供应商失败', err))
     } finally {
@@ -341,8 +342,7 @@ export default function ProvidersPage({ onChanged }: Props) {
       onOk: async () => {
         try {
           await backend.updateProvider(provider.id, name.trim(), baseURL.trim(), apiKey, protocol, responses)
-          await refresh()
-          onChanged()
+          onChanged(await refresh())
           message.success('已保存')
         } catch (err) {
           message.error(actionError('保存供应商失败', err))
@@ -649,6 +649,7 @@ export default function ProvidersPage({ onChanged }: Props) {
             }}
           />
           {provider.nativeToolGateway && <Text type="secondary">自定义 ID 使用 DeepSeek Flash 工具格式，请仅勾选网关支持的工具。</Text>}
+          <Text type="secondary">联网工具的勾选只对当前协议生效，切换协议后可分别配置。</Text>
           <CapabilityField
             tools={modelTools(model)}
             initialValue={capabilities}
@@ -904,20 +905,18 @@ export default function ProvidersPage({ onChanged }: Props) {
                         {provider.protocol === 'openai-responses' && (provider.responses?.transport === 'ws' ? ' · WS' : ' · SSE')}
                       </span>
                       <span className="provider-count">{models.length} 个模型</span>
-                      <span className="provider-host" title={provider.baseURL}>
-                        {hostOf(provider.baseURL)}
-                      </span>
                       <span
                         className={`provider-flag${provider.hasAPIKey ? '' : ' missing'}`}
                         title={provider.hasAPIKey ? provider.apiKeyPreview : '未设置密钥'}
                       >
-                        {provider.hasAPIKey ? (
-                          <KeyOutlined />
-                        ) : (
-                          <CloseCircleOutlined />
-                        )}
+                        {provider.hasAPIKey ? <KeyOutlined /> : <CloseCircleOutlined />}
                         {provider.hasAPIKey ? '已配置密钥' : '无密钥'}
                       </span>
+                    </button>
+                    <button type="button" className="provider-host" title={provider.baseURL}
+                      aria-label={`展开 ${provider.name} 模型：${hostOf(provider.baseURL)}`}
+                      onClick={() => toggleExpand(provider.id)}>
+                      {hostOf(provider.baseURL)}
                     </button>
                     <Space size={2} className="provider-row-actions">
                       <Tooltip title="详情">

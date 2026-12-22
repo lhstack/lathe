@@ -22,7 +22,7 @@ type SkillView struct {
 	Scope       string `json:"scope"`
 	Path        string `json:"path"`
 	Active      bool   `json:"active"`
-	Enabled     bool   `json:"enabled"`
+	extensionState
 }
 
 // SkillStatus 是某个工作目录下可见技能与目录位置。
@@ -47,6 +47,10 @@ type SkillImportResult struct {
 
 // SkillStatus 返回某个工作目录下的技能清单。
 func (s *Service) SkillStatus(ctx context.Context, workDir string) (SkillStatus, error) {
+	policy, err := s.extensionPolicy(ctx, workDir)
+	if err != nil {
+		return SkillStatus{}, err
+	}
 	items, errs := skills.LoadConfigured(s.cfg.DataDir, workDir)
 	active := make(map[string]string, len(items))
 	for _, item := range items {
@@ -63,13 +67,13 @@ func (s *Service) SkillStatus(ctx context.Context, workDir string) (SkillStatus,
 	}
 	for _, item := range items {
 		status.Skills = append(status.Skills, SkillView{
-			Name:        item.Name,
-			Description: item.Description,
-			Body:        item.Body,
-			Scope:       item.Scope,
-			Path:        item.Path,
-			Active:      active[item.Name] == item.Path,
-			Enabled:     !item.Disabled,
+			Name:           item.Name,
+			Description:    item.Description,
+			Body:           item.Body,
+			Scope:          item.Scope,
+			Path:           item.Path,
+			Active:         active[item.Name] == item.Path,
+			extensionState: policy.skill(item),
 		})
 	}
 	for _, skillErr := range errs {

@@ -40,15 +40,15 @@ const (
 //
 // 必须按会话装配：项目作用域等于该会话的工作目录，
 // 拿不到会话就没有「项目」这一侧。
-func (s *Service) managementTools(ctx context.Context, sessionID string) []agent.Tool {
+func (s *Service) managementTools(ctx context.Context, sessionID string, policy extensionPolicy, skillList []skills.Skill) []agent.Tool {
 	workDirOf := func() (string, error) { return s.effectiveWorkDir(ctx, sessionID) }
 
 	return []agent.Tool{
-		mcpListTool(func() (MCPConfigList, error) { return s.mcpConfigList(workDirOf) }),
+		mcpListTool(func() (MCPConfigList, error) { return s.mcpConfigList(workDirOf, policy) }),
 		mcpSaveTool(workDirOf, s),
 		mcpImportTool(workDirOf, s),
 		mcpDeleteTool(workDirOf, s),
-		skillListTool(func() ([]skills.Skill, error) { return s.visibleSkills(workDirOf) }),
+		skillListTool(skillList),
 		skillSaveTool(workDirOf, s),
 		skillImportTool(workDirOf, s),
 		skillDeleteTool(workDirOf, s),
@@ -67,7 +67,7 @@ type MCPConfigList struct {
 //
 // 管理页的 MCPStatus 会真的去连服务器列工具（整体 8s 预算），
 // 模型每轮都可能调 mcp_list，绝不能让它等着建立连接。
-func (s *Service) mcpConfigList(workDirOf func() (string, error)) (MCPConfigList, error) {
+func (s *Service) mcpConfigList(workDirOf func() (string, error), policy extensionPolicy) (MCPConfigList, error) {
 	workDir, err := workDirOf()
 	if err != nil {
 		return MCPConfigList{}, err
@@ -79,22 +79,14 @@ func (s *Service) mcpConfigList(workDirOf func() (string, error)) (MCPConfigList
 		Errors:  make([]string, 0, len(errs)),
 	}
 	for _, item := range configs {
-		list.Servers = append(list.Servers, mcpServerView(item, true))
+		if policy.server(item).Enabled {
+			list.Servers = append(list.Servers, mcpServerView(item, true, policy))
+		}
 	}
 	for _, configErr := range errs {
 		list.Errors = append(list.Errors, configErr.Error())
 	}
 	return list, nil
-}
-
-// visibleSkills 返回当前工作目录可见的技能（项目优先、同名去重）。
-func (s *Service) visibleSkills(workDirOf func() (string, error)) ([]skills.Skill, error) {
-	workDir, err := workDirOf()
-	if err != nil {
-		return nil, err
-	}
-	items, _ := skills.Load(s.cfg.DataDir, workDir)
-	return items, nil
 }
 
 // requireScope 校验作用域，并把项目作用域解析成实际目录。
@@ -320,7 +312,7 @@ func mcpDeleteTool(workDirOf func() (string, error), s *Service) agent.Tool {
 }
 
 // skillListTool 列出可见技能（不含正文）。
-func skillListTool(list func() ([]skills.Skill, error)) agent.Tool {
+func skillListTool(items []skills.Skill) agent.Tool {
 	return agent.Tool{
 		Name: toolSkillList,
 		Description: "列出当前可见的技能包（项目优先、同名去重）。" +
@@ -331,10 +323,6 @@ func skillListTool(list func() ([]skills.Skill, error)) agent.Tool {
 			"properties": {}
 		}`),
 		Run: func(_ context.Context, _ string) (string, error) {
-			items, err := list()
-			if err != nil {
-				return "", err
-			}
 			if len(items) == 0 {
 				return "（没有任何技能包）", nil
 			}

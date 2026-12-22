@@ -65,6 +65,76 @@ for (const transport of ['wails', 'web'] as const) {
       .toEqual([[desktop], [desktop]])
     expect(errors).toEqual([])
   })
+
+  for (const scope of ['global', 'project'] as const) {
+    test(`skills: import from a confirmed directory (${transport}, ${scope})`, async ({ page }) => {
+      const web = transport === 'web'
+      const project = scope === 'project'
+      const workDir = project ? '/workspace/e2e' : ''
+      const source = web ? '/srv/技能合集' : 'D:\\资料\\技能合集'
+      await page.setViewportSize({ width: 1280, height: 840 })
+      await page.goto(`/e2e/app.html?fourTurns=short&transport=${transport}`)
+      await page.evaluate(({ source, scope }) => {
+        const api = window.__e2eHandlers
+        api.BrowseDirectories = async path => ({ path: path || '/home/test', parent: '/',
+          dirs: path === source ? [] : [{ name: '技能合集', path: source }] })
+        api.PickDirectory = async () => source
+        let attempts = 0
+        api.ImportSkills = async () => {
+          if (++attempts === 1) throw new Error('permission denied')
+          return [
+            { name: 'review', status: 'imported', source: `${source}/review` },
+            { name: 'docs', status: 'skipped', source: `${source}/docs`, reason: '同名技能' },
+            { name: 'broken', status: 'failed', source: `${source}/broken`, reason: '格式错误' },
+          ]
+        }
+        api.SkillStatus = async dir => {
+          const globalDir = '/data/skills', projectDir = dir ? `${dir}/.lathe/skills` : ''
+          return { workDir: dir, globalDir, projectDir, errors: [], skills: attempts < 2 ? [] : [
+            { name: 'review', scope, body: 'Review', path: `${projectDir || globalDir}/review/SKILL.md`, active: true, enabled: true },
+          ] }
+        }
+      }, { source, scope })
+
+      await page.getByRole('button', { name: project ? '这个项目的技能包' : '技能（全局）', exact: true }).click()
+      const start = page.getByRole('button', { name: '批量导入' })
+      const picker = page.getByRole('dialog', { name: '选择技能来源目录' })
+      const path = picker.getByRole('textbox')
+      const native = picker.getByRole('button', { name: '系统选择框' })
+      const confirm = picker.getByRole('button', { name: project ? '导入到当前项目' : '导入到全局' })
+      const calls = () => page.evaluate(() => window.__e2eCalls.filter(c => c.method.startsWith('Pick') || c.method === 'ImportSkills'))
+      await start.click()
+      await expect(path).toHaveValue(workDir || '/home/test')
+      await expect(picker).toContainText(web ? '服务器上的技能目录' : '本机上的技能目录')
+      await picker.getByRole('button', { name: /取\s*消/ }).click()
+      await expect(picker).toBeHidden()
+      expect(await calls()).toEqual([])
+
+      await start.click()
+      if (web) {
+        await expect(native).toHaveCount(0)
+        await picker.getByRole('button', { name: '技能合集' }).click()
+      } else {
+        await native.click()
+      }
+      await expect(path).toHaveValue(source)
+      expect(await calls()).toEqual(web ? [] : [{ method: 'PickDirectory', args: [] }])
+      await confirm.click()
+      await expect(picker).toContainText('批量导入失败：没有访问权限')
+      await expect(path).toHaveValue(source)
+      await confirm.click()
+      await expect(picker).toBeHidden()
+      const result = page.getByRole('dialog', { name: '批量导入结果' })
+      await expect(result).toContainText('导入 1 · 跳过 1 · 失败 1')
+      await result.getByRole('button', { name: '知道了' }).click()
+      await expect(page.locator('.skill-row-name')).toHaveText('review')
+      expect(await page.evaluate(() => window.__e2eCalls.filter(c => ['BrowseDirectories', 'ImportSkills'].includes(c.method)).slice(-4)))
+        .toEqual(Array(2).fill([
+          { method: 'BrowseDirectories', args: [source] },
+          { method: 'ImportSkills', args: [workDir, scope, source] },
+        ]).flat())
+    })
+  }
 }
 
 test('directory picker: redirected desktop keeps its network share root in breadcrumbs', async ({ page }) => {

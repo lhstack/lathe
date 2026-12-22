@@ -32,6 +32,7 @@ ReasoningLevels Protocols ProtocolReasoningLevels ReasoningLevelsForProtocol App
 SessionUsage UsageTotals UsageBySession WorkDir GetSettings SaveSettings ShellCatalog RuntimeInfo BrowseDir WorkspaceFilePaths ReadWorkspaceFile
 GetDefaultSessionModel SaveDefaultSessionModel
 DesktopDirectory
+SetExtensionPreference ResetProjectOverrides
 ReadWorkspaceBinary BrowseDirectories CreateDirectory DeleteWorkspace RenameWorkspace MoveWorkspace DownloadWorkspace DownloadPreviewWorkspace WorkspacePathInfo CreateWorkspaceFile CreateWorkspaceDirectory SaveWorkspaceText SessionTodos MCPStatus SaveMCPServer DeleteMCPServer SetMCPServerEnabled SkillStatus SaveSkill DeleteSkill SetSkillEnabled ImportSkills`
 
 // 200 MiB 的文件编码成 base64 后约 267 MiB；另外给 JSON 和正文留出余量。

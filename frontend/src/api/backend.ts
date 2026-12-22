@@ -452,8 +452,23 @@ export interface Message extends ResponseCounters {
   createdAt: number
 }
 
+export type ExtensionMode = 'inherit' | 'on' | 'off'
+export interface ExtensionChange {
+  scope: 'global' | 'project'
+  source: 'global' | 'project'
+  kind: 'tool' | 'server' | 'skill'
+  server?: string
+  names: string[]
+  mode: ExtensionMode
+}
+export interface ExtensionState {
+  enabled: boolean
+  defaultEnabled: boolean
+  mode: ExtensionMode
+}
+
 /** 一台 MCP 服务器，与 internal/chat.MCPServerView 一一对应。凭据值不回传，只给键名。 */
-export interface MCPServerView {
+export interface MCPServerView extends ExtensionState {
   name: string
   transport: string
   command: string
@@ -462,14 +477,14 @@ export interface MCPServerView {
   /** global | project */
   scope: string
   source: string
-  enabled: boolean
+  shadowed: boolean
   active: boolean
   envKeys: string[] | null
   headerKeys: string[] | null
 }
 
 /** 一台服务器提供的工具，与 internal/chat.MCPToolView 一一对应。 */
-export interface MCPToolView {
+export interface MCPToolView extends ExtensionState {
   server: string
   name: string
   exposedName: string
@@ -487,7 +502,7 @@ export interface MCPStatus {
 }
 
 /** 一个技能包，与 internal/chat.SkillView 一一对应。 */
-export interface SkillView {
+export interface SkillView extends ExtensionState {
   name: string
   description: string
   body: string
@@ -495,7 +510,6 @@ export interface SkillView {
   active: boolean
   scope: string
   path: string
-  enabled: boolean
 }
 
 /** 技能目录与清单，与 internal/chat.SkillStatus 一一对应。 */
@@ -806,6 +820,8 @@ declare global {
           ): Promise<void>
           DeleteMCPServer(workDir: string, scope: string, name: string): Promise<void>
           SetMCPServerEnabled(workDir: string, scope: string, name: string, enabled: boolean): Promise<void>
+          SetExtensionPreference(workDir: string, change: ExtensionChange): Promise<void>
+          ResetProjectOverrides(workDir: string, section: 'mcp' | 'skills'): Promise<void>
           SkillStatus(workDir: string): Promise<SkillStatus>
           SaveSkill(
             workDir: string,
@@ -821,7 +837,6 @@ declare global {
             scope: string,
             sourceDir: string,
           ): Promise<SkillImportResult[] | null>
-          PickSkillSourceDir(): Promise<string>
         }
       }
     }
@@ -1113,6 +1128,8 @@ export const backend = {
     app().DeleteMCPServer(workDir, scope, name),
   setMCPServerEnabled: (workDir: string, scope: string, name: string, enabled: boolean) =>
     app().SetMCPServerEnabled(workDir, scope, name, enabled),
+  setExtensionPreference: (workDir: string, change: ExtensionChange) => app().SetExtensionPreference(workDir, change),
+  resetProjectOverrides: (workDir: string, section: 'mcp' | 'skills') => app().ResetProjectOverrides(workDir, section),
 
   skillStatus: (workDir: string) => app().SkillStatus(workDir),
   saveSkill: (workDir: string, scope: string, name: string, description: string, body: string) =>
@@ -1123,5 +1140,4 @@ export const backend = {
     app().SetSkillEnabled(workDir, scope, name, enabled),
   importSkills: async (workDir: string, scope: string, sourceDir: string) =>
     (await app().ImportSkills(workDir, scope, sourceDir)) ?? [],
-  pickSkillSourceDir: () => app().PickSkillSourceDir(),
 }

@@ -268,8 +268,8 @@ export default function ChatPanel({
   // 待裁决的审批：并行工具调用会同时产生多个，必须全部保留。
   // 单槽 state 会被后到的覆盖，第一个永远收不到裁决 → 它所在分支被收尾成「已中断」。
   const [approvals, setApprovals] = useState<ApprovalPayload[]>([])
-  // 只在快照或裁决 RPC 在途期间记录请求，避免旧响应复活已关闭的审批。
-  const restoringApprovals = useRef<Set<string> | null>(null)
+  // 仅在快照在途期间记录已结束的请求，避免迟到的快照复活审批和提问。
+  const restoringInteractions = useRef<Set<string> | null>(null)
   const decidingApprovals = useRef(new Set<string>())
   // 模型发起的带选项提问：可能同时存在多个，按 requestId 区分。
   // 单槽 state 会让后到的 agent:ask 直接覆盖前一个，用户只能回答最后一个，
@@ -757,7 +757,7 @@ export default function ChatPanel({
     // 审批与提问同样只在后端内存里，切回来必须查回去：
     // 否则回合仍在阻塞，界面上却既没卡片也无法推进。
     const closed = new Set<string>()
-    restoringApprovals.current = closed
+    restoringInteractions.current = closed
     void backend
       .pendingInteractions(sessionId)
       .then((value) => {
@@ -765,12 +765,15 @@ export default function ChatPanel({
         const pending = (value.approvals ?? []).filter(item => !closed.has(item.requestId))
         const ids = new Set(pending.map(item => item.requestId))
         setApprovals(live => [...pending, ...live.filter(item => !ids.has(item.requestId))])
-        setAsks(value.asks ?? [])
+        const asks = (value.asks ?? []).filter(item => !closed.has('stop') && !closed.has(item.requestId)
+          && !(item.callId && closed.has(`call:${item.callId}`)))
+        const askIDs = new Set(asks.map(item => item.requestId))
+        setAsks(live => [...asks, ...live.filter(item => !askIDs.has(item.requestId))])
       })
       .catch((err: unknown) => {
         if (active) message.error(actionError('读取待审批和提问失败', err))
       })
-      .finally(() => { if (active) restoringApprovals.current = null })
+      .finally(() => { if (active) restoringInteractions.current = null })
     return () => {
       active = false
       historyRequestRef.current.invalidate()
@@ -930,6 +933,7 @@ export default function ChatPanel({
       const next = toolCallView(payload)
       if (next.callId && (next.status === 'cancelled' || next.status === 'interrupted')) {
         // 只撤掉这个调用挂起的交互，保留并行工具的审批和提问。
+        restoringInteractions.current?.add(`call:${next.callId}`)
         setApprovals((prev) => prev.filter((item) => item.subagentName || item.callId !== next.callId))
         setAsks((prev) => prev.filter((item) => item.callId !== next.callId))
       }
@@ -1151,7 +1155,7 @@ export default function ChatPanel({
 
     const offApprovalClosed = onEvent<ApprovalClosedPayload>(EVENT_APPROVAL_CLOSED, ({ sessionId, requestId }) => {
       if (!isCurrent(sessionId)) return
-      restoringApprovals.current?.add(requestId)
+      restoringInteractions.current?.add(requestId)
       decidingApprovals.current.delete(requestId)
       setApprovals(prev => prev.filter(item => item.requestId !== requestId))
     })
@@ -1224,7 +1228,7 @@ export default function ChatPanel({
   const handleDecide = useCallback(
     (request: ApprovalPayload, approved: boolean, alwaysAllow: boolean, reason: string) => {
       const { requestId } = request
-      restoringApprovals.current?.add(requestId)
+      restoringInteractions.current?.add(requestId)
       decidingApprovals.current.add(requestId)
       setApprovals(prev => prev.filter(item => item.requestId !== requestId))
       void backend
@@ -1240,17 +1244,16 @@ export default function ChatPanel({
     [message],
   )
 
-  /** 回传提问的回答；失败时把卡片放回列表，用户可重试。 */
+  /** 等待提交成功再卸载卡片；失败时保留输入，也不会把已取消的提问加回来。 */
   const handleAnswer = useCallback(
-    (request: AskPayload, answer: string) => {
-      // 先移除再请求：确认一个消失一个，失败才加回去。
-      setAsks((prev) => prev.filter((item) => item.requestId !== request.requestId))
-      void backend.resolveAsk(request.requestId, answer).catch((err: unknown) => {
-        setAsks((prev) =>
-          prev.some((item) => item.requestId === request.requestId) ? prev : [...prev, request],
-        )
+    async (request: AskPayload, answer: string) => {
+      try {
+        await backend.resolveAsk(request.requestId, answer)
+        restoringInteractions.current?.add(request.requestId)
+        setAsks(prev => prev.filter(item => item.requestId !== request.requestId))
+      } catch (err) {
         message.error(actionError('提交回答失败', err))
-      })
+      }
     },
     [message],
   )
@@ -1431,6 +1434,7 @@ export default function ChatPanel({
     setRunning(false)
     // 停止主回合不会停止后台子代理；其审批只能由对应的请求关闭事件撤下。
     setApprovals(prev => prev.filter(item => item.subagentName))
+    restoringInteractions.current?.add('stop')
     setAsks([])
     setRetries([])
 

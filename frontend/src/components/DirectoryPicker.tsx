@@ -22,6 +22,7 @@ interface Props {
   initialPath?: string
   /** 标题与确认按钮文案，由调用方决定语义。 */
   title?: string
+  hint?: string
   confirmText?: string
   onCancel: () => void
   onConfirm: (path: string) => void | Promise<void>
@@ -95,6 +96,7 @@ export default function DirectoryPicker({
   open,
   initialPath,
   title = '选择目录',
+  hint,
   confirmText = '选择此目录',
   onCancel,
   onConfirm,
@@ -272,6 +274,7 @@ export default function DirectoryPicker({
       }
     >
       <div className="dir-picker">
+        {hint && <div className="dir-picker-hint">{hint}</div>}
         {/* 面包屑：路径长时逐级回退，比反复点「上一级」直观 */}
         <div className="dir-picker-crumbs">
           <Tooltip title="回上级">

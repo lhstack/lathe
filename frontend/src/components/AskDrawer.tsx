@@ -6,13 +6,13 @@ import type { AskPayload } from '../api/events'
 interface Props {
   asks: AskPayload[]
   /** 回答某一个提问；成功后这一条从列表消失（确认一个少一个）。 */
-  onAnswer: (request: AskPayload, answer: string) => void
+  onAnswer: (request: AskPayload, answer: string) => Promise<void>
 }
 
 /**
  * 提问抽屉：模型可以在一轮里多次 ask_user，因此这里按住一串而不是一个。
  *
- * 默认收起，标题显示「待回答 N 个」；展开后铺平渲染，答完一个就少一个。
+ * 默认展开，收起时保留每张卡片的输入和提交状态。
  *
  * 早期这里是单槽 state + 卡片直接占满输入区，第二个提问会覆盖第一个，
  * 前一个 ask_user 因此永远收不到回答、整轮卡死。
@@ -38,18 +38,16 @@ export default function AskDrawer({ asks, onAnswer }: Props) {
         </span>
         <span className="queue-head-hint">{open ? '收起' : '展开'}</span>
       </button>
-      {open ? (
-        <div className="ask-drawer-list">
-          {asks.map((request) => (
-            <AskCard key={request.requestId} request={request} onAnswer={onAnswer} />
-          ))}
-        </div>
-      ) : null}
+      <div className="ask-drawer-list" style={open ? undefined : { display: 'none' }}>
+        {asks.map((request) => (
+          <AskCard key={request.requestId} request={request} onAnswer={onAnswer} />
+        ))}
+      </div>
     </div>
   )
 }
 
-/** 单个提问：有选项就列选项，没有选项就给自由输入。 */
+/** 选项、自定义输入和跳过都通过同一个回答接口提交。 */
 function AskCard({
   request,
   onAnswer,
@@ -59,45 +57,53 @@ function AskCard({
 }) {
   const [custom, setCustom] = useState('')
   const options = request.options ?? []
-  const freeform = options.length === 0
+  const [sending, setSending] = useState(false)
+  const submit = async (answer: string) => {
+    if (sending || !answer.trim()) return
+    setSending(true)
+    try {
+      await onAnswer(request, answer.trim())
+    } finally {
+      setSending(false)
+    }
+  }
 
   return (
     <div className="ask-inline">
       <div className="ask-head">
         <span className="ask-question">{request.question}</span>
+        <Button type="text" size="small" disabled={sending} onClick={() => void submit('用户跳过此回答')}>跳过</Button>
       </div>
-      {freeform ? (
-        <Space.Compact style={{ width: '100%' }}>
-          <Input
-            placeholder="输入你的回答"
-            value={custom}
-            onChange={(e) => setCustom(e.target.value)}
-            onPressEnter={() => {
-              if (custom.trim()) onAnswer(request, custom.trim())
-            }}
-          />
-          <Button
-            type="primary"
-            disabled={!custom.trim()}
-            onClick={() => onAnswer(request, custom.trim())}
-          >
-            回答
-          </Button>
-        </Space.Compact>
-      ) : (
+      {options.length > 0 && (
         <div className="ask-options">
           {options.map((option) => (
             <button
               key={option}
               type="button"
               className="ask-option"
-              onClick={() => onAnswer(request, option)}
+              disabled={sending}
+              onClick={() => void submit(option)}
             >
               {option}
             </button>
           ))}
         </div>
       )}
+      <Space.Compact style={{ width: '100%' }}>
+        <Input.TextArea
+          autoSize={{ minRows: 1, maxRows: 4 }}
+          placeholder={options.length ? '或者输入自己的答案…' : '输入你的回答'}
+          value={custom}
+          disabled={sending}
+          onChange={e => setCustom(e.target.value)}
+          onPressEnter={e => {
+            if (e.shiftKey || e.nativeEvent.isComposing || e.keyCode === 229) return
+            e.preventDefault()
+            void submit(custom)
+          }}
+        />
+        <Button type="primary" disabled={sending || !custom.trim()} onClick={() => void submit(custom)}>回答</Button>
+      </Space.Compact>
     </div>
   )
 }

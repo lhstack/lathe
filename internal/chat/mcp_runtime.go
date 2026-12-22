@@ -17,12 +17,12 @@ type mcpConnection struct {
 // acquireMCP 每次都从文件读取生效配置，只复用配置未变的服务器运行态。
 // 读取和更新连接索引按 mcpMu 串行，避免并发探测用较早读到的配置覆盖新一版。
 // 已有使用者的旧连接由最后一个使用者释放，不影响进行中的工具调用。
-func (s *Service) acquireMCP(workDir string) ([]*mcpConnection, []error) {
-	connections, _, errs := s.acquireMCPInventory(workDir)
+func (s *Service) acquireMCP(workDir string, policy extensionPolicy) ([]*mcpConnection, []error) {
+	connections, _, errs := s.acquireMCPInventory(workDir, policy)
 	return connections, errs
 }
 
-func (s *Service) acquireMCPInventory(workDir string) ([]*mcpConnection, []mcps.ScopedConfig, []error) {
+func (s *Service) acquireMCPInventory(workDir string, policy extensionPolicy) ([]*mcpConnection, []mcps.ScopedConfig, []error) {
 	s.mcpMu.Lock()
 	inventory, errs := mcps.LoadConfigured(s.cfg.DataDir, workDir)
 	configs := mcps.Active(inventory)
@@ -30,6 +30,9 @@ func (s *Service) acquireMCPInventory(workDir string) ([]*mcpConnection, []mcps.
 	current := make(map[string]*mcpConnection, len(configs))
 	connections := make([]*mcpConnection, 0, len(configs))
 	for _, cfg := range configs {
+		if !policy.server(cfg).Enabled {
+			continue
+		}
 		conn := previous[cfg.Name]
 		if conn == nil || !reflect.DeepEqual(conn.config, cfg) {
 			conn = &mcpConnection{config: cfg, registry: mcps.NewRegistry([]mcps.ScopedConfig{cfg}, s.cfg.DataDir)}

@@ -910,6 +910,7 @@ function AppShell() {
                         <button
                           type="button"
                           className="icon-btn dir-group-action"
+                          aria-label="这个项目的 MCP 服务器"
                           onClick={() => setProjectPanel({ workDir: group.key, kind: 'mcp' })}
                         >
                           <ToolOutlined />
@@ -919,6 +920,7 @@ function AppShell() {
                         <button
                           type="button"
                           className="icon-btn dir-group-action"
+                          aria-label="这个项目的技能包"
                           onClick={() => setProjectPanel({ workDir: group.key, kind: 'skills' })}
                         >
                           <ReadOutlined />
@@ -1153,8 +1155,13 @@ function AppShell() {
         <FileSystemPage compact={compact} />
       ) : view === 'providers' ? (
         <ProvidersPage
-          onChanged={() => {
-            void refreshProviders()
+          onChanged={updated => {
+            if (updated) {
+              ++providersRequest.current
+              setProviders(updated)
+            } else {
+              void refreshProviders()
+            }
             void refreshSessions()
             void refreshRuntime(activeId)
           }}
@@ -1225,9 +1232,10 @@ function AppShell() {
        * 不再隐含地去猜「当前会话用的是哪个目录」。
        */}
       <Drawer
+        className="project-config-drawer"
         title={
           <span className="project-panel-title">
-            {projectPanel?.kind === 'mcp' ? 'MCP（项目）' : '技能（项目）'}
+            <span className="project-panel-title-label">{projectPanel?.kind === 'mcp' ? 'MCP（项目）' : '技能（项目）'}</span>
             <code title={projectPanel?.workDir}>{projectPanel?.workDir ?? ''}</code>
           </span>
         }
@@ -1240,9 +1248,9 @@ function AppShell() {
       >
         {projectPanel ?
           projectPanel.kind === 'mcp' ? (
-            <MCPServersPanel workDir={projectPanel.workDir} lockScope="project" />
+            <MCPServersPanel key={projectPanel.workDir} workDir={projectPanel.workDir} lockScope="project" />
           ) : (
-            <SkillsPanel workDir={projectPanel.workDir} lockScope="project" />
+            <SkillsPanel key={projectPanel.workDir} workDir={projectPanel.workDir} lockScope="project" />
           )
         : null}
       </Drawer>

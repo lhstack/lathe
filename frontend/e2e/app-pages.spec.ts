@@ -1551,7 +1551,13 @@ test('provider bulk actions fit on a phone and deleting all models keeps the pro
   })
   await page.getByRole('button', { name: /更多/ }).click()
   await page.getByRole('button', { name: '供应商', exact: true }).click()
-  const row = page.locator('.provider-row')
+  const row = page.locator('.provider-row').first()
+  const rowAlignment = await row.evaluate((el) => {
+    const host = el.querySelector('.provider-host')!.getBoundingClientRect()
+    const actions = el.querySelector('.provider-row-actions')!.getBoundingClientRect()
+    return { hostCenter: host.top + host.height / 2, actionCenter: actions.top + actions.height / 2 }
+  })
+  expect(Math.abs(rowAlignment.hostCenter - rowAlignment.actionCenter)).toBeLessThanOrEqual(3)
   await row.getByRole('checkbox', { name: '全选' }).check()
   await expect(row.locator('.model-selection-count')).toHaveText('已选 2 个')
   const overflow = () => page.evaluate(() => Array.from(document.querySelectorAll(

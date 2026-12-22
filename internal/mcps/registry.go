@@ -9,6 +9,8 @@ package mcps
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -181,9 +183,17 @@ func (r *Registry) Retry() {
 // 全部按 PolicyRead 注册：MCP 服务器能做什么由它自己决定，
 // 宿主无法可靠判断某次调用是否有副作用，因此不臆造策略等级。
 func (r *Registry) AgentTools(ctx context.Context) []agent.Tool {
+	return r.FilteredAgentTools(ctx, nil)
+}
+
+// FilteredAgentTools 按原始名称筛选本轮工具，不修改连接缓存中的完整清单。
+func (r *Registry) FilteredAgentTools(ctx context.Context, enabled func(ToolInfo) bool) []agent.Tool {
 	infos := r.Tools(ctx)
 	out := make([]agent.Tool, 0, len(infos))
 	for _, info := range infos {
+		if enabled != nil && !enabled(info) {
+			continue
+		}
 		item := info
 		out = append(out, agent.Tool{
 			Name:        item.Exposed,
@@ -270,14 +280,13 @@ func (r *Registry) serverTools(ctx context.Context, cfg ScopedConfig) ([]ToolInf
 
 	listCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	result, err := session.ListTools(listCtx, &mcp.ListToolsParams{})
-	if err != nil {
-		r.onSessionError(cfg.Name, session, listCtx, err)
-		return nil, fmt.Errorf("列举 MCP 服务器「%s」的工具失败：%w", cfg.Name, err)
-	}
-
-	infos := make([]ToolInfo, 0, len(result.Tools))
-	for _, tool := range result.Tools {
+	// 只缓存完整清单。分页中途失败不能把部分工具当成服务器的全部工具。
+	var infos []ToolInfo
+	for tool, err := range session.Tools(listCtx, &mcp.ListToolsParams{}) {
+		if err != nil {
+			r.onSessionError(cfg.Name, session, listCtx, err)
+			return nil, fmt.Errorf("列举 MCP 服务器「%s」的工具失败：%w", cfg.Name, err)
+		}
 		if tool == nil || strings.TrimSpace(tool.Name) == "" {
 			continue
 		}
@@ -534,25 +543,75 @@ func closeConnection(conn *connection) {
 	})
 }
 
-// exposedName 拼接暴露给模型的工具名。
-//
-// 超长时截断工具名部分而不是加分号或散列：
-// 前缀必须完整，否则模型的调用无法路由回正确的服务器。
+// exposedName 拼接给模型看的工具名。保留合法 ASCII 名称，中文或其它不兼容字符
+// 改为 ASCII slug + 稳定短 hash；调用仍由闭包按 MCP 原始 server/tool 名路由。
 func exposedName(server, tool string) string {
 	full := ToolPrefix + server + "__" + tool
-	if len([]rune(full)) <= maxToolNameRunes {
+	if isModelToolName(server) && isModelToolName(tool) && len(full) <= maxToolNameRunes {
 		return full
 	}
-	prefix := ToolPrefix + server + "__"
-	keep := maxToolNameRunes - len([]rune(prefix))
-	if keep <= 0 {
-		return full
+	const serverLimit = 24
+	const toolLimit = maxToolNameRunes - len(ToolPrefix) - 2 - serverLimit
+	return ToolPrefix + safeToolNamePart(server, serverLimit, "server") + "__" + safeToolNamePart(tool, toolLimit, "tool")
+}
+
+func isModelToolName(value string) bool {
+	if value == "" {
+		return false
 	}
-	runes := []rune(tool)
-	if keep > len(runes) {
-		keep = len(runes)
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-') {
+			return false
+		}
 	}
-	return prefix + string(runes[:keep])
+	return true
+}
+
+func safeToolNamePart(value string, limit int, fallback string) string {
+	var slug strings.Builder
+	changed := false
+	separator := false
+	for _, r := range value {
+		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '-' {
+			slug.WriteRune(r)
+			separator = false
+			continue
+		}
+		changed = true
+		if !separator {
+			slug.WriteByte('_')
+			separator = true
+		}
+	}
+	name := slug.String()
+	if name == "" {
+		name = fallback
+		changed = true
+	}
+	if len(name) > limit {
+		changed = true
+	}
+	if !changed {
+		return name
+	}
+
+	digest := sha256.Sum256([]byte(value))
+	suffix := "_" + hex.EncodeToString(digest[:8])
+	keep := limit - len(suffix)
+	if keep < 1 {
+		return hex.EncodeToString(digest[:])[:limit]
+	}
+	if len(name) > keep {
+		name = name[:keep]
+	}
+	if name == "" {
+		name = fallback
+		if len(name) > keep {
+			name = name[:keep]
+		}
+	}
+	return name + suffix
 }
 
 // describeTool 拼出给模型看的工具描述。

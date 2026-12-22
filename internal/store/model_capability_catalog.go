@@ -232,9 +232,9 @@ func (s *Store) AddMissingModels(ctx context.Context, providerID string, models 
 	}
 	for _, m := range models {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO models
-			(id, provider_id, model_name, label, context_window, max_output_tokens, reasoning, capabilities, created_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (provider_id, model_name) DO NOTHING`,
-			m.ID, providerID, m.Name, m.Label, m.ContextWindow, m.MaxOutputTokens, m.Reasoning, m.Capabilities,
+			(id, provider_id, model_name, label, context_window, max_output_tokens, reasoning, capabilities, native_tools, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (provider_id, model_name) DO NOTHING`,
+			m.ID, providerID, m.Name, m.Label, m.ContextWindow, m.MaxOutputTokens, m.Reasoning, m.Capabilities, m.NativeTools,
 			time.Now().UnixMilli()); err != nil {
 			return fmt.Errorf("store: import model %q: %w", m.Name, err)
 		}

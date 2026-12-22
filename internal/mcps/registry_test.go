@@ -45,8 +45,8 @@ func TestRegistryListsAndCallsTool(t *testing.T) {
 	defer cancel()
 
 	infos := registry.Tools(ctx)
-	if len(infos) != 2 {
-		t.Fatalf("tools = %+v, want 2", infos)
+	if len(infos) != 3 {
+		t.Fatalf("tools = %+v, want 3", infos)
 	}
 	var exposed []string
 	for _, info := range infos {
@@ -71,6 +71,27 @@ func TestRegistryListsAndCallsTool(t *testing.T) {
 	if _, err := registry.Call(ctx, "mini", "boom", `{}`); err == nil {
 		t.Fatal("工具返回 isError 时应当报错")
 	}
+}
+
+func TestRegistryAgentToolsRoutesEncodedUnicodeNameToOriginalMCPName(t *testing.T) {
+	node := requireNode(t)
+	registry := NewRegistry([]ScopedConfig{miniServerConfig(t, node)}, ".")
+	t.Cleanup(registry.Close)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	modelName := exposedName("mini", "搜索文档")
+	for _, item := range registry.AgentTools(ctx) {
+		if item.Name != modelName {
+			continue
+		}
+		out, err := item.Run(ctx, `{"query":"中文资料"}`)
+		if err != nil || out != "search: 中文资料" {
+			t.Fatalf("encoded call result = %q, err = %v", out, err)
+		}
+		return
+	}
+	t.Fatalf("encoded model tool %q was not registered", modelName)
 }
 
 // TestRegistryIsolatesBrokenServer 验证一台坏服务器不影响同目录的其它服务器。

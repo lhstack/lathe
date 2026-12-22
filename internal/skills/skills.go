@@ -37,8 +37,9 @@ type Skill struct {
 	// Path 是 SKILL.md 的绝对路径，用于诊断。
 	Path string
 	// Scope 是 global 或 project。
-	Scope    string
-	Disabled bool
+	Scope       string
+	Disabled    bool
+	SwitchError bool // 状态无法读取时，项目覆盖也不能强制启用。
 }
 
 // Scope 取值。
@@ -63,6 +64,11 @@ func ProjectDir(workDir string) string {
 // Load 返回会话可用的技能。同名的已启用技能以项目为准。
 func Load(dataDir, workDir string) ([]Skill, []error) {
 	items, errs := LoadConfigured(dataDir, workDir)
+	return Active(items), errs
+}
+
+// Active 先决定同名来源，再应用开关，停用项目技能不会意外回落到全局。
+func Active(items []Skill) []Skill {
 	var out []Skill
 	seen := make(map[string]bool)
 	for _, item := range items {
@@ -70,13 +76,13 @@ func Load(dataDir, workDir string) ([]Skill, []error) {
 			continue
 		}
 		seen[item.Name] = true
-		if item.Disabled {
+		if item.Disabled || item.SwitchError {
 			continue
 		}
 		out = append(out, item)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
-	return out, errs
+	return out
 }
 
 // LoadConfigured 列出两个作用域的技能，包括停用和被遮蔽的条目。
@@ -118,6 +124,7 @@ func loadDir(dir, scope string) ([]Skill, []error) {
 			skill.Disabled = true
 		} else if !errors.Is(err, os.ErrNotExist) {
 			skill.Disabled = true // 无法读取状态时不假定已启用。
+			skill.SwitchError = true
 			errs = append(errs, fmt.Errorf("读取技能「%s」的开关状态失败：%w", skill.Name, err))
 		}
 		out = append(out, *skill)

@@ -23,6 +23,8 @@ import {
   WarningOutlined,
 } from '@ant-design/icons'
 import { backend, type MCPServerView, type MCPStatus, type MCPToolView } from '../api/backend'
+import type { ExtensionMode } from '../api/backend'
+import { OverrideSelect, useExtensionControls } from './ExtensionControls'
 import { actionError } from '../lib/errors'
 import { SCOPE_LABELS, TRANSPORT_LABELS, parseArgs, parsePairs } from './adminShared'
 
@@ -32,10 +34,10 @@ const { Text } = Typography
 export type MCPScope = 'global' | 'project'
 
 interface Props {
-  /** 目标工作目录；空串表示用默认目录（仅在全局页允许）。 */
+  /** 目标工作目录；全局页传空串。 */
   workDir: string
-  /** 只允许这一个作用域；不传表示两个作用域都允许切换。 */
-  lockScope?: MCPScope
+  /** 写入作用域；项目抽屉的全局分区只能修改本项目偏好。 */
+  lockScope: MCPScope
   /** 顶部摘要里是否展示工作目录（抽屉里已经由标题表达）。 */
   showWorkDir?: boolean
 }
@@ -106,12 +108,10 @@ export default function MCPServersPanel({ workDir, lockScope, showWorkDir = fals
     void refresh()
   }, [refresh])
 
-  // 锁定作用域时只展示该作用域的服务器：项目抽屉里混进全局条目，
-  // 用户会以为删掉它影响的是这个项目。
-  const servers = useMemo(() => {
-    const all = status?.servers ?? []
-    return lockScope ? all.filter((item) => item.scope === lockScope) : all
-  }, [status, lockScope])
+  const { source, inherited, tabs, save } = useExtensionControls({
+    workDir, scope: lockScope, section: 'mcp', disabled: busy || loading, setBusy, refresh,
+  })
+  const servers = useMemo(() => (status?.servers ?? []).filter(item => item.scope === source), [status, source])
 
   const visibleNames = useMemo(() => new Set(servers.filter((item) => item.active).map((item) => item.name)), [servers])
 
@@ -136,8 +136,6 @@ export default function MCPServersPanel({ workDir, lockScope, showWorkDir = fals
     }
     return map
   }, [tools])
-
-  const defaultScope = (): MCPScope => lockScope ?? 'project'
 
   const openCreate = (scope: MCPScope) => {
     setForm(EMPTY_FORM)
@@ -274,10 +272,11 @@ export default function MCPServersPanel({ workDir, lockScope, showWorkDir = fals
 
   return (
     <>
+      {tabs}
       <div className="admin-panel-head">
         <div className="admin-panel-sub">
           {status
-            ? `${servers.length} 台服务器 · ${tools.length} 个工具${
+            ? `${servers.length} 台服务器 · ${tools.filter(t => t.enabled).length}/${tools.length} 个工具已启用${
                 showWorkDir && status.workDir ? ` · ${status.workDir}` : ''
               }`
             : '正在读取配置…'}
@@ -291,29 +290,15 @@ export default function MCPServersPanel({ workDir, lockScope, showWorkDir = fals
           >
             重新连接
           </Button>
-          {lockScope ? (
+          {!inherited && (
             <Button
               size="small"
               type="primary"
               icon={<PlusOutlined />}
-              onClick={() => openCreate(defaultScope())}
+              onClick={() => openCreate(lockScope)}
             >
               添加服务器
             </Button>
-          ) : (
-            <>
-              <Button size="small" icon={<PlusOutlined />} onClick={() => openCreate('project')}>
-                添加（项目）
-              </Button>
-              <Button
-                size="small"
-                type="primary"
-                icon={<PlusOutlined />}
-                onClick={() => openCreate('global')}
-              >
-                添加（全局）
-              </Button>
-            </>
           )}
         </Space>
       </div>
@@ -337,7 +322,7 @@ export default function MCPServersPanel({ workDir, lockScope, showWorkDir = fals
           >
             <Text style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
               全局配置写入 &lt;数据目录&gt;/mcp.json，项目配置写入 &lt;工作目录&gt;/.mcp.json。
-              TOML 配置正文只读，但可在这里启用或停用。已启用的同名服务器以项目为准。
+              TOML 配置正文只读。同名服务器由项目配置优先，停用后也不回落到全局。
             </Text>
           </Empty>
         ) : (
@@ -357,10 +342,10 @@ export default function MCPServersPanel({ workDir, lockScope, showWorkDir = fals
                   <Tag bordered={false} style={{ fontSize: 10.5 }}>
                     {TRANSPORT_LABELS[server.transport] ?? server.transport}
                   </Tag>
-                  {!server.enabled ? (
-                    <Tag bordered={false} style={{ fontSize: 10.5 }}>已停用</Tag>
-                  ) : !server.active ? (
+                  {server.shadowed ? (
                     <Tag bordered={false} style={{ fontSize: 10.5 }}>同名项目配置优先</Tag>
+                  ) : !server.enabled ? (
+                    <Tag bordered={false} style={{ fontSize: 10.5 }}>{inherited && !server.defaultEnabled ? '全局已停用' : '已停用'}</Tag>
                   ) : failure ? (
                     <Tag bordered={false} color="error" style={{ fontSize: 10.5 }}>
                       连接失败
@@ -375,34 +360,40 @@ export default function MCPServersPanel({ workDir, lockScope, showWorkDir = fals
                       ? server.url
                       : [server.command, ...(server.args ?? [])].join(' ')}
                   </span>
-                  <Space size={2} className="mcp-row-actions">
-                    <Switch
-                      size="small"
-                      aria-label={`启用 MCP 服务器 ${server.name}`}
-                      checked={server.enabled}
-                      disabled={busy || loading}
-                      onChange={(enabled) => void toggle(server, enabled)}
-                    />
-                    <Tooltip title={fromTOML ? 'TOML 配置正文需在文件中编辑' : '编辑'}>
-                      <Button
+                  {inherited ? (
+                    <OverrideSelect label={`本项目使用服务器 ${server.name}`} state={server}
+                      disabled={loading || busy || server.shadowed || !server.defaultEnabled}
+                      onChange={mode => void save({ kind: 'server', names: [server.name], mode })} />
+                  ) : (
+                    <Space size={2} className="mcp-row-actions">
+                      <Switch
                         size="small"
-                        type="text"
-                        icon={<EditOutlined />}
-                        disabled={busy || fromTOML}
-                        onClick={() => openEdit(server)}
+                        aria-label={`启用 MCP 服务器 ${server.name}`}
+                        checked={server.enabled}
+                        disabled={busy || loading}
+                        onChange={(enabled) => void toggle(server, enabled)}
                       />
-                    </Tooltip>
-                    <Tooltip title={fromTOML ? 'TOML 配置需在文件中删除' : '删除'}>
-                      <Button
-                        size="small"
-                        type="text"
-                        danger
-                        icon={<DeleteOutlined />}
-                        disabled={busy || fromTOML}
-                        onClick={() => remove(server)}
-                      />
-                    </Tooltip>
-                  </Space>
+                      <Tooltip title={fromTOML ? 'TOML 配置正文需在文件中编辑' : '编辑'}>
+                        <Button
+                          size="small"
+                          type="text"
+                          icon={<EditOutlined />}
+                          disabled={busy || fromTOML}
+                          onClick={() => openEdit(server)}
+                        />
+                      </Tooltip>
+                      <Tooltip title={fromTOML ? 'TOML 配置需在文件中删除' : '删除'}>
+                        <Button
+                          size="small"
+                          type="text"
+                          danger
+                          icon={<DeleteOutlined />}
+                          disabled={busy || fromTOML}
+                          onClick={() => remove(server)}
+                        />
+                      </Tooltip>
+                    </Space>
+                  )}
                 </div>
 
                 {failure ? <div className="mcp-row-error">{failure}</div> : null}
@@ -424,14 +415,8 @@ export default function MCPServersPanel({ workDir, lockScope, showWorkDir = fals
                 </div>
 
                 {server.active && (serverTools.length > 0 ? (
-                  <div className="mcp-tools">
-                    {serverTools.map((tool) => (
-                      <div key={tool.exposedName} className="mcp-tool-row">
-                        <code className="mcp-tool-name">{tool.exposedName}</code>
-                        <span className="mcp-tool-desc">{tool.description || '（无描述）'}</span>
-                      </div>
-                    ))}
-                  </div>
+                  <ToolList server={server.name} tools={serverTools} inherited={inherited} disabled={busy || loading}
+                    onChange={(names, mode) => void save({ kind: 'tool', server: server.name, names, mode })} />
                 ) : failure ? null : (
                   <div className="mcp-tools-empty">这台服务器没有提供工具</div>
                 ))}
@@ -548,4 +533,43 @@ export default function MCPServersPanel({ workDir, lockScope, showWorkDir = fals
       </Modal>
     </>
   )
+}
+
+function ToolList({ server, tools, inherited, disabled, onChange }: {
+  server: string
+  tools: MCPToolView[]
+  inherited: boolean
+  disabled: boolean
+  onChange: (names: string[], mode: ExtensionMode) => void
+}) {
+  const [query, setQuery] = useState('')
+  const keyword = query.trim().toLowerCase()
+  const visible = tools.filter(tool => [tool.name, tool.exposedName, tool.description].some(text => text?.toLowerCase().includes(keyword)))
+  const names = visible.map(tool => tool.name)
+  const batch = keyword ? '匹配项' : '全部'
+  return <details className="mcp-tool-list">
+    <summary>工具列表 · {tools.filter(tool => tool.enabled).length}/{tools.length} 已启用</summary>
+    <div className="mcp-tool-actions">
+      <Input size="small" allowClear placeholder="搜索工具名称或描述" value={query} onChange={e => setQuery(e.target.value)} />
+      <Button size="small" disabled={disabled || !names.length} onClick={() => onChange(names, 'on')}>{batch}开启</Button>
+      <Button size="small" disabled={disabled || !names.length} onClick={() => onChange(names, 'off')}>{batch}关闭</Button>
+      {inherited && <Button size="small" disabled={disabled || !names.length} onClick={() => onChange(names, 'inherit')}>{batch}跟随全局</Button>}
+    </div>
+    <div className="mcp-tools">
+      {!visible.length && <span className="mcp-tools-empty">没有匹配的工具</span>}
+      {visible.map(tool => (
+        <div key={tool.name} className="mcp-tool-row">
+          <div className="mcp-tool-info">
+            <code className="mcp-tool-name" title={tool.exposedName}>{tool.name}</code>
+            <div className="mcp-tool-desc" title={tool.description}>{tool.description || '（无描述）'}</div>
+          </div>
+          {inherited ? <OverrideSelect label={`本项目使用工具 ${server} ${tool.name}`} state={tool} disabled={disabled}
+            onChange={mode => onChange([tool.name], mode)} /> : (
+            <Switch size="small" aria-label={`启用 MCP 工具 ${server} ${tool.name}`} checked={tool.enabled}
+              disabled={disabled} onChange={enabled => onChange([tool.name], enabled ? 'on' : 'off')} />
+          )}
+        </div>
+      ))}
+    </div>
+  </details>
 }

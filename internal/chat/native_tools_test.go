@@ -380,3 +380,75 @@ func TestDeepSeekNativeMultipleItems(t *testing.T) {
 		}
 	}
 }
+
+func TestNativeToolsFollowProtocolInSameSession(t *testing.T) {
+	ctx := t.Context()
+	s, db, _, _ := newTestService(t)
+	t.Cleanup(s.Close)
+	requests := make(chan string, 8)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+		}
+		requests <- gjson.GetBytes(body, "tools.#.type").String()
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, `data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}]}}`+"\n\n")
+	}))
+	defer server.Close()
+	change := func(protocol string) {
+		t.Helper()
+		if err := db.UpdateProvider(ctx, store.Provider{ID: "p1", Name: "native", Protocol: protocol, BaseURL: server.URL}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	change(config.ProtocolDeepSeekResponses)
+	if err := s.CreateModelCapabilityPreset(ctx, store.ModelCapabilityPreset{ModelID: "route-test", Label: "Route", ContextWindow: 64000, Capabilities: "text", NativeTools: `{"deepseek-responses":["read_url"],"openai-responses":["web_search"]}`}); err != nil {
+		t.Fatal(err)
+	}
+	models, err := s.SyncModels(ctx, "p1", []string{"route-test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var model store.Model
+	for _, item := range models {
+		if item.Name == "route-test" {
+			model = item
+		}
+	}
+	const id = "switch-protocol"
+	if _, err := db.CreateSession(ctx, store.Session{ID: id, ProviderID: "p1", ModelID: model.ID, WorkDir: t.TempDir()}); err != nil {
+		t.Fatal(err)
+	}
+	check := func(selected config.NativeTools, want string) {
+		t.Helper()
+		if err := s.SendWithOptions(ctx, id, "hello", "", "", nil, TurnOptions{NativeTools: selected}); err != nil {
+			t.Fatal(err)
+		}
+		waitIdleSession(t, s, id)
+		select {
+		case types := <-requests:
+			if !strings.Contains(types, `"`+want+`"`) || strings.Contains(types, "deepseek_") != (selected == config.NativeReadURL) || strings.Contains(types, "web_search") != (selected == config.NativeSearch) {
+				t.Fatalf("tools: %s, want %s", types, want)
+			}
+		default:
+			t.Fatal("missing request")
+		}
+	}
+	check(config.NativeReadURL, "deepseek_read_url")
+	change(config.ProtocolOpenAIResponses)
+	if err := s.SetSessionNativeTools(ctx, id, config.NativeReadURL); err == nil {
+		t.Fatal("old protocol tool accepted")
+	}
+	check(config.NativeSearch, "web_search")
+	model.Capabilities = "text"
+	if err := s.UpdateModel(ctx, model); err != nil {
+		t.Fatal(err)
+	}
+	change(config.ProtocolDeepSeekResponses)
+	check(config.NativeReadURL, "deepseek_read_url")
+	change(config.ProtocolOpenAIResponses)
+	if err := s.SetSessionNativeTools(ctx, id, config.NativeSearch); err == nil {
+		t.Fatal("explicit empty selection was overwritten by preset")
+	}
+}
