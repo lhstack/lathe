@@ -21,6 +21,8 @@ type SkillView struct {
 	Body        string `json:"body"`
 	Scope       string `json:"scope"`
 	Path        string `json:"path"`
+	Active      bool   `json:"active"`
+	Enabled     bool   `json:"enabled"`
 }
 
 // SkillStatus 是某个工作目录下可见技能与目录位置。
@@ -45,7 +47,13 @@ type SkillImportResult struct {
 
 // SkillStatus 返回某个工作目录下的技能清单。
 func (s *Service) SkillStatus(ctx context.Context, workDir string) (SkillStatus, error) {
-	items, errs := skills.Load(s.cfg.DataDir, workDir)
+	items, errs := skills.LoadConfigured(s.cfg.DataDir, workDir)
+	active := make(map[string]string, len(items))
+	for _, item := range items {
+		if _, ok := active[item.Name]; !ok {
+			active[item.Name] = item.Path
+		}
+	}
 	status := SkillStatus{
 		WorkDir:    workDir,
 		GlobalDir:  skills.GlobalDir(s.cfg.DataDir),
@@ -60,6 +68,8 @@ func (s *Service) SkillStatus(ctx context.Context, workDir string) (SkillStatus,
 			Body:        item.Body,
 			Scope:       item.Scope,
 			Path:        item.Path,
+			Active:      active[item.Name] == item.Path,
+			Enabled:     !item.Disabled,
 		})
 	}
 	for _, skillErr := range errs {
@@ -71,6 +81,11 @@ func (s *Service) SkillStatus(ctx context.Context, workDir string) (SkillStatus,
 // SaveSkill 写入或更新一个技能包。
 func (s *Service) SaveSkill(ctx context.Context, workDir, scope, name, description, body string) error {
 	return skills.Save(s.cfg.DataDir, workDir, strings.TrimSpace(scope), name, description, body)
+}
+
+// SetSkillEnabled 更新开关；下一轮重新读取技能清单。
+func (s *Service) SetSkillEnabled(workDir, scope, name string, enabled bool) error {
+	return skills.SetEnabled(s.cfg.DataDir, workDir, strings.TrimSpace(scope), name, enabled)
 }
 
 // DeleteSkill 删除一个技能包。

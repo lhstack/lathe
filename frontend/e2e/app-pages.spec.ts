@@ -1591,6 +1591,25 @@ test('MCP and skills pages expose their create forms without breaking layout', a
   await checkLayout(page)
 })
 
+test('MCP and skill switches persist through their management APIs', async ({ page }) => {
+  await openApp(page)
+  await page.getByRole('button', { name: 'MCP（全局）', exact: true }).click()
+  const mcpSwitch = page.getByRole('switch', { name: '启用 MCP 服务器 project-tools' })
+  await expect(mcpSwitch).toBeChecked()
+  await mcpSwitch.click()
+  await expect.poll(() => page.evaluate(() => window.__e2eCalls.filter((call) => call.method === 'SetMCPServerEnabled').at(-1)?.args)).toEqual([
+    '', 'global', 'project-tools', false,
+  ])
+
+  await page.getByRole('button', { name: '技能（全局）', exact: true }).click()
+  const skillSwitch = page.getByRole('switch', { name: '启用技能 code-review' })
+  await expect(skillSwitch).toBeChecked()
+  await skillSwitch.click()
+  await expect.poll(() => page.evaluate(() => window.__e2eCalls.filter((call) => call.method === 'SetSkillEnabled').at(-1)?.args)).toEqual([
+    '', 'global', 'code-review', false,
+  ])
+})
+
 test('mobile editor modal stays centered, scrollable, and the top bar starts at the viewport edge', async ({ page }, testInfo) => {
   await openApp(page, { width: 390, height: 844 })
   const geometry = await page.evaluate(() => {

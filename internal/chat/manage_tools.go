@@ -79,7 +79,7 @@ func (s *Service) mcpConfigList(workDirOf func() (string, error)) (MCPConfigList
 		Errors:  make([]string, 0, len(errs)),
 	}
 	for _, item := range configs {
-		list.Servers = append(list.Servers, mcpServerView(item))
+		list.Servers = append(list.Servers, mcpServerView(item, true))
 	}
 	for _, configErr := range errs {
 		list.Errors = append(list.Errors, configErr.Error())

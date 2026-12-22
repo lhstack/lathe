@@ -84,6 +84,9 @@ func ImportJSON(dataDir, workDir string, scope Scope, raw string) ([]ImportResul
 		status := ImportAdded
 		if existing, ok := servers[cfg.Name]; ok {
 			status = ImportUpdated
+			if cfg.Enabled == nil {
+				cfg.Enabled = existing.Enabled
+			}
 			// 导入内容省略了 env / headers 时保留原值，与 SaveServer 同一条规则：
 			// 只改命令行参数不应该顺手删掉用户已存的密钥。
 			if cfg.Env == nil {

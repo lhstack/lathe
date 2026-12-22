@@ -344,6 +344,9 @@ func (r *Registry) sessionFor(ctx context.Context, cfg ScopedConfig) (*mcp.Clien
 // 紧接着 tools/list 立刻 EOF。因此 stdio 子进程改挂在连接自己的 idleCtx 上，
 // 握手失败时手动取消 idleCtx 回收它，而不是把两套生命周期混在一个 context 里。
 func (r *Registry) connect(ctx context.Context, cfg ScopedConfig) (*connection, error) {
+	if err := cfg.validateConnection(); err != nil {
+		return nil, err
+	}
 	client := mcp.NewClient(&mcp.Implementation{
 		Name:    "lathe",
 		Version: "1.0.0",

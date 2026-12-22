@@ -1627,6 +1627,19 @@ func (a *App) SaveMCPServer(
 	}, scope)
 }
 
+// SetMCPServerEnabled 启用或停用一台 MCP 服务器，不删除配置。
+func (a *App) SetMCPServerEnabled(workDir, scope, name string, enabled bool) error {
+	service, err := a.chatService()
+	if err != nil {
+		return err
+	}
+	dir, err := a.scopeDir(workDir, scope)
+	if err != nil {
+		return err
+	}
+	return service.SetMCPServerEnabled(dir, strings.TrimSpace(scope), name, enabled)
+}
+
 // DeleteMCPServer 删除某台 MCP 服务器。
 func (a *App) DeleteMCPServer(workDir, scope, name string) error {
 	service, err := a.chatService()
@@ -1660,6 +1673,19 @@ func (a *App) SaveSkill(workDir, scope, name, description, body string) error {
 		return err
 	}
 	return service.SaveSkill(a.ctx, dir, scope, name, description, body)
+}
+
+// SetSkillEnabled 启用或停用一个技能，不修改技能正文。
+func (a *App) SetSkillEnabled(workDir, scope, name string, enabled bool) error {
+	service, err := a.chatService()
+	if err != nil {
+		return err
+	}
+	dir, err := a.scopeDir(workDir, scope)
+	if err != nil {
+		return err
+	}
+	return service.SetSkillEnabled(dir, scope, name, enabled)
 }
 
 // DeleteSkill 删除一个技能包。

@@ -265,6 +265,16 @@ func checkContextLog(t *testing.T, s *Service, mode string, main, compact int) {
 				t.Fatalf("bad attempt %+v", entry)
 			}
 			if entry.Purpose == "chat" {
+				if len(entry.Input.FunctionTools) != entry.Input.ToolDefinitions {
+					t.Fatalf("function tool names/count mismatch: names=%v count=%d", entry.Input.FunctionTools, entry.Input.ToolDefinitions)
+				}
+				var hasRead bool
+				for _, name := range entry.Input.FunctionTools {
+					hasRead = hasRead || name == "read"
+				}
+				if !hasRead {
+					t.Fatalf("chat attempt is missing the registered read tool: %v", entry.Input.FunctionTools)
+				}
 				chats++
 				if !*entry.Stream || entry.Input.Tool != 0 || entry.Input.SystemBytes == 0 || entry.Input.ToolDefinitionBytes == 0 {
 					t.Fatalf("chat input=%+v", entry.Input)

@@ -462,6 +462,8 @@ export interface MCPServerView {
   /** global | project */
   scope: string
   source: string
+  enabled: boolean
+  active: boolean
   envKeys: string[] | null
   headerKeys: string[] | null
 }
@@ -490,8 +492,10 @@ export interface SkillView {
   description: string
   body: string
   /** global | project */
+  active: boolean
   scope: string
   path: string
+  enabled: boolean
 }
 
 /** 技能目录与清单，与 internal/chat.SkillStatus 一一对应。 */
@@ -801,6 +805,7 @@ declare global {
             headers: Record<string, string> | null,
           ): Promise<void>
           DeleteMCPServer(workDir: string, scope: string, name: string): Promise<void>
+          SetMCPServerEnabled(workDir: string, scope: string, name: string, enabled: boolean): Promise<void>
           SkillStatus(workDir: string): Promise<SkillStatus>
           SaveSkill(
             workDir: string,
@@ -810,6 +815,7 @@ declare global {
             body: string,
           ): Promise<void>
           DeleteSkill(workDir: string, scope: string, name: string): Promise<void>
+          SetSkillEnabled(workDir: string, scope: string, name: string, enabled: boolean): Promise<void>
           ImportSkills(
             workDir: string,
             scope: string,
@@ -1105,12 +1111,16 @@ export const backend = {
   ) => app().SaveMCPServer(workDir, scope, name, transport, command, args, url, env, headers),
   deleteMCPServer: (workDir: string, scope: string, name: string) =>
     app().DeleteMCPServer(workDir, scope, name),
+  setMCPServerEnabled: (workDir: string, scope: string, name: string, enabled: boolean) =>
+    app().SetMCPServerEnabled(workDir, scope, name, enabled),
 
   skillStatus: (workDir: string) => app().SkillStatus(workDir),
   saveSkill: (workDir: string, scope: string, name: string, description: string, body: string) =>
     app().SaveSkill(workDir, scope, name, description, body),
   deleteSkill: (workDir: string, scope: string, name: string) =>
     app().DeleteSkill(workDir, scope, name),
+  setSkillEnabled: (workDir: string, scope: string, name: string, enabled: boolean) =>
+    app().SetSkillEnabled(workDir, scope, name, enabled),
   importSkills: async (workDir: string, scope: string, sourceDir: string) =>
     (await app().ImportSkills(workDir, scope, sourceDir)) ?? [],
   pickSkillSourceDir: () => app().PickSkillSourceDir(),

@@ -35,6 +35,8 @@ type MCPServerView struct {
 	URL        string   `json:"url"`
 	Scope      string   `json:"scope"`
 	Source     string   `json:"source"`
+	Enabled    bool     `json:"enabled"`
+	Active     bool     `json:"active"`
 	EnvKeys    []string `json:"envKeys"`
 	HeaderKeys []string `json:"headerKeys"`
 }
@@ -66,16 +68,23 @@ type MCPStatus struct {
 // retry 为 true 时清掉失败缓存重新试：「重新连接」按钮必须走这里，
 // 只重新调一次 Tools() 是不够的——失败一旦被记住，就直接返回缓存的那一条。
 func (s *Service) MCPStatus(ctx context.Context, workDir string, retry bool) (MCPStatus, error) {
-	connections, errs := s.acquireMCP(workDir)
+	connections, inventory, errs := s.acquireMCPInventory(workDir)
 	defer s.releaseMCP(workDir, connections)
 	status := MCPStatus{
 		WorkDir:      workDir,
-		Servers:      make([]MCPServerView, 0, len(connections)),
+		Servers:      make([]MCPServerView, 0, len(inventory)),
 		Failures:     map[string]string{},
 		ConfigErrors: make([]string, 0, len(errs)),
 	}
 	for _, configErr := range errs {
 		status.ConfigErrors = append(status.ConfigErrors, configErr.Error())
+	}
+	active := make(map[string]mcps.Scope, len(connections))
+	for _, conn := range connections {
+		active[conn.config.Name] = conn.config.Scope
+	}
+	for _, item := range inventory {
+		status.Servers = append(status.Servers, mcpServerView(item, active[item.Name] == item.Scope))
 	}
 
 	// 列工具会真的去连服务器，而界面不能被一台坏服务器拖死：
@@ -83,7 +92,6 @@ func (s *Service) MCPStatus(ctx context.Context, workDir string, retry bool) (MC
 	probeCtx, cancel := context.WithTimeout(ctx, mcpProbeTimeout)
 	defer cancel()
 	for _, conn := range connections {
-		status.Servers = append(status.Servers, mcpServerView(conn.config))
 		if retry {
 			conn.registry.Retry()
 		}
@@ -100,13 +108,12 @@ func (s *Service) MCPStatus(ctx context.Context, workDir string, retry bool) (MC
 				Description: info.Description,
 			})
 		}
-
 	}
 	return status, nil
 }
 
 // mcpServerView 把带作用域的配置转成界面视图，剥掉凭据值。
-func mcpServerView(item mcps.ScopedConfig) MCPServerView {
+func mcpServerView(item mcps.ScopedConfig, active bool) MCPServerView {
 	return MCPServerView{
 		Name:       item.Name,
 		Transport:  item.Transport,
@@ -115,6 +122,8 @@ func mcpServerView(item mcps.ScopedConfig) MCPServerView {
 		URL:        item.URL,
 		Scope:      string(item.Scope),
 		Source:     item.Source,
+		Enabled:    item.IsEnabled(),
+		Active:     active,
 		EnvKeys:    sortedKeys(item.Env),
 		HeaderKeys: sortedKeys(item.Headers),
 	}
@@ -123,6 +132,11 @@ func mcpServerView(item mcps.ScopedConfig) MCPServerView {
 // SaveMCPServer 写入或更新一台服务器。下一轮对话会重新读取配置。
 func (s *Service) SaveMCPServer(ctx context.Context, workDir string, cfg mcps.ServerConfig, scope string) error {
 	return mcps.SaveServer(s.cfg.DataDir, workDir, mcps.Scope(scope), cfg)
+}
+
+// SetMCPServerEnabled 更新开关；下一轮读取新配置，不中止进行中的调用。
+func (s *Service) SetMCPServerEnabled(workDir, scope, name string, enabled bool) error {
+	return mcps.SetEnabled(s.cfg.DataDir, workDir, mcps.Scope(scope), name, enabled)
 }
 
 // DeleteMCPServer 从配置文件删除一台服务器。

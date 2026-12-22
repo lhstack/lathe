@@ -9,6 +9,7 @@ import {
   Modal,
   Space,
   Spin,
+  Switch,
   Tag,
   Tooltip,
   Typography,
@@ -126,6 +127,19 @@ export default function SkillsPanel({ workDir, lockScope }: Props) {
       message.success('已保存，下一次对话生效')
     } catch (err) {
       message.error(actionError('保存技能失败', err))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const toggle = async (skill: SkillView, enabled: boolean) => {
+    setBusy(true)
+    try {
+      await backend.setSkillEnabled(workDir, skill.scope, skill.name, enabled)
+      await refresh()
+      message.success(enabled ? '已启用，下一轮对话生效' : '已停用，技能内容已保留')
+    } catch (err) {
+      message.error(actionError('切换技能状态失败', err))
     } finally {
       setBusy(false)
     }
@@ -283,7 +297,7 @@ export default function SkillsPanel({ workDir, lockScope }: Props) {
             </span>
           ) : null}
           {lockScope === 'project' ? (
-            <span className="skills-dirs-note">同名技能以项目为准</span>
+            <span className="skills-dirs-note">已启用的同名技能以项目为准</span>
           ) : null}
         </div>
 
@@ -310,7 +324,7 @@ export default function SkillsPanel({ workDir, lockScope }: Props) {
           </Empty>
         ) : (
           skills.map((skill) => (
-            <div key={`${skill.scope}-${skill.name}`} className="skill-row">
+            <div key={skill.path} className="skill-row">
               <div className="skill-row-head">
                 <span className="skill-row-name">
                   <ReadOutlined /> {skill.name}
@@ -318,10 +332,19 @@ export default function SkillsPanel({ workDir, lockScope }: Props) {
                 <Tag bordered={false} style={{ fontSize: 10.5 }}>
                   {SCOPE_LABELS[skill.scope] ?? skill.scope}
                 </Tag>
+                {!skill.enabled && <Tag bordered={false} style={{ fontSize: 10.5 }}>已停用</Tag>}
+                {!skill.active && <Tag bordered={false} style={{ fontSize: 10.5 }}>同名项目技能优先</Tag>}
                 <span className="skill-row-desc">
                   {skill.description || <em>（无描述：模型难以判断何时使用）</em>}
                 </span>
                 <Space size={2} className="mcp-row-actions">
+                  <Switch
+                    size="small"
+                    aria-label={`启用技能 ${skill.name}`}
+                    checked={skill.enabled}
+                    disabled={busy || loading}
+                    onChange={(enabled) => void toggle(skill, enabled)}
+                  />
                   <Tooltip title="编辑">
                     <Button
                       size="small"

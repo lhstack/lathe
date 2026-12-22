@@ -34,8 +34,8 @@ func (s *Service) observeContext(id, protocol, purpose string, stream bool) prov
 			RequestID: uuid.NewString(), Attempt: attempt, Stream: &stream}
 		estimated, base, toolBytes := agent.EstimateRequest(messages, tools, purpose != "chat")
 		entry.Estimate = &reqlog.ContextEstimate{BaseTokens: base, Estimated: estimated, Messages: len(messages)}
-		entry.Input = contextInput(messages)
-		entry.Input.ToolDefinitionBytes, entry.Input.ToolDefinitions = toolBytes, len(tools)
+		entry.Input = contextInput(messages, tools)
+		entry.Input.ToolDefinitionBytes = toolBytes
 		s.recorder.WriteContext(entry)
 		entry.Input, entry.Estimate = nil, nil
 		return func(u provider.AttemptUsage, err error) {
@@ -58,8 +58,13 @@ func (s *Service) observeContext(id, protocol, purpose string, stream bool) prov
 }
 
 // 只经过内存取长度，特别是持久化推理、签名、工具参数和媒体，绝不序列化整条消息。
-func contextInput(messages []*schema.Message) *reqlog.ContextInput {
-	var stats reqlog.ContextInput
+func contextInput(messages []*schema.Message, tools []*schema.ToolInfo) *reqlog.ContextInput {
+	stats := reqlog.ContextInput{ToolDefinitions: len(tools)}
+	for _, tool := range tools {
+		if tool != nil {
+			stats.FunctionTools = append(stats.FunctionTools, tool.Name)
+		}
+	}
 	addReplay := func(records []store.ResponseReasoningItem) {
 		stats.ReplayItems += len(records)
 		for _, record := range records {

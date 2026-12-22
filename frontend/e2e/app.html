@@ -275,16 +275,16 @@
           { id: 'approval-3', sessionId: sessionId || session.id, requestId: 'request-3', toolName: 'edit', policy: 'write', arguments: '{"path":"src/App.tsx"}', approved: true, alwaysAllow: true, reason: '', createdAt: now - 1800000 },
         ],
         MCPStatus: async (workDir) => ({ workDir, servers: [
-          { name: 'project-tools', transport: 'stdio', command: 'node', args: ['server.js'], url: '', scope: 'global', source: 'global', envKeys: [], headerKeys: [] },
-          { name: 'docs-search', transport: 'http', command: '', args: [], url: 'https://mcp.example.test', scope: 'global', source: 'global', envKeys: [], headerKeys: ['Authorization'] },
+          { name: 'project-tools', transport: 'stdio', command: 'node', args: ['server.js'], url: '', scope: 'global', source: 'global', enabled: true, active: true, envKeys: [], headerKeys: [] },
+          { name: 'docs-search', transport: 'http', command: '', args: [], url: 'https://mcp.example.test', scope: 'global', source: 'global', enabled: true, active: true, envKeys: [], headerKeys: ['Authorization'] },
         ], tools: [
           { server: 'project-tools', name: 'read_doc', exposedName: 'mcp__project_tools__read_doc', description: '读取项目文档与目录说明' },
           { server: 'project-tools', name: 'search_code', exposedName: 'mcp__project_tools__search_code', description: '在工作区中搜索代码符号' },
           { server: 'docs-search', name: 'search', exposedName: 'mcp__docs_search__search', description: '搜索技术文档' },
         ], failures: {}, configErrors: [] }),
         SkillStatus: async (workDir) => ({ workDir, globalDir: '/tmp/lathe-e2e/skills', projectDir: '', skills: [
-          { name: 'code-review', description: '按风险优先级审查改动并给出可执行建议', body: '# Code Review\\n\\n检查正确性、安全边界与测试覆盖。', scope: 'global', path: '/tmp/lathe-e2e/skills/code-review/SKILL.md' },
-          { name: 'release-notes', description: '根据提交与变更整理清晰的版本说明', body: '# Release Notes\\n\\n归纳功能、修复与已知限制。', scope: 'global', path: '/tmp/lathe-e2e/skills/release-notes/SKILL.md' },
+          { name: 'code-review', description: '按风险优先级审查改动并给出可执行建议', body: '# Code Review\n\n检查正确性、安全边界与测试覆盖。', scope: 'global', path: '/tmp/lathe-e2e/skills/code-review/SKILL.md', enabled: true, active: true },
+          { name: 'release-notes', description: '根据提交与变更整理清晰的版本说明', body: '# Release Notes\n\n归纳功能、修复与已知限制。', scope: 'global', path: '/tmp/lathe-e2e/skills/release-notes/SKILL.md', enabled: true, active: true }
         ], errors: [] }),
         GetSettings: async () => ({ ...settings }),
         SaveSettings: async (next) => Object.assign(settings, next),

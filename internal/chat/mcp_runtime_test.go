@@ -124,8 +124,39 @@ func TestMCPConfigurationsReloadInConversationRequests(t *testing.T) {
 	}
 	check(first)
 	check(second)
-}
 
+}
+func TestMCPProjectOverrideAndDisableDoNotRegister(t *testing.T) {
+	ctx := t.Context()
+	service, _, _, _ := newTestService(t)
+	global := newLocalMCP(t, "same_tool")
+	project := newLocalMCP(t, "same_tool")
+	dir := t.TempDir()
+	if err := service.SaveMCPServer(ctx, "", mcps.ServerConfig{Name: "shared", Transport: mcps.TransportHTTP, URL: global.URL}, string(mcps.ScopeGlobal)); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.SaveMCPServer(ctx, dir, mcps.ServerConfig{Name: "shared", Transport: mcps.TransportHTTP, URL: project.URL}, string(mcps.ScopeProject)); err != nil {
+		t.Fatal(err)
+	}
+	configs, errs := mcps.LoadConfigured(service.cfg.DataDir, dir)
+	if len(errs) != 0 || len(configs) != 2 || mcps.Active(configs)[0].Scope != mcps.ScopeProject {
+		t.Fatalf("project MCP should win: %#v, %v", configs, errs)
+	}
+	if err := service.SetMCPServerEnabled(dir, string(mcps.ScopeProject), "shared", false); err != nil {
+		t.Fatal(err)
+	}
+	if active, _ := mcps.Load(service.cfg.DataDir, dir); len(active) != 0 {
+		t.Fatalf("disabled project override must mask global server: %#v", active)
+	}
+	connections, errs := service.acquireMCP(dir)
+	if len(errs) != 0 || len(connections) != 0 {
+		t.Fatalf("disabled MCP was registered: connections=%d errors=%v", len(connections), errs)
+	}
+	service.releaseMCP(dir, connections)
+	if global.opens.Load() != 0 || project.opens.Load() != 0 {
+		t.Fatalf("disabled MCPs were probed: global=%d project=%d", global.opens.Load(), project.opens.Load())
+	}
+}
 func TestMCPRemovedConnectionClosesAfterLastUser(t *testing.T) {
 	ctx := t.Context()
 	service, _, _, _ := newTestService(t)

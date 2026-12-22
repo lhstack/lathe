@@ -48,6 +48,9 @@ type ServerConfig struct {
 	Headers map[string]string
 	// Source 记录它来自哪个配置文件，仅用于诊断与界面展示。
 	Source string
+	// Enabled 为 nil 时沿用缺省启用；停用仍保留完整配置。
+	Enabled           *bool
+	connectionProblem string
 }
 
 // Scope 是配置的作用域。
@@ -68,8 +71,7 @@ type ScopedConfig struct {
 
 // GlobalPaths 返回全局配置文件的候选路径。
 //
-// mcp.json 与 mcp.toml 都允许存在：前者沿用 Claude Code 的形状，
-// 后者沿用 Codex 的形状，二者合并后同名服务器以 JSON 为准。
+// 后者沿用 Codex 的形状；同一作用域内 JSON 优先，跨作用域项目优先。
 func GlobalPaths(dataDir string) []string {
 	return []string{
 		filepath.Join(dataDir, "mcp.json"),
@@ -88,43 +90,70 @@ func ProjectPaths(workDir string) []string {
 	}
 }
 
-// Load 读取全局与项目配置并合并。
-//
-// 合并规则：同名的服务器以先出现的为准（JSON 优先、全局优先于项目），
-// 这样用户可以在全局定义一套默认配置，在项目里用另一个名字覆盖具体参数。
-// 解析失败不抛错中断：坏文件只影响它自己，其余配置照常可用，
-// 错误以列表返回给调用方用于界面提示。
+// Load 返回已启用且会话实际使用的服务器。
 func Load(dataDir, workDir string) ([]ScopedConfig, []error) {
-	var (
-		out  []ScopedConfig
-		errs []error
-		seen = make(map[string]struct{})
-	)
+	configured, errs := LoadConfigured(dataDir, workDir)
+	return Active(configured), errs
+}
 
-	type source struct {
-		paths []string
-		scope Scope
-	}
-	sources := []source{
-		{paths: GlobalPaths(dataDir), scope: ScopeGlobal},
-		{paths: ProjectPaths(workDir), scope: ScopeProject},
-	}
+// LoadConfigured 返回每个作用域的配置，包括停用或被另一作用域遮蔽的条目。
+// 同一作用域内仍由 JSON 覆盖 TOML。
+func LoadConfigured(dataDir, workDir string) ([]ScopedConfig, []error) {
+	global, errs := loadScope(GlobalPaths(dataDir), ScopeGlobal)
+	project, projectErrs := loadScope(ProjectPaths(workDir), ScopeProject)
+	return append(project, global...), append(projectErrs, errs...)
+}
 
-	for _, src := range sources {
-		for _, path := range src.paths {
-			items, err := parseFile(path)
+// Active 只在已启用的服务器之间按项目优先选出同名配置。
+func Active(configured []ScopedConfig) []ScopedConfig {
+	var out []ScopedConfig
+	seen := make(map[string]bool)
+	for _, item := range configured {
+		if seen[item.Name] {
+			continue
+		}
+		seen[item.Name] = true
+		if !item.IsEnabled() {
+			continue
+		}
+		out = append(out, item)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+func (c ServerConfig) IsEnabled() bool {
+	return c.Enabled == nil || *c.Enabled
+}
+
+func loadScope(paths []string, scope Scope) ([]ScopedConfig, []error) {
+	var out []ScopedConfig
+	var errs []error
+	seen := make(map[string]bool)
+	for _, path := range paths {
+		items, err := parseFile(path)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		var overrides map[string]bool
+		if len(items) > 0 && filepath.Ext(path) == ".toml" {
+			overrides, err = readTOMLEnabled(path)
 			if err != nil {
 				errs = append(errs, err)
+				continue // 开关不可读时不能意外启动已停用的服务器。
+			}
+		}
+		for _, item := range items {
+			if seen[item.Name] {
 				continue
 			}
-			for _, item := range items {
-				if _, ok := seen[item.Name]; ok {
-					continue
-				}
-				seen[item.Name] = struct{}{}
-				item.Source = path
-				out = append(out, ScopedConfig{ServerConfig: item, Scope: src.scope})
+			seen[item.Name] = true
+			if enabled, ok := overrides[item.Name]; ok {
+				item.Enabled = &enabled
 			}
+			item.Source = path
+			out = append(out, ScopedConfig{ServerConfig: item, Scope: scope})
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
@@ -168,6 +197,7 @@ type jsonServer struct {
 	// Type 允许显式声明传输方式，缺省按有无 url 判断。
 	Type    string            `json:"type"`
 	Headers map[string]string `json:"headers"`
+	Enabled *bool             `json:"enabled,omitempty"`
 }
 
 // parseJSON 解析 JSON 配置。
@@ -220,6 +250,7 @@ func (s jsonServer) toConfig(name string) (ServerConfig, error) {
 		Env:       s.Env,
 		URL:       strings.TrimSpace(s.URL),
 		Headers:   s.Headers,
+		Enabled:   s.Enabled,
 	}, nil
 }
 
@@ -249,14 +280,11 @@ func parseTOML(path string, raw []byte) ([]ServerConfig, error) {
 	}
 	out := make([]ServerConfig, 0, len(file.MCPServers))
 	for name, item := range file.MCPServers {
-		if item.Enabled != nil && !*item.Enabled {
-			continue
-		}
 		cfg, err := item.toConfig(name)
 		if err != nil {
 			return nil, fmt.Errorf("%s 里的服务器「%s」：%w", path, name, err)
 		}
-		if cfg, err = cfg.validate(); err != nil {
+		if _, err := cfg.validate(); err != nil && cfg.IsEnabled() {
 			return nil, fmt.Errorf("%s 里的服务器「%s」：%w", path, name, err)
 		}
 		out = append(out, cfg)
@@ -273,6 +301,7 @@ func (s tomlServer) toConfig(name string) (ServerConfig, error) {
 		URL:     s.URL,
 		Type:    s.Type,
 		Headers: s.HTTPHeaders,
+		Enabled: s.Enabled,
 	}
 	cfg, err := jsonish.toConfig(name)
 	if err != nil {
@@ -285,13 +314,23 @@ func (s tomlServer) toConfig(name string) (ServerConfig, error) {
 		}
 		for header, envName := range s.EnvHTTPHeaders {
 			value := os.Getenv(envName)
-			if value == "" {
-				return ServerConfig{}, fmt.Errorf("请求头 %s 需要的环境变量 %s 未设置", header, envName)
+			if value == "" && cfg.connectionProblem == "" {
+				cfg.connectionProblem = fmt.Sprintf("请求头 %s 需要的环境变量 %s 未设置", header, envName)
 			}
 			cfg.Headers[header] = value
 		}
 	}
 	return cfg, nil
+}
+
+func (c ServerConfig) validateConnection() error {
+	if _, err := c.validate(); err != nil {
+		return err
+	}
+	if c.connectionProblem != "" {
+		return errors.New(c.connectionProblem)
+	}
+	return nil
 }
 
 // validate 检查连接参数是否自洽。

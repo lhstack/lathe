@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -185,4 +186,31 @@ func TestContextLogSeparateDailyFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	New(bad).WriteContext(ContextEntry{Phase: "request"})
+}
+
+func TestContextLogWritesFunctionToolNames(t *testing.T) {
+	dir := t.TempDir()
+	logger := New(dir)
+	want := []string{"read", "mcp__fixture__inspect"}
+	logger.WriteContext(ContextEntry{
+		SessionID: "session-1",
+		Phase:     "request",
+		Input:     &ContextInput{ToolDefinitions: len(want), FunctionTools: want},
+	})
+
+	files, err := filepath.Glob(filepath.Join(dir, "context-*.log"))
+	if err != nil || len(files) != 1 {
+		t.Fatalf("context log files: %v, %v", files, err)
+	}
+	data, err := os.ReadFile(files[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var entry ContextEntry
+	if err := json.Unmarshal(data, &entry); err != nil {
+		t.Fatal(err)
+	}
+	if entry.Input == nil || entry.Input.ToolDefinitions != len(want) || !slices.Equal(entry.Input.FunctionTools, want) {
+		t.Fatalf("function tool names were not persisted: %+v", entry.Input)
+	}
 }

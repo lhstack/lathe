@@ -49,22 +49,25 @@ type ContextEstimate struct {
 
 // 长度为适配器输入的 UTF-8 字节数，不代表 HTTP 包大小或计费 token。
 type ContextInput struct {
-	System              int `json:"system"`
-	User                int `json:"user"`
-	Assistant           int `json:"assistant"`
-	Tool                int `json:"tool"`
-	SystemBytes         int `json:"systemBytes"`
-	UserBytes           int `json:"userBytes"`
-	AssistantBytes      int `json:"assistantBytes"`
-	ReasoningBytes      int `json:"reasoningBytes"`
-	ReplayItems         int `json:"replayItems"`
-	ReplayPayloadBytes  int `json:"replayPayloadBytes"`
-	ToolCalls           int `json:"toolCalls"`
-	ToolArgumentsBytes  int `json:"toolArgumentsBytes"`
-	ToolResultBytes     int `json:"toolResultBytes"`
-	ToolDefinitions     int `json:"toolDefinitions"`
-	ToolDefinitionBytes int `json:"toolDefinitionBytes"`
-	MediaParts          int `json:"mediaParts"`
+	System             int `json:"system"`
+	User               int `json:"user"`
+	Assistant          int `json:"assistant"`
+	Tool               int `json:"tool"`
+	SystemBytes        int `json:"systemBytes"`
+	UserBytes          int `json:"userBytes"`
+	AssistantBytes     int `json:"assistantBytes"`
+	ReasoningBytes     int `json:"reasoningBytes"`
+	ReplayItems        int `json:"replayItems"`
+	ReplayPayloadBytes int `json:"replayPayloadBytes"`
+	ToolCalls          int `json:"toolCalls"`
+	ToolArgumentsBytes int `json:"toolArgumentsBytes"`
+	// FunctionTools 是本次尝试绑定的应用函数工具名，按请求声明顺序排列。
+	// 不含供应商原生工具；参数、描述与 schema 均不记录。
+	FunctionTools       []string `json:"functionTools,omitempty"`
+	ToolResultBytes     int      `json:"toolResultBytes"`
+	ToolDefinitions     int      `json:"toolDefinitions"`
+	ToolDefinitionBytes int      `json:"toolDefinitionBytes"`
+	MediaParts          int      `json:"mediaParts"`
 }
 
 type ContextUsage struct {

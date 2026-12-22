@@ -9,6 +9,7 @@ import {
   Select,
   Space,
   Spin,
+  Switch,
   Tag,
   Tooltip,
   Typography,
@@ -112,7 +113,7 @@ export default function MCPServersPanel({ workDir, lockScope, showWorkDir = fals
     return lockScope ? all.filter((item) => item.scope === lockScope) : all
   }, [status, lockScope])
 
-  const visibleNames = useMemo(() => new Set(servers.map((item) => item.name)), [servers])
+  const visibleNames = useMemo(() => new Set(servers.filter((item) => item.active).map((item) => item.name)), [servers])
 
   const tools = useMemo(() => {
     const all = status?.tools ?? []
@@ -226,6 +227,19 @@ export default function MCPServersPanel({ workDir, lockScope, showWorkDir = fals
     }
   }
 
+  const toggle = async (server: MCPServerView, enabled: boolean) => {
+    setBusy(true)
+    try {
+      await backend.setMCPServerEnabled(workDir, server.scope, server.name, enabled)
+      await refresh()
+      message.success(enabled ? '已启用，下一轮对话生效' : '已停用，配置已保留')
+    } catch (err) {
+      message.error(actionError('切换 MCP 服务器状态失败', err))
+    } finally {
+      setBusy(false)
+    }
+  }
+
   const remove = (server: MCPServerView) => {
     modal.confirm({
       title: `删除 MCP 服务器「${server.name}」`,
@@ -323,13 +337,14 @@ export default function MCPServersPanel({ workDir, lockScope, showWorkDir = fals
           >
             <Text style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
               全局配置写入 &lt;数据目录&gt;/mcp.json，项目配置写入 &lt;工作目录&gt;/.mcp.json。
-              两处文件都兼容 Claude Code 的 mcpServers 结构，TOML 只读。
+              TOML 配置正文只读，但可在这里启用或停用。已启用的同名服务器以项目为准。
             </Text>
           </Empty>
         ) : (
           servers.map((server) => {
-            const serverTools = toolsByServer.get(server.name) ?? []
-            const failure = status?.failures?.[server.name] ?? ''
+            const serverTools = server.active ? toolsByServer.get(server.name) ?? [] : []
+            const failure = server.active ? status?.failures?.[server.name] ?? '' : ''
+            const fromTOML = server.source.endsWith('.toml')
             return (
               <div key={`${server.scope}-${server.name}`} className="mcp-row">
                 <div className="mcp-row-head">
@@ -342,7 +357,11 @@ export default function MCPServersPanel({ workDir, lockScope, showWorkDir = fals
                   <Tag bordered={false} style={{ fontSize: 10.5 }}>
                     {TRANSPORT_LABELS[server.transport] ?? server.transport}
                   </Tag>
-                  {failure ? (
+                  {!server.enabled ? (
+                    <Tag bordered={false} style={{ fontSize: 10.5 }}>已停用</Tag>
+                  ) : !server.active ? (
+                    <Tag bordered={false} style={{ fontSize: 10.5 }}>同名项目配置优先</Tag>
+                  ) : failure ? (
                     <Tag bordered={false} color="error" style={{ fontSize: 10.5 }}>
                       连接失败
                     </Tag>
@@ -357,22 +376,29 @@ export default function MCPServersPanel({ workDir, lockScope, showWorkDir = fals
                       : [server.command, ...(server.args ?? [])].join(' ')}
                   </span>
                   <Space size={2} className="mcp-row-actions">
-                    <Tooltip title="编辑">
+                    <Switch
+                      size="small"
+                      aria-label={`启用 MCP 服务器 ${server.name}`}
+                      checked={server.enabled}
+                      disabled={busy || loading}
+                      onChange={(enabled) => void toggle(server, enabled)}
+                    />
+                    <Tooltip title={fromTOML ? 'TOML 配置正文需在文件中编辑' : '编辑'}>
                       <Button
                         size="small"
                         type="text"
                         icon={<EditOutlined />}
-                        disabled={busy}
+                        disabled={busy || fromTOML}
                         onClick={() => openEdit(server)}
                       />
                     </Tooltip>
-                    <Tooltip title="删除">
+                    <Tooltip title={fromTOML ? 'TOML 配置需在文件中删除' : '删除'}>
                       <Button
                         size="small"
                         type="text"
                         danger
                         icon={<DeleteOutlined />}
-                        disabled={busy}
+                        disabled={busy || fromTOML}
                         onClick={() => remove(server)}
                       />
                     </Tooltip>
@@ -397,7 +423,7 @@ export default function MCPServersPanel({ workDir, lockScope, showWorkDir = fals
                   ) : null}
                 </div>
 
-                {serverTools.length > 0 ? (
+                {server.active && (serverTools.length > 0 ? (
                   <div className="mcp-tools">
                     {serverTools.map((tool) => (
                       <div key={tool.exposedName} className="mcp-tool-row">
@@ -408,7 +434,7 @@ export default function MCPServersPanel({ workDir, lockScope, showWorkDir = fals
                   </div>
                 ) : failure ? null : (
                   <div className="mcp-tools-empty">这台服务器没有提供工具</div>
-                )}
+                ))}
               </div>
             )
           })
@@ -441,7 +467,7 @@ export default function MCPServersPanel({ workDir, lockScope, showWorkDir = fals
                   ? '<数据目录>/mcp.json'
                   : `${status?.workDir || '<工作目录>'}/.mcp.json`}
               </code>
-              ，下一次对话生效（注册表按工作目录缓存，保存后已作废）。
+              ，下一轮对话生效。
             </div>
 
             <Input

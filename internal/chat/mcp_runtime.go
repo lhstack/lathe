@@ -18,8 +18,14 @@ type mcpConnection struct {
 // 读取和更新连接索引按 mcpMu 串行，避免并发探测用较早读到的配置覆盖新一版。
 // 已有使用者的旧连接由最后一个使用者释放，不影响进行中的工具调用。
 func (s *Service) acquireMCP(workDir string) ([]*mcpConnection, []error) {
+	connections, _, errs := s.acquireMCPInventory(workDir)
+	return connections, errs
+}
+
+func (s *Service) acquireMCPInventory(workDir string) ([]*mcpConnection, []mcps.ScopedConfig, []error) {
 	s.mcpMu.Lock()
-	configs, errs := mcps.Load(s.cfg.DataDir, workDir)
+	inventory, errs := mcps.LoadConfigured(s.cfg.DataDir, workDir)
+	configs := mcps.Active(inventory)
 	previous := s.mcp[workDir]
 	current := make(map[string]*mcpConnection, len(configs))
 	connections := make([]*mcpConnection, 0, len(configs))
@@ -46,7 +52,7 @@ func (s *Service) acquireMCP(workDir string) ([]*mcpConnection, []error) {
 	}
 	s.mcpMu.Unlock()
 	closeMCPConnections(unused)
-	return connections, errs
+	return connections, inventory, errs
 }
 
 // releaseMCP 回收已经被替换或删除、且不再被任何回合或探测使用的连接。

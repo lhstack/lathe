@@ -63,6 +63,9 @@ func SaveServer(dataDir, workDir string, scope Scope, cfg ServerConfig) error {
 		return err
 	}
 	if existing, ok := servers[cfg.Name]; ok {
+		if cfg.Enabled == nil {
+			cfg.Enabled = existing.Enabled
+		}
 		if cfg.Env == nil {
 			cfg.Env = existing.Env
 		}
@@ -162,5 +165,6 @@ func toJSONServer(cfg ServerConfig) jsonServer {
 		URL:     cfg.URL,
 		Type:    cfg.Transport,
 		Headers: cfg.Headers,
+		Enabled: cfg.Enabled,
 	}
 }

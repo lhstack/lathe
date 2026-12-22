@@ -131,8 +131,8 @@ func Delete(dataDir, workDir, scope, name string) error {
 
 // skillTarget 从当前作用域重新解析逻辑名。不接受前端路径，也不把逻辑名当成已有目录的身份。
 func skillTarget(dir, name string) (string, error) {
-	items, err := loadDir(dir, "")
-	if err != nil {
+	items, errs := loadDir(dir, "")
+	if err := errors.Join(errs...); err != nil {
 		return "", err
 	}
 	var target string

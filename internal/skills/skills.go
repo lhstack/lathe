@@ -37,7 +37,8 @@ type Skill struct {
 	// Path 是 SKILL.md 的绝对路径，用于诊断。
 	Path string
 	// Scope 是 global 或 project。
-	Scope string
+	Scope    string
+	Disabled bool
 }
 
 // Scope 取值。
@@ -59,46 +60,34 @@ func ProjectDir(workDir string) string {
 	return filepath.Join(workDir, ".lathe", "skills")
 }
 
-// Load 读取全局与项目技能，按名字去重且项目优先。
-//
-// 单个技能解析失败只跳过它自己：坏文件不该让整个技能目录失效。
-// 返回的错误列表供界面提示使用。
+// Load 返回会话可用的技能。同名的已启用技能以项目为准。
 func Load(dataDir, workDir string) ([]Skill, []error) {
-	var (
-		out  []Skill
-		errs []error
-		seen = make(map[string]struct{})
-	)
-
-	// 项目在前：同名时先到者胜出。
-	sources := []struct {
-		dir   string
-		scope string
-	}{
-		{dir: ProjectDir(workDir), scope: ScopeProject},
-		{dir: GlobalDir(dataDir), scope: ScopeGlobal},
-	}
-
-	for _, src := range sources {
-		items, err := loadDir(src.dir, src.scope)
-		if err != nil {
-			errs = append(errs, err)
+	items, errs := LoadConfigured(dataDir, workDir)
+	var out []Skill
+	seen := make(map[string]bool)
+	for _, item := range items {
+		if seen[item.Name] {
 			continue
 		}
-		for _, item := range items {
-			if _, ok := seen[item.Name]; ok {
-				continue
-			}
-			seen[item.Name] = struct{}{}
-			out = append(out, item)
+		seen[item.Name] = true
+		if item.Disabled {
+			continue
 		}
+		out = append(out, item)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out, errs
 }
 
-// loadDir 读取一个技能目录下的全部技能；目录不存在不算错误。
-func loadDir(dir, scope string) ([]Skill, error) {
+// LoadConfigured 列出两个作用域的技能，包括停用和被遮蔽的条目。
+func LoadConfigured(dataDir, workDir string) ([]Skill, []error) {
+	project, projectErrs := loadDir(ProjectDir(workDir), ScopeProject)
+	global, globalErrs := loadDir(GlobalDir(dataDir), ScopeGlobal)
+	return append(project, global...), append(projectErrs, globalErrs...)
+}
+
+// loadDir 读取一个作用域的技能；单个技能读取失败不影响其它技能。
+func loadDir(dir, scope string) ([]Skill, []error) {
 	if dir == "" {
 		return nil, nil
 	}
@@ -107,10 +96,11 @@ func loadDir(dir, scope string) ([]Skill, error) {
 		return nil, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("读取技能目录 %s 失败：%w", dir, err)
+		return nil, []error{fmt.Errorf("读取技能目录 %s 失败：%w", dir, err)}
 	}
 
 	var out []Skill
+	var errs []error
 	for _, entry := range entries {
 		if !entry.IsDir() {
 			continue
@@ -118,14 +108,21 @@ func loadDir(dir, scope string) ([]Skill, error) {
 		path := filepath.Join(dir, entry.Name(), FileName)
 		skill, err := parseFile(path, entry.Name(), scope)
 		if err != nil {
-			return nil, err
+			errs = append(errs, err)
+			continue
 		}
 		if skill == nil {
 			continue
 		}
+		if _, err := os.Lstat(filepath.Join(dir, entry.Name(), disabledMarker)); err == nil {
+			skill.Disabled = true
+		} else if !errors.Is(err, os.ErrNotExist) {
+			skill.Disabled = true // 无法读取状态时不假定已启用。
+			errs = append(errs, fmt.Errorf("读取技能「%s」的开关状态失败：%w", skill.Name, err))
+		}
 		out = append(out, *skill)
 	}
-	return out, nil
+	return out, errs
 }
 
 // parseFile 解析一个 SKILL.md；文件不存在返回 nil。
