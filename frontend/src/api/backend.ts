@@ -122,6 +122,7 @@ export interface AttachmentInput {
 }
 
 export interface ResponsesOptions {
+  instructionMode?: '' | 'native' | 'compat'
   transport: 'sse' | 'ws'
   cacheTTL: '' | '30m' | '12h'
   diagnostics: boolean
@@ -140,7 +141,24 @@ export interface ProviderView {
   models: ProviderModel[] | null
 }
 
+export interface PromptOption {
+  id: string
+  name: string
+}
+
+export interface Prompt extends PromptOption {
+  content: string
+  createdAt: number
+  updatedAt: number
+}
+
+export interface PromptPage {
+  total: number
+  items: Prompt[]
+}
+
 export interface Session {
+  promptId?: string
   id: string
   title: string
   providerId: string
@@ -785,6 +803,18 @@ declare global {
           // 带选项的提问
           ResolveAsk(requestId: string, answer: string): Promise<void>
 
+          // 会话提示词
+          ListPrompts(keyword: string, page: number, size: number): Promise<PromptPage>
+          PromptOptions(): Promise<PromptOption[] | null>
+          SavePrompt(item: Prompt): Promise<Prompt>
+          DeletePrompts(ids: string[]): Promise<void>
+          ImportPrompts(json: string): Promise<number>
+          BrowsePromptJSON(path: string): Promise<DirectoryFiles>
+          ImportPromptFile(path: string): Promise<number>
+          ExportPrompts(ids: string[]): Promise<WorkspaceDownload>
+          SavePromptDownload(ids: string[], directory: string): Promise<SaveResult>
+          SetSessionPrompt(sessionId: string, promptId: string): Promise<void>
+
           // 子代理
           ListSubAgents(): Promise<SubAgentView[] | null>
           SaveSubAgent(item: SubAgentView): Promise<SubAgentView>
@@ -1111,6 +1141,16 @@ export const backend = {
     app().SetSessionCompactionSync(sessionId, synchronous),
   resolveAsk: (requestId: string, answer: string) => app().ResolveAsk(requestId, answer),
 
+  listPrompts: (keyword: string, page: number, size: number) => app().ListPrompts(keyword, page, size),
+  promptOptions: async () => (await app().PromptOptions()) ?? [],
+  savePrompt: (item: Prompt) => app().SavePrompt(item),
+  deletePrompts: (ids: string[]) => app().DeletePrompts(ids),
+  importPrompts: (json: string) => app().ImportPrompts(json),
+  browsePromptJSON: (path: string) => app().BrowsePromptJSON(path),
+  importPromptFile: (path: string) => app().ImportPromptFile(path),
+  exportPrompts: (ids: string[]) => app().ExportPrompts(ids),
+  savePromptDownload: (ids: string[], directory: string) => app().SavePromptDownload(ids, directory),
+  setSessionPrompt: (sessionId: string, promptId: string) => app().SetSessionPrompt(sessionId, promptId),
   listSubAgents: async () => (await app().ListSubAgents()) ?? [],
   saveSubAgent: (item: SubAgentView) => app().SaveSubAgent(item),
   deleteSubAgent: (id: string) => app().DeleteSubAgent(id),

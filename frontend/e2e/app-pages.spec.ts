@@ -15,6 +15,7 @@ declare global {
 
 const navigation = [
   { label: '对话', heading: 'chat' },
+  { label: '提示词管理', heading: '提示词管理' },
   { label: '供应商', heading: '供应商' },
   { label: '模型能力库', heading: '模型能力库' },
   { label: 'MCP（全局）', heading: 'MCP（全局）' },
@@ -3539,6 +3540,70 @@ for (const transport of ['wails', 'web'] as const) {
       [['/workspace/README.md'], '/workspace/src'],
     )
     expect(errors).toEqual([])
+  })
+
+  test(`workspace folder move disables source subtree targets (${transport})`, async ({ page }) => {
+    await openWorkspaceDrawer(page, transport)
+    const source = page.locator('.files-row').filter({ hasText: 'src' })
+    await source.getByRole('button', { name: 'src 的操作' }).click()
+    await page.getByRole('menuitem', { name: /移动$/ }).click()
+    const picker = page.getByRole('dialog').filter({ hasText: '源目录自身及子目录会置灰' })
+    const confirm = picker.getByRole('button', { name: '移动到此目录' })
+    await expect(confirm).toBeDisabled()
+    await picker.locator('.dir-picker-crumb-btn').first().click()
+    const sourceTarget = picker.locator('.dir-picker-row').filter({ hasText: 'src' })
+    await expect(sourceTarget).toHaveAttribute('data-target-disabled', 'true')
+    await picker.getByRole('textbox').fill('src/项目 资料')
+    await picker.getByRole('textbox').press('Enter')
+    await expect(picker.locator('.dir-picker-error')).toContainText('不能将项目移动到自身或其子目录')
+    await sourceTarget.click()
+    await expect(confirm).toBeDisabled()
+    const childTarget = picker.locator('.dir-picker-row').filter({ hasText: '项目 资料' })
+    await expect(childTarget).toHaveAttribute('data-target-disabled', 'true')
+    await childTarget.click()
+    await expect(picker.getByRole('textbox')).toHaveValue('src/项目 资料')
+    await expect(picker.locator('.dir-picker-list')).toContainText('没有子目录')
+    await expect(confirm).toBeDisabled()
+    expect(await page.evaluate(() => window.__e2eCalls.filter(call => call.method === 'MoveWorkspace'))).toEqual([])
+  })
+
+  test(`outer file folder move disables Windows source subtree targets (${transport})`, async ({ page }) => {
+    await openApp(page, { width: 1440, height: 900 }, transport)
+    await page.evaluate(() => {
+      window.__e2eHandlers.FileSystemList = async path => ({
+        path: String(path || 'C:\\workspace'), parent: '', truncated: false,
+        entries: String(path || 'C:\\workspace').toLowerCase() === 'c:\\workspace'
+          ? [{ name: 'source', path: 'C:\\workspace\\source', isDir: true }]
+          : [],
+      })
+      window.__e2eHandlers.BrowseDirectories = async path => {
+        const current = String(path || 'C:\\workspace')
+        const key = current.replaceAll('\\', '/').toLowerCase()
+        return {
+          path: current, parent: key === 'c:/workspace' ? '' : 'C:\\workspace', truncated: false,
+          dirs: key === 'c:/workspace'
+            ? [{ name: 'source', path: 'c:/WORKSPACE/SOURCE' }]
+            : key === 'c:/workspace/source'
+              ? [{ name: 'child', path: 'C:/WORKSPACE/SOURCE/child' }]
+              : [],
+        }
+      }
+    })
+    await page.getByRole('button', { name: '文件', exact: true }).click()
+    const source = page.locator('.filesystem-table tbody tr').filter({ hasText: 'source' })
+    await expect(source).toBeVisible()
+    await source.click({ button: 'right' })
+    await page.locator('.filesystem-context-menu').getByRole('button', { name: /移动到/ }).click()
+    const picker = page.getByRole('dialog').filter({ hasText: '移动 1 项到…' })
+    const confirm = picker.getByRole('button', { name: '移动到此目录' })
+    const sourceTarget = picker.locator('.dir-picker-row').filter({ hasText: 'source' })
+    await expect(sourceTarget).toHaveAttribute('data-target-disabled', 'true')
+    await sourceTarget.click()
+    const childTarget = picker.locator('.dir-picker-row').filter({ hasText: 'child' })
+    await expect(childTarget).toHaveAttribute('data-target-disabled', 'true')
+    await childTarget.click()
+    await expect(confirm).toBeDisabled()
+    expect(await page.evaluate(() => window.__e2eCalls.filter(call => call.method === 'FileSystemMove'))).toEqual([])
   })
 }
 

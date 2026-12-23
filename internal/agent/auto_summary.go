@@ -45,13 +45,14 @@ var ErrAutoSummary = errors.New("自动压缩失败，本轮已中止，原始�
 // 仍调用 Eino 的 Summarize，复用同一套指令、事件和先落库再替换的回调。
 type autoSummary struct {
 	adk.ChatModelAgentMiddleware
-	compactor summarizer
-	count     summarization.TokenCounterFunc
-	limit     int
-	pending   func(string) []schema.MessageInputPart
-	started   func(int)
-	finished  func(int, error)
-	commit    func(context.Context, string) error
+	compactor         summarizer
+	count             summarization.TokenCounterFunc
+	limit             int
+	extraPromptTokens int
+	pending           func(string) []schema.MessageInputPart
+	started           func(int)
+	finished          func(int, error)
+	commit            func(context.Context, string) error
 }
 
 func automaticSummary(base adk.ChatModelAgentMiddleware, opts Options) (*autoSummary, error) {
@@ -63,8 +64,12 @@ func automaticSummary(base adk.ChatModelAgentMiddleware, opts Options) (*autoSum
 	if limit <= 0 {
 		limit = config.DefaultContextTokens
 	}
-	return &autoSummary{ChatModelAgentMiddleware: base, compactor: compactor, count: newCountingFunc(opts),
-		limit: limit, pending: opts.PendingMedia, started: opts.OnSummaryStarted, finished: opts.OnSummaryFinished, commit: opts.OnSummarized}, nil
+	return &autoSummary{
+		ChatModelAgentMiddleware: base,
+		compactor:                compactor, count: newCountingFunc(opts), limit: limit,
+		extraPromptTokens: opts.ExtraPromptTokens, pending: opts.PendingMedia,
+		started: opts.OnSummaryStarted, finished: opts.OnSummaryFinished, commit: opts.OnSummarized,
+	}, nil
 }
 
 type pendingInputsKey struct{}
@@ -140,7 +145,7 @@ func (m *autoSummary) BeforeModelRewriteState(ctx context.Context, state *adk.Ch
 	// 旧 usage 已过期。连同系统指令、工具 schema、待发问题与媒体重新检查，不能直接归零。
 	after := *state
 	after.Messages = messages
-	tokens := EstimateState(&after, m.pending)
+	tokens := EstimateState(&after, m.pending, m.extraPromptTokens)
 	if err := m.checkLimit(tokens); err != nil {
 		return ctx, nil, err
 	}
@@ -214,9 +219,9 @@ func AfterToolBatch(state *adk.ChatModelAgentState) bool {
 	return last.Role == schema.Tool || last.Extra[resumeKey] == true
 }
 
-// EstimateState 使用和压缩预检相同的用量锚点、工具定义和未注入媒体预算。
-func EstimateState(state *adk.ChatModelAgentState, pending func(string) []schema.MessageInputPart) int {
-	tokens, _ := estimateContext(&summarization.TokenCounterInput{Messages: state.Messages, Tools: state.ToolInfos}, pending)
+// EstimateState 与压缩预检共用同一预算，真实用量已包含工具定义和兼容指令。
+func EstimateState(state *adk.ChatModelAgentState, pending func(string) []schema.MessageInputPart, extraPromptTokens int) int {
+	tokens, _ := estimateWithOverhead(&summarization.TokenCounterInput{Messages: state.Messages, Tools: state.ToolInfos}, pending, extraPromptTokens)
 	return tokens
 }
 

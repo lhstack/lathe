@@ -35,6 +35,8 @@ interface Props {
   browseDirectories?: (path: string) => Promise<DirTree>
   /** workspace 模式隐藏主目录、桌面和系统选择框，只允许调用方提供的目录范围。 */
   mode?: 'host' | 'workspace'
+  /** 这些目录不能作为目标，但仍可打开以定位其中的子目录。 */
+  disabledDirectory?: (path: string) => boolean
 }
 
 /** 面包屑显示名和该级目录对应的浏览路径。 */
@@ -91,6 +93,7 @@ export default function DirectoryPicker({
   browseFiles,
   browseDirectories,
   mode = 'host',
+  disabledDirectory,
 }: Props) {
   const [tree, setTree] = useState<(DirTree & Partial<DirectoryFiles>) | null>(null)
   const [selectedFile, setSelectedFile] = useState<DirNode>()
@@ -105,6 +108,7 @@ export default function DirectoryPicker({
   const loadID = useRef(0)
   const fileMode = browseFiles !== undefined
   const workspaceMode = mode === 'workspace'
+  const destinationDisabled = Boolean(disabledDirectory?.(manual.trim()))
   const browseDirectory = browseDirectories ?? backend.browseDirectories
   const load = useCallback(
     async (target: string | (() => Promise<string>), errorTitle = '读取目录失败') => {
@@ -177,6 +181,10 @@ export default function DirectoryPicker({
       }
       const next = await browseDirectory(path)
       if (!aliveRef.current) return
+      if (disabledDirectory?.(next.path)) {
+        setError('不能将项目移动到自身或其子目录，请选择其他文件夹')
+        return
+      }
       // 顺手把用户输入统一成浏览器返回的规范路径。
       verified = true
       await onConfirm(next.path)
@@ -255,7 +263,7 @@ export default function DirectoryPicker({
           {!fileMode && !workspaceMode && <Button disabled={loading || confirming || !current} icon={<FolderAddOutlined />} onClick={createFolder}>新建文件夹</Button>}
           {!fileMode && !workspaceMode && !isWeb && <Button disabled={confirming} onClick={() => void pickNative()}>系统选择框</Button>}
           <Button disabled={confirming} onClick={cancel}>取消</Button>
-          <Button type="primary" disabled={loading || (fileMode && !selectedFile)} loading={confirming} icon={<CheckOutlined />} onClick={() => void confirm()}>
+          <Button type="primary" disabled={loading || destinationDisabled || (fileMode && !selectedFile)} loading={confirming} icon={<CheckOutlined />} onClick={() => void confirm()}>
             {confirmText}
           </Button>
         </div>
@@ -344,13 +352,20 @@ export default function DirectoryPicker({
             </div>
           ) : dirs.length || files.length ? (
             <>
-              {dirs.map((dir) => (
-                <button key={dir.path} type="button" className="dir-picker-row" title={dir.path}
-                  disabled={confirming} onClick={() => void load(dir.path)}>
-                  <FolderOutlined aria-hidden="true" />
-                  <span className="dir-picker-name">{dir.name}</span>
-                </button>
-              ))}
+              {dirs.map((dir) => {
+                const disabled = Boolean(disabledDirectory?.(dir.path))
+                return (
+                  <button key={dir.path} type="button" className={`dir-picker-row${disabled ? ' target-disabled' : ''}`}
+                    title={disabled ? `${dir.path}（不能作为移动目标，但可打开）` : dir.path}
+                    aria-label={disabled ? `${dir.name}，不可作为移动目标，可打开查看子目录` : undefined}
+                    data-target-disabled={disabled || undefined}
+                    disabled={confirming} onClick={() => void load(dir.path)}>
+                    <FolderOutlined aria-hidden="true" />
+                    <span className="dir-picker-name">{dir.name}</span>
+                    {disabled && <small className="dir-picker-target-note">不可选</small>}
+                  </button>
+                )
+              })}
               {files.map((file) => (
                 <button key={file.path} type="button" className="dir-picker-row" title={file.path}
                   disabled={confirming} aria-pressed={file.path === selectedFile?.path}
@@ -371,7 +386,7 @@ export default function DirectoryPicker({
           <Input
             value={manual}
             disabled={confirming}
-            onChange={(e) => setManual(e.target.value)}
+            onChange={(e) => { setManual(e.target.value); setError('') }}
             onPressEnter={() => fileMode ? goToDirectory() : void confirm()}
             placeholder={workspaceMode ? '工作区内相对路径，可直接输入' : '绝对路径，可直接输入'}
             prefix={<FolderOutlined style={{ color: 'var(--text-muted)', fontSize: 12 }} />}

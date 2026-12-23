@@ -306,6 +306,7 @@ export type ViewKey =
   | 'chat'
   | 'providers'
   | 'model-catalog'
+  | 'prompts'
   | 'mcp'
   | 'skills'
   | 'tasks'
@@ -319,6 +320,7 @@ export const VIEW_LABELS: Record<ViewKey, string> = {
   chat: '对话',
   providers: '供应商',
   'model-catalog': '模型能力库',
+  prompts: '提示词管理',
   mcp: 'MCP（全局）',
   skills: '技能（全局）',
   tasks: '任务与审批',

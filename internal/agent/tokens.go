@@ -42,6 +42,15 @@ func EstimateRequest(messages []*schema.Message, tools []*schema.ToolInfo, summa
 	return estimateMessagesTokens(messages, nil) + tokens, 0, size
 }
 
+// 仅全量估算需要另算适配层添加的固定开销，不能重复计入真实 usage。
+func estimateWithOverhead(input *summarization.TokenCounterInput, pending func(string) []schema.MessageInputPart, extra int) (int, int) {
+	estimated, base := estimateContext(input, pending)
+	if base == 0 {
+		estimated += extra
+	}
+	return estimated, base
+}
+
 // estimateContext 每次都从当前消息序列寻找用量锚点。压缩替换历史后，
 // 旧锚点随之消失；同一轮内多次调用模型也会自动切到最新的用量。
 func estimateContext(input *summarization.TokenCounterInput, pending func(string) []schema.MessageInputPart) (estimated, base int) {

@@ -79,6 +79,13 @@ export default function CommandPalette({
         run: () => onSelectView('model-catalog'),
       },
       {
+        key: 'view-prompts',
+        label: '提示词管理',
+        hint: '编辑、导入或导出会话提示词',
+        icon: <ReadOutlined />,
+        run: () => onSelectView('prompts'),
+      },
+      {
         key: 'view-mcp',
         label: 'MCP（全局）',
         hint: '跨项目共享的 MCP 服务器',

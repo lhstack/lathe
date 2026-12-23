@@ -69,42 +69,42 @@ func (s *Service) ImportModelCapabilityPresets(ctx context.Context, text string)
 
 // ImportModelCapabilityPresetFile 是桌面入口。实际导入仍走与 Web 相同的 CSV 校验和事务。
 func (s *Service) ImportModelCapabilityPresetFile(ctx context.Context, path string) (store.ModelCapabilityImportResult, error) {
-	text, err := readModelCapabilityCSVFile(path)
+	text, err := readImportFile(path, "CSV", ModelCapabilityCSVMaxBytes)
 	if err != nil {
 		return store.ModelCapabilityImportResult{}, err
 	}
 	return s.ImportModelCapabilityPresets(ctx, text)
 }
 
-func readModelCapabilityCSVFile(path string) (string, error) {
-	if !filepath.IsAbs(path) || !strings.EqualFold(filepath.Ext(path), ".csv") {
-		return "", errors.New("请选择本机的 CSV 文件")
+func readImportFile(path, format string, maxBytes int64) (string, error) {
+	if !filepath.IsAbs(path) || !strings.EqualFold(filepath.Ext(path), "."+format) {
+		return "", fmt.Errorf("请选择本机的 %s 文件", format)
 	}
 	info, err := os.Lstat(path)
 	if err != nil {
-		return "", fmt.Errorf("访问 CSV 文件失败：%w", err)
+		return "", fmt.Errorf("访问 %s 文件失败：%w", format, err)
 	}
 	if !info.Mode().IsRegular() {
-		return "", errors.New("请选择普通 CSV 文件，不支持目录或符号链接")
+		return "", fmt.Errorf("请选择普通 %s 文件，不支持目录或符号链接", format)
 	}
-	if info.Size() > ModelCapabilityCSVMaxBytes {
-		return "", errors.New("CSV 文件不能超过 2 MiB")
+	if info.Size() > maxBytes {
+		return "", fmt.Errorf("%s 文件不能超过 %d MiB", format, maxBytes>>20)
 	}
 	f, err := os.Open(path)
 	if err != nil {
-		return "", fmt.Errorf("打开 CSV 文件失败：%w", err)
+		return "", fmt.Errorf("打开 %s 文件失败：%w", format, err)
 	}
 	defer f.Close()
 	opened, err := f.Stat()
 	if err != nil || !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
-		return "", errors.New("CSV 文件已变更，请重新选择")
+		return "", fmt.Errorf("%s 文件已变更，请重新选择", format)
 	}
-	data, err := io.ReadAll(io.LimitReader(f, ModelCapabilityCSVMaxBytes+1))
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
 	if err != nil {
-		return "", fmt.Errorf("读取 CSV 文件失败：%w", err)
+		return "", fmt.Errorf("读取 %s 文件失败：%w", format, err)
 	}
-	if len(data) > ModelCapabilityCSVMaxBytes {
-		return "", errors.New("CSV 文件不能超过 2 MiB")
+	if int64(len(data)) > maxBytes {
+		return "", fmt.Errorf("%s 文件不能超过 %d MiB", format, maxBytes>>20)
 	}
 	return string(data), nil
 }

@@ -12,6 +12,7 @@ import (
 
 	"lathe/internal/config"
 	"lathe/internal/events"
+	"lathe/internal/provider"
 	"lathe/internal/store"
 )
 
@@ -28,6 +29,7 @@ data: [DONE]
 // 主模型走 Responses，专用摘要走 Chat Completions。不能只检查模型选择字段，
 // 还要确认打到网关的请求协议、推理档、输出预算和流式标志都对。
 func TestDedicatedSummaryModes(t *testing.T) {
+	const marker = "仅主会话可见的提示词"
 	for _, scenario := range []string{"manual", "automatic", "manual-sync", "automatic-sync", "turn-end", "turn-end-sync"} {
 		t.Run(scenario, func(t *testing.T) {
 			mode, synchronous := strings.CutSuffix(scenario, "-sync")
@@ -38,12 +40,14 @@ func TestDedicatedSummaryModes(t *testing.T) {
 			var summaries, chats atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				var req struct {
-					Input    json.RawMessage `json:"input"`
-					Messages json.RawMessage `json:"messages"`
-					Stream   bool            `json:"stream"`
-					Model    string          `json:"model"`
-					Effort   string          `json:"reasoning_effort"`
-					Limit    int             `json:"max_completion_tokens"`
+					Input       json.RawMessage `json:"input"`
+					Messages    json.RawMessage `json:"messages"`
+					Instruction string          `json:"instructions"`
+					CacheKey    string          `json:"prompt_cache_key"`
+					Stream      bool            `json:"stream"`
+					Model       string          `json:"model"`
+					Effort      string          `json:"reasoning_effort"`
+					Limit       int             `json:"max_completion_tokens"`
 				}
 				wantStream := !synchronous || r.URL.Path == "/main/responses"
 				if json.NewDecoder(r.Body).Decode(&req) != nil || req.Stream != wantStream {
@@ -55,6 +59,9 @@ func TestDedicatedSummaryModes(t *testing.T) {
 				switch r.URL.Path {
 				case "/summary/chat/completions":
 					summaries.Add(1)
+					if !strings.HasPrefix(req.CacheKey, "lathe:summary:") || strings.Contains(string(req.Messages), marker) || strings.Contains(string(req.Messages), strings.TrimSpace(provider.InstructionPrefix)) {
+						t.Error("summary inherited chat instructions or cache key")
+					}
 					if mode == "automatic" && strings.Contains(string(req.Messages), "继续本次请求") {
 						t.Error("pending prompt was summarized")
 					}
@@ -69,6 +76,9 @@ func TestDedicatedSummaryModes(t *testing.T) {
 					io.WriteString(w, summarySSE)
 				case "/main/responses":
 					chats.Add(1)
+					if !strings.HasPrefix(req.CacheKey, "lathe:chat:") || !strings.Contains(req.Instruction, marker) {
+						t.Error("main request lost chat instructions or cache key")
+					}
 					if !strings.Contains(string(req.Input), "继续本次请求") {
 						t.Error("main model missing pending user prompt")
 					}
@@ -92,6 +102,13 @@ func TestDedicatedSummaryModes(t *testing.T) {
 				t.Fatal(err)
 			}
 			session := newSession(t, st, modelID)
+			prompt, err := s.SavePrompt(ctx, store.Prompt{Name: "main", Content: marker})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := s.SetSessionPrompt(ctx, session.ID, prompt.ID); err != nil {
+				t.Fatal(err)
+			}
 			if err := s.SetSessionModel(ctx, session.ID, "p1", modelID, "high"); err != nil {
 				t.Fatal(err)
 			}

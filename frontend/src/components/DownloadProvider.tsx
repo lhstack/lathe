@@ -63,6 +63,13 @@ export function sessionMarkdownDownload(sessionId: string): DownloadJob {
   }
 }
 
+export function promptDownload(ids: string[]): DownloadJob {
+  return {
+    save: directory => backend.savePromptDownload(ids, directory),
+    browser: async () => downloadInBrowser(await backend.exportPrompts(ids)),
+  }
+}
+
 export function modelCapabilityTemplateDownload(): DownloadJob {
   return {
     save: (directory) => backend.saveModelCapabilityTemplateDownload(directory),

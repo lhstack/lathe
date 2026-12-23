@@ -52,6 +52,14 @@ func (a *App) SaveSessionMarkdownDownload(sessionID, directory string) (fileops.
 	return a.downloads.Save(download, directory)
 }
 
+func (a *App) SavePromptDownload(ids []string, directory string) (fileops.SaveResult, error) {
+	download, err := a.planPromptDownload(ids)
+	if err != nil {
+		return fileops.SaveResult{}, err
+	}
+	return a.downloads.Save(download, directory)
+}
+
 // SaveModelCapabilityTemplateDownload 保存模板到用户选定的桌面目录。
 func (a *App) SaveModelCapabilityTemplateDownload(directory string) (fileops.SaveResult, error) {
 	return a.downloads.Save(chat.PlanModelCapabilityTemplateDownload(), directory)

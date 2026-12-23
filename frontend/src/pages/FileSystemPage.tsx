@@ -9,6 +9,7 @@ import DirectoryPicker from '../components/DirectoryPicker'
 import { fileSystemDownload, useDownload } from '../components/DownloadProvider'
 import { actionError } from '../lib/errors'
 import { formatBytes, formatRelativeTime } from '../types/chat'
+import { isSameOrInsidePath } from '../lib/movePaths'
 
 const { Text } = Typography
 interface ContextMenuState { x: number; y: number; paths: string[]; entry: FileSystemEntry | null }
@@ -331,8 +332,9 @@ export default function FileSystemPage({ compact }: { compact: boolean }) {
       initialPath={listing?.path ?? ''}
       title={`移动 ${moveTargets.length} 项到…`}
       confirmText="移动到此目录"
+      disabledDirectory={path => moveTargets.some(source => isSameOrInsidePath(source, path))}
       onCancel={() => setMoveOpen(false)}
-      onConfirm={(path) => void move(path)}
+      onConfirm={move}
     />
     <Modal title="重命名" open={renameTarget !== null} onCancel={() => setRenameTarget(null)} onOk={() => void rename()} okText="重命名" cancelText="取消">
       <Input autoFocus value={newName} onChange={(event) => setNewName(event.target.value)} onPressEnter={() => void rename()} />

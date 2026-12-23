@@ -13,18 +13,25 @@ import (
 
 	"lathe/internal/config"
 	"lathe/internal/events"
+	"lathe/internal/provider"
 	"lathe/internal/store"
 )
 
 // 直接检查 SDK 发到本地网关的 JSON，覆盖主对话与 run_subagent 两条调用路径。
 func TestChatAndSubagentSystemInstructions(t *testing.T) {
+	for _, mode := range []string{config.InstructionNative, config.InstructionCompat} {
+		t.Run(mode, func(t *testing.T) { checkSystemInstructions(t, mode) })
+	}
+}
+
+func checkSystemInstructions(t *testing.T, mode string) {
 	const childInstruction = "只返回审查结果。"
-	for _, tc := range []struct{ protocol, instruction, user string }{
-		{config.ProtocolOpenAIChat, "messages.0.content", "messages.1.content"},
-		{config.ProtocolOpenAIResponses, "instructions", "input.0.content"},
-		{config.ProtocolDeepSeekResponses, "instructions", "input.0.content"},
-		{config.ProtocolAnthropic, "system.0.text", "messages.0.content.0.text"},
-		{config.ProtocolGemini, "systemInstruction.parts.0.text", "contents.0.parts.0.text"},
+	for _, tc := range []struct{ protocol, instruction, first, second string }{
+		{config.ProtocolOpenAIChat, "messages.0.content", "messages.1.content", "messages.2.content"},
+		{config.ProtocolOpenAIResponses, "instructions", "input.0.content", "input.1.content"},
+		{config.ProtocolDeepSeekResponses, "instructions", "input.0.content", "input.1.content"},
+		{config.ProtocolAnthropic, "system.0.text", "messages.0.content.0.text", "messages.1.content.0.text"},
+		{config.ProtocolGemini, "systemInstruction.parts.0.text", "contents.0.parts.0.text", "contents.1.parts.0.text"},
 	} {
 		t.Run(tc.protocol, func(t *testing.T) {
 			ctx := t.Context()
@@ -40,14 +47,29 @@ func TestChatAndSubagentSystemInstructions(t *testing.T) {
 				if requests.Add(1) == 2 {
 					want, prompt = childInstruction, "检查变更"
 				}
-				if body.Get(tc.instruction).String() != want || body.Get(tc.user).String() != prompt || strings.Count(string(raw), want) != 1 {
-					t.Errorf("wrong instruction or user input at %s / %s", tc.instruction, tc.user)
+				user, copies := tc.first, 1
+				if mode == config.InstructionCompat {
+					if body.Get(tc.first).String() != provider.InstructionPrefix+want {
+						t.Errorf("first user input at %s is not the instruction copy", tc.first)
+					}
+					user, copies = tc.second, 2
+				}
+				if body.Get(tc.instruction).String() != want || body.Get(user).String() != prompt || strings.Count(string(raw), want) != copies {
+					t.Errorf("wrong instruction or user input at %s / %s", tc.instruction, user)
 				}
 				if tc.protocol == config.ProtocolOpenAIChat && (body.Get("messages.0.role").String() != "system" || body.Get(`messages.#(role=="developer")`).Exists()) {
 					t.Error("OpenAI Chat must use the system role")
 				}
 				writeCacheReply(w, tc.protocol, "", true)
 			})
+			p, err := s.store.GetProvider(ctx, "p1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			p.Responses.InstructionMode = mode
+			if err := s.store.UpdateProvider(ctx, p); err != nil {
+				t.Fatal(err)
+			}
 			if err := s.Send(ctx, id, "主对话问题", "", nil); err != nil {
 				t.Fatal(err)
 			}

@@ -11,7 +11,6 @@ import (
 
 	"lathe/internal/agent"
 	"lathe/internal/events"
-	"lathe/internal/provider"
 	"lathe/internal/store"
 	"lathe/internal/subagent"
 	"lathe/internal/tools"
@@ -332,14 +331,16 @@ func (s *Service) runSubAgent(ctx context.Context, def store.SubAgent, workDir, 
 	policy.OnPreview = func(streamCtx context.Context, chunk *schema.Message) {
 		_ = adk.SendEvent(streamCtx, &adk.AgentEvent{Action: &adk.AgentAction{CustomizedAction: streamPreview{chunk: chunk}}})
 	}
+	chatModel, extraPromptTokens := conversationModel(chatModel, creds, policy, instruction)
 	a, err := agent.Build(ctx, agent.Options{
-		Model:         provider.WithRetry(chatModel, policy),
-		SummaryModel:  s.subAgentSummaryModel(creds, progress.ID(), policy),
-		ContextTokens: effectiveContextTokens(settings.ContextTokens, creds.ContextWindow),
-		Instruction:   instruction,
-		MaxIterations: settings.MaxIterations,
-		Tools:         subAgentBuiltins(workDir, shellID, def.AllowBash),
-		Approver:      s.subAgentApprover(progress.SessionID(), def),
+		Model:             chatModel,
+		SummaryModel:      s.subAgentSummaryModel(creds, progress.ID(), policy),
+		ContextTokens:     effectiveContextTokens(settings.ContextTokens, creds.ContextWindow),
+		Instruction:       instruction,
+		ExtraPromptTokens: extraPromptTokens,
+		MaxIterations:     settings.MaxIterations,
+		Tools:             subAgentBuiltins(workDir, shellID, def.AllowBash),
+		Approver:          s.subAgentApprover(progress.SessionID(), def),
 		OnToolStart: func(_ context.Context, call agent.ToolCallEvent) {
 			progress.Tool(toolStartSnapshot(progress.SessionID(), 0, call))
 		},

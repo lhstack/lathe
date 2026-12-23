@@ -2975,9 +2975,19 @@ button.dir-picker-crumb:hover {
   cursor: pointer;
 }
 
+.dir-picker-row.target-disabled {
+  color: var(--text-muted);
+  background: color-mix(in srgb, var(--bg-elevated) 48%, transparent);
+  opacity: 0.62;
+}
+.dir-picker-target-note { margin-left: auto; flex: none; font-size: 10.5px; }
 .dir-picker-row:hover {
   background: var(--bg-hover);
   color: var(--text-primary);
+}
+.dir-picker-row.target-disabled:hover {
+  color: var(--text-muted);
+  background: var(--bg-elevated);
 }
 
 .dir-picker-row[aria-pressed='true'] {

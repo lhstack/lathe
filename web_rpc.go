@@ -25,6 +25,7 @@ SteerQueuedMessageWithOptions
 SessionRunState PendingInteractions AttachmentPath ReadAttachment StopMessage CancelToolCall RegenerateMessage RegenerateMessageWithOptions SearchMessages DownloadSessionMarkdown
 RenewPersistentReasoning StopPersistentReasoning
 SetMessageFeedback DeleteMessage BranchSession CompactSession ClearSessionMessages SetSessionCompactionModel SetSessionCompactionSync ResolveAsk
+ListPrompts PromptOptions SavePrompt DeletePrompts ImportPrompts ExportPrompts SetSessionPrompt
 ListSubAgents SaveSubAgent DeleteSubAgent SessionSubAgents SetSessionSubAgents BackgroundTasks StopBackgroundTask StopSubagentTask
 StartTerminal WriteTerminal ResizeTerminal PollTerminal StopTerminal
 FileSystemList FileSystemPreview FileSystemSaveText FileSystemDelete FileSystemMove FileSystemRename FileSystemDownload FileSystemCreateFile
@@ -43,6 +44,8 @@ func webRPCBodyLimit(method string) int64 {
 	case "SendMessage", "SendTrackedMessage", "SendTrackedMessageWithOptions",
 		"SendQueuedMessage", "SendTrackedQueuedMessage", "EditQueuedMessage":
 		return webAttachmentRequestBytes
+	case "ImportPrompts":
+		return chat.PromptFileMaxBytes*6 + 1024
 	case "ImportModelCapabilityPresets":
 		// JSON 中单个字节最多可写成六字节转义，再给数组和引号留余量。
 		return chat.ModelCapabilityCSVMaxBytes*6 + 1024

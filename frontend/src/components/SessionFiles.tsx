@@ -15,6 +15,7 @@ import { formatBytes, formatRelativeTime } from '../types/chat'
 import { FileContentView } from './FilePreview'
 import TextFileEditor, { type EditableTextFile } from './TextFileEditor'
 import DirectoryPicker from './DirectoryPicker'
+import { isSameOrInsidePath } from '../lib/movePaths'
 import { useDownload, workspaceDownload } from './DownloadProvider'
 import { languageForPath } from '../lib/highlight'
 
@@ -559,9 +560,10 @@ function Browser({ sessionId, onReference }: Omit<Props, 'open'>) {
         mode="workspace"
         initialPath={current}
         title={`移动 ${moveTargets.length} 项到…`}
-        hint="只能选择当前会话工作区内的文件夹"
+        hint="只能选择当前会话工作区内的文件夹；源目录自身及子目录会置灰，但可以打开"
         confirmText="移动到此目录"
         browseDirectories={browseWorkspaceDirectories}
+        disabledDirectory={path => moveTargets.some(source => isSameOrInsidePath(source, path))}
         onCancel={() => setMoveOpen(false)}
         onConfirm={(path) => moveEntries(moveTargets, path)}
         confirmErrorTitle="移动失败"

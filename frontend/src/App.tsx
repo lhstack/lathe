@@ -12,6 +12,7 @@ import {
   CheckSquareOutlined,
   CloseOutlined,
   DatabaseOutlined,
+  FileTextOutlined,
   DeleteOutlined,
   EditOutlined,
   FolderOutlined,
@@ -34,6 +35,7 @@ import TerminalPanel from './components/TerminalPanel'
 import TasksPanel from './pages/TasksPanel'
 import ProvidersPage from './pages/ProvidersPage'
 import ModelCatalogPage from './pages/ModelCatalogPage'
+import PromptsPage from './pages/PromptsPage'
 import MCPServersPage from './pages/MCPServersPage'
 import SkillsPage from './pages/SkillsPage'
 import MCPServersPanel from './pages/MCPServersPanel'
@@ -64,6 +66,7 @@ const NAV_ITEMS: { key: ViewKey; icon: React.ReactNode }[] = [
   { key: 'chat', icon: <MessageOutlined /> },
   { key: 'providers', icon: <ApiOutlined /> },
   { key: 'model-catalog', icon: <DatabaseOutlined /> },
+  { key: 'prompts', icon: <FileTextOutlined /> },
   { key: 'mcp', icon: <ToolOutlined /> },
   { key: 'skills', icon: <ReadOutlined /> },
   { key: 'tasks', icon: <CheckSquareOutlined /> },
@@ -1002,6 +1005,7 @@ function AppShell() {
   const contextPanel = showContext ? (
     <ContextPanel
       session={activeSession}
+      onPromptChanged={handleSessionChanged}
       context={context}
       workDir={workDir}
       runtime={runtime}
@@ -1168,6 +1172,8 @@ function AppShell() {
         />
       ) : view === 'model-catalog' ? (
         <ModelCatalogPage onChanged={refreshProviders} />
+      ) : view === 'prompts' ? (
+        <PromptsPage onChanged={handleSessionChanged} />
       ) : view === 'mcp' ? (
         <MCPServersPage />
       ) : view === 'skills' ? (

@@ -37,6 +37,21 @@ func TestEstimatorUsesOnlyTrailingMessages(t *testing.T) {
 	}
 }
 
+func TestInstructionOverheadOnlyOnUnanchoredRequests(t *testing.T) {
+	count := newCountingFunc(Options{ExtraPromptTokens: 42})
+	question := schema.UserMessage("问题")
+	in := &summarization.TokenCounterInput{Messages: []*schema.Message{schema.SystemMessage("规则"), question}}
+	if got, err := count(t.Context(), in); err != nil || got != 46 {
+		t.Fatalf("first request: %d, %v", got, err)
+	}
+	answer := schema.AssistantMessage("回复", nil)
+	answer.ResponseMeta = &schema.ResponseMeta{Usage: &schema.TokenUsage{TotalTokens: 100}}
+	in.Messages = append(in.Messages, answer, question)
+	if got, err := count(t.Context(), in); err != nil || got != 102 {
+		t.Fatalf("anchored request: %d, %v", got, err)
+	}
+}
+
 // TestEstimatorCountsCJKPerChar 守住「中文不被 /4 低估」。
 func TestEstimatorCountsCJKPerChar(t *testing.T) {
 	// 1000 个汉字≈1000 token；按 chars/4 只会得到 250（UTF-8 下更是 750/4=187）。

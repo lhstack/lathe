@@ -9,7 +9,9 @@ import (
 	"sync"
 
 	"github.com/cloudwego/eino/components/model"
+	"github.com/cloudwego/eino/schema"
 
+	"lathe/internal/agent"
 	"lathe/internal/config"
 	"lathe/internal/events"
 	"lathe/internal/provider"
@@ -77,6 +79,17 @@ func (s *Service) newSessionModel(ctx context.Context, creds provider.Credential
 	creds.PromptSessionID = sessionID
 	creds.PromptPurpose = purpose
 	return provider.NewChatModel(ctx, creds)
+}
+
+// 只有主对话和子代理走此入口。先生成一次镜像，再交给重试层，确保每次尝试的
+// 诊断、用量估算和真实请求看到相同的输入。摘要沿用自己的压缩指令。
+func conversationModel(cm model.ToolCallingChatModel, creds provider.Credentials, policy provider.RetryPolicy, instruction string) (model.ToolCallingChatModel, int) {
+	cm = provider.WithRetry(cm, policy)
+	if !creds.MirrorInstruction() {
+		return cm, 0
+	}
+	overhead := agent.EstimateMessageTokens(schema.UserMessage(provider.InstructionPrefix + instruction))
+	return provider.WithInstructionMirror(cm), overhead
 }
 
 // 用途也参与摘要，避免不同用途发出相同的设备与会话指纹。最长的子代理键为 58 字符。

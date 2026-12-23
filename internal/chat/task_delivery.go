@@ -19,10 +19,11 @@ import (
 // 可能已经执行完，但它们的事件尚未被消费。用同一迭代器的有序事件作交接。
 type taskDelivery struct {
 	*adk.BaseChatModelAgentMiddleware
-	service   *Service
-	sessionID string
-	limit     int
-	pending   func(string) []schema.MessageInputPart
+	service           *Service
+	sessionID         string
+	limit             int
+	extraPromptTokens int
+	pending           func(string) []schema.MessageInputPart
 }
 
 type taskBoundary struct {
@@ -39,7 +40,7 @@ func (d *taskDelivery) BeforeModelRewriteState(ctx context.Context, state *adk.C
 	if !agent.AfterToolBatch(state) || !d.service.hasReadyTask(d.sessionID) {
 		return ctx, state, nil
 	}
-	used := agent.EstimateState(state, d.pending)
+	used := agent.EstimateState(state, d.pending, d.extraPromptTokens)
 	if used >= d.limit-1 {
 		return ctx, state, nil
 	}
@@ -62,7 +63,7 @@ func (d *taskDelivery) BeforeModelRewriteState(ctx context.Context, state *adk.C
 		}
 		after := *state
 		after.Messages = append(slices.Clip(state.Messages), receipt.input)
-		estimate := agent.EstimateEvent{Estimated: agent.EstimateState(&after, d.pending), Messages: len(after.Messages), Threshold: agent.CompactionThreshold(d.limit)}
+		estimate := agent.EstimateEvent{Estimated: agent.EstimateState(&after, d.pending, d.extraPromptTokens), Messages: len(after.Messages), Threshold: agent.CompactionThreshold(d.limit)}
 		if err := adk.SendEvent(ctx, &adk.AgentEvent{Action: &adk.AgentAction{CustomizedAction: estimate}}); err != nil {
 			return ctx, nil, fmt.Errorf("更新后台结果上下文用量失败：%w", err)
 		}

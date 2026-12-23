@@ -80,7 +80,7 @@ const protocolURLs: Record<string, string> = {
   gemini: 'https://generativelanguage.googleapis.com',
 }
 
-const defaultResponses: ResponsesOptions = { transport: 'sse', cacheTTL: '', diagnostics: false }
+const defaultResponses: ResponsesOptions = { instructionMode: '', transport: 'sse', cacheTTL: '', diagnostics: false }
 
 // 静态 confirm 弹窗不会随外层变量变化重绘，协议说明和地址提示由表单自己维护。
 function ProtocolFields({ initial, url, onProtocol, onURL, responses, onResponses }: {
@@ -120,6 +120,17 @@ function ProtocolFields({ initial, url, onProtocol, onURL, responses, onResponse
         placeholder={`Base URL，${url ? '例如' : '留空用'} ${protocolURLs[protocol]}`}
         onChange={(e) => onURL(e.target.value)}
       />
+      <div className="responses-options">
+        <Text>系统指令</Text>
+        <Segmented<NonNullable<ResponsesOptions['instructionMode']>>
+          block aria-label="系统指令传递方式" value={options.instructionMode ?? ''}
+          options={[{ value: '', label: '自动' }, { value: 'native', label: '原生' }, { value: 'compat', label: '兼容' }]}
+          onChange={instructionMode => changeOptions({ instructionMode })}
+        />
+      </div>
+      <Text type="secondary" style={{ fontSize: 11.5 }}>
+        自动仅对非 Gemini 协议的 deepseek-flash 启用兼容。兼容会保留系统字段，并在请求开头附加一份指令，可能增加输入用量。网关正常时可选原生。
+      </Text>
       {protocol === 'openai-responses' && (
         <>
           <div className="responses-options">

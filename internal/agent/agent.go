@@ -27,6 +27,8 @@ type Options struct {
 	SummaryModel model.BaseChatModel
 	// Instruction 是系统提示词。
 	Instruction string
+	// ExtraPromptTokens 是只在供应商边界附加的固定指令开销，真实 usage 已含这部分。
+	ExtraPromptTokens int
 	// MaxIterations 限制单轮对话内的模型调用轮数。
 	MaxIterations int
 	// ContextTokens 是有效上下文上限，达到 95% 即触发历史压缩。
@@ -246,9 +248,9 @@ func Build(ctx context.Context, opts Options) (adk.Agent, error) {
 		return nil, err
 	}
 	// 自动压缩还要拼回待发问题和媒体，不能在 Eino 生成候选摘要时提前持久化。
- candidate:=opts
- candidate.OnSummarized=nil
- summarizeHandler, err := newSummarizeHandler(ctx, candidate, true)
+	candidate := opts
+	candidate.OnSummarized = nil
+	summarizeHandler, err := newSummarizeHandler(ctx, candidate, true)
 	if err != nil {
 		return nil, err
 	}
@@ -315,7 +317,7 @@ func newCountingFunc(opts Options) summarization.TokenCounterFunc {
 	threshold := CompactionThreshold(opts.ContextTokens)
 
 	return func(ctx context.Context, input *summarization.TokenCounterInput) (int, error) {
-		estimated, base := estimateContext(input, opts.PendingMedia)
+		estimated, base := estimateWithOverhead(input, opts.PendingMedia, opts.ExtraPromptTokens)
 		// 日志在这里记：这是每次模型请求前唯一的估算点，
 		// 记下值才能事后回答「为什么没压缩」。
 		if opts.OnEstimate != nil {

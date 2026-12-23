@@ -38,12 +38,13 @@ func responsesWebCaller(t *testing.T) func(string, ...any) []byte {
 
 func TestWebResponsesOptionsRoundTrip(t *testing.T) {
 	call := responsesWebCaller(t)
-	opts := config.ResponsesOptions{Transport: "ws", CacheTTL: "30m", Diagnostics: true}
+	opts := config.ResponsesOptions{Transport: "ws", CacheTTL: "30m", Diagnostics: true, InstructionMode: config.InstructionCompat}
 	var p ProviderView
 	if err := json.Unmarshal(call("CreateProviderWithOptions", "provider", "", "fixture-never-return-key", "", config.ProtocolOpenAIResponses, opts), &p); err != nil || p.Responses != opts {
 		t.Fatalf("create: %+v %v", p, err)
 	}
 	opts.Transport = "sse"
+	opts.InstructionMode = config.InstructionNative
 	call("UpdateProviderWithOptions", p.ID, p.Name, p.BaseURL, "", p.Protocol, opts)
 	var views []ProviderView
 	if err := json.Unmarshal(call("ListProviders"), &views); err != nil || len(views) != 1 || views[0].Responses != opts || !views[0].HasAPIKey {

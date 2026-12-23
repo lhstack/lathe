@@ -224,7 +224,7 @@ export default function ModelCatalogPage({ onChanged }: { onChanged: () => void 
   )
 }
 
-function CatalogAction({ label, icon, danger, disabled, onClick }: {
+export function CatalogAction({ label, icon, danger, disabled, onClick }: {
   label: string
   icon: ReactNode
   danger?: boolean

@@ -60,6 +60,7 @@ CREATE TABLE IF NOT EXISTS providers (
 	responses_transport TEXT NOT NULL DEFAULT 'sse',
 	responses_cache_ttl TEXT NOT NULL DEFAULT '',
 	responses_diagnostics INTEGER NOT NULL DEFAULT 0,
+	instruction_mode TEXT NOT NULL DEFAULT '',
 	created_at INTEGER NOT NULL,
 	updated_at INTEGER NOT NULL
 );
@@ -96,6 +97,15 @@ CREATE TABLE IF NOT EXISTS model_capability_catalog (
 	deleted INTEGER NOT NULL DEFAULT 0
 );
 
+CREATE TABLE IF NOT EXISTS prompts (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL UNIQUE,
+	content TEXT NOT NULL,
+	created_at INTEGER NOT NULL,
+	updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_prompts_updated ON prompts(updated_at DESC, id DESC);
+
 CREATE TABLE IF NOT EXISTS sessions (
 	id               TEXT PRIMARY KEY,
 	title            TEXT NOT NULL DEFAULT '',
@@ -107,6 +117,7 @@ CREATE TABLE IF NOT EXISTS sessions (
 	enabled_native_tools TEXT NOT NULL DEFAULT '',
 	work_dir         TEXT NOT NULL DEFAULT '',
 	use_default_dir  INTEGER NOT NULL DEFAULT 0,
+	prompt_id        TEXT NOT NULL DEFAULT '',
 	pinned           INTEGER NOT NULL DEFAULT 0,
 	archived         INTEGER NOT NULL DEFAULT 0,
 	summary          TEXT NOT NULL DEFAULT '',
@@ -233,6 +244,8 @@ var columnAdditions = []columnAddition{
 	{table: "providers", column: "responses_transport", def: "TEXT NOT NULL DEFAULT 'sse'"},
 	{table: "providers", column: "responses_cache_ttl", def: "TEXT NOT NULL DEFAULT ''"},
 	{table: "providers", column: "responses_diagnostics", def: "INTEGER NOT NULL DEFAULT 0"},
+	{table: "providers", column: "instruction_mode", def: "TEXT NOT NULL DEFAULT ''"},
+	{table: "sessions", column: "prompt_id", def: "TEXT NOT NULL DEFAULT ''"},
 	{table: "models", column: "capabilities", def: "TEXT NOT NULL DEFAULT ''"},
 	{table: "models", column: "native_tools", def: "TEXT NOT NULL DEFAULT ''"},
 	{table: "model_capability_catalog", column: "deleted", def: "INTEGER NOT NULL DEFAULT 0"},
@@ -542,6 +555,7 @@ type Session struct {
 	Title              string             `json:"title"`
 	ProviderID         string             `json:"providerId"`
 	ModelID            string             `json:"modelId"`
+	PromptID           string             `json:"promptId"`
 	Reasoning          string             `json:"reasoning"`
 	Approval           string             `json:"approval"`
 	WebSearch          bool               `json:"webSearch"`
@@ -728,9 +742,9 @@ func (s *Store) CreateProvider(ctx context.Context, p Provider) (Provider, error
 	p.CreatedAt = now
 	p.UpdatedAt = now
 	if _, err := s.db.ExecContext(ctx,
-		`INSERT INTO providers (id, name, base_url, api_key, protocol, responses_transport, responses_cache_ttl, responses_diagnostics, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		p.ID, p.Name, p.BaseURL, p.APIKey, p.Protocol, p.Responses.Transport, p.Responses.CacheTTL, p.Responses.Diagnostics, p.CreatedAt, p.UpdatedAt); err != nil {
+		`INSERT INTO providers (id, name, base_url, api_key, protocol, responses_transport, responses_cache_ttl, responses_diagnostics, instruction_mode, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		p.ID, p.Name, p.BaseURL, p.APIKey, p.Protocol, p.Responses.Transport, p.Responses.CacheTTL, p.Responses.Diagnostics, p.Responses.InstructionMode, p.CreatedAt, p.UpdatedAt); err != nil {
 		return Provider{}, fmt.Errorf("store: create provider: %w", err)
 	}
 	return p, nil
@@ -745,9 +759,9 @@ func (s *Store) UpdateProvider(ctx context.Context, p Provider) error {
 		return err
 	}
 	_, err = s.db.ExecContext(ctx, `UPDATE providers SET name = ?, base_url = ?, protocol = ?,
-  responses_transport = ?, responses_cache_ttl = ?, responses_diagnostics = ?,
+  responses_transport = ?, responses_cache_ttl = ?, responses_diagnostics = ?, instruction_mode = ?,
   api_key = COALESCE(NULLIF(?, ''), api_key), updated_at = ? WHERE id = ?`,
-		p.Name, p.BaseURL, p.Protocol, opts.Transport, opts.CacheTTL, opts.Diagnostics, p.APIKey, time.Now().UnixMilli(), p.ID)
+		p.Name, p.BaseURL, p.Protocol, opts.Transport, opts.CacheTTL, opts.Diagnostics, opts.InstructionMode, p.APIKey, time.Now().UnixMilli(), p.ID)
 	if err != nil {
 		return fmt.Errorf("store: update provider: %w", err)
 	}
@@ -804,8 +818,8 @@ func (s *Store) DeleteProvider(ctx context.Context, providerID string) error {
 func (s *Store) GetProvider(ctx context.Context, providerID string) (Provider, error) {
 	var p Provider
 	err := s.db.QueryRowContext(ctx,
-		`SELECT id, name, base_url, api_key, protocol, responses_transport, responses_cache_ttl, responses_diagnostics, created_at, updated_at FROM providers WHERE id = ?`,
-		providerID).Scan(&p.ID, &p.Name, &p.BaseURL, &p.APIKey, &p.Protocol, &p.Responses.Transport, &p.Responses.CacheTTL, &p.Responses.Diagnostics, &p.CreatedAt, &p.UpdatedAt)
+		`SELECT id, name, base_url, api_key, protocol, responses_transport, responses_cache_ttl, responses_diagnostics, instruction_mode, created_at, updated_at FROM providers WHERE id = ?`,
+		providerID).Scan(&p.ID, &p.Name, &p.BaseURL, &p.APIKey, &p.Protocol, &p.Responses.Transport, &p.Responses.CacheTTL, &p.Responses.Diagnostics, &p.Responses.InstructionMode, &p.CreatedAt, &p.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Provider{}, fmt.Errorf("store: provider %q: %w", providerID, ErrNotFound)
 	}
@@ -818,7 +832,7 @@ func (s *Store) GetProvider(ctx context.Context, providerID string) (Provider, e
 // ListProviders 按创建时间正序返回供应商。
 func (s *Store) ListProviders(ctx context.Context) ([]Provider, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, name, base_url, api_key, protocol, responses_transport, responses_cache_ttl, responses_diagnostics, created_at, updated_at FROM providers ORDER BY created_at ASC`)
+		`SELECT id, name, base_url, api_key, protocol, responses_transport, responses_cache_ttl, responses_diagnostics, instruction_mode, created_at, updated_at FROM providers ORDER BY created_at ASC`)
 	if err != nil {
 		return nil, fmt.Errorf("store: list providers: %w", err)
 	}
@@ -827,7 +841,7 @@ func (s *Store) ListProviders(ctx context.Context) ([]Provider, error) {
 	var out []Provider
 	for rows.Next() {
 		var p Provider
-		if err := rows.Scan(&p.ID, &p.Name, &p.BaseURL, &p.APIKey, &p.Protocol, &p.Responses.Transport, &p.Responses.CacheTTL, &p.Responses.Diagnostics, &p.CreatedAt, &p.UpdatedAt); err != nil {
+		if err := rows.Scan(&p.ID, &p.Name, &p.BaseURL, &p.APIKey, &p.Protocol, &p.Responses.Transport, &p.Responses.CacheTTL, &p.Responses.Diagnostics, &p.Responses.InstructionMode, &p.CreatedAt, &p.UpdatedAt); err != nil {
 			return nil, fmt.Errorf("store: scan provider: %w", err)
 		}
 		out = append(out, p)
@@ -1018,11 +1032,11 @@ func (s *Store) createSessionTx(ctx context.Context, tx *sql.Tx, sess Session) (
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO sessions (id, title, provider_id, model_id, reasoning, approval, web_search, enabled_native_tools, work_dir, use_default_dir,
 		                      compaction_provider_id, compaction_model_id, compaction_sync, context_used,
-		                      created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		                      prompt_id, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		sess.ID, sess.Title, sess.ProviderID, sess.ModelID, sess.Reasoning, sess.Approval, sess.WebSearch, string(tools),
 		sess.WorkDir, sess.UseDefaultDir, sess.CompactionProviderID, sess.CompactionModelID, sess.CompactionSync, sess.ContextUsed,
-		sess.CreatedAt, sess.UpdatedAt); err != nil {
+		sess.PromptID, sess.CreatedAt, sess.UpdatedAt); err != nil {
 		return Session{}, fmt.Errorf("store: create session: %w", err)
 	}
 	return sess, nil
@@ -1037,7 +1051,7 @@ func (s *Store) createSessionTx(ctx context.Context, tx *sql.Tx, sess Session) (
 func (s *Store) ListSessions(ctx context.Context) ([]Session, error) {
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT id, title, provider_id, model_id, reasoning, approval, web_search, enabled_native_tools, work_dir, use_default_dir, pinned, archived,
-		        compaction_provider_id, compaction_model_id, compaction_sync, context_used, created_at, updated_at,
+		        compaction_provider_id, compaction_model_id, compaction_sync, context_used, prompt_id, created_at, updated_at,
 		        COALESCE((SELECT created_at FROM messages WHERE session_id = sessions.id AND role = 'assistant' ORDER BY seq DESC LIMIT 1), 0)
 		 FROM sessions ORDER BY pinned DESC, created_at DESC, id DESC`)
 	if err != nil {
@@ -1052,7 +1066,7 @@ func (s *Store) ListSessions(ctx context.Context) ([]Session, error) {
 		if err := rows.Scan(&sess.ID, &sess.Title, &sess.ProviderID, &sess.ModelID,
 			&sess.Reasoning, &sess.Approval, &sess.WebSearch, &tools, &sess.WorkDir, &sess.UseDefaultDir, &sess.Pinned, &sess.Archived,
 			&sess.CompactionProviderID, &sess.CompactionModelID, &sess.CompactionSync, &sess.ContextUsed,
-			&sess.CreatedAt, &sess.UpdatedAt, &sess.LastReplyAt); err != nil {
+			&sess.PromptID, &sess.CreatedAt, &sess.UpdatedAt, &sess.LastReplyAt); err != nil {
 			return nil, fmt.Errorf("store: scan session: %w", err)
 		}
 		if err := sess.decodeNativeTools(tools); err != nil {
@@ -1072,11 +1086,11 @@ func (s *Store) GetSession(ctx context.Context, sessionID string) (Session, erro
 	var tools string
 	err := s.db.QueryRowContext(ctx,
 		`SELECT id, title, provider_id, model_id, reasoning, approval, web_search, enabled_native_tools, work_dir, use_default_dir, pinned, archived,
-		        compaction_provider_id, compaction_model_id, compaction_sync, context_used, created_at, updated_at
+		        compaction_provider_id, compaction_model_id, compaction_sync, context_used, prompt_id, created_at, updated_at
 		 FROM sessions WHERE id = ?`, sessionID).Scan(&sess.ID, &sess.Title, &sess.ProviderID,
 		&sess.ModelID, &sess.Reasoning, &sess.Approval, &sess.WebSearch, &tools, &sess.WorkDir, &sess.UseDefaultDir, &sess.Pinned, &sess.Archived,
 		&sess.CompactionProviderID, &sess.CompactionModelID, &sess.CompactionSync, &sess.ContextUsed,
-		&sess.CreatedAt, &sess.UpdatedAt)
+		&sess.PromptID, &sess.CreatedAt, &sess.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Session{}, fmt.Errorf("store: session %q: %w", sessionID, ErrNotFound)
 	}
@@ -1951,6 +1965,7 @@ func (s *Store) BranchSession(ctx context.Context, sourceID, newID, title string
 		ModelID:    source.ModelID,
 		Reasoning:  source.Reasoning,
 		Approval:   source.Approval,
+		PromptID:   source.PromptID,
 		// 分支会话与源会话同属一个工作区，否则复制过来的相对路径会指向别处。
 		WorkDir:       source.WorkDir,
 		UseDefaultDir: source.UseDefaultDir,

@@ -82,13 +82,14 @@ func (s *Service) takeSteering(id string, seq int64, ending, failed bool) []Queu
 // 此时前一批中最慢的工具结果也已经写入，不会把用户消息夹进 tool_calls 中间。
 type steeringDelivery struct {
 	*adk.BaseChatModelAgentMiddleware
-	service   *Service
-	id        string
-	remaining int
-	limit     int
-	pending   func(string) []schema.MessageInputPart
-	files     *turnAttachments
-	searches  *searchTurn
+	service           *Service
+	id                string
+	remaining         int
+	limit             int
+	extraPromptTokens int
+	pending           func(string) []schema.MessageInputPart
+	files             *turnAttachments
+	searches          *searchTurn
 	// 仅由消费迭代器的 goroutine 在成功提交引导后推进，不改变模型和工具的执行。
 	turn                     *assistantTurn
 	batchStartSeq            int64
@@ -126,7 +127,7 @@ func (d *steeringDelivery) BeforeModelRewriteState(ctx context.Context, state *a
 				return ctx, nil, result.err
 			}
 			after.Messages = append(slices.Clip(state.Messages), result.inputs...)
-			used := agent.EstimateState(&after, d.pending)
+			used := agent.EstimateState(&after, d.pending, d.extraPromptTokens)
 			estimate := agent.EstimateEvent{Estimated: used, Messages: len(after.Messages), Threshold: agent.CompactionThreshold(d.limit)}
 			if err := adk.SendEvent(ctx, &adk.AgentEvent{Action: &adk.AgentAction{CustomizedAction: estimate}}); err != nil {
 				return ctx, nil, fmt.Errorf("更新引导上下文用量失败：%w", err)

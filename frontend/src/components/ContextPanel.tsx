@@ -14,9 +14,11 @@ import { backend, type ApprovalRecord, type RuntimeInfo, type Session } from '..
 import { formatRelativeTime, formatTokens, type ChatContextState } from '../types/chat'
 import { APPROVAL_LABELS } from './labels'
 import PersistentReasoningCard from './PersistentReasoningCard'
+import SessionPromptPicker from './SessionPromptPicker'
 
 interface Props {
   session: Session | null
+  onPromptChanged: () => void
   context: ChatContextState
   workDir: string
   /** 运行期生效参数：压缩阈值与 AGENTS.md 注入情况。 */
@@ -33,6 +35,7 @@ interface Props {
 /** 右侧上下文面板：本轮用量、上下文占用、工作区信息与最近审批。 */
 export default function ContextPanel({
   session,
+  onPromptChanged,
   context,
   workDir,
   runtime,
@@ -170,6 +173,7 @@ export default function ContextPanel({
           <span>目录来源</span>
           <span className="context-value">{workDirSourceLabel(runtime?.workDirSource)}</span>
         </div>
+        {session && <SessionPromptPicker key={session.id} session={session} onChanged={onPromptChanged} />}
         <div className="context-kv">
           <span>AGENTS.md</span>
           <span className="context-value">

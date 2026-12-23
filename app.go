@@ -1003,6 +1003,72 @@ func (a *App) ResolveAsk(requestID, answer string) error {
 	return service.ResolveAsk(a.ctx, requestID, answer)
 }
 
+// --- 会话提示词 ---
+
+func (a *App) ListPrompts(keyword string, page, size int) (store.PromptPage, error) {
+	service, err := a.chatService()
+	if err != nil {
+		return store.PromptPage{}, err
+	}
+	return service.ListPrompts(a.ctx, keyword, page, size)
+}
+
+func (a *App) PromptOptions() ([]store.PromptOption, error) {
+	service, err := a.chatService()
+	if err != nil {
+		return nil, err
+	}
+	return service.PromptOptions(a.ctx)
+}
+
+func (a *App) SavePrompt(item store.Prompt) (store.Prompt, error) {
+	service, err := a.chatService()
+	if err != nil {
+		return store.Prompt{}, err
+	}
+	return service.SavePrompt(a.ctx, item)
+}
+
+func (a *App) DeletePrompts(ids []string) error {
+	service, err := a.chatService()
+	if err != nil {
+		return err
+	}
+	return service.DeletePrompts(a.ctx, ids)
+}
+
+func (a *App) SetSessionPrompt(sessionID, promptID string) error {
+	service, err := a.chatService()
+	if err != nil {
+		return err
+	}
+	return service.SetSessionPrompt(a.ctx, sessionID, promptID)
+}
+
+func (a *App) ImportPrompts(text string) (int, error) {
+	service, err := a.chatService()
+	if err != nil {
+		return 0, err
+	}
+	return service.ImportPrompts(a.ctx, text)
+}
+
+func (a *App) ExportPrompts(ids []string) (fileops.DownloadContent, error) {
+	download, err := a.planPromptDownload(ids)
+	if err != nil {
+		return fileops.DownloadContent{}, err
+	}
+	return download.Content()
+}
+
+func (a *App) planPromptDownload(ids []string) (fileops.Download, error) {
+	service, err := a.chatService()
+	if err != nil {
+		return fileops.Download{}, err
+	}
+	return service.PlanPromptDownload(a.ctx, ids)
+}
+
 // --- 子代理与后台命令 ---
 
 // ListSubAgents 返回全部子代理定义。

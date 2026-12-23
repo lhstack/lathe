@@ -7,21 +7,29 @@ import (
 	"strings"
 )
 
-// ResponsesOptions 仅用于 Responses；空 TTL 保留服务端原有的自动缓存策略。
+// ResponsesOptions 沿用供应商选项的 RPC 契约。指令模式适用全部协议，其他字段仅用于 OpenAI Responses。
 type ResponsesOptions struct {
-	Transport   string `json:"transport"`
-	CacheTTL    string `json:"cacheTTL"`
-	Diagnostics bool   `json:"diagnostics"`
+	Transport       string `json:"transport"`
+	CacheTTL        string `json:"cacheTTL"`
+	Diagnostics     bool   `json:"diagnostics"`
+	InstructionMode string `json:"instructionMode,omitempty"`
 }
 
 const (
-	TransportSSE = "sse"
-	TransportWS  = "ws"
+	TransportSSE      = "sse"
+	TransportWS       = "ws"
+	InstructionNative = "native"
+	InstructionCompat = "compat"
 )
 
 func (o ResponsesOptions) ForProtocol(protocol string) (ResponsesOptions, error) {
+	switch o.InstructionMode {
+	case "", InstructionNative, InstructionCompat:
+	default:
+		return ResponsesOptions{}, errors.New("系统指令模式必须是自动、原生或兼容")
+	}
 	if Protocol(protocol) != ProtocolOpenAIResponses {
-		return ResponsesOptions{Transport: TransportSSE}, nil
+		return ResponsesOptions{Transport: TransportSSE, InstructionMode: o.InstructionMode}, nil
 	}
 	if o.Transport == "" {
 		o.Transport = TransportSSE
