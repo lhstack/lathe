@@ -97,6 +97,34 @@ func TestDeepSeekRequestTools(t *testing.T) {
 	}
 }
 
+func TestDeepSeekSystemInstructionUsesInstructionsField(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		body := gjson.ParseBytes(raw)
+		valid := body.Get("instructions").String() == "只回复 hello" && !body.Get("input.#(role=system)").Exists() &&
+			body.Get("input.0.role").String() == "user" && body.Get("input.0.content").String() == "任务"
+		if !valid {
+			t.Errorf("system instruction was not isolated: %s", raw)
+			http.Error(w, "invalid request", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"hello"}]}]}`)
+	}))
+	defer upstream.Close()
+
+	model, err := NewChatModel(t.Context(), Credentials{
+		Protocol: config.ProtocolDeepSeekResponses, APIKey: "fixture", BaseURL: upstream.URL, ModelName: "deepseek-flash",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := model.Generate(t.Context(), []*schema.Message{schema.SystemMessage("只回复 hello"), schema.UserMessage("任务")})
+	if err != nil || result.Content != "hello" {
+		t.Fatalf("generate = %+v, %v", result, err)
+	}
+}
+
 func TestDeepSeekSSESearchFetchAndReplay(t *testing.T) {
 	const reasoning = `{"type":"reasoning","id":"r","summary":[],"content":[{"type":"reasoning_text","text":"先读取链接"}]}`
 	const search = `{"type":"web_search_call","id":"s","kind":"search","status":"completed","action":{"type":"search","queries":["示例"],"sources":[{"type":"url","url":"https://example.org/source","title":"来源"}]}}`

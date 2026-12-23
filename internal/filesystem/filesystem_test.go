@@ -216,6 +216,30 @@ func TestCopyEntryCopiesDirectoryTreeAndPreservesSymlinks(t *testing.T) {
 	}
 }
 
+func TestMoveIntoCurrentDirectoryIsNoop(t *testing.T) {
+	root := t.TempDir()
+	file := filepath.Join(root, "note.txt")
+	if err := os.WriteFile(file, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := Move([]string{file}, root); err != nil {
+		t.Fatalf("moving a file to its current directory: %v", err)
+	}
+	if _, err := os.Stat(file); err != nil {
+		t.Fatalf("file disappeared after no-op move: %v", err)
+	}
+	directory := filepath.Join(root, "folder")
+	if err := os.Mkdir(directory, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := Move([]string{directory}, directory); err != nil {
+		t.Fatalf("moving a directory onto itself: %v", err)
+	}
+	if info, err := os.Stat(directory); err != nil || !info.IsDir() {
+		t.Fatalf("directory changed after no-op move: info=%v err=%v", info, err)
+	}
+}
+
 func TestMoveRejectsMovingDirectoryIntoItself(t *testing.T) {
 	root := t.TempDir()
 	child := filepath.Join(root, "child")

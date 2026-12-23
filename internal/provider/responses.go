@@ -17,6 +17,7 @@ import (
 	"github.com/openai/openai-go/v4/shared"
 
 	"lathe/internal/config"
+	"lathe/internal/reqlog"
 )
 
 // responsesModel 只在供应商边界转换消息。历史由宿主管理，不引用上次 response_id。
@@ -35,6 +36,10 @@ type responsesModel struct {
 	readURL        bool
 	compaction     bool
 	promptCacheKey string
+	promptLogger   *reqlog.Logger
+	promptSession  string
+	promptPurpose  string
+	promptProvider string
 }
 
 var _ model.ToolCallingChatModel = (*responsesModel)(nil)
@@ -48,8 +53,18 @@ func responseOptions(creds Credentials) []option.RequestOption {
 		}
 	}
 	// 直接构造 service，不让环境变量中的组织、项目和凭据污染自定义网关。
+	client := http.DefaultClient
+	if creds.PromptLogger != nil && creds.PromptLogger.Enabled() {
+		transport := creds.Responses.Transport
+		if transport == "" {
+			transport = config.TransportSSE
+		}
+		copyClient := *http.DefaultClient
+		copyClient.Transport = newPromptTransport(creds, transport, http.DefaultTransport)
+		client = &copyClient
+	}
 	opts := []option.RequestOption{option.WithBaseURL(base + "/"), option.WithAPIKey(creds.APIKey),
-		option.WithHTTPClient(http.DefaultClient), option.WithMaxRetries(0)}
+		option.WithHTTPClient(client), option.WithMaxRetries(0)}
 	// v4 仅为本机直连网关放行明文 HTTP，保留 SDK 的回环地址二次校验。
 	if strings.HasPrefix(strings.ToLower(base), "http://") && config.ValidateResponsesURL(base) == nil {
 		opts = append(opts, option.WithUnsafeAllowHTTP())
@@ -72,7 +87,31 @@ func newResponsesModel(creds Credentials) *responsesModel {
 		maxTokens:      creds.MaxOutputTokens,
 		compaction:     creds.Compaction,
 		promptCacheKey: creds.PromptCacheKey,
+		promptLogger:   creds.PromptLogger,
+		promptSession:  creds.PromptSessionID,
+		promptPurpose:  creds.PromptPurpose,
+		promptProvider: creds.ProviderName,
 	}
+}
+
+func (m *responsesModel) logPrompt(method, transport string, body []byte) {
+	if m.promptLogger == nil || !m.promptLogger.Enabled() {
+		return
+	}
+	m.promptLogger.WritePrompt(reqlog.PromptEntry{
+		SessionID: m.promptSession,
+		Purpose:   m.promptPurpose,
+		Provider:  m.promptProvider,
+		Protocol: config.Protocol(func() string {
+			if m.deepSeek {
+				return config.ProtocolDeepSeekResponses
+			}
+			return config.ProtocolOpenAIResponses
+		}()),
+		Model:     m.name,
+		Transport: transport,
+		Method:    method,
+	}, body)
 }
 
 func (m *responsesModel) WithTools(tools []*schema.ToolInfo) (model.ToolCallingChatModel, error) {
@@ -195,7 +234,14 @@ func (m *responsesModel) request(messages []*schema.Message, opts []model.Option
 			req.Include = append(req.Include, responses.ResponseIncludableWebSearchCallActionSources)
 		}
 	}
+	var instructions []string
 	for _, msg := range messages {
+		if msg.Role == schema.System {
+			if strings.TrimSpace(msg.Content) != "" {
+				instructions = append(instructions, msg.Content)
+			}
+			continue
+		}
 		if m.deepSeek && msg.Role == schema.Assistant {
 			req.Input.OfMediaInputItemList = append(req.Input.OfMediaInputItemList, deepSeekAssistantInput(msg)...)
 			continue
@@ -205,6 +251,9 @@ func (m *responsesModel) request(messages []*schema.Message, opts []model.Option
 			return req, fmt.Errorf("provider: Responses input: %w", err)
 		}
 		req.Input.OfMediaInputItemList = append(req.Input.OfMediaInputItemList, items...)
+	}
+	if len(instructions) > 0 {
+		req.Instructions = param.NewOpt(strings.Join(instructions, "\n\n"))
 	}
 	if m.effort == config.ReasoningPersistent && m.clock != nil && m.clock.Begin() {
 		req.Input.OfMediaInputItemList = append(req.Input.OfMediaInputItemList, renewalItem(""))

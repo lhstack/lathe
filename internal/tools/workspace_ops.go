@@ -140,6 +140,9 @@ func (b *Browser) Move(paths []string, destination string) error {
 		if filepath.Clean(src) == filepath.Clean(b.workspace.root) {
 			return fmt.Errorf("不能移动工作区根目录")
 		}
+		if filepath.Clean(filepath.Dir(src)) == filepath.Clean(destDir) || filepath.Clean(src) == filepath.Clean(destDir) {
+			continue
+		}
 		rel, err := filepath.Rel(src, destDir)
 		if err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 			return fmt.Errorf("不能把目录移动到自身内部")

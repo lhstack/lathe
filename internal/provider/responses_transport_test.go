@@ -52,7 +52,7 @@ func TestResponsesSocketStreamAndGenerate(t *testing.T) {
 	var calls atomic.Int32
 	m := socketTestModel(t, func(ctx context.Context, conn *websocket.Conn, data []byte) {
 		calls.Add(1)
-		if gjson.GetBytes(data, "input.0.content").String() != "hello" {
+		if gjson.GetBytes(data, "instructions").String() != "仅回复问候" || gjson.GetBytes(data, "input.0.content").String() != "hello" {
 			t.Errorf("input: %s", data)
 		}
 		for _, event := range []string{
@@ -68,7 +68,7 @@ func TestResponsesSocketStreamAndGenerate(t *testing.T) {
 	})
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	input := []*schema.Message{schema.UserMessage("hello")}
+	input := []*schema.Message{schema.SystemMessage("仅回复问候"), schema.UserMessage("hello")}
 	msg, err := m.Generate(ctx, input)
 	if err != nil || msg.Content != "hello" || msg.ResponseMeta.Usage.TotalTokens != 15 {
 		t.Fatalf("sync: %+v %v", msg, err)

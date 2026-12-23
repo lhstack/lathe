@@ -73,6 +73,9 @@ func (s *Service) newSessionModel(ctx context.Context, creds provider.Credential
 		creds.PromptCacheKey = promptCacheKey(deviceID, sessionID, purpose)
 		creds.Comparisons = &s.cacheComparisons
 	}
+	creds.PromptLogger = s.recorder
+	creds.PromptSessionID = sessionID
+	creds.PromptPurpose = purpose
 	return provider.NewChatModel(ctx, creds)
 }
 

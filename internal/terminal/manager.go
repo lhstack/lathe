@@ -44,6 +44,7 @@ type session struct {
 	offset    int64
 	exited    bool
 	exit      string
+	changed   chan struct{}
 }
 
 // Manager owns interactive PTY processes and their bounded output buffers.
@@ -129,7 +130,7 @@ func (m *Manager) Start(configured, workDir string) (Snapshot, error) {
 	if unix, ok := terminal.(interface{ Slave() *os.File }); ok {
 		_ = unix.Slave().Close()
 	}
-	s := &session{id: uuid.NewString(), shellID: option.ID, workDir: abs, pty: terminal, cmd: cmd, readDone: make(chan struct{}), done: make(chan struct{})}
+	s := &session{id: uuid.NewString(), shellID: option.ID, workDir: abs, pty: terminal, cmd: cmd, readDone: make(chan struct{}), done: make(chan struct{}), changed: make(chan struct{})}
 	m.mu.Lock()
 	if m.sessions == nil {
 		m.sessions = make(map[string]*session)
@@ -190,6 +191,7 @@ func (s *session) readOutput() {
 				s.output = append([]byte(nil), s.output[drop:]...)
 				s.base += int64(drop)
 			}
+			s.signalChangedLocked()
 			s.mu.Unlock()
 		}
 		if err != nil {
@@ -212,6 +214,7 @@ func (s *session) wait() {
 	if err != nil {
 		s.exit = err.Error()
 	}
+	s.signalChangedLocked()
 	s.mu.Unlock()
 	close(s.done)
 }
@@ -258,9 +261,63 @@ func (m *Manager) Poll(id string, offset int64) (Snapshot, error) {
 	return s.snapshot(offset), nil
 }
 
+// PollWait waits briefly for new PTY output before returning. It keeps the Web
+// transport from issuing a request every 100 ms while still waking immediately
+// when the shell emits output.
+func (m *Manager) PollWait(id string, offset int64, wait time.Duration) (Snapshot, error) {
+	s, err := m.get(id)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	if wait < 0 {
+		wait = 0
+	} else if wait > 500*time.Millisecond {
+		wait = 500 * time.Millisecond
+	}
+	return s.snapshotAfter(offset, wait), nil
+}
+
+func (s *session) snapshotAfter(offset int64, wait time.Duration) Snapshot {
+	if wait <= 0 {
+		return s.snapshot(offset)
+	}
+	deadline := time.Now().Add(wait)
+	for {
+		s.mu.Lock()
+		snapshot := s.snapshotLocked(offset)
+		if snapshot.Offset > offset || snapshot.Exited || snapshot.OutputTruncated {
+			s.mu.Unlock()
+			return snapshot
+		}
+		changed := s.changed
+		s.mu.Unlock()
+
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return s.snapshot(offset)
+		}
+		timer := time.NewTimer(remaining)
+		select {
+		case <-changed:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+		case <-timer.C:
+			return s.snapshot(offset)
+		}
+	}
+}
+
 func (s *session) snapshot(offset int64) Snapshot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.snapshotLocked(offset)
+}
+
+func (s *session) snapshotLocked(offset int64) Snapshot {
 	outputTruncated := offset < s.base
 	if outputTruncated {
 		offset = s.base
@@ -271,6 +328,15 @@ func (s *session) snapshot(offset int64) Snapshot {
 	start := offset - s.base
 	return Snapshot{ID: s.id, ShellID: s.shellID, WorkDir: s.workDir,
 		Output: string(s.output[start:]), Offset: s.offset, Exited: s.exited, OutputTruncated: outputTruncated, ExitText: s.exit}
+}
+
+func (s *session) signalChangedLocked() {
+	if s.changed == nil {
+		s.changed = make(chan struct{})
+		return
+	}
+	close(s.changed)
+	s.changed = make(chan struct{})
 }
 
 // Stop terminates a PTY session and removes it from the manager.

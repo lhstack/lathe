@@ -658,6 +658,50 @@ async function expectPreviewImage(container: Locator) {
 }
 
 for (const transport of ['wails', 'web'] as const) {
+  test(`chat image preview follows the mouse on drag and reversal before and after zoom (${transport})`, async ({ page }) => {
+    await openApp(page, { width: 1200, height: 800 }, transport)
+    await page.evaluate(() => {
+      const canvas = document.createElement('canvas')
+      canvas.width = 1600
+      canvas.height = 1000
+      canvas.getContext('2d')!.fillRect(0, 0, canvas.width, canvas.height)
+      const dataUrl = canvas.toDataURL()
+      window.__e2eHandlers.ReadWorkspaceBinary = async (_, path) => ({ path, dataUrl, mimeType: 'image/png', truncated: false })
+      window.__e2eEmit('agent:delta', { sessionId: 'e2e-session', replace: true, content: '![终端截图](terminal.png)' })
+    })
+    await page.locator('.md-media-image-frame').click()
+    const image = page.locator('img.ant-image-preview-img')
+    await image.evaluate((el: HTMLImageElement) => el.decode())
+    await expect(page.locator('.ant-image-preview')).not.toHaveClass(/ant-zoom-/)
+    expect(await page.evaluate(() => window.__e2eCalls.find(c => c.method === 'ReadWorkspaceBinary')?.args))
+      .toEqual(['e2e-session', 'terminal.png'])
+    const center = () => image.evaluate(async el => {
+      // rc-image 在下一帧更新位置。再给 React 一帧提交，不能轮询到缓动结束才检查。
+      await new Promise(requestAnimationFrame)
+      await new Promise(requestAnimationFrame)
+      const box = el.getBoundingClientRect()
+      return [Math.round(box.x + box.width / 2), Math.round(box.y + box.height / 2)]
+    })
+    for (const zoomed of [false, true]) {
+      if (zoomed) {
+        await image.dblclick()
+        await expect.poll(() => image.evaluate(el => el.getBoundingClientRect().width)).toBeGreaterThan(1200)
+      }
+      await image.hover()
+      await page.mouse.down()
+      await expect(image).toHaveCSS('transition-duration', '0s')
+      await page.mouse.move(720, 460, { steps: 6 })
+      expect(await center()).toEqual([720, 460])
+      await page.mouse.move(552, 384, { steps: 6 })
+      expect(await center()).toEqual([552, 384])
+      await page.mouse.up()
+      await expect(image).not.toHaveCSS('transition-duration', '0s')
+      if (!zoomed) await expect.poll(center).toEqual([600, 400])
+    }
+    await page.locator('.ant-image-preview-close').click()
+    await expect(image).toBeHidden()
+  })
+
   test(`image file preview fits the canvas and opens the large image (${transport})`, async ({ page }, testInfo) => {
     const errors: string[] = []
     page.on('pageerror', error => errors.push(error.message))
@@ -1849,6 +1893,13 @@ for (const transport of ['wails', 'web'] as const) {
     const errors: string[] = []
     page.on('pageerror', error => errors.push(error.message))
     await openWorkspaceDrawer(page, transport)
+    if (transport === 'web') {
+      const more = page.locator('.files-row').filter({ hasText: 'src' }).getByRole('button', { name: 'src 的操作', exact: true })
+      await expect(more).toBeVisible()
+      await more.click()
+      await expect(page.getByRole('menuitem', { name: /移动$/ })).toBeVisible()
+      await page.locator('.files-search input').click()
+    }
     await page.locator('.files-row').click()
     const reveal = page.getByRole('menuitem', { name: '在系统中打开所在目录' })
     const calls = () => page.evaluate(() => window.__e2eCalls.filter(c => c.method.startsWith('RevealWorkspace')))
@@ -1867,7 +1918,7 @@ for (const transport of ['wails', 'web'] as const) {
         await expect(reveal).toHaveCount(0)
         await page.getByText('本会话文件', { exact: true }).click()
       }
-      await expect(page.getByRole('menu')).toBeHidden()
+      await expect(page.locator('.ant-dropdown:visible')).toHaveCount(0)
       await expect.poll(calls).toEqual(expected)
       await expect(page.locator('.files-path button').last()).toHaveText('src')
     }
@@ -3351,5 +3402,177 @@ for (const transport of ['wails', 'web'] as const) {
       ])
     }
     expect(errors).toEqual([])
+  })
+}
+
+for (const transport of ['wails', 'web'] as const) {
+  test(`workspace move revalidates the relative parent breadcrumb (${transport})`, async ({ page }) => {
+    await openApp(page, { width: transport === 'wails' ? 1440 : 390, height: 844 }, transport)
+    await page.evaluate(() => {
+      const api = window.__e2eHandlers
+      const file = { name: 'preview.png', path: 'docs/screenshots/preview.png', isDir: false, size: 1, modTime: 1700000000000 }
+      const docs = { name: 'docs', path: 'docs', isDir: true }
+      const screenshots = { name: 'screenshots', path: 'docs/screenshots', isDir: true }
+      let moved = false
+      api.BrowseDir = async (_, path) => {
+        if (path === '.') return { path, parent: '', entries: [docs] }
+        if (path === 'docs') return { path, parent: '.', entries: moved ? [screenshots, { ...file, path: 'docs/preview.png' }] : [screenshots] }
+        if (path === 'docs/screenshots') return { path, parent: 'docs', entries: moved ? [] : [file] }
+        throw new Error(`目录不存在：${path}`)
+      }
+      api.MoveWorkspace = async () => { moved = true }
+    })
+    await page.locator('.chat-head-actions .composer-icon-btn').first().click()
+    const row = (name: string) => page.locator('.files-row').filter({ hasText: name })
+    await row('docs').click()
+    await row('screenshots').click()
+    await page.getByRole('button', { name: 'preview.png 的操作', exact: true }).click()
+    await page.getByRole('menuitem', { name: /移动$/ }).click()
+    const picker = page.getByRole('dialog').filter({ hasText: '只能选择当前会话工作区内的文件夹' })
+    await expect(picker.getByRole('textbox')).toHaveValue('docs/screenshots')
+    await picker.getByRole('button', { name: 'docs', exact: true }).click()
+    await expect(picker.getByRole('textbox')).toHaveValue('docs')
+    await expect(picker.locator('.dir-picker-error')).toHaveCount(0)
+    await picker.getByRole('button', { name: '移动到此目录' }).click()
+    await expect(picker).toBeHidden()
+    await expect(row('preview.png')).toHaveCount(0)
+    expect(await page.evaluate(() => window.__e2eCalls.filter(c => ['BrowseDir', 'MoveWorkspace', 'BrowseDirectories'].includes(c.method)).slice(-4)))
+      .toEqual([
+        { method: 'BrowseDir', args: ['e2e-session', 'docs'] },
+        { method: 'BrowseDir', args: ['e2e-session', 'docs'] },
+        { method: 'MoveWorkspace', args: ['e2e-session', ['docs/screenshots/preview.png'], 'docs'] },
+        { method: 'BrowseDir', args: ['e2e-session', 'docs/screenshots'] },
+      ])
+    await page.getByTitle('上级目录', { exact: true }).click()
+    await expect(row('preview.png')).toBeVisible()
+  })
+
+  test(`workspace files support multi-select drag move and folder-picker move (${transport})`, async ({ page }) => {
+    const errors: string[] = []
+    page.on('pageerror', error => errors.push(error.message))
+    await openWorkspaceDrawer(page, transport)
+    await page.evaluate(() => {
+      const api = window.__e2eHandlers
+      const original = api.BrowseDir
+      api.BrowseDir = async (sessionId, path) => {
+        const result = await original(sessionId, path) as { entries?: Array<Record<string, unknown>> }
+        if (path === 'src') {
+          result.entries = [
+            ...(result.entries ?? []),
+            { name: '第二个.txt', path: 'src/第二个.txt', isDir: false, editable: true, size: 0, modTime: 1700000000000 },
+          ]
+        }
+        return result
+      }
+    })
+    const row = (name: string) => page.locator('.files-row').filter({ hasText: name })
+    await row('src').click()
+    const target = row('项目 资料')
+    const first = row('说明 文件.md')
+    const second = row('第二个.txt')
+    const moveCalls = () => page.evaluate(() => window.__e2eCalls.filter(call => call.method === 'MoveWorkspace').length)
+    const beforeNoopDrop = await moveCalls()
+    await first.dragTo(page.locator('.files-path'))
+    await expect.poll(moveCalls).toBe(beforeNoopDrop)
+    await first.click()
+    await second.click({ modifiers: ['ControlOrMeta'] })
+    await expect(first).toHaveClass(/multi-selected/)
+    await expect(second).toHaveClass(/multi-selected/)
+    await first.dragTo(target)
+    await expect.poll(() => page.evaluate(() => window.__e2eCalls.filter(call => call.method === 'MoveWorkspace').at(-1)?.args)).toEqual(
+      ['e2e-session', ['src/说明 文件.md', 'src/第二个.txt'], 'src/项目 资料'],
+    )
+    await expect(page.getByRole('button', { name: '新建文件夹', exact: true })).toBeEnabled()
+
+    await first.click({ button: 'right' })
+    await page.getByRole('menuitem', { name: /移动$/ }).click()
+    const picker = page.getByRole('dialog').filter({ hasText: '只能选择当前会话工作区内的文件夹' })
+    await expect(picker).toBeVisible()
+    await expect(picker.getByRole('button', { name: '系统选择框' })).toHaveCount(0)
+    await picker.getByRole('button', { name: '项目 资料', exact: true }).click()
+    await picker.getByRole('button', { name: '移动到此目录' }).click()
+    await expect.poll(() => page.evaluate(() => window.__e2eCalls.filter(call => call.method === 'MoveWorkspace').at(-1)?.args)).toEqual(
+      ['e2e-session', ['src/说明 文件.md'], 'src/项目 资料'],
+    )
+    await page.getByRole('button', { name: '说明 文件.md 的操作', exact: true }).click()
+    await expect(page.getByRole('menuitem', { name: /移动$/ })).toBeVisible()
+    expect(errors).toEqual([])
+  })
+
+  test(`file page supports multi-select drag move and folder-picker move (${transport})`, async ({ page }) => {
+    const errors: string[] = []
+    page.on('pageerror', error => errors.push(error.message))
+    await openApp(page, { width: 1440, height: 1000 }, transport)
+    await page.evaluate(() => {
+      window.__e2eHandlers.BrowseDirectories = async path => ({
+        path: String(path || '/workspace'),
+        parent: path === '/workspace' ? '' : '/workspace',
+        dirs: path === '/workspace' ? [{ name: 'src', path: '/workspace/src' }] : [],
+        truncated: false,
+      })
+    })
+    await page.getByRole('button', { name: '文件', exact: true }).click()
+    const row = (path: string) => page.locator(`tr[data-row-key="${path}"]`)
+    const readme = row('/workspace/README.md')
+    const main = row('/workspace/Main.java')
+    const src = row('/workspace/src')
+    const fileMoveCalls = () => page.evaluate(() => window.__e2eCalls.filter(call => call.method === 'FileSystemMove').length)
+    const beforeFileNoopDrop = await fileMoveCalls()
+    await readme.dragTo(page.locator('.filesystem-pathbar'))
+    await expect.poll(fileMoveCalls).toBe(beforeFileNoopDrop)
+    await readme.click()
+    await main.click({ modifiers: ['ControlOrMeta'] })
+    await readme.dragTo(src)
+    await expect.poll(() => page.evaluate(() => window.__e2eCalls.filter(call => call.method === 'FileSystemMove').at(-1)?.args)).toEqual(
+      [['/workspace/README.md', '/workspace/Main.java'], '/workspace/src'],
+    )
+    await expect.poll(() => page.locator('.filesystem-table .ant-spin-spinning').count()).toBe(0)
+
+    await readme.click({ button: 'right' })
+    await page.locator('.filesystem-context-menu').getByRole('button', { name: /移动到…/ }).click()
+    const picker = page.getByRole('dialog').filter({ hasText: '移动 1 项到…' })
+    await expect(picker).toBeVisible()
+    await expect(picker.getByRole('button', { name: '系统选择框' })).toHaveCount(transport === 'wails' ? 1 : 0)
+    await picker.getByRole('button', { name: 'src', exact: true }).click()
+    await picker.getByRole('button', { name: '移动到此目录' }).click()
+    await expect.poll(() => page.evaluate(() => window.__e2eCalls.filter(call => call.method === 'FileSystemMove').at(-1)?.args)).toEqual(
+      [['/workspace/README.md'], '/workspace/src'],
+    )
+    expect(errors).toEqual([])
+  })
+}
+
+for (const [transport, theme] of [['wails', 'light'], ['web', 'dark']] as const) {
+  test(`terminal reserves the bottom status strip and uses a compact shell font (${transport}, ${theme})`, async ({ page }) => {
+    await page.addInitScript(mode => localStorage.setItem('lathe.theme', mode), theme)
+    await openApp(page, { width: 1366, height: 860 }, transport)
+    await page.getByRole('button', { name: '终端', exact: true }).click()
+    await expect(page.getByRole('button', { name: '关闭终端' })).toBeVisible()
+    await expect(page.locator('html')).toHaveAttribute('data-theme', theme)
+    const host = page.locator('.terminal-host')
+    await expect(host.locator('.xterm-rows')).toContainText('pwd')
+    await expect(host.locator('.xterm')).toHaveCSS('font-family', /ui-monospace/)
+    const background = await host.evaluate(el => getComputedStyle(el).backgroundColor)
+    await expect(host.locator('.xterm-viewport')).toHaveCSS('background-color', background)
+    await expect(host.locator('.xterm-scrollable-element')).toHaveCSS('background-color', background)
+
+    // 不能只测外框：FitAddon 多算的列会占用滚动条，多算的行会被宿主裁掉。
+    const checkFit = () => expect.poll(() => host.evaluate(el => {
+      const bounds = el.getBoundingClientRect()
+      const screen = el.querySelector('.xterm-screen')!.getBoundingClientRect()
+      const scrollbar = el.querySelector('.scrollbar.vertical')!.getBoundingClientRect()
+      const last = el.querySelector('.xterm-rows > div:last-child')!.getBoundingClientRect()
+      const strip = document.querySelector('.status-strip')!.getBoundingClientRect()
+      const gap = bounds.bottom - last.bottom
+      return {
+        aligned: Math.abs(screen.left - bounds.left) < 1 && Math.abs(screen.top - bounds.top) < 1,
+        clearOfScrollbar: screen.right <= scrollbar.left + 1,
+        fullRows: gap >= -1 && gap < last.height + 1,
+        aboveStatus: bounds.bottom <= strip.top + 1,
+      }
+    })).toEqual({ aligned: true, clearOfScrollbar: true, fullRows: true, aboveStatus: true })
+    await checkFit()
+    await page.setViewportSize({ width: 390, height: 844 })
+    await checkFit()
   })
 }

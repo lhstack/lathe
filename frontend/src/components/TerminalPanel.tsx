@@ -18,7 +18,6 @@ export default function TerminalPanel() {
   const fitRef = useRef<FitAddon | null>(null)
   const sessionRef = useRef('')
   const offsetRef = useRef(0)
-  const writeChainRef = useRef(Promise.resolve())
   const [starting, setStarting] = useState(true)
   const [running, setRunning] = useState(false)
   const [generation, setGeneration] = useState(0)
@@ -27,9 +26,14 @@ export default function TerminalPanel() {
   useEffect(() => {
     const terminal = new Terminal({
       cursorBlink: true,
+      cursorStyle: 'bar',
+      cursorWidth: 2,
       convertEol: true,
-      fontFamily: 'var(--font-mono, Menlo, Consolas, monospace)',
-      fontSize: 13,
+      fontFamily: "ui-monospace, 'SFMono-Regular', 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace",
+      fontSize: 12,
+      lineHeight: 1.2,
+      letterSpacing: 0,
+      scrollback: 2000,
       theme: {
         background: mode === 'light' ? '#f4f6f9' : '#0d0d0f',
         foreground: mode === 'light' ? '#20242b' : '#ededf2',
@@ -42,22 +46,45 @@ export default function TerminalPanel() {
     terminalRef.current = terminal
     fitRef.current = fit
     if (host.current) terminal.open(host.current)
-    const input = terminal.onData((data) => {
-      const id = sessionRef.current
-      if (id) {
-        writeChainRef.current = writeChainRef.current
-          .then(() => backend.writeTerminal(id, data))
-          .catch((err) => { message.error(actionError('发送终端输入失败', err)) })
-      }
-    })
+
     let active = true
-    let timer = 0
+    let inputBuffer = ''
+    let inputTimer = 0
+    let inputSending = false
+    const sendInput = async () => {
+      if (!active || inputSending) return
+      const id = sessionRef.current
+      if (!id || !inputBuffer) return
+      inputSending = true
+      try {
+        while (active && sessionRef.current === id && inputBuffer) {
+          const data = inputBuffer
+          inputBuffer = ''
+          await backend.writeTerminal(id, data)
+        }
+      } catch (err) {
+        if (active) message.error(actionError('发送终端输入失败', err))
+      } finally {
+        inputSending = false
+      }
+    }
+    const input = terminal.onData((data) => {
+      inputBuffer += data
+      window.clearTimeout(inputTimer)
+      inputTimer = window.setTimeout(() => void sendInput(), 8)
+    })
+
     let resizeTimer = 0
+    let sentCols = 0
+    let sentRows = 0
     const fitAndResize = () => {
       if (!active || !sessionRef.current) return
       try {
         fit.fit()
-        void backend.resizeTerminal(sessionRef.current, terminal.cols, terminal.rows).catch(() => {})
+        if (terminal.cols === sentCols && terminal.rows === sentRows) return
+        sentCols = terminal.cols
+        sentRows = terminal.rows
+        void backend.resizeTerminal(sessionRef.current, sentCols, sentRows).catch(() => {})
       } catch { /* 容器尚未布局完成，下一次 observer 会再试。 */ }
     }
     const observer = new ResizeObserver(() => {
@@ -73,7 +100,7 @@ export default function TerminalPanel() {
         if (!active) return
         sessionRef.current = session.id
         offsetRef.current = session.offset
-        if (session.output && active) terminal.write(session.output)
+        if (session.output) terminal.write(session.output)
         setInfo(session)
         setRunning(true)
         setStarting(false)
@@ -83,9 +110,8 @@ export default function TerminalPanel() {
           try {
             const snapshot = await backend.pollTerminal(sessionRef.current, offsetRef.current)
             if (!active) return
-            const output = snapshot.output
             if (snapshot.outputTruncated) terminal.writeln('\r\n[终端输出过多，较早内容已截断]')
-            if (output && active) terminal.write(output)
+            if (snapshot.output) terminal.write(snapshot.output)
             offsetRef.current = snapshot.offset
             if (snapshot.exited) {
               setRunning(false)
@@ -95,15 +121,17 @@ export default function TerminalPanel() {
               if (stoppedId) void backend.stopTerminal(stoppedId).catch(() => {})
               return
             }
+            // PollTerminal 在真实宿主中会等待输出；即使测试绑定或异常宿主立即返回，也要把循环让回事件循环。
+            await new Promise<void>((resolve) => window.setTimeout(resolve, 0))
+            if (!active) return
+            void poll()
           } catch (err) {
             if (active) {
               terminal.writeln(`\r\n[终端连接失败：${String(err)}]`)
               setRunning(false)
               sessionRef.current = ''
             }
-            return
           }
-          timer = window.setTimeout(() => void poll(), 100)
         }
         void poll()
       } catch (err) {
@@ -117,8 +145,9 @@ export default function TerminalPanel() {
 
     return () => {
       active = false
-      window.clearTimeout(timer)
+      window.clearTimeout(inputTimer)
       window.clearTimeout(resizeTimer)
+      inputBuffer = ''
       observer.disconnect()
       input.dispose()
       sessionRef.current = ''

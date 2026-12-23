@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"lathe/internal/chat"
 	"lathe/internal/config"
 	"lathe/internal/events"
 	"lathe/internal/store"
@@ -32,6 +33,7 @@ func TestSessionRunStateSubagentStream(t *testing.T) {
 	app.webEvents = ch
 	resume := make(chan struct{}, 1)
 	var mainRequests, childRequests atomic.Int32
+	const instruction = "审查指令-42：仅报告有依据的问题。\n结论格式：{\"result\":\"...\"}"
 	const completed = `data: {"type":"response.completed","response":{"status":"completed"}}` + "\n\n"
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, err := io.ReadAll(r.Body)
@@ -40,12 +42,26 @@ func TestSessionRunStateSubagentStream(t *testing.T) {
 			return
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
-		var request struct{ Model string }
+		var request struct {
+			Model, Instructions string
+			Input               []struct{ Role, Content string }
+		}
 		if err := json.Unmarshal(body, &request); err != nil {
 			t.Error(err)
 			return
 		}
+		for _, item := range request.Input {
+			if item.Role == "system" || item.Role == "developer" {
+				t.Errorf("%s leaked %s instruction into input", request.Model, item.Role)
+			}
+		}
 		if request.Model == "parent" {
+			if !strings.HasPrefix(request.Instructions, chat.Instruction) {
+				t.Error("missing main instructions")
+			}
+			if strings.Contains(string(body), "审查指令-42") {
+				t.Error("child system prompt leaked to parent")
+			}
 			switch mainRequests.Add(1) {
 			case 1:
 				io.WriteString(w, `data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"function_call","id":"fc_parent","call_id":"parent_call","name":"run_subagent","arguments":"{\"name\":\"reviewer\",\"prompt\":\"检查文件\",\"background\":true}"}]}}`+"\n\n")
@@ -55,6 +71,10 @@ func TestSessionRunStateSubagentStream(t *testing.T) {
 				t.Error("unexpected parent request")
 			}
 			return
+		}
+		if request.Instructions != instruction || len(request.Input) == 0 || request.Input[0].Role != "user" ||
+			request.Input[0].Content != "检查文件" || strings.Count(string(body), "审查指令-42") != 1 {
+			t.Errorf("unexpected child messages: %+v", request.Input)
 		}
 		switch childRequests.Add(1) {
 		case 1:
@@ -99,7 +119,7 @@ data: {"type":"response.output_text.delta","delta":"结论"}
 	if err != nil {
 		t.Fatal(err)
 	}
-	def, err := app.SaveSubAgent(store.SubAgent{Name: "reviewer", ProviderID: child.ID, ModelID: child.Models[0].ID})
+	def, err := app.SaveSubAgent(store.SubAgent{Name: "reviewer", ProviderID: child.ID, ModelID: child.Models[0].ID, Instruction: instruction})
 	if err != nil {
 		t.Fatal(err)
 	}

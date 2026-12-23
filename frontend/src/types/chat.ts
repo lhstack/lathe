@@ -58,6 +58,14 @@ export function taskLabel(task: TaskNotice | SubagentRun | CommandCard): string 
   return `${label}${TASK_STATUS_LABELS[task.status]}`
 }
 
+/** 对话卡片与状态栏共用同一份运行摘要，不展示工具参数或思考内容。 */
+export function subagentActivity(run: SubagentRun): string {
+  if (run.retry) return `第 ${run.retry} 次重试`
+  const activeTool = run.tools?.find(tool => tool.status === 'running')
+  if (activeTool) return `正在调用 ${activeTool.toolName}`
+  return run.content ? '正在输出' : '等待输出'
+}
+
 /** 用户对一条回复的评价。 */
 export type MessageFeedback = '' | 'good' | 'bad'
 
@@ -328,8 +336,8 @@ export interface TodoView {
   status: 'pending' | 'in_progress' | 'completed'
 }
 
-/** 右栏只需要运行中的任务入口，不随每个输出片段刷新整个应用。 */
-export type SubagentLink = Pick<SubagentRun, 'sessionId' | 'id' | 'name' | 'prompt'>
+/** 右栏仅展示运行中的子代理；活跃工具变化时更新轻量摘要，不传每段正文。 */
+export type SubagentLink = Pick<SubagentRun, 'sessionId' | 'id' | 'name' | 'prompt' | 'startedAt'> & { activity: string }
 
 /** 对话面板向框架层回报的实时状态，供右侧上下文面板与底部状态条使用。 */
 export interface ChatContextState {

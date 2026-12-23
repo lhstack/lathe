@@ -97,6 +97,9 @@ func TestSubAgentSummaryUsesOwnModel(t *testing.T) {
 			fmt.Fprintf(w, `data: {"choices":[{"index":0,"delta":{"role":"assistant","content":%q},"finish_reason":%q}]}`+"\n\n", body, finish)
 		} else {
 			n := run.chats.Add(1)
+			if req.Messages[0].Role != "system" || req.Messages[0].Content != "专属指令："+req.Model {
+				t.Errorf("%s chat %d missing own instruction (first role=%q)", req.Model, n, req.Messages[0].Role)
+			}
 			if req.Model == "narrow" && n > 1 {
 				want := long
 				if n == 3 {
@@ -134,7 +137,7 @@ func TestSubAgentSummaryUsesOwnModel(t *testing.T) {
 	start := func(name string) (*subagent.Progress, <-chan subagent.Task) {
 		cfg := settings
 		cfg.ContextTokens = runs[name].override
-		def := store.SubAgent{Name: name, ModelID: name, ProviderID: p.ID}
+		def := store.SubAgent{Name: name, ModelID: name, ProviderID: p.ID, Instruction: "专属指令：" + name}
 		req := subagent.Request{SessionID: id, AgentName: name, Prompt: "检查当前目录"}
 		return s.subagents.Start(ctx, req, func(runCtx context.Context, progress *subagent.Progress) (string, error) {
 			return s.runSubAgent(runCtx, def, dir, "", req.Prompt, cfg, progress)

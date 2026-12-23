@@ -582,6 +582,15 @@ func (s *Service) SaveSubAgent(ctx context.Context, item store.SubAgent) (store.
 	if err := s.verifySelection(ctx, item.ProviderID, item.ModelID, ""); err != nil {
 		return store.SubAgent{}, err
 	}
+	all, err := s.store.ListSubAgents(ctx)
+	if err != nil {
+		return store.SubAgent{}, fmt.Errorf("检查子代理名称失败：%w", err)
+	}
+	for _, existing := range all {
+		if existing.ID != item.ID && existing.Name == item.Name {
+			return store.SubAgent{}, fmt.Errorf("子代理名称「%s」已存在，请换一个名称", item.Name)
+		}
+	}
 	if strings.TrimSpace(item.ID) == "" {
 		item.ID = uuid.NewString()
 		return s.store.CreateSubAgent(ctx, item)

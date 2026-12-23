@@ -1,6 +1,8 @@
 package mcps
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -124,5 +126,37 @@ func TestSaveServerProjectNeedsWorkDir(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatal("没有工作目录时写入项目级配置应当失败")
+	}
+}
+
+func TestProjectConfigUsesOnlyLatheDirectory(t *testing.T) {
+	dataDir, workDir := t.TempDir(), t.TempDir()
+	root := filepath.Join(workDir, ".mcp.json")
+	const other = `{"mcpServers":{"other":{"command":"external"}}}`
+	if err := os.WriteFile(root, []byte(other), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if items, errs := LoadConfigured(dataDir, workDir); len(items) != 0 || len(errs) != 0 {
+		t.Fatalf("root config picked up: %d entries, %v", len(items), errs)
+	}
+	cfg := ServerConfig{Name: "local", Transport: TransportStdio, Command: "fixture"}
+	if err := SaveServer(dataDir, workDir, ScopeProject, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetEnabled(dataDir, workDir, ScopeProject, cfg.Name, false); err != nil {
+		t.Fatal(err)
+	}
+	items, errs := LoadConfigured(dataDir, workDir)
+	if len(errs) != 0 || len(items) != 1 || items[0].IsEnabled() || items[0].Source != filepath.Join(workDir, ".lathe", "mcp.json") {
+		t.Fatalf("unexpected project configuration: %d entries, %v", len(items), errs)
+	}
+	if err := DeleteServer(dataDir, workDir, ScopeProject, cfg.Name); err != nil {
+		t.Fatal(err)
+	}
+	if items, errs := LoadConfigured(dataDir, workDir); len(items) != 0 || len(errs) != 0 {
+		t.Fatalf("project server still visible: %d entries, %v", len(items), errs)
+	}
+	if raw, err := os.ReadFile(root); err != nil || string(raw) != other {
+		t.Fatalf("root file was changed: %v", err)
 	}
 }

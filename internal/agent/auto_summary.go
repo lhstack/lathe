@@ -22,7 +22,8 @@ func ReplayedSummary(text string) *schema.Message {
 	return msg
 }
 
-// summaryHistory 只转换宿主标记过的旧摘要；实际系统指令仍由 Eino 隔离。
+// 历史交接属于对话内容，不能作为系统指令下发给主模型或被摘要模型忽略。
+// 只转换宿主标记的旧摘要，保留本轮真正的系统指令和原始回放消息。
 func summaryHistory(messages []*schema.Message) []*schema.Message {
 	for i, msg := range messages {
 		if msg.Role != schema.System {
@@ -80,8 +81,11 @@ func (m *autoSummary) BeforeModelRewriteState(ctx context.Context, state *adk.Ch
 	}
 	state = withoutResumeInstruction(state)
 	used, err := m.count(ctx, &summarization.TokenCounterInput{Messages: state.Messages, Tools: state.ToolInfos})
-	if err != nil || used < CompactionThreshold(m.limit) {
+	if err != nil {
 		return ctx, state, err
+	}
+	if used < CompactionThreshold(m.limit) {
+		return ctx, modelHistoryState(state), nil
 	}
 
 	prefix := *state
@@ -97,7 +101,7 @@ func (m *autoSummary) BeforeModelRewriteState(ctx context.Context, state *adk.Ch
 		prefix.Messages = msgs[:start:start]
 		// 没有任何更早的对话可压缩，不能用摘要替用户改写第一条问题。
 		if len(prefix.Messages) == 0 || prefix.Messages[len(prefix.Messages)-1].Role == schema.System {
-			return ctx, state, m.checkLimit(used)
+			return ctx, modelHistoryState(state), m.checkLimit(used)
 		}
 	}
 	prefix.Messages = summaryHistory(prefix.Messages)
@@ -173,6 +177,12 @@ func withResumeInstruction(messages []*schema.Message) []*schema.Message {
 	handoff.Extra[resumeKey] = true
 	out[last] = &handoff
 	return out
+}
+
+func modelHistoryState(state *adk.ChatModelAgentState) *adk.ChatModelAgentState {
+	out := *state
+	out.Messages = summaryHistory(state.Messages)
+	return &out
 }
 
 // ADK 会把本次请求的状态传给下次迭代。只清理宿主标记的附言，不按正文猜测用户意图。

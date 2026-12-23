@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { Alert, App as AntApp, Button, Input, Modal, Spin, Tree, type TreeDataNode } from 'antd'
-import { DeleteOutlined, FileAddOutlined, FileOutlined, FolderAddOutlined, FolderOutlined, ReloadOutlined, SaveOutlined } from '@ant-design/icons'
+import { Alert, App as AntApp, Button, Input, Modal, Spin, Tooltip, Tree, type TreeDataNode } from 'antd'
+import { DeleteOutlined, FileAddOutlined, FileOutlined, FolderAddOutlined, FolderOutlined, MenuFoldOutlined, MenuUnfoldOutlined, ReloadOutlined, SaveOutlined } from '@ant-design/icons'
 import { backend, type SkillPackageEntry, type SkillPackageText } from '../api/backend'
 import { actionError } from '../lib/errors'
 
@@ -121,7 +121,7 @@ export default function SkillPackageEditor({ workDir, scope, directory, onClose,
     setSelected(item.path)
     setReadError('')
     setReading(false)
-    if (item.kind !== 'directory') setShowTree(false)
+    if (item.kind !== 'directory' && window.matchMedia('(max-width: 600px)').matches) setShowTree(false)
     if (item.kind === 'text' && !drafts.has(item.path)) void read(item.path)
   }
 
@@ -212,7 +212,38 @@ export default function SkillPackageEditor({ workDir, scope, directory, onClose,
   }
 
   return (
-    <Modal open centered width={980} className="skill-editor-modal" title={`编辑技能目录「${directory}」`}
+    <Modal open centered width={980} className="skill-editor-modal"
+      title={
+        <div className="skill-editor-modal-title">
+          <span className="skill-editor-modal-title-text">编辑技能目录「{directory}」</span>
+          <div className="skill-editor-modal-title-actions">
+            <Tooltip title={showTree ? '收起文件列表' : '选择文件'}>
+              <Button
+                type="text"
+                size="small"
+                className="skill-editor-tree-toggle"
+                icon={showTree ? <MenuFoldOutlined /> : <MenuUnfoldOutlined />}
+                aria-expanded={showTree}
+                aria-controls="skill-editor-tree"
+                aria-label={showTree ? '收起文件列表' : '选择文件'}
+                onClick={() => setShowTree(!showTree)}
+              />
+            </Tooltip>
+            <Tooltip title="保存文件">
+              <Button
+                type="primary"
+                size="small"
+                className="skill-editor-save"
+                icon={<SaveOutlined />}
+                aria-label="保存文件"
+                disabled={!draft || !isDirty(draft) || reading || !!readError}
+                loading={busy}
+                onClick={() => void save()}
+              />
+            </Tooltip>
+          </div>
+        </div>
+      }
       footer={null} maskClosable={false} onCancel={close}>
       <div className="skill-editor" onKeyDown={event => {
         if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') {
@@ -221,18 +252,20 @@ export default function SkillPackageEditor({ workDir, scope, directory, onClose,
         }
       }}>
         <div className="skill-editor-toolbar">
-          <Button className="skill-editor-tree-toggle" icon={<FolderOutlined />} aria-expanded={showTree}
-            onClick={() => setShowTree(!showTree)}>文件树</Button>
-          <code title={selected}>{selected}</code>
-          <span role="status">{dirtyCount ? `${dirtyCount} 个未保存` : ''}</span>
-          <Button type="primary" icon={<SaveOutlined />} disabled={!draft || !isDirty(draft) || reading || !!readError}
-            loading={busy} onClick={() => void save()}>保存文件</Button>
+          <div className="skill-editor-selection">
+            <code title={selected}>{selected}</code>
+            <span role="status">{dirtyCount ? `${dirtyCount} 个未保存` : ''}</span>
+          </div>
         </div>
-        <div className="skill-editor-layout">
-          <aside className={`skill-editor-sidebar${showTree ? ' visible' : ''}`} aria-label="技能文件树">
+        <div className={`skill-editor-layout${showTree ? '' : ' tree-hidden'}`}>
+          <aside id="skill-editor-tree" className={`skill-editor-sidebar${showTree ? ' visible' : ''}`} aria-label="技能文件列表">
             <div className="skill-editor-tree-actions">
-              <Button size="small" icon={<FileAddOutlined />} aria-label="新建文件" disabled={busy || treeLoading || !!treeError} onClick={() => createEntry(false)}>新建文件</Button>
-              <Button size="small" icon={<FolderAddOutlined />} aria-label="新建文件夹" disabled={busy || treeLoading || !!treeError} onClick={() => createEntry(true)}>新建文件夹</Button>
+              <Tooltip title="新建文件">
+                <Button size="small" type="text" icon={<FileAddOutlined />} aria-label="新建文件" disabled={busy || treeLoading || !!treeError} onClick={() => createEntry(false)} />
+              </Tooltip>
+              <Tooltip title="新建文件夹">
+                <Button size="small" type="text" icon={<FolderAddOutlined />} aria-label="新建文件夹" disabled={busy || treeLoading || !!treeError} onClick={() => createEntry(true)} />
+              </Tooltip>
             </div>
             {treeError ? <Alert type="error" message={treeError} action={<Button onClick={() => void refreshTree()}>重试</Button>} /> :
               <Spin spinning={treeLoading}>
@@ -253,9 +286,15 @@ export default function SkillPackageEditor({ workDir, scope, directory, onClose,
               ? '已选中文件夹，可在其中新建文件或文件夹。'
               : '此条目不支持文本编辑。仅可编辑不超过 200 KiB 的 UTF-8 普通文件；不跟随符号链接。'}</div>}
             <div className="skill-editor-footer">
-              {entry?.kind === 'text' && <Button type="text" icon={<ReloadOutlined />} disabled={busy || reading} onClick={reload}>重新载入</Button>}
+              {entry?.kind === 'text' && (
+                <Tooltip title="重新载入">
+                  <Button type="text" aria-label="重新载入" icon={<ReloadOutlined />} disabled={busy || reading} onClick={reload} />
+                </Tooltip>
+              )}
               {entry && selected !== ENTRY && entry.kind !== 'unsupported' && (
-                <Button type="text" danger icon={<DeleteOutlined />} disabled={busy || reading} onClick={remove}>删除条目</Button>
+                <Tooltip title="删除条目">
+                  <Button type="text" danger aria-label="删除条目" icon={<DeleteOutlined />} disabled={busy || reading} onClick={remove} />
+                </Tooltip>
               )}
             </div>
           </section>

@@ -165,11 +165,17 @@ type cacheTransport struct {
 	base     http.RoundTripper
 }
 
-func modelHTTPClient(protocol string, search bool, base http.RoundTripper) *http.Client {
+func modelHTTPClient(creds Credentials, search bool, base http.RoundTripper) *http.Client {
+	protocol := config.Protocol(creds.Protocol)
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	// 搜索适配器先改写请求，再由提示词传输层记录最终正文。
+	base = newPromptTransport(creds, "http", base)
 	if search {
 		base = searchTransport{protocol, base}
 	}
-	return &http.Client{Transport: cacheTransport{protocol, base}}
+	return &http.Client{Transport: cacheTransport{protocol: protocol, base: base}}
 }
 
 func (t cacheTransport) RoundTrip(req *http.Request) (*http.Response, error) {

@@ -156,6 +156,29 @@ func TestResolveWorkspaceEntryForFileManager(t *testing.T) {
 	}
 }
 
+func TestWorkspaceMoveIntoCurrentDirectoryIsNoop(t *testing.T) {
+	root := t.TempDir()
+	browser := NewBrowser(root)
+	if err := os.WriteFile(filepath.Join(root, "note.txt"), []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := browser.Move([]string{"note.txt"}, "."); err != nil {
+		t.Fatalf("moving a file to its current directory: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "note.txt")); err != nil {
+		t.Fatalf("file disappeared after no-op move: %v", err)
+	}
+	if err := os.Mkdir(filepath.Join(root, "folder"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := browser.Move([]string{"folder"}, "folder"); err != nil {
+		t.Fatalf("moving a directory onto itself: %v", err)
+	}
+	if info, err := os.Stat(filepath.Join(root, "folder")); err != nil || !info.IsDir() {
+		t.Fatalf("directory changed after no-op move: info=%v err=%v", info, err)
+	}
+}
+
 func TestWorkspaceMoveRejectsMovingDirectoryInsideItself(t *testing.T) {
 	root := t.TempDir()
 	browser := NewBrowser(root)

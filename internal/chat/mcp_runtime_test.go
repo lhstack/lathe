@@ -77,7 +77,10 @@ func TestMCPConfigurationsReloadInConversationRequests(t *testing.T) {
 	check(second, "mcp__global__inspect")
 
 	// 外部编辑项目文件，没有调用任何管理接口或缓存失效钩子。
-	projectPath := filepath.Join(dir, ".mcp.json")
+	projectPath := filepath.Join(dir, ".lathe", "mcp.json")
+	if err := os.MkdirAll(filepath.Dir(projectPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(projectPath, []byte(fmt.Sprintf(`{"mcpServers":{"project":{"url":%q}}}`, project.URL)), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -99,7 +102,7 @@ func TestMCPConfigurationsReloadInConversationRequests(t *testing.T) {
 	}
 	check(first, "mcp__global__updated")
 	payload, _ := bus.last(events.NameAgentError)
-	if failure, ok := payload.(events.Error); !ok || !strings.Contains(failure.Message, ".mcp.json") {
+	if failure, ok := payload.(events.Error); !ok || !strings.Contains(failure.Message, projectPath) {
 		t.Fatalf("broken project file was not reported: %+v", payload)
 	}
 	status, err := service.MCPStatus(ctx, dir, false)

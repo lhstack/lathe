@@ -1,6 +1,6 @@
 // 配置文件的读取与写回：全局/项目的 MCP 服务器增删改。
 //
-// 写回只操作 JSON 文件（mcp.json / .mcp.json）。TOML 只做只读解析：
+// 写回只操作 JSON 文件（mcp.json / .lathe/mcp.json）。TOML 只做只读解析：
 // 两种格式同时存在时，修改 TOML 需要保留用户的注释与排版，
 // 用通用编码器重写会毁掉这些内容，因此写操作一律落在 JSON 文件里。
 package mcps
@@ -25,12 +25,13 @@ var configWrite sync.Mutex
 func ScopePath(dataDir, workDir string, scope Scope) (string, error) {
 	switch scope {
 	case ScopeGlobal:
-		return filepath.Join(dataDir, "mcp.json"), nil
+		return GlobalPaths(dataDir)[0], nil
 	case ScopeProject:
-		if strings.TrimSpace(workDir) == "" {
+		paths := ProjectPaths(workDir)
+		if len(paths) == 0 {
 			return "", errors.New("这个会话没有工作目录，无法保存项目级 MCP 配置")
 		}
-		return filepath.Join(workDir, ".mcp.json"), nil
+		return paths[0], nil
 	default:
 		return "", fmt.Errorf("未知的配置作用域「%s」", scope)
 	}

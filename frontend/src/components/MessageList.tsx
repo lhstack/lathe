@@ -1,4 +1,4 @@
-import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { Fragment, memo, useCallback, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { App as AntApp, Modal, Tooltip } from 'antd'
 import {
   CaretDownOutlined,
@@ -22,6 +22,7 @@ import { hideCitations } from '../lib/citations'
 import Markdown from './Markdown'
 import SearchCard, { SEARCH_STATUS, searchLabel } from './SearchCard'
 import MessageAttachments from './MessageAttachments'
+import RunElapsed from './RunElapsed'
 import ToolCard from './ToolCard'
 import { copyImage } from './AttachmentContextMenu'
 import { backend } from '../api/backend'
@@ -35,6 +36,7 @@ import {
   formatTokens,
   isTurnInput,
   startsDisplayTurn,
+  subagentActivity,
   taskLabel,
   toolCallView,
   TURN_STATUS_LABELS,
@@ -639,15 +641,6 @@ const AssistantMessage = memo(function AssistantMessage(props: {
   )
 })
 
-function RunElapsed({ startedAt }: { startedAt: number }) {
-  const [now, setNow] = useState(Date.now)
-  useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), 1000)
-    return () => window.clearInterval(timer)
-  }, [])
-  return <span>{Math.max(0, Math.floor((now - startedAt) / 1000))}s</span>
-}
-
 /** 只渲染子代理自己的对话内容，不嵌套主会话的导航、消息操作和取消按钮。 */
 function SubagentTranscript({ run, sessionId, onOpenPath }: {
   run: SubagentRun
@@ -708,8 +701,7 @@ function TaskMessage({ task, run, item, output, index, onDelete, sessionId, onOp
   const pending = waiting && !running
   const command = 'kind' in task && task.kind === 'command'
   const expandable = Boolean(item || run || output !== undefined)
-  const activeTool = run?.tools?.find((tool) => tool.status === 'running')
-  const detail = run?.retry ? `第 ${run.retry} 次重试` : activeTool ? `正在调用 ${activeTool.toolName}` : run?.content ? '正在输出' : ''
+  const detail = run && running ? subagentActivity(run) : ''
   const duration = task.finishedAt ? formatDuration(task.finishedAt - task.startedAt) : ''
   return (
     <section ref={card} className={`msg-task ${task.status}`} data-index={index} data-task-id={task.id}

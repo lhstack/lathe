@@ -1,19 +1,20 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type KeyboardEvent, type MouseEvent } from 'react'
 import { App as AntApp, Button, Dropdown, Input, Modal, Spin, type InputRef } from 'antd'
 import {
   ArrowLeftOutlined, ArrowRightOutlined, ArrowUpOutlined, RightOutlined,
   CodeOutlined, CopyOutlined, DeleteOutlined, DownloadOutlined, EditOutlined, FileAddOutlined, FileExcelOutlined, FileImageOutlined, FileOutlined, FilePdfOutlined, FileWordOutlined, FolderAddOutlined,
   FolderOpenOutlined, FolderOutlined, FullscreenExitOutlined, FullscreenOutlined,
-  HomeOutlined, LinkOutlined, ReloadOutlined, SearchOutlined, SortAscendingOutlined,
+  HomeOutlined, LinkOutlined, MoreOutlined, ReloadOutlined, SearchOutlined, SortAscendingOutlined,
   SoundOutlined, VideoCameraOutlined,
 } from '@ant-design/icons'
-import { backend, type DirEntry, type DirListing } from '../api/backend'
+import { backend, type DirEntry, type DirListing, type DirTree } from '../api/backend'
 import { isWeb } from '../api/web'
 import { actionError } from '../lib/errors'
 import { previewKind } from '../lib/previewKind'
 import { formatBytes, formatRelativeTime } from '../types/chat'
 import { FileContentView } from './FilePreview'
 import TextFileEditor, { type EditableTextFile } from './TextFileEditor'
+import DirectoryPicker from './DirectoryPicker'
 import { useDownload, workspaceDownload } from './DownloadProvider'
 import { languageForPath } from '../lib/highlight'
 
@@ -34,9 +35,23 @@ const createActions = [
   { key: 'create-directory', icon: <FolderAddOutlined />, label: '新建文件夹' },
   { key: 'create-file', icon: <FileAddOutlined />, label: '新建文件' },
 ] as const
-type Operation = 'move' | 'rename' | (typeof createActions)[number]['key']
+type Operation = 'rename' | (typeof createActions)[number]['key']
 
 const byName = new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' })
+function normalizePath(path: string) {
+  const normalized = path.split(String.fromCharCode(92)).join('/')
+  let end = normalized.length
+  while (end > 1 && normalized[end - 1] === '/') end -= 1
+  return normalized.slice(0, end)
+}
+
+function isRedundantDrop(source: string, destination: string) {
+  const normalizedSource = normalizePath(source)
+  const normalizedDestination = normalizePath(destination)
+  const slash = normalizedSource.lastIndexOf('/')
+  const parent = slash < 0 ? '.' : normalizedSource.slice(0, slash) || '/'
+  return normalizedSource === normalizedDestination || parent === normalizedDestination
+}
 
 // 关闭或切换会话时卸载整个浏览器，避免把历史路径和异步读取结果带到下次打开。
 export default function SessionFiles({ sessionId, open, onReference }: Props) {
@@ -52,7 +67,11 @@ function Browser({ sessionId, onReference }: Omit<Props, 'open'>) {
   const [selectedPaths, setSelectedPaths] = useState<string[]>([])
   const [operation, setOperation] = useState<Operation | null>(null)
   const [operationValue, setOperationValue] = useState('')
+  const [moveOpen, setMoveOpen] = useState(false)
+  const [moveTargets, setMoveTargets] = useState<string[]>([])
   const [working, setWorking] = useState(false)
+  const [draggingPaths, setDraggingPaths] = useState<string[]>([])
+  const [dropTarget, setDropTarget] = useState('')
   const [expanded, setExpanded] = useState(false)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
@@ -110,6 +129,15 @@ function Browser({ sessionId, onReference }: Omit<Props, 'open'>) {
   useEffect(() => {
     if (crumbs.current) crumbs.current.scrollLeft = crumbs.current.scrollWidth
   }, [current])
+  const browseWorkspaceDirectories = useCallback(async (path: string): Promise<DirTree> => {
+    const next = await backend.browseDir(sessionId, path || '.')
+    return {
+      path: next.path,
+      parent: next.parent,
+      dirs: (next.entries ?? []).filter((entry) => entry.isDir).map((entry) => ({ name: entry.name, path: entry.path })),
+      truncated: next.truncated,
+    }
+  }, [sessionId])
 
   const entries = useMemo(() => {
     const term = query.trim().toLowerCase()
@@ -229,9 +257,9 @@ function Browser({ sessionId, onReference }: Omit<Props, 'open'>) {
   }
 
   function beginOperation(kind: Operation) {
-    if (kind === 'move' || kind === 'rename') {
+    if (kind === 'rename') {
       if (!selectedPaths.length) return
-      setOperationValue(kind === 'move' ? '.' : selectedPaths[0].split('/').pop() ?? '')
+      setOperationValue(selectedPaths[0].split('/').pop() ?? '')
     } else {
       if (!canCreate) return
       setOperationValue('')
@@ -239,22 +267,97 @@ function Browser({ sessionId, onReference }: Omit<Props, 'open'>) {
     setOperation(kind)
   }
 
+  function beginMove(paths = selectedPaths) {
+    if (!paths.length || working) return
+    setMoveTargets([...paths])
+    setMoveOpen(true)
+  }
+
+  async function moveEntries(paths: string[], destination: string) {
+    if (!paths.length || working) return
+    setWorking(true)
+    try {
+      await backend.moveWorkspace(sessionId, paths, destination)
+      setMoveOpen(false)
+      setMoveTargets([])
+      setSelectedPaths([])
+      await load(current, cursor, true)
+      message.success(paths.length > 1 ? `已移动 ${paths.length} 项` : '已移动')
+    } finally {
+      setWorking(false)
+    }
+  }
+
+  function beginDrag(entry: DirEntry, event: DragEvent<HTMLButtonElement>) {
+    if (working) {
+      event.preventDefault()
+      return
+    }
+    const paths = selectedPaths.includes(entry.path) ? selectedPaths : [entry.path]
+    if (!selectedPaths.includes(entry.path)) {
+      setSelectedPaths(paths)
+      setSelected(entry.isDir ? '' : entry.path)
+    }
+    setDraggingPaths(paths)
+    event.dataTransfer.effectAllowed = 'move'
+    event.dataTransfer.setData('application/x-lathe-workspace-paths', JSON.stringify(paths))
+  }
+
+  function dragOverDestination(destination: string, event: DragEvent<HTMLElement>) {
+    if (working || !draggingPaths.length) return
+    event.preventDefault()
+    event.dataTransfer.dropEffect = 'move'
+    setDropTarget(destination)
+  }
+
+  function dragLeaveDestination(destination: string, event: DragEvent<HTMLElement>) {
+    const next = event.relatedTarget
+    if (!next || !event.currentTarget.contains(next as Node)) {
+      setDropTarget((currentTarget) => currentTarget === destination ? '' : currentTarget)
+    }
+  }
+
+  function dropDestination(destination: string, event: DragEvent<HTMLElement>) {
+    event.preventDefault()
+    const raw = event.dataTransfer.getData('application/x-lathe-workspace-paths')
+    let paths = draggingPaths
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw)
+        if (Array.isArray(parsed)) paths = parsed.filter((path): path is string => typeof path === 'string')
+      } catch { /* 只使用内存中的拖拽选择。 */ }
+    }
+    setDropTarget('')
+    setDraggingPaths([])
+    const movablePaths = paths.filter((path) => !isRedundantDrop(path, destination))
+    if (!movablePaths.length) return
+    void moveEntries(movablePaths, destination).catch((err) => message.error(actionError('移动失败', err)))
+  }
+
+  function applyDropToEntry(entry: DirEntry, event: DragEvent<HTMLButtonElement>) {
+    if (!entry.isDir) return
+    dropDestination(entry.path, event)
+  }
+
   async function applyOperation() {
     if (!operation || !canSubmit) return
     setWorking(true)
     try {
-      if (operation === 'move') await backend.moveWorkspace(sessionId, selectedPaths, operationValue.trim() || '.')
-      else if (operation === 'rename') await backend.renameWorkspace(sessionId, selectedPaths[0], operationValue)
+      if (operation === 'rename') await backend.renameWorkspace(sessionId, selectedPaths[0], operationValue)
       else if (operation === 'create-file') await backend.createWorkspaceFile(sessionId, current, operationValue)
       else await backend.createWorkspaceDirectory(sessionId, current, operationValue)
-      const successText = operation === 'move' ? '已移动' : operation === 'rename' ? '已重命名' : operation === 'create-file' ? '已创建文件' : '已创建文件夹'
+      const successText = operation === 'rename' ? '已重命名' : operation === 'create-file' ? '已创建文件' : '已创建文件夹'
       message.success(successText)
       setOperation(null)
       setSelectedPaths([])
       if (creating) setQuery('')
       await load(current, cursor, true)
-    } catch (err) { message.error(actionError(operation === 'move' ? '移动失败' : operation === 'rename' ? '重命名失败' : operation === 'create-file' ? '新建文件失败' : '新建文件夹失败', err)) }
-    finally { setWorking(false) }
+    } catch (err) {
+      const title = operation === 'rename' ? '重命名失败' : operation === 'create-file' ? '新建文件失败' : '新建文件夹失败'
+      message.error(actionError(title, err))
+    } finally {
+      setWorking(false)
+    }
   }
 
   function deleteSelection() {
@@ -288,7 +391,10 @@ function Browser({ sessionId, onReference }: Omit<Props, 'open'>) {
               disabled={!canCreate} onClick={() => beginOperation(key)}>{icon}</button>
           ))}
         </div>
-        <nav className="files-path" ref={crumbs} aria-label="目录路径">
+        <nav className={`files-path${dropTarget === current ? ' drop-target' : ''}`} ref={crumbs} aria-label="目录路径"
+          onDragOver={(event) => dragOverDestination(current, event)}
+          onDragLeave={(event) => dragLeaveDestination(current, event)}
+          onDrop={(event) => dropDestination(current, event)}>
           <button disabled={current === '.'} onClick={() => void load('.', -1)}><HomeOutlined /> 工作区</button>
           {parts.map((name, index) => (
             <span key={index}>
@@ -312,7 +418,10 @@ function Browser({ sessionId, onReference }: Omit<Props, 'open'>) {
             items: createActions.map(item => ({ ...item, onClick: () => beginOperation(item.key) })),
           }}>
           <div className="files-tree" ref={tree} aria-busy={loading} onContextMenu={(event) => {
-            if ((event.target as HTMLElement).closest('.files-row')) return
+            if ((event.target as HTMLElement).closest('.files-row')) {
+              event.stopPropagation()
+              return
+            }
             event.preventDefault()
           }}>
 
@@ -323,7 +432,16 @@ function Browser({ sessionId, onReference }: Omit<Props, 'open'>) {
               const downloadLabel = !isWeb && (downloadPaths.length > 1 || entry.isDir)
                 ? `压缩并下载${downloadPaths.length > 1 ? ` ${downloadPaths.length} 项` : ''}`
                 : `下载${downloadPaths.length > 1 ? ` ${downloadPaths.length} 项` : ''}`
-              return <Dropdown key={entry.path} trigger={['contextMenu']} menu={{
+              const actionPaths = selectedPaths.includes(entry.path) ? selectedPaths : [entry.path]
+              const runAction = (key: string) => {
+                if (key === 'reveal' && !isWeb) void revealEntry(entry.path)
+                if (key === 'move') beginMove(actionPaths)
+                if (key === 'rename') beginOperation('rename')
+                if (key === 'download') requestDownload(workspaceDownload(sessionId, downloadPaths))
+                if (key === 'edit') void beginTextEdit(entry.path)
+                if (key === 'delete') deleteSelection()
+              }
+              const menu = {
                 items: [
                   ...(!isWeb ? [{ key: 'reveal', icon: <FolderOpenOutlined />, label: '在系统中打开所在目录' }] : []),
                   { key: 'move', icon: <FolderOutlined />, label: `移动${selectedPaths.length > 1 ? ` ${selectedPaths.length} 项` : ''}` },
@@ -332,21 +450,24 @@ function Browser({ sessionId, onReference }: Omit<Props, 'open'>) {
                   ...(entry.editable ? [{ key: 'edit', icon: <EditOutlined />, label: '编辑文本' }] : []),
                   { key: 'delete', icon: <DeleteOutlined />, label: `删除${selectedPaths.length > 1 ? ` ${selectedPaths.length} 项` : ''}`, danger: true },
                 ],
-                onClick: ({ key }) => {
-                  if (key === 'reveal' && !isWeb) void revealEntry(entry.path)
-                  if (key === 'move') beginOperation('move')
-                  if (key === 'rename') beginOperation('rename')
-                  if (key === 'download') requestDownload(workspaceDownload(sessionId, downloadPaths))
-                  if (key === 'edit') void beginTextEdit(entry.path)
-                  if (key === 'delete') deleteSelection()
-                },
-              }}>
-                <button key={entry.path} className={`files-row${selected === entry.path ? ' active' : ''}${selectedPaths.includes(entry.path) ? ' multi-selected' : ''}`}
+                onClick: ({ key }: { key: string }) => runAction(key),
+              }
+              return <Dropdown key={entry.path} trigger={['contextMenu']} menu={menu}>
+                <button
+                  draggable={!working}
+                  className={`files-row${selected === entry.path ? ' active' : ''}${selectedPaths.includes(entry.path) ? ' multi-selected' : ''}${draggingPaths.includes(entry.path) ? ' dragging' : ''}${dropTarget === entry.path ? ' drop-target' : ''}`}
                   data-index={index} aria-current={selected === entry.path ? 'true' : undefined}
-                  title={`${entry.path} · 右键打开操作菜单`} onContextMenu={(event) => {
-                    if (!selectedPaths.includes(entry.path)) setSelectedPaths([entry.path])
-                    event.preventDefault()
-                    event.stopPropagation()
+                  title={`${entry.path} · 可拖拽移动，右键或更多操作`}
+                  onDragStart={(event) => beginDrag(entry, event)}
+                  onDragOver={(event) => entry.isDir && dragOverDestination(entry.path, event)}
+                  onDragLeave={(event) => entry.isDir && dragLeaveDestination(entry.path, event)}
+                  onDrop={(event) => applyDropToEntry(entry, event)}
+                  onDragEnd={() => { setDraggingPaths([]); setDropTarget('') }}
+                  onContextMenu={() => {
+                    if (!selectedPaths.includes(entry.path)) {
+                      setSelectedPaths([entry.path])
+                      setSelected(entry.isDir ? '' : entry.path)
+                    }
                   }} onClick={(event) => selectEntry(entry, event)}>
                   <EntryIcon entry={entry} />
                   <span className="files-name">
@@ -354,12 +475,31 @@ function Browser({ sessionId, onReference }: Omit<Props, 'open'>) {
                     {!entry.isDir && <small>{formatBytes(entry.size)} · {formatRelativeTime(entry.modTime)}</small>}
                   </span>
                   {entry.isDir && <RightOutlined />}
+                  <Dropdown trigger={['click']} menu={menu}>
+                    <span className="files-more" role="button" tabIndex={0} aria-label={`${entry.name} 的操作`}
+                      onPointerDown={(event) => {
+                        event.stopPropagation()
+                        if (!selectedPaths.includes(entry.path)) {
+                          setSelectedPaths([entry.path])
+                          setSelected(entry.isDir ? '' : entry.path)
+                        }
+                      }}
+                      onClick={(event) => event.stopPropagation()}
+                      onKeyDown={(event) => {
+                        if (event.key === 'Enter' || event.key === ' ') {
+                          event.preventDefault()
+                          event.stopPropagation()
+                        }
+                      }}>
+                      <MoreOutlined />
+                    </span>
+                  </Dropdown>
                 </button>
               </Dropdown>
             })}
           </div>
           </Dropdown>
-          <div className="files-hint">{selectedPaths.length ? `已选 ${selectedPaths.length} 项 · Ctrl/Shift+单击多选 · ` : ''}{entries.length} 项{listing?.truncated ? ' · 仅列出前 500 项' : ' · ↑ ↓ 切换 · Enter 打开 · 右键操作'}</div>
+          <div className="files-hint">{selectedPaths.length ? `已选 ${selectedPaths.length} 项 · Ctrl/Shift+单击多选 · ` : ''}{entries.length} 项{listing?.truncated ? ' · 仅列出前 500 项' : ' · ↑ ↓ 切换 · 右键或更多操作'}</div>
         </div>
         <div className="files-view">
           {!file ? (
@@ -401,8 +541,8 @@ function Browser({ sessionId, onReference }: Omit<Props, 'open'>) {
       />
       <Modal
         open={Boolean(operation)}
-        title={operation === 'move' ? `移动 ${selectedPaths.length} 项` : operation === 'rename' ? '重命名' : operation === 'create-file' ? '新建文件' : operation === 'create-directory' ? '新建文件夹' : ''}
-        okText={operation === 'move' ? '移动' : operation === 'rename' ? '重命名' : '创建'}
+        title={operation === 'rename' ? '重命名' : operation === 'create-file' ? '新建文件' : operation === 'create-directory' ? '新建文件夹' : ''}
+        okText={operation === 'rename' ? '重命名' : '创建'}
         cancelText="取消"
         confirmLoading={working}
         okButtonProps={{ disabled: !canSubmit }}
@@ -410,10 +550,22 @@ function Browser({ sessionId, onReference }: Omit<Props, 'open'>) {
         onCancel={() => setOperation(null)}
         onOk={() => void applyOperation()}
       >
-        <p>{operation === 'move' ? '输入工作区内目标目录的相对路径（根目录填 .）：' : operation === 'rename' ? '输入新的文件名或目录名：' : operation === 'create-file' ? '在当前目录创建一个空文件：' : '在当前目录创建文件夹：'}</p>
+        <p>{operation === 'rename' ? '输入新的文件名或目录名：' : operation === 'create-file' ? '在当前目录创建一个空文件：' : '在当前目录创建文件夹：'}</p>
         <Input ref={operationInput} value={operationValue} onChange={(event) => setOperationValue(event.target.value)}
           onPressEnter={(event) => { if (!event.nativeEvent.isComposing) void applyOperation() }} />
       </Modal>
+      <DirectoryPicker
+        open={moveOpen}
+        mode="workspace"
+        initialPath={current}
+        title={`移动 ${moveTargets.length} 项到…`}
+        hint="只能选择当前会话工作区内的文件夹"
+        confirmText="移动到此目录"
+        browseDirectories={browseWorkspaceDirectories}
+        onCancel={() => setMoveOpen(false)}
+        onConfirm={(path) => moveEntries(moveTargets, path)}
+        confirmErrorTitle="移动失败"
+      />
     </div>
   )
 }

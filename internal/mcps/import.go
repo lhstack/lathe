@@ -4,7 +4,7 @@
 // 「先全部校验、再一次性写盘」。半套写进配置文件比不写更糟：
 // 用户会以为导入成功，却不知道其中一条被悄悄丢掉了。
 //
-// 只写 JSON 文件（mcp.json / .mcp.json）：TOML 只读，理由见 edit.go。
+// 只写 JSON 文件（mcp.json / .lathe/mcp.json）：TOML 只读，理由见 edit.go。
 package mcps
 
 import (

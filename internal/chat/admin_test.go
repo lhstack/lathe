@@ -217,7 +217,7 @@ func writeSkillDir(t *testing.T, root, name, description, body string) {
 // TestGlobalScopeIgnoresProjectConfig 验证全局作用域不读任何项目的配置。
 //
 // 曾经管理接口无条件把空目录解析成「默认目录」，导致全局页也会去读
-// 那个项目的 .mcp.json：某个项目的配置错误会显示到全局页上，
+// 那个项目的 .lathe/mcp.json：某个项目的配置错误会显示到全局页上，
 // 而且全局页会列出本不存在的服务器。
 func TestGlobalScopeIgnoresProjectConfig(t *testing.T) {
 	ctx := context.Background()

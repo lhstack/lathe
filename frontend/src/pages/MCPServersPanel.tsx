@@ -24,7 +24,7 @@ import {
 } from '@ant-design/icons'
 import { backend, type MCPServerView, type MCPStatus, type MCPToolView } from '../api/backend'
 import type { ExtensionMode } from '../api/backend'
-import { OverrideSelect, useExtensionControls } from './ExtensionControls'
+import { ExtensionSelectionBar, OverrideSelect, runExtensionBatch, useExtensionControls, useExtensionSelection } from './ExtensionControls'
 import { actionError } from '../lib/errors'
 import { SCOPE_LABELS, TRANSPORT_LABELS, parseArgs, parsePairs } from './adminShared'
 
@@ -112,6 +112,14 @@ export default function MCPServersPanel({ workDir, lockScope, showWorkDir = fals
     workDir, scope: lockScope, section: 'mcp', disabled: busy || loading, setBusy, refresh,
   })
   const servers = useMemo(() => (status?.servers ?? []).filter(item => item.scope === source), [status, source])
+
+  const selectionKey = `${lockScope}:${workDir}:${source}`
+  const selection = useExtensionSelection(
+    servers,
+    selectionKey,
+    inherited ? server => !server.shadowed && server.defaultEnabled : undefined,
+  )
+  const selected = selection.selected
 
   const visibleNames = useMemo(() => new Set(servers.filter((item) => item.active).map((item) => item.name)), [servers])
 
@@ -239,11 +247,12 @@ export default function MCPServersPanel({ workDir, lockScope, showWorkDir = fals
   }
 
   const remove = (server: MCPServerView) => {
+    const scopeLabel = SCOPE_LABELS[server.scope] ?? server.scope
     modal.confirm({
-      title: `删除 MCP 服务器「${server.name}」`,
+      title: `删除${scopeLabel} MCP 服务器「${server.name}」`,
       content: (
         <Text style={{ fontSize: 12 }}>
-          只会从 {SCOPE_LABELS[server.scope] ?? server.scope}配置文件中移除这一条。
+          只会从 {scopeLabel}配置文件中移除这一条。
           若同名配置来自 TOML 文件，需要你手动编辑该文件。
         </Text>
       ),
@@ -269,6 +278,67 @@ export default function MCPServersPanel({ workDir, lockScope, showWorkDir = fals
       },
     })
   }
+  const runBatch = async (
+    targets: MCPServerView[],
+    label: string,
+    action: (server: MCPServerView) => Promise<void>,
+    retainNames: string[] = [],
+  ) => {
+    if (!targets.length) return
+    const failed = await runExtensionBatch(targets, label, action, setBusy, refresh)
+    selection.replace([...failed.map(item => item.name), ...retainNames])
+    if (!failed.length) {
+      message.success(`${label} ${targets.length} 个`)
+      return
+    }
+    message.error(`${label}完成：成功 ${targets.length - failed.length} 个，失败 ${failed.length} 个`)
+    failed.forEach(item => message.error(`${item.name}：${item.reason}`))
+  }
+
+  const batchToggle = async (enabled: boolean) => {
+    const targets = [...selected]
+    if (!targets.length) return
+    if (inherited) {
+      const ok = await save({ kind: 'server', names: targets.map(server => server.name), mode: enabled ? 'on' : 'off' })
+      if (ok) selection.replace([])
+      return
+    }
+    await runBatch(targets, enabled ? '开启 MCP 服务器' : '关闭 MCP 服务器', server =>
+      backend.setMCPServerEnabled(workDir, server.scope, server.name, enabled),
+    )
+  }
+
+  const batchDelete = () => {
+    const selectedTargets = [...selected]
+    const targets = selectedTargets.filter(server => !server.source.endsWith('.toml'))
+    const skipped = selectedTargets.filter(server => server.source.endsWith('.toml'))
+    if (!targets.length) {
+      message.warning('选中的 MCP 服务器来自 TOML，只能在配置文件中删除')
+      return
+    }
+    const scopeLabel = SCOPE_LABELS[targets[0].scope] ?? targets[0].scope
+    modal.confirm({
+      title: `删除${scopeLabel}中选中的 ${targets.length} 台 MCP 服务器？`,
+      content: (
+        <>
+          <div className="extension-delete-list">
+            {targets.map(server => <div key={server.name}><code>{server.name}</code></div>)}
+          </div>
+          <Text type="secondary">
+            将从 {scopeLabel} JSON 配置中删除。{skipped.length ? `另有 ${skipped.length} 台 TOML 服务器不会删除，请直接编辑 TOML 文件。` : ''}
+          </Text>
+        </>
+      ),
+      okText: '删除',
+      okButtonProps: { danger: true },
+      cancelText: '取消',
+      onOk: () => runBatch(targets, '删除 MCP 服务器', server =>
+        backend.deleteMCPServer(workDir, server.scope, server.name),
+        skipped.map(server => server.name),
+      ),
+    })
+  }
+
 
   return (
     <>
@@ -286,6 +356,7 @@ export default function MCPServersPanel({ workDir, lockScope, showWorkDir = fals
             size="small"
             icon={<ReloadOutlined />}
             loading={loading}
+            disabled={busy || loading}
             onClick={() => void refresh(true)}
           >
             重新连接
@@ -295,6 +366,7 @@ export default function MCPServersPanel({ workDir, lockScope, showWorkDir = fals
               size="small"
               type="primary"
               icon={<PlusOutlined />}
+              disabled={busy || loading}
               onClick={() => openCreate(lockScope)}
             >
               添加服务器
@@ -309,6 +381,27 @@ export default function MCPServersPanel({ workDir, lockScope, showWorkDir = fals
             <WarningOutlined /> 配置文件有问题：{item}
           </div>
         ))}
+        {selection.total > 0 && (
+          <ExtensionSelectionBar
+            total={selection.total}
+            selected={selected.length}
+            disabled={busy || loading}
+            onAll={checked => selection.choose(selection.available.map(server => server.name), checked)}
+            onClear={() => selection.replace([])}
+          >
+            <Button size="small" disabled={busy || loading || !selected.length} onClick={() => void batchToggle(true)}>批量开启</Button>
+            <Button size="small" disabled={busy || loading || !selected.length} onClick={() => void batchToggle(false)}>批量关闭</Button>
+            {inherited ? (
+              <Button size="small" disabled={busy || loading || !selected.length} onClick={() => void save({
+                kind: 'server', names: selected.map(server => server.name), mode: 'inherit',
+              }).then(ok => { if (ok) selection.replace([]) })}>批量跟随全局</Button>
+            ) : (
+              <Button size="small" danger disabled={busy || loading || !selected.some(server => !server.source.endsWith('.toml'))}
+                onClick={batchDelete}>批量删除</Button>
+            )}
+          </ExtensionSelectionBar>
+        )}
+
 
         {loading && !status ? (
           <div className="mcp-loading">
@@ -321,7 +414,7 @@ export default function MCPServersPanel({ workDir, lockScope, showWorkDir = fals
             style={{ marginTop: 40 }}
           >
             <Text style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-              全局配置写入 &lt;数据目录&gt;/mcp.json，项目配置写入 &lt;工作目录&gt;/.mcp.json。
+              全局配置写入 &lt;数据目录&gt;/mcp.json，项目配置写入 &lt;工作目录&gt;/.lathe/mcp.json。
               TOML 配置正文只读。同名服务器由项目配置优先，停用后也不回落到全局。
             </Text>
           </Empty>
@@ -334,6 +427,13 @@ export default function MCPServersPanel({ workDir, lockScope, showWorkDir = fals
               <div key={`${server.scope}-${server.name}`} className="mcp-row">
                 <div className="mcp-row-head">
                   <span className="mcp-row-name">
+                  <Checkbox
+                    className="extension-row-choice"
+                    aria-label={`选择 MCP 服务器 ${server.name}`}
+                    checked={selection.checked.has(server.name)}
+                    disabled={busy || loading || (inherited && !selection.isSelectable(server))}
+                    onChange={event => selection.choose([server.name], event.target.checked)}
+                  />
                     <ApiOutlined /> {server.name}
                   </span>
                   <Tag bordered={false} style={{ fontSize: 10.5 }}>
@@ -450,7 +550,7 @@ export default function MCPServersPanel({ workDir, lockScope, showWorkDir = fals
               <code>
                 {editing.scope === 'global'
                   ? '<数据目录>/mcp.json'
-                  : `${status?.workDir || '<工作目录>'}/.mcp.json`}
+                  : `${status?.workDir || workDir || '<工作目录>'}/.lathe/mcp.json`}
               </code>
               ，下一轮对话生效。
             </div>

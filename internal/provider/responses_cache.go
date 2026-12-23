@@ -70,24 +70,19 @@ func (m *responsesModel) configureCache(req *responses.ResponseNewParams) {
 	}
 	req.PromptCacheOptions.Mode = "implicit"
 	req.PromptCacheOptions.Ttl = ttl
-	// 隐式缓存之外，按完整内容块而不是估算 token 截断。保留系统前缀、最新用户输入、
-	// 最新工具结果（至多三个显式断点）。历史中未标记的文本也使用相同的内容数组形式。
-	var system, user *responses.EasyInputMessageParam
+	// instructions 是顶层字符串，不重复塞回 input。只给最新用户输入和工具结果标显式断点。
+	var user *responses.EasyInputMessageParam
 	var tool *responses.ResponseInputItemFunctionCallOutputParam
 	for _, entry := range req.Input.OfMediaInputItemList {
 		item := entry.OfResponseInputItemUnion
 		if item == nil {
 			continue
 		}
-		if msg := item.OfMessage; msg != nil && (msg.Role == "user" || msg.Role == "system") {
+		if msg := item.OfMessage; msg != nil && msg.Role == responses.EasyInputMessageRoleUser {
 			if msg.Content.OfString.Valid() {
 				msg.Content = responses.EasyInputMessageContentUnionParam{OfInputItemContentList: responses.ResponseInputMessageContentListParam{responses.ResponseInputContentParamOfInputText(msg.Content.OfString.Value)}}
 			}
-			if msg.Role == "user" {
-				user = msg
-			} else {
-				system = msg
-			}
+			user = msg
 		}
 		if out := item.OfFunctionCallOutput; out != nil {
 			if out.Output.OfString.Valid() {
@@ -98,14 +93,8 @@ func (m *responsesModel) configureCache(req *responses.ResponseNewParams) {
 			tool = out
 		}
 	}
-	for _, msg := range []*responses.EasyInputMessageParam{system, user} {
-		if msg == nil {
-			continue
-		}
-		parts := msg.Content.OfInputItemContentList
-		if len(parts) == 0 {
-			continue
-		}
+	if user != nil && len(user.Content.OfInputItemContentList) != 0 {
+		parts := user.Content.OfInputItemContentList
 		last := parts[len(parts)-1]
 		switch {
 		case last.OfInputText != nil:

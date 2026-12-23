@@ -185,7 +185,7 @@ func geminiClient(ctx context.Context, creds Credentials) (*genai.Client, error)
 		APIKey: creds.APIKey, Backend: genai.BackendGeminiAPI,
 		HTTPOptions: genai.HTTPOptions{BaseURL: base + "/", APIVersion: version},
 	}
-	cfg.HTTPClient = modelHTTPClient(config.ProtocolGemini, creds.WebSearch, http.DefaultTransport)
+	cfg.HTTPClient = modelHTTPClient(creds, creds.WebSearch, http.DefaultTransport)
 	client, err := genai.NewClient(ctx, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("provider: create Gemini client: %w", err)

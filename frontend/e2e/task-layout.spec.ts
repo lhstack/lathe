@@ -30,6 +30,72 @@ async function expectTimeline(reply: Locator, expected: (string | RegExp)[]) {
   await expect(reply.locator('.msg-role-line .msg-turn').filter({ hasText: /第 \d+ 轮/ })).toHaveCount(1)
 }
 
+test('web: phone subagent lists keep long labels, task progress and controls separate', async ({ page }, info) => {
+  await page.setViewportSize({ width: 320, height: 720 })
+  await page.goto('/e2e/app.html?fourTurns=1&transport=web')
+  await expect(page.locator('.msg-assistant')).toHaveCount(4)
+  const name = 'reviewer-with-a-very-long-name-for-this-project'
+  const run = { id: 'live', sessionId: 'e2e-session', originId: 'message-7', name, prompt: '检查变更：' + 'long-path/'.repeat(20),
+    status: 'running', revision: 1, startedAt: Date.now() - 3000 }
+  await page.evaluate(run => {
+    const api = window.__e2eHandlers
+    let agents = [
+      { id: 'review', name: run.name, description: '审查项目中的逻辑错误和性能问题。'.repeat(6), allowBash: true },
+      { id: 'docs', name: 'docs', description: '编写文档', allowBash: false },
+    ]
+    let enabled = ['review']
+    api.SessionSubAgents = async () => ({ agents, enabled })
+    api.SetSessionSubAgents = async (_, ids) => { enabled = ids as string[] }
+    api.DeleteSubAgent = async id => {
+      agents = agents.filter(agent => agent.id !== id)
+      enabled = enabled.filter(item => item !== id)
+    }
+    window.__e2eEmit('agent:subagent', run)
+  }, run)
+  await page.getByRole('button', { name: '打开会话状态面板' }).click()
+  const running = page.getByRole('region', { name: '运行中的子代理' })
+  const definitions = page.getByRole('region', { name: '子代理', exact: true })
+  const summary = running.locator('.subagent-link-meta')
+  await expect(summary).toHaveText(/等待输出\d+s/)
+  await page.evaluate(run => window.__e2eEmit('agent:subagent', { ...run, revision: 2, tools: [
+    { sessionId: run.sessionId, callId: 'r', index: 0, toolName: 'read', arguments: '{}', status: 'running' },
+  ] }), run)
+  await expect(summary).toContainText('正在调用 read')
+  await expect(running.locator('.bg-task-count')).toHaveText('1')
+  await expect(definitions.locator('.bg-task-count')).toHaveText('1/2')
+  await expect(definitions.getByRole('checkbox', { name: /Bash/ })).toBeChecked()
+  await running.screenshot({ path: info.outputPath('mobile-subagent-run.png'), animations: 'disabled' })
+  await definitions.screenshot({ path: info.outputPath('mobile-subagents.png'), animations: 'disabled' })
+  const layout = await page.locator('.context-panel-body').evaluate(panel => {
+    const clipped = ['.subagent-link-title strong', '.session-config-agent-name > span', '.session-config-agent-desc']
+      .every(selector => {
+        const label = panel.querySelector(selector)!
+        return label.scrollWidth > label.clientWidth && label.clientWidth > 40
+      })
+    const buttons = panel.querySelectorAll('.session-config-agent-head button, .subagent-link-row button')
+    return {
+      clipped,
+      touch: Array.from(buttons).every(button => button.clientWidth >= 40 && button.clientHeight >= 40),
+      overflow: [panel, ...panel.querySelectorAll('.session-config-agents, .session-config-agent-head, .subagent-links, .subagent-link')]
+        .filter(el => el.scrollWidth > el.clientWidth + 1).map(el => el.className),
+    }
+  })
+  expect(layout).toEqual({ clipped: true, touch: true, overflow: [] })
+  await definitions.getByRole('checkbox', { name: 'docs' }).check()
+  await expect(definitions.locator('.bg-task-count')).toHaveText('2/2')
+  await definitions.getByRole('button', { name: '删除子代理 docs' }).click()
+  const confirm = page.getByRole('dialog').filter({ hasText: '删除子代理「docs」' })
+  await confirm.getByRole('button', { name: /删\s*除/ }).click()
+  await expect(definitions.locator('.bg-task-count')).toHaveText('1/1')
+  await page.evaluate(run => window.__e2eEmit('agent:subagent', { ...run, revision: 3, content: '审查输出' }), run)
+  await expect(summary).toContainText('正在输出')
+  await running.getByRole('button', { name: /查看子代理/ }).click()
+  await expect(running).toBeHidden()
+  await expect(page.locator('[data-task-id="live"] .subagent-transcript')).toContainText('审查输出')
+  expect(await page.evaluate(() => window.__e2eCalls.filter(c => ['SetSessionSubAgents', 'DeleteSubAgent', 'StopSubagentTask'].includes(c.method))))
+    .toEqual([{ method: 'SetSessionSubAgents', args: ['e2e-session', ['review', 'docs']] }, { method: 'DeleteSubAgent', args: ['docs'] }])
+})
+
 for (const transport of ['wails', 'web']) {
   test(`${transport}: grouped searches and manual subagent cancellation stay independent`, async ({ page }, testInfo) => {
     const errors: string[] = []
@@ -85,12 +151,14 @@ for (const transport of ['wails', 'web']) {
     if (await expand.isVisible()) await expand.click()
     const cancel = page.getByRole('button', { name: '取消子代理 reviewer', exact: true })
     await expect(cancel).toBeVisible()
+    await expect(page.locator('.subagent-link-meta')).toContainText('第 96 次重试')
     await page.locator('.subagent-link-row').screenshot({ path: testInfo.outputPath('cancel-row.png') })
     await cancel.click()
     await expect(page.getByText(/测试取消失败，请重试/).first()).toBeVisible()
     await expect(cancel).toBeEnabled()
     await cancel.click()
     await expect(cancel).toBeDisabled()
+    await expect(page.locator('.subagent-link-status')).toHaveText('正在取消')
     await expect(header).toHaveAttribute('aria-expanded', 'false')
     await expect(header).toContainText('第 96 次重试')
     expect(await page.evaluate(() => window.__e2eCalls.filter(call => call.method === 'StopSubagentTask').map(call => call.args)))

@@ -20,6 +20,7 @@ import (
 
 	"lathe/internal/config"
 	"lathe/internal/mockmodel"
+	"lathe/internal/reqlog"
 	"lathe/internal/store"
 )
 
@@ -61,6 +62,11 @@ type Credentials struct {
 	// WebSearch 仅在本轮主模型请求中启用，不从模型能力自动推导。
 	WebSearch bool
 	ReadURL   bool
+	// PromptLogger 记录实际发给供应商的请求正文到独立的 prompts 日志。
+	// 只由宿主注入；未注入时不读取或保存请求正文。
+	PromptLogger    *reqlog.Logger
+	PromptSessionID string
+	PromptPurpose   string
 }
 
 func (c *Credentials) SetNativeTools(tools config.NativeTools) {
@@ -173,7 +179,7 @@ func newOpenAIChatModel(ctx context.Context, creds Credentials) (model.ToolCalli
 		Model:           creds.ModelName,
 		ReasoningEffort: effort,
 		ExtraFields:     make(map[string]any),
-		HTTPClient:      modelHTTPClient(config.ProtocolOpenAIChat, creds.WebSearch, http.DefaultTransport),
+		HTTPClient:      modelHTTPClient(creds, creds.WebSearch, http.DefaultTransport),
 	}
 	if creds.PromptCacheKey != "" {
 		cfg.ExtraFields["prompt_cache_key"] = creds.PromptCacheKey
@@ -221,7 +227,7 @@ func newAnthropicModel(ctx context.Context, creds Credentials) (model.ToolCallin
 	if baseURL := anthropicBaseURL(creds.BaseURL); baseURL != "" {
 		cfg.BaseURL = &baseURL
 	}
-	cfg.HTTPClient = modelHTTPClient(config.ProtocolAnthropic, creds.WebSearch, anthropicModelTransport{})
+	cfg.HTTPClient = modelHTTPClient(creds, creds.WebSearch, anthropicModelTransport{})
 	if level != "" && level != config.ReasoningNone {
 		cfg.AdditionalRequestFields = map[string]any{
 			"output_config": map[string]any{"effort": level},

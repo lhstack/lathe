@@ -181,6 +181,7 @@ func TestOpenAIChatRequestShapeUsesReasoningEffort(t *testing.T) {
 		t.Fatalf("new openai model: %v", err)
 	}
 	if _, err := cm.Generate(context.Background(), []*schema.Message{
+		schema.SystemMessage("仅回复 ok"),
 		schema.UserMessage("ping"),
 	}); err != nil {
 		t.Fatalf("generate: %v", err)
@@ -190,6 +191,10 @@ func TestOpenAIChatRequestShapeUsesReasoningEffort(t *testing.T) {
 	defer mu.Unlock()
 	if path != "/chat/completions" {
 		t.Fatalf("path = %q, want /chat/completions", path)
+	}
+	messages, _ := body["messages"].([]any)
+	if len(messages) != 2 || messages[0].(map[string]any)["role"] != "system" || messages[0].(map[string]any)["content"] != "仅回复 ok" {
+		t.Fatalf("unexpected Chat Completions messages: %v", messages)
 	}
 	if body["reasoning_effort"] != config.ReasoningHigh {
 		t.Fatalf("reasoning_effort = %v, want %s", body["reasoning_effort"], config.ReasoningHigh)

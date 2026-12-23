@@ -7,6 +7,7 @@ import (
 	"log"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/wailsapp/wails/v2/pkg/runtime"
@@ -1247,13 +1248,13 @@ func (a *App) ResizeTerminal(id string, cols, rows int) error {
 	return manager.Resize(id, cols, rows)
 }
 
-// PollTerminal reads newly emitted PTY output after a byte offset.
+// PollTerminal reads newly emitted PTY output, waiting briefly when the shell is idle.
 func (a *App) PollTerminal(id string, offset int64) (terminal.Snapshot, error) {
 	manager, err := a.terminalManager()
 	if err != nil {
 		return terminal.Snapshot{}, err
 	}
-	return manager.Poll(id, offset)
+	return manager.PollWait(id, offset, 500*time.Millisecond)
 }
 
 // StopTerminal closes one interactive shell.
@@ -1571,7 +1572,7 @@ func (a *App) chatService() (*chat.Service, error) {
 // resolveProjectDir 把前端传来的项目目录解析成实际使用值。
 //
 // 只在**项目作用域**调用：全局配置写在数据目录下，与工作目录无关。
-// 曾无条件解析，导致全局页也会去读默认目录的 .mcp.json，
+// 曾无条件解析，导致全局页也会去读默认目录的 .lathe/mcp.json，
 // 把某个项目的配置错误显示到全局页上。
 func (a *App) resolveProjectDir(workDir string) (string, error) {
 	trimmed := strings.TrimSpace(workDir)
@@ -1612,8 +1613,7 @@ func (a *App) ResetProjectOverrides(workDir, section string) error {
 
 // MCPStatus 返回某个工作目录下的 MCP 服务器、工具与故障。
 //
-// workDir 为空表示只看全局配置（不读任何项目的 .mcp.json）。
-// MCPStatus 返回某个工作目录下的 MCP 配置与运行状态。
+// workDir 为空表示只看全局配置（不读任何项目的 .lathe 目录）。
 //
 // retry 为 true 时清掉失败缓存重新探测，供界面的「重新连接」按钮使用。
 func (a *App) MCPStatus(workDir string, retry bool) (chat.MCPStatus, error) {

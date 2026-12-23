@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { EVENT_SUBAGENT, onEvent, type SubagentPayload, type SubagentRun } from '../api/events'
-import type { SubagentLink } from '../types/chat'
+import { subagentActivity, type SubagentLink } from '../types/chat'
 
 /** ChatPanel 按会话 ID 挂载。事件和挂载查询共用任务版本，不取决于主轮是否还在运行。 */
 export function useSubagentRuns(sessionId: string) {
@@ -18,10 +18,14 @@ export function useSubagentRuns(sessionId: string) {
       return updated
     })
     setLinks((current) => {
-      const found = current.some((link) => link.id === next.id)
-      if (next.removed || next.status !== 'running') return found ? current.filter((link) => link.id !== next.id) : current
-      if (found) return current
-      return [...current, { id: next.id, sessionId, name: next.name, prompt: next.prompt }]
+      const previous = current.find(link => link.id === next.id)
+      if (next.removed || next.status !== 'running') return previous ? current.filter(link => link.id !== next.id) : current
+      const activity = subagentActivity(next)
+      if (previous?.activity === activity && previous.startedAt === next.startedAt &&
+          previous.name === next.name && previous.prompt === next.prompt) return current
+      const link = { id: next.id, sessionId, name: next.name, prompt: next.prompt, startedAt: next.startedAt, activity }
+      if (!previous) return [...current, link]
+      return current.map((item) => item.id === next.id ? link : item)
     })
   }, [sessionId])
 

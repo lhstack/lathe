@@ -22,8 +22,8 @@ func responseInput(msg *schema.Message, persistent bool) ([]responses.ResponseMe
 		items = append(items, responses.ResponseMediaInputItemUnionParam{OfResponseInputItemUnion: &item})
 	}
 	switch msg.Role {
-	case schema.System, schema.User:
-		role := responses.EasyInputMessageRole(msg.Role)
+	case schema.User:
+		role := responses.EasyInputMessageRoleUser
 		if len(msg.UserInputMultiContent) == 0 {
 			add(responses.ResponseInputItemParamOfMessage(msg.Content, role))
 			return items, nil
@@ -34,7 +34,7 @@ func responseInput(msg *schema.Message, persistent bool) ([]responses.ResponseMe
 				parts = append(parts, responses.ResponseInputContentParamOfInputText(part.Text))
 				continue
 			}
-			if part.Type == schema.ChatMessagePartTypeAudioURL && msg.Role == schema.User {
+			if part.Type == schema.ChatMessagePartTypeAudioURL {
 				audio, err := responseAudio(part.Audio)
 				if err != nil {
 					return nil, err

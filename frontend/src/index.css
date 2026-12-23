@@ -69,6 +69,7 @@
   --thread-bubble: min(78%, 620px);
 
   --mono: 'Cascadia Code', 'JetBrains Mono', Consolas, 'Courier New', monospace;
+  --terminal-mono: ui-monospace, 'SFMono-Regular', 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace;
 
   /* 阴影 */
 }
@@ -3830,33 +3831,23 @@ button.dir-picker-crumb:hover {
 
 /* ---------- 会话配置：子代理 / 后台任务 ---------- */
 
-.session-config-agents {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  margin-top: 6px;
-  /* 子代理条目更高（名称 + 描述 + 模型），
-   * 上限按「约 3 条可见」定，超出在区块内滚动。 */
-  max-height: 176px;
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  min-height: 0;
-}
-
-.session-config-agent {
-  padding: 6px 8px;
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-sm);
-  background: var(--bg-panel);
-}
+.context-head .subagent-create { margin-left: auto; }
+.session-config-agent { padding: 4px 5px 4px 8px; }
+.session-config-agent.enabled,
+.subagent-link-row { background: var(--accent-soft); }
+.session-config-agent + .session-config-agent,
+.subagent-link-row + .subagent-link-row { border-top: 1px solid var(--border-subtle); }
+.session-config-agent:is(:hover, :focus-within),
+.subagent-link-row:is(:hover, :focus-within) { background: var(--bg-hover); }
 
 .session-config-agent-head {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 2px;
 }
 
 .session-config-agent-head .ant-checkbox-wrapper {
+  flex: 1;
   min-width: 0;
   align-items: center;
 }
@@ -3867,85 +3858,78 @@ button.dir-picker-crumb:hover {
 }
 
 .session-config-agent-name {
-  display: block;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  display: flex;
+  align-items: center;
   font-size: 12px;
   font-family: var(--mono);
   line-height: 20px;
 }
 
-.session-config-agent-head .ant-btn {
-  flex: none;
-  padding-inline: 4px;
-  height: 20px;
-  font-size: 11px;
-  line-height: 1;
+.session-config-agent-name > span:first-child,
+.session-config-agent-desc,
+.subagent-link-title strong,
+.subagent-link-meta > span:first-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-.session-config-agent-head .ant-btn:first-of-type {
-  margin-left: auto;
+.session-config-bash {
+  flex: none;
+  color: var(--warning);
+  white-space: pre;
+  font-size: 11px;
 }
 
 .session-config-agent-desc {
-  margin-top: 3px;
-  padding-left: 24px;
+  margin: 0 4px 2px 24px;
   font-size: 11px;
   line-height: 1.5;
   color: var(--text-muted);
 }
 
-.subagent-links {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  margin-top: 6px;
-  max-height: 168px;
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  min-height: 0;
-}
-
+/* 主按钮定位到对话中的任务卡，取消是并列操作，互不触发。 */
 .subagent-link-row {
   display: flex;
   align-items: center;
-  gap: 4px;
-  flex: none;
+  gap: 2px;
+  padding-right: 5px;
   min-width: 0;
-}
-
-.subagent-link-row .subagent-cancel {
-  flex: none;
-  font-size: 12px;
 }
 
 .subagent-link {
   flex: 1 1 0;
   min-width: 0;
+  min-height: 58px;
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 7px 8px;
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-sm);
-  background: var(--bg-panel);
+  padding: 8px;
+  border: none;
+  background: transparent;
   color: var(--accent);
   font-size: 12px;
   text-align: left;
   cursor: pointer;
 }
-.subagent-link:hover { background: var(--bg-hover); }
-.subagent-link > span:nth-child(2) { flex: 1; min-width: 0; }
-.subagent-link strong,
-.subagent-link > span > span {
-  display: block;
-  color: var(--text-secondary);
+.subagent-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.subagent-link-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.subagent-link-title { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.subagent-link-title strong { flex: 1; color: var(--text-primary); font-weight: 600; }
+.subagent-link-status { flex: none; color: var(--accent); font-size: 11px; white-space: nowrap; }
+.subagent-link-prompt {
+  display: -webkit-box;
   overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
+  overflow-wrap: anywhere;
+  color: var(--text-secondary);
+  line-height: 1.4;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
 }
-.subagent-link strong { color: var(--text-primary); font-weight: 500; }
+.subagent-link-meta { display: flex; align-items: center; gap: 8px; min-width: 0; color: var(--text-muted); font-size: 10.5px; }
+.subagent-link-meta > span:first-child { flex: 1; }
+.subagent-link-meta > span:last-child { flex: none; font-variant-numeric: tabular-nums; }
 
 .bg-task-count {
   padding: 0 5px;
@@ -3956,7 +3940,8 @@ button.dir-picker-crumb:hover {
   line-height: 16px;
 }
 
-/* 一行一条任务，只有命令列可收缩。输出只在详情里挂载。 */
+.session-config-agents,
+.subagent-links,
 .bg-tasks {
   list-style: none;
   margin: 0;
@@ -3969,7 +3954,10 @@ button.dir-picker-crumb:hover {
   border-radius: var(--radius-sm);
   background: var(--bg-panel);
 }
+.session-config-agents { margin-top: 6px; max-height: 180px; }
+.subagent-links { max-height: 220px; }
 
+/* 一行一条后台命令，只有命令列可收缩。输出只在详情里挂载。 */
 .bg-task {
   display: grid;
   grid-template-columns: 16px minmax(0, 1fr) auto;
@@ -4007,8 +3995,11 @@ button.dir-picker-crumb:hover {
 }
 
 .bg-task-actions { display: flex; gap: 2px; }
+.session-config-agent-head .icon-btn,
+.subagent-link-row .icon-btn,
 .bg-task-actions .icon-btn,
 .bg-task-detail .icon-btn {
+  flex: none;
   width: 24px;
   height: 24px;
   font-size: 14px;
@@ -4120,6 +4111,7 @@ button.dir-picker-crumb:hover {
 .filesystem-head .page-title { font-size: 17px; color: var(--text-primary); }
 .filesystem-head .page-sub { color: var(--text-muted); }
 .filesystem-pathbar { flex: none; display: flex; align-items: center; gap: 8px; padding: 12px 22px 10px; background: var(--bg-panel); }
+.filesystem-pathbar.is-drop-target { outline: 1px solid var(--accent); outline-offset: -2px; background: var(--accent-soft); }
 .filesystem-pathbar .ant-input { flex: 0 1 380px; height: 30px; border-radius: 7px; border-color: var(--border-default); background: var(--bg-input); color: var(--text-primary); font-family: var(--font-mono, monospace); font-size: 11px; }
 .filesystem-pathbar .ant-input::placeholder { color: var(--text-muted); }
 .filesystem-pathbar .ant-btn { height: 30px; border-radius: 7px; }
@@ -4140,6 +4132,8 @@ button.dir-picker-crumb:hover {
 .filesystem-table.is-empty .ant-table-tbody > tr.ant-table-placeholder { display: none; }
 .filesystem-table .ant-table-tbody > tr:hover > td { background: var(--bg-hover) !important; }
 .filesystem-table .ant-table-tbody > tr.ant-table-row-selected > td { background: var(--accent-soft) !important; }
+.filesystem-table .ant-table-tbody > tr.fs-drop-target > td { background: var(--accent-soft) !important; outline: 1px solid color-mix(in srgb, var(--accent) 42%, transparent); outline-offset: -1px; }
+.filesystem-table .ant-table-tbody > tr.fs-dragging { opacity: 0.48; }
 .filesystem-table .ant-table-selection-column { padding-left: 8px !important; padding-right: 6px !important; }
 .filesystem-table .ant-checkbox-inner { width: 14px; height: 14px; border-color: var(--border-strong); border-radius: 4px; background: var(--bg-input); }
 .fs-name-cell { display: flex; align-items: center; gap: 8px; min-width: 0; }
@@ -4176,9 +4170,34 @@ button.dir-picker-crumb:hover {
 .terminal-pane { background: var(--bg-root); }
 .terminal-pane .page-head { background: var(--bg-panel); }
 .terminal-subtitle { display: block; max-width: min(70vw, 900px); }
-.terminal-host { flex: 1; min-width: 0; min-height: 0; padding: 10px 12px; overflow: hidden; background: var(--bg-root); }
-.terminal-host .xterm { height: 100%; }
-.terminal-status { position: absolute; right: 20px; bottom: 38px; color: var(--text-muted); font-size: 11px; }
+.terminal-host {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  /* FitAddon 直接读取宿主宽高，留白放在测量区域外，避免多算行列。 */
+  margin: 12px;
+  overflow: hidden;
+  background: var(--bg-root);
+}
+.terminal-host .xterm {
+  width: 100%;
+  height: 100%;
+  font-family: var(--terminal-mono);
+  font-size: 12px;
+  line-height: 1.2;
+}
+.terminal-host .xterm .xterm-viewport {
+  /* 整行排版后的剩余区域也要跟随终端主题，不能露出默认黑底。 */
+  background-color: var(--bg-root);
+  overflow-y: auto;
+}
+.terminal-status {
+  flex: none;
+  min-height: 22px;
+  padding: 0 14px 4px;
+  color: var(--text-muted);
+  font: 11px/18px var(--terminal-mono);
+}
 
 /* ---------- 本会话文件浏览 ---------- */
 
@@ -4339,7 +4358,24 @@ button.dir-picker-crumb:hover {
 }
 
 .files-row:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+.files-row[draggable='true'] { cursor: grab; }
+.files-row[draggable='true']:active { cursor: grabbing; }
+.files-row.dragging { opacity: 0.48; }
 .files-row > .anticon-right { font-size: 10px; color: var(--text-muted); }
+.files-more {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  margin-inline-start: auto;
+  border-radius: var(--radius-sm);
+  color: var(--text-muted);
+  opacity: 0;
+}
+.files-row:hover .files-more, .files-row:focus-within .files-more { opacity: 1; }
+.files-more:hover { color: var(--text-primary); background: var(--bg-hover); }
 .files-icon { flex: none; font-size: 16px; }
 .files-icon.folder { color: var(--file-icon-folder); }
 .files-icon.image { color: var(--success); }
@@ -5614,6 +5650,24 @@ code.detail-value {
   color: var(--text-secondary);
 }
 
+.extension-selection-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px 8px;
+  padding: 5px 0 8px;
+}
+.extension-selection-count { font-size: 11.5px; color: var(--text-secondary); }
+.extension-selection-actions { display: flex; flex-wrap: wrap; gap: 5px; margin-inline-start: auto; }
+.extension-row-choice { flex: 0 0 auto; margin-inline-end: 1px; }
+.extension-delete-list {
+  max-height: min(32vh, 240px);
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  margin-bottom: 10px;
+  font-size: 12px;
+}
+
 .extension-tabs, .mcp-tool-actions {
   display: flex;
   flex-wrap: wrap;
@@ -5981,6 +6035,11 @@ code.detail-value {
   min-height: 0;
 }
 
+/* rc-image 把拖动位移写在图片本身；仅拖动时取消缓动，松手后保留回弹和缩放过渡。 */
+.ant-image-preview-root .ant-image-preview-moving .ant-image-preview-img {
+  transition-duration: 0s;
+}
+
 .preview-actions {
   display: flex;
   align-items: center;
@@ -6043,7 +6102,6 @@ code.detail-value {
 .rail { overflow-y: auto; }
 .rail-btn, .rail-brand { flex: none; }
 .terminal-pane { position: relative; }
-.terminal-status { bottom: 10px; }
 
 /* The management page responds to available pane width, not device type. */
 @container (max-width: 800px) {
@@ -6121,10 +6179,22 @@ code.detail-value {
 .skill-create-fields label { display: grid; gap: 4px; }
 .skill-create-fields textarea, .skill-editor-content textarea { font-family: var(--mono); }
 .skill-editor { display: flex; flex-direction: column; min-width: 0; gap: 8px; }
+.skill-editor-modal-title { display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0; padding-inline-end: 52px; box-sizing: border-box; }
+.skill-editor-modal-title-text { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.skill-editor-modal-title-actions { display: flex; flex: 0 0 auto; align-items: center; gap: 4px; }
+.skill-editor-modal-title-actions .ant-btn,
+.skill-editor-tree-actions .ant-btn,
+.skill-editor-footer .ant-btn {
+  flex: 0 0 32px;
+  width: 32px;
+  min-width: 32px;
+  height: 32px;
+  padding: 0;
+}
 .skill-editor-toolbar, .skill-editor-tree-actions, .skill-editor-footer { display: flex; gap: 6px; align-items: center; }
-.skill-editor-toolbar code { flex: 1; min-width: 0; overflow-wrap: anywhere; }
-.skill-editor-toolbar > [role='status'] { color: var(--warning); font-size: 12px; }
-.skill-editor-tree-toggle.ant-btn { display: none; }
+.skill-editor-selection { flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; }
+.skill-editor-selection code { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.skill-editor-selection > [role='status'] { color: var(--warning); font-size: 12px; }
 .skill-editor-layout {
   display: grid;
   grid-template-columns: minmax(215px, 27%) minmax(0, 1fr);
@@ -6132,6 +6202,8 @@ code.detail-value {
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-sm);
 }
+.skill-editor-layout.tree-hidden { grid-template-columns: minmax(0, 1fr); }
+.skill-editor-layout.tree-hidden .skill-editor-sidebar { display: none; }
 .skill-editor-sidebar { min-width: 0; min-height: 0; overflow: auto; border-inline-end: 1px solid var(--border-subtle); }
 .skill-editor-tree-actions { position: sticky; top: 0; z-index: 1; background: var(--bg-panel); padding: 6px; flex-wrap: wrap; }
 .skill-editor-sidebar .ant-tree { padding: 4px; background: transparent; }
@@ -6144,18 +6216,35 @@ code.detail-value {
 .skill-editor-footer { justify-content: flex-end; margin-top: auto; flex-wrap: wrap; }
 
 @media (max-width: 600px) {
-  .skill-editor-modal .ant-modal-content { padding: 14px 12px; }
-  .skill-editor-modal .ant-modal-title { padding-inline-end: 28px; }
-  .skill-editor-tree-toggle.ant-btn { display: inline-flex; }
-  .skill-editor-toolbar { flex-wrap: wrap; }
-  .skill-editor-toolbar code { order: 1; flex-basis: 100%; }
-  .skill-editor-toolbar > [role='status'] { flex: 1; }
-  .skill-editor-layout { display: flex; flex-direction: column; height: max(200px, min(62dvh, var(--app-viewport-height, 100dvh) - 180px)); }
-  .skill-editor-sidebar { display: none; flex: 0 1 auto; max-height: min(166px, 30%); border-inline-end: none; border-bottom: 1px solid var(--border-subtle); }
+  .skill-editor-modal .ant-modal-content { padding: 12px 10px; }
+  .skill-editor-modal .ant-modal-title { padding-inline-end: 0; min-width: 0; overflow: hidden; }
+  .skill-editor-modal-title { gap: 4px; padding-inline-end: 52px; }
+  .skill-editor-modal-title-actions { gap: 2px; }
+  .skill-editor-modal-title-actions .ant-btn,
+  .skill-editor-tree-actions .ant-btn,
+  .skill-editor-footer .ant-btn {
+    flex-basis: 32px;
+    width: 32px;
+    min-width: 32px;
+    height: 32px;
+    min-height: 32px;
+  }
+  .skill-editor-toolbar {
+    padding-block: 3px;
+  }
+  .skill-editor-selection { flex-basis: 100%; }
+  .skill-editor-selection code { line-height: 1.4; max-height: 2.8em; overflow: auto; }
+  .skill-editor-layout { display: flex; flex-direction: column; height: min(72dvh, calc(var(--app-viewport-height, 100dvh) - 132px)); min-height: 230px; }
+  .skill-editor-sidebar { display: none; flex: 0 1 auto; max-height: clamp(104px, 38%, 220px); border-inline-end: none; border-bottom: 1px solid var(--border-subtle); }
   .skill-editor-sidebar.visible { display: block; }
-  .skill-editor-content { flex: 1 1 0; }
-  .skill-editor .ant-btn { min-height: 36px; }
-  .skill-editor-content textarea.ant-input, .skill-create-fields textarea.ant-input, .skill-create-fields input.ant-input { font-size: 16px; }
+  .skill-editor-sidebar .ant-tree-node-content-wrapper { min-height: 40px; align-items: center; }
+  .skill-editor-sidebar .ant-tree-switcher { min-height: 40px; line-height: 40px; }
+  .skill-editor-content { flex: 1 1 0; padding: 6px; }
+  .skill-editor-footer { padding-bottom: env(safe-area-inset-bottom); }
+  .skill-editor-content textarea.ant-input, .skill-create-fields textarea.ant-input, .skill-create-fields input.ant-input { font-size: 16px; line-height: 1.5; }
+  .msg-task-head { min-height: 44px; }
+  .subagent-activity { order: 5; flex-basis: 100%; max-width: none; padding-left: 24px; }
+  .subagent-transcript { max-height: min(54dvh, 420px); }
 }
 
 @container (max-width: 680px) {
@@ -6224,6 +6313,9 @@ code.detail-value {
   .ant-drawer .ant-drawer-content-wrapper { max-width: 100%; max-height: 100%; }
   .ant-drawer.ant-drawer-open { bottom: auto; height: var(--app-viewport-height, 100dvh); }
   .context-toggle-btn, .sidebar .icon-btn { width: 32px; height: 32px; }
+  .context-head .subagent-create, .session-config-agent-head .ant-checkbox-wrapper { min-height: 40px; }
+  .session-config-agent-head .icon-btn, .subagent-link-row .icon-btn { width: 40px; height: 40px; font-size: 16px; }
+  .subagent-link { min-height: 64px; }
   .bg-task { padding-block: 3px; }
   .bg-task-actions .icon-btn, .bg-task-detail .icon-btn { width: 34px; height: 34px; font-size: 16px; }
   .bg-task-label { min-height: 34px; }
@@ -6234,6 +6326,7 @@ code.detail-value {
   .dir-group-action { opacity: 1; }
   .settings-body { grid-template-columns: minmax(0, 1fr); }
   .filesystem-table .fs-more { opacity: 1; width: 34px; height: 36px; }
+  .files-more { opacity: 1; width: 36px; height: 36px; font-size: 16px; }
   .filesystem-table .fs-entry-name small { display: block; color: var(--text-muted); font-weight: 400; }
   .filesystem-table .ant-table-tbody > tr > td { padding-inline: 5px; }
   .filesystem-context-menu { max-height: calc(100dvh - 16px); overflow: auto; }
@@ -6333,6 +6426,10 @@ code.detail-value {
   .settings-enum-row { align-items: flex-start; }
   .settings-actions, .settings-card .ant-space { flex-wrap: wrap; }
   .settings-card :is(.ant-space-item, .ant-input-number-group-wrapper, .ant-select) { min-width: 0; max-width: 100%; }
+  .extension-selection-bar { align-items: flex-start; }
+  .extension-selection-actions { flex: 1 1 100%; margin-inline-start: 0; }
+  .extension-selection-actions .ant-btn { flex: 1 1 104px; min-width: 0; }
+
 
   .mcp-row-head,
   .skill-row-head { flex-wrap: wrap; }
@@ -6401,8 +6498,7 @@ code.detail-value {
   .tasks-head { flex-wrap: wrap; }
   .tasks-records { min-width: 0; }
   .task-record-head { flex-wrap: wrap; }
-  .terminal-host { padding: 6px; }
-  .terminal-status { right: 10px; bottom: 8px; }
+  .terminal-host { margin: 6px; }
   .ant-modal .ant-space,
   .ant-modal .ant-space-item { min-width: 0; max-width: 100%; }
   .ant-modal .ant-input,
@@ -6662,3 +6758,5 @@ code.detail-value {
 .pdf-page { max-width: 100%; height: auto; background: #fff; box-shadow: 0 2px 12px rgba(0,0,0,.35); }
 .docx-preview { max-height: 70vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; padding: 20px; color: var(--text-primary); background: var(--bg-panel); font: 13px/1.7 sans-serif; }
 .files-row.multi-selected { background: var(--accent-soft); outline: 1px solid color-mix(in srgb, var(--accent) 42%, transparent); }
+.files-path.drop-target { border-radius: var(--radius-xs); outline: 1px solid var(--accent); background: var(--accent-soft); }
+.files-row.drop-target { background: var(--accent-soft); outline: 1px solid var(--accent); outline-offset: -1px; }

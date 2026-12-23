@@ -47,7 +47,7 @@ test('global skill creation opens a directory editor with independent drafts and
   await create.getByRole('textbox', { name: 'SKILL.md' }).fill(entry)
   await create.getByRole('button', { name: '创建并编辑' }).click()
   const editor = page.getByRole('dialog', { name: '编辑技能目录「release-pack」' })
-  const tree = editor.getByRole('complementary', { name: '技能文件树' })
+  const tree = editor.getByRole('complementary', { name: '技能文件列表' })
   const field = editor.getByRole('textbox', { name: '文件内容' })
   await expect(field).toHaveValue(entry)
   await field.fill(entry + '保留入口草稿\n')
@@ -90,7 +90,7 @@ test('global skill creation opens a directory editor with independent drafts and
     ])
 })
 
-test('project skill editor fits a phone and retains a draft after a failed save', async ({ page }) => {
+test('project skill editor fits a phone and retains a draft after a failed save', async ({ page }, info) => {
   await openApp(page, 'web')
   await page.evaluate(() => {
     const api = window.__e2eHandlers
@@ -118,26 +118,51 @@ test('project skill editor fits a phone and retains a draft after a failed save'
   await page.setViewportSize({ width: 320, height: 720 })
   await page.getByRole('button', { name: '编辑技能 local-skill' }).click()
   const editor = page.getByRole('dialog', { name: '编辑技能目录「imported-pack」' })
-  const tree = editor.getByRole('complementary')
+  const tree = editor.getByRole('complementary', { name: '技能文件列表' })
   const field = editor.getByRole('textbox', { name: '文件内容' })
   await tree.getByText('guide.md').click()
   await expect(tree).toBeHidden()
   await expect(field).toHaveValue('# guide.md\n')
+  const chooseFile = editor.getByRole('button', { name: '选择文件' })
+  await chooseFile.click()
+  await expect(tree).toBeVisible()
+  await expect(editor.locator('.skill-editor-tree-toggle')).toHaveAttribute('aria-expanded', 'true')
+  await editor.screenshot({ path: info.outputPath('mobile-files.png'), animations: 'disabled' })
+  await editor.getByRole('button', { name: '收起文件列表' }).click()
+  await expect(tree).toBeHidden()
+  await expect(chooseFile).toHaveAttribute('aria-expanded', 'false')
   await field.fill('# 编辑后的说明\n')
+  await expect(editor.locator('.skill-editor-selection code')).toHaveText('guide.md')
+  await expect(editor.getByRole('status')).toHaveText('1 个未保存')
+  await editor.screenshot({ path: info.outputPath('mobile-draft.png'), animations: 'disabled' })
   const save = editor.getByRole('button', { name: '保存文件' })
   await save.click()
   await expect(page.getByText(/保存技能文件失败/)).toBeVisible()
   await expect(field).toHaveValue('# 编辑后的说明\n')
-  const bounds = await editor.evaluate(modal => ({
-    left: modal.getBoundingClientRect().left, right: modal.getBoundingClientRect().right,
-    overflow: Array.from(modal.querySelectorAll('.skill-editor, .skill-editor-toolbar, .skill-editor-layout, .skill-editor-content'))
-      .map(el => el.scrollWidth - el.clientWidth),
-  }))
+  const bounds = await editor.evaluate(modal => {
+    const field = modal.querySelector('.skill-editor-content textarea')!.getBoundingClientRect()
+    const title = modal.querySelector<HTMLElement>('.skill-editor-modal-title-text')!
+    const save = modal.querySelector('.skill-editor-save')!.getBoundingClientRect()
+    const fileToggle = modal.querySelector('.skill-editor-tree-toggle')!.getBoundingClientRect()
+    return {
+      left: modal.getBoundingClientRect().left, right: modal.getBoundingClientRect().right,
+      fieldWidth: field.width, fieldHeight: field.height, saveHeight: save.height, fileToggleHeight: fileToggle.height,
+      overflow: Array.from(modal.querySelectorAll('.skill-editor, .skill-editor-toolbar, .skill-editor-layout, .skill-editor-content'))
+        .map(el => el.scrollWidth - el.clientWidth),
+      titleSingleLine: title.scrollHeight <= title.clientHeight + 1,
+    }
+  })
   expect(bounds.left).toBeGreaterThanOrEqual(0)
   expect(bounds.right).toBeLessThanOrEqual(320)
+  expect(bounds.fieldWidth).toBeGreaterThan(220)
+  expect(bounds.fieldHeight).toBeGreaterThan(180)
+  expect(bounds.saveHeight).toBeGreaterThanOrEqual(32)
+  expect(bounds.fileToggleHeight).toBeGreaterThanOrEqual(32)
+  expect(bounds.titleSingleLine).toBe(true)
   expect(Math.max(...bounds.overflow)).toBeLessThanOrEqual(1)
   await save.click()
   await expect(save).toBeDisabled()
+  await expect(editor.getByRole('status')).toBeEmpty()
   expect(await page.evaluate(() => window.__e2eCalls.filter(c => c.method === 'SaveSkillFile').map(c => c.args)))
     .toEqual(Array(2).fill(['/workspace/e2e', 'project', 'imported-pack', 'guide.md', '# 编辑后的说明\n', 'r1']))
 })

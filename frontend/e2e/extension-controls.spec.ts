@@ -163,3 +163,78 @@ for (const transport of ['web', 'wails'] as const) {
     expect(await page.locator('.project-config-drawer').evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
   })
 }
+
+for (const transport of ['web', 'wails'] as const) {
+  test(`extension batch actions ${transport}: retain failures and skip TOML deletion`, async ({ page }) => {
+    await open(page, transport)
+    await page.evaluate(() => {
+      const api = window.__e2eHandlers
+      let servers = [
+        { name: 'batch-json-a', transport: 'stdio', command: 'node', args: ['a.js'], url: '', scope: 'global', source: 'global', enabled: true, defaultEnabled: true, mode: 'inherit', shadowed: false, active: true, envKeys: [], headerKeys: [] },
+        { name: 'batch-json-b', transport: 'stdio', command: 'node', args: ['b.js'], url: '', scope: 'global', source: 'global', enabled: true, defaultEnabled: true, mode: 'inherit', shadowed: false, active: true, envKeys: [], headerKeys: [] },
+        { name: 'batch-toml', transport: 'stdio', command: 'node', args: ['toml.js'], url: '', scope: 'global', source: '/tmp/mcp.toml', enabled: true, defaultEnabled: true, mode: 'inherit', shadowed: false, active: true, envKeys: [], headerKeys: [] },
+      ]
+      let skills = [
+        { name: 'batch-skill-a', directory: 'batch-skill-a', description: '批量测试 A', body: '# A', scope: 'global', path: '/tmp/skills/batch-skill-a/SKILL.md', enabled: true, defaultEnabled: true, mode: 'inherit', active: true },
+        { name: 'batch-skill-b', directory: 'batch-skill-b', description: '批量测试 B', body: '# B', scope: 'global', path: '/tmp/skills/batch-skill-b/SKILL.md', enabled: true, defaultEnabled: true, mode: 'inherit', active: true },
+      ]
+      api.MCPStatus = async dir => ({ workDir: String(dir), servers: servers.map(item => ({ ...item })), tools: [], failures: {}, configErrors: [] })
+      api.SetMCPServerEnabled = async (_, _scope, name, enabled) => {
+        if (name === 'batch-json-b' && !enabled) throw new Error('模拟单项失败')
+        servers = servers.map(item => item.name === name ? { ...item, enabled, active: enabled } : item)
+      }
+      api.DeleteMCPServer = async (_, _scope, name) => { servers = servers.filter(item => item.name !== name) }
+      api.SkillStatus = async dir => ({ workDir: String(dir), globalDir: '/tmp/skills', projectDir: '', skills: skills.map(item => ({ ...item })), errors: [] })
+      api.SetSkillEnabled = async (_, _scope, name, enabled) => {
+        skills = skills.map(item => item.name === name ? { ...item, enabled } : item)
+      }
+      api.DeleteSkill = async (_, _scope, name) => { skills = skills.filter(item => item.name !== name) }
+    })
+
+    await page.getByRole('button', { name: 'MCP（全局）', exact: true }).click()
+    const mcpBody = page.locator('.mcp-body')
+    await expect(mcpBody.locator('.mcp-row')).toHaveCount(3)
+    await mcpBody.getByRole('checkbox', { name: '全选' }).check()
+    await expect(mcpBody.locator('.extension-selection-count')).toHaveText('已选 3 个')
+    await mcpBody.getByRole('button', { name: '批量关闭', exact: true }).click()
+    await expect.poll(() => page.evaluate(() => window.__e2eCalls.filter(call => call.method === 'SetMCPServerEnabled').map(call => call.args))).toEqual([
+      ['', 'global', 'batch-json-a', false],
+      ['', 'global', 'batch-json-b', false],
+      ['', 'global', 'batch-toml', false],
+    ])
+    await expect(mcpBody.locator('.extension-selection-count')).toHaveText('已选 1 个')
+
+    await mcpBody.getByRole('checkbox', { name: '全选' }).check()
+    await mcpBody.getByRole('button', { name: '批量删除', exact: true }).click()
+    const mcpConfirm = page.getByRole('dialog').filter({ hasText: '删除全局中选中的 2 台 MCP 服务器？' })
+    await mcpConfirm.getByRole('button', { name: /删\s*除/ }).click()
+    await expect(mcpBody.locator('.mcp-row')).toHaveCount(1)
+    await expect(mcpBody.locator('.mcp-row')).toContainText('batch-toml')
+    await expect(mcpBody.locator('.extension-selection-count')).toHaveText('已选 1 个')
+    await expect(mcpBody.getByRole('button', { name: '批量删除', exact: true })).toBeDisabled()
+    await expect.poll(() => page.evaluate(() => window.__e2eCalls.filter(call => call.method === 'DeleteMCPServer').map(call => call.args))).toEqual([
+      ['', 'global', 'batch-json-a'],
+      ['', 'global', 'batch-json-b'],
+    ])
+
+    await page.getByRole('button', { name: '技能（全局）', exact: true }).click()
+    const skillsBody = page.locator('.skills-body')
+    await expect(skillsBody.locator('.skill-row')).toHaveCount(2)
+    await skillsBody.getByRole('checkbox', { name: '全选' }).check()
+    await skillsBody.getByRole('button', { name: '批量关闭', exact: true }).click()
+    await expect.poll(() => page.evaluate(() => window.__e2eCalls.filter(call => call.method === 'SetSkillEnabled').map(call => call.args))).toEqual([
+      ['', 'global', 'batch-skill-a', false],
+      ['', 'global', 'batch-skill-b', false],
+    ])
+    await expect(skillsBody.locator('.extension-selection-count')).toHaveText('已选 0 个')
+    await skillsBody.getByRole('checkbox', { name: '全选' }).check()
+    await skillsBody.getByRole('button', { name: '批量删除', exact: true }).click()
+    const skillConfirm = page.getByRole('dialog').filter({ hasText: '删除全局中选中的 2 个技能？' })
+    await skillConfirm.getByRole('button', { name: /删\s*除/ }).click()
+    await expect(skillsBody.locator('.skill-row')).toHaveCount(0)
+    await expect.poll(() => page.evaluate(() => window.__e2eCalls.filter(call => call.method === 'DeleteSkill').map(call => call.args))).toEqual([
+      ['', 'global', 'batch-skill-a'],
+      ['', 'global', 'batch-skill-b'],
+    ])
+  })
+}

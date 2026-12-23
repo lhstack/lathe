@@ -3,7 +3,7 @@
 // 配置只读本项目自己的目录，不读取 ~/.claude 或 ~/.codex：
 //   - 全局：<dataDir>/mcp.json（Claude Code 的 mcpServers 结构）
 //   - 全局：<dataDir>/mcp.toml（Codex 的 mcp_servers 结构）
-//   - 项目：<workDir>/.mcp.json（同上 JSON 结构）
+//   - 项目：<workDir>/.lathe/mcp.json（同上 JSON 结构）
 //   - 项目：<workDir>/.lathe/mcp.toml（同上 TOML 结构）
 //
 // 两种格式都只是「文件形状」兼容，路径与所有权仍归本应用，
@@ -79,15 +79,13 @@ func GlobalPaths(dataDir string) []string {
 	}
 }
 
-// ProjectPaths 返回某个工作目录下的项目配置文件候选路径。
+// ProjectPaths 返回某个工作目录下的项目配置候选路径，顺序即优先级。
+// 不自动加载根目录的 .mcp.json，它可能属于其他客户端。
 func ProjectPaths(workDir string) []string {
 	if strings.TrimSpace(workDir) == "" {
 		return nil
 	}
-	return []string{
-		filepath.Join(workDir, ".mcp.json"),
-		filepath.Join(workDir, ".lathe", "mcp.toml"),
-	}
+	return GlobalPaths(filepath.Join(workDir, ".lathe"))
 }
 
 // Load 返回已启用且会话实际使用的服务器。

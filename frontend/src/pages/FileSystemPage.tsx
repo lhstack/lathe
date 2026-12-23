@@ -1,6 +1,6 @@
 import { App as AntApp, Button, Input, Modal, Space, Table, Typography } from 'antd'
 import { ArrowLeftOutlined, DeleteOutlined, DownloadOutlined, FolderOutlined, ReloadOutlined, EditOutlined, ScissorOutlined, EyeOutlined, FileAddOutlined, FolderAddOutlined, FileOutlined, MoreOutlined } from '@ant-design/icons'
-import { useCallback, useEffect, useMemo, useState, type MouseEvent as ReactMouseEvent } from 'react'
+import { useCallback, useEffect, useMemo, useState, type DragEvent, type MouseEvent as ReactMouseEvent } from 'react'
 import type { ColumnsType } from 'antd/es/table'
 import { backend, type FileSystemEntry, type FileSystemListing, type FileSystemPreview } from '../api/backend'
 import { FileSystemPreviewView } from '../components/FilePreview'
@@ -12,6 +12,20 @@ import { formatBytes, formatRelativeTime } from '../types/chat'
 
 const { Text } = Typography
 interface ContextMenuState { x: number; y: number; paths: string[]; entry: FileSystemEntry | null }
+function normalizePath(path: string) {
+  const normalized = path.split(String.fromCharCode(92)).join('/')
+  let end = normalized.length
+  while (end > 1 && normalized[end - 1] === '/') end -= 1
+  return normalized.slice(0, end)
+}
+
+function isRedundantDrop(source: string, destination: string) {
+  const normalizedSource = normalizePath(source)
+  const normalizedDestination = normalizePath(destination)
+  const slash = normalizedSource.lastIndexOf('/')
+  const parent = slash < 0 ? '.' : normalizedSource.slice(0, slash) || '/'
+  return normalizedSource === normalizedDestination || parent === normalizedDestination
+}
 
 export default function FileSystemPage({ compact }: { compact: boolean }) {
   const { message, modal } = AntApp.useApp()
@@ -29,6 +43,8 @@ export default function FileSystemPage({ compact }: { compact: boolean }) {
   const [createKind, setCreateKind] = useState<'file' | 'directory' | null>(null)
   const [createName, setCreateName] = useState('')
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null)
+  const [draggingPaths, setDraggingPaths] = useState<string[]>([])
+  const [dropTarget, setDropTarget] = useState('')
 
   const load = useCallback(async (path = '') => {
     setLoading(true)
@@ -89,15 +105,54 @@ export default function FileSystemPage({ compact }: { compact: boolean }) {
     setContextMenu(null)
   }
 
-  const move = async (destination: string) => {
-    if (!moveTargets.length) return
+  const move = async (destination: string, paths = moveTargets) => {
+    if (!paths.length) return
     try {
-      await backend.fileSystemMove(moveTargets, destination)
-      message.success('移动完成')
+      await backend.fileSystemMove(paths, destination)
+      message.success(paths.length > 1 ? `移动完成（${paths.length} 项）` : '移动完成')
       setMoveOpen(false)
       setMoveTargets([])
       await load(listing?.path ?? '')
     } catch (err) { message.error(actionError('移动失败', err)) }
+  }
+
+  const beginDrag = (entry: FileSystemEntry, event: DragEvent<HTMLTableRowElement>) => {
+    const paths = selected.includes(entry.path) ? selected : [entry.path]
+    if (!selected.includes(entry.path)) setSelected([entry.path])
+    setDraggingPaths(paths)
+    event.dataTransfer.effectAllowed = 'move'
+    event.dataTransfer.setData('application/x-lathe-filesystem-paths', JSON.stringify(paths))
+  }
+
+  const dragOverDestination = (destination: string, event: DragEvent<HTMLElement>) => {
+    if (!draggingPaths.length || loading) return
+    event.preventDefault()
+    event.dataTransfer.dropEffect = 'move'
+    setDropTarget(destination)
+  }
+
+  const dragLeaveDestination = (destination: string, event: DragEvent<HTMLElement>) => {
+    const next = event.relatedTarget
+    if (!next || !event.currentTarget.contains(next as Node)) {
+      setDropTarget((currentTarget) => currentTarget === destination ? '' : currentTarget)
+    }
+  }
+
+  const dropDestination = (destination: string, event: DragEvent<HTMLElement>) => {
+    event.preventDefault()
+    const raw = event.dataTransfer.getData('application/x-lathe-filesystem-paths')
+    let paths = draggingPaths
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw)
+        if (Array.isArray(parsed)) paths = parsed.filter((path): path is string => typeof path === 'string')
+      } catch { /* 只使用内存中的拖拽选择。 */ }
+    }
+    setDropTarget('')
+    setDraggingPaths([])
+    const movablePaths = paths.filter((path) => !isRedundantDrop(path, destination))
+    if (!movablePaths.length) return
+    void move(destination, movablePaths)
   }
 
   const rename = async () => {
@@ -209,7 +264,10 @@ export default function FileSystemPage({ compact }: { compact: boolean }) {
         <Button icon={<ReloadOutlined />} onClick={() => void load(listing?.path ?? '')}>刷新</Button>
       </Space>
     </header>
-    <div className="filesystem-pathbar">
+    <div className={`filesystem-pathbar${listing?.path && dropTarget === listing.path ? ' is-drop-target' : ''}`}
+      onDragOver={(event) => listing?.path && dragOverDestination(listing.path, event)}
+      onDragLeave={(event) => listing?.path && dragLeaveDestination(listing.path, event)}
+      onDrop={(event) => listing?.path && dropDestination(listing.path, event)}>
       <Input value={pathInput} onChange={(event) => setPathInput(event.target.value)} onPressEnter={() => void load(pathInput)} placeholder="输入任意绝对目录路径" />
       <Button onClick={() => void load(pathInput)}>前往</Button>
       <span className="fs-path-current" title={listing?.path}>{listing?.path ?? ''}</span>
@@ -238,7 +296,17 @@ export default function FileSystemPage({ compact }: { compact: boolean }) {
         dataSource={listing?.entries ?? []}
         pagination={false}
         rowSelection={rowSelection}
+        rowClassName={(item) => [
+          dropTarget === item.path ? 'fs-drop-target' : '',
+          draggingPaths.includes(item.path) ? 'fs-dragging' : '',
+        ].filter(Boolean).join(' ')}
         onRow={(item) => ({
+          draggable: !loading,
+          onDragStart: (event) => beginDrag(item, event),
+          onDragOver: (event) => item.isDir && dragOverDestination(item.path, event),
+          onDragLeave: (event) => item.isDir && dragLeaveDestination(item.path, event),
+          onDrop: (event) => item.isDir && dropDestination(item.path, event),
+          onDragEnd: () => { setDraggingPaths([]); setDropTarget('') },
           onContextMenu: (event) => showContextMenu(event, item),
           onClick: (event) => {
             if ((event.target as HTMLElement).closest('.ant-table-selection-column, .fs-more')) return

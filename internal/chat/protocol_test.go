@@ -9,10 +9,68 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/tidwall/gjson"
+
 	"lathe/internal/config"
 	"lathe/internal/events"
 	"lathe/internal/store"
 )
+
+// 直接检查 SDK 发到本地网关的 JSON，覆盖主对话与 run_subagent 两条调用路径。
+func TestChatAndSubagentSystemInstructions(t *testing.T) {
+	const childInstruction = "只返回审查结果。"
+	for _, tc := range []struct{ protocol, instruction, user string }{
+		{config.ProtocolOpenAIChat, "messages.0.content", "messages.1.content"},
+		{config.ProtocolOpenAIResponses, "instructions", "input.0.content"},
+		{config.ProtocolDeepSeekResponses, "instructions", "input.0.content"},
+		{config.ProtocolAnthropic, "system.0.text", "messages.0.content.0.text"},
+		{config.ProtocolGemini, "systemInstruction.parts.0.text", "contents.0.parts.0.text"},
+	} {
+		t.Run(tc.protocol, func(t *testing.T) {
+			ctx := t.Context()
+			var requests atomic.Int32
+			s, id, dir := contextGateway(t, tc.protocol, 100000, func(w http.ResponseWriter, r *http.Request) {
+				raw, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				body := gjson.ParseBytes(raw)
+				want, prompt := Instruction, "主对话问题"
+				if requests.Add(1) == 2 {
+					want, prompt = childInstruction, "检查变更"
+				}
+				if body.Get(tc.instruction).String() != want || body.Get(tc.user).String() != prompt || strings.Count(string(raw), want) != 1 {
+					t.Errorf("wrong instruction or user input at %s / %s", tc.instruction, tc.user)
+				}
+				if tc.protocol == config.ProtocolOpenAIChat && (body.Get("messages.0.role").String() != "system" || body.Get(`messages.#(role=="developer")`).Exists()) {
+					t.Error("OpenAI Chat must use the system role")
+				}
+				writeCacheReply(w, tc.protocol, "", true)
+			})
+			if err := s.Send(ctx, id, "主对话问题", "", nil); err != nil {
+				t.Fatal(err)
+			}
+			checkContextDone(t, s, id)
+			def, err := s.SaveSubAgent(ctx, store.SubAgent{Name: "review", ProviderID: "p1", ModelID: "m1", Instruction: childInstruction})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := s.SetSessionSubAgents(ctx, id, []string{def.ID}); err != nil {
+				t.Fatal(err)
+			}
+			settings, err := s.Settings(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			run := findTool(t, s.subAgentTools(ctx, s.taskTargetFor(id, "origin"), dir, "", settings), "run_subagent")
+			out, err := run.Run(ctx, `{"name":"review","prompt":"检查变更"}`)
+			if err != nil || !strings.HasSuffix(out, "\nok") || requests.Load() != 2 {
+				t.Fatalf("child result: %q (%v), requests=%d", out, err, requests.Load())
+			}
+		})
+	}
+}
 
 // 覆盖真实 Agent 的两次工具请求，以及下一轮从 SQLite 重新构造上下文的路径。
 func TestProtocolToolReplay(t *testing.T) {

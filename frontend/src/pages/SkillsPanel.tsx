@@ -4,6 +4,7 @@ import DirectoryPicker from '../components/DirectoryPicker'
 import {
   App as AntApp,
   Button,
+  Checkbox,
   Empty,
   Modal,
   Space,
@@ -25,7 +26,7 @@ import {
 import { backend, type SkillImportResult, type SkillStatus, type SkillView } from '../api/backend'
 import { actionError } from '../lib/errors'
 import { SCOPE_LABELS } from './adminShared'
-import { OverrideSelect, useExtensionControls } from './ExtensionControls'
+import { ExtensionSelectionBar, OverrideSelect, runExtensionBatch, useExtensionControls, useExtensionSelection } from './ExtensionControls'
 import SkillPackageEditor, { CreateSkillDialog } from './SkillPackageEditor'
 
 const { Text } = Typography
@@ -81,6 +82,9 @@ export default function SkillsPanel({ workDir, lockScope }: Props) {
     workDir, scope: lockScope, section: 'skills', disabled: busy || loading, setBusy, refresh,
   })
   const skills = (status?.skills ?? []).filter(item => item.scope === source)
+  const selectionKey = `${lockScope}:${workDir}:${source}`
+  const selection = useExtensionSelection(skills, selectionKey, inherited ? skill => skill.active && skill.defaultEnabled : undefined)
+  const selected = selection.selected
   const errors = status?.errors ?? []
 
   const toggle = async (skill: SkillView, enabled: boolean) => {
@@ -97,11 +101,12 @@ export default function SkillsPanel({ workDir, lockScope }: Props) {
   }
 
   const remove = (skill: SkillView) => {
+    const scopeLabel = SCOPE_LABELS[skill.scope] ?? skill.scope
     modal.confirm({
-      title: `删除技能「${skill.name}」`,
+      title: `删除${scopeLabel}技能「${skill.name}」`,
       content: (
         <Text style={{ fontSize: 12 }}>
-          会删除整个技能目录（含其中的脚本与参考资料），不只是 SKILL.md。
+          将从 {scopeLabel}技能目录删除整个技能目录（含其中的脚本与参考资料），不只是 SKILL.md。
           同名技能若同时存在于全局与项目，删除后会显露出另一份。
         </Text>
       ),
@@ -126,6 +131,67 @@ export default function SkillsPanel({ workDir, lockScope }: Props) {
         }
       },
     })
+  }
+
+  const runBatch = async (
+    targets: SkillView[],
+    label: string,
+    action: (skill: SkillView) => Promise<void>,
+  ) => {
+    if (!targets.length) return
+    const failed = await runExtensionBatch(targets, label, action, setBusy, refresh)
+    selection.replace(failed.map(item => item.name))
+    if (!failed.length) {
+      message.success(`${label} ${targets.length} 个`)
+      return
+    }
+    message.error(`${label}完成：成功 ${targets.length - failed.length} 个，失败 ${failed.length} 个`)
+    failed.forEach(item => message.error(`${item.name}：${item.reason}`))
+  }
+
+  const batchToggle = async (enabled: boolean) => {
+    const targets = [...selected]
+    if (!targets.length) return
+    if (inherited) {
+      const ok = await save({ kind: 'skill', names: targets.map(skill => skill.name), mode: enabled ? 'on' : 'off' })
+      if (ok) selection.replace([])
+      return
+    }
+    await runBatch(targets, enabled ? '开启技能' : '关闭技能', skill =>
+      backend.setSkillEnabled(workDir, skill.scope, skill.name, enabled),
+    )
+  }
+
+  const batchDelete = () => {
+    const targets = [...selected]
+    if (!targets.length) return
+    const scopeLabel = SCOPE_LABELS[targets[0].scope] ?? targets[0].scope
+    modal.confirm({
+      title: `删除${scopeLabel}中选中的 ${targets.length} 个技能？`,
+      content: (
+        <>
+          <div className="extension-delete-list">
+            {targets.map(skill => <div key={skill.path}><code>{skill.name}</code> · {skill.directory}</div>)}
+          </div>
+          <Text type="secondary">
+            将从 {scopeLabel}技能目录删除整个技能目录（含其中的脚本与参考资料）。
+          </Text>
+        </>
+      ),
+      okText: '删除',
+      okButtonProps: { danger: true },
+      cancelText: '取消',
+      onOk: () => runBatch(targets, '删除技能', skill =>
+        backend.deleteSkill(workDir, skill.scope, skill.name),
+      ),
+    })
+  }
+
+  const batchPreference = async (mode: 'inherit') => {
+    const targets = [...selected]
+    if (!targets.length) return
+    const ok = await save({ kind: 'skill', names: targets.map(skill => skill.name), mode })
+    if (ok) selection.replace([])
   }
 
   /**
@@ -177,6 +243,7 @@ export default function SkillsPanel({ workDir, lockScope }: Props) {
             size="small"
             icon={<ReloadOutlined />}
             loading={loading}
+            disabled={busy || loading}
             onClick={() => void refresh()}
           >
             刷新
@@ -187,6 +254,7 @@ export default function SkillsPanel({ workDir, lockScope }: Props) {
                 size="small"
                 icon={<CloudUploadOutlined />}
                 loading={busy}
+                disabled={busy || loading}
                 onClick={() => setChoosingSource(true)}
               >
                 批量导入
@@ -195,6 +263,7 @@ export default function SkillsPanel({ workDir, lockScope }: Props) {
                 size="small"
                 type="primary"
                 icon={<PlusOutlined />}
+                disabled={busy || loading}
                 onClick={() => setCreating(true)}
               >
                 新建技能
@@ -218,6 +287,23 @@ export default function SkillsPanel({ workDir, lockScope }: Props) {
             <span className="skills-dirs-note">同名技能以项目为准，停用后也不回落到全局</span>
           ) : null}
         </div>
+        {selection.total > 0 && (
+          <ExtensionSelectionBar
+            total={selection.total}
+            selected={selected.length}
+            disabled={busy || loading}
+            onAll={checked => selection.choose(selection.available.map(skill => skill.name), checked)}
+            onClear={() => selection.replace([])}
+          >
+            <Button size="small" disabled={busy || loading || !selected.length} onClick={() => void batchToggle(true)}>批量开启</Button>
+            <Button size="small" disabled={busy || loading || !selected.length} onClick={() => void batchToggle(false)}>批量关闭</Button>
+            {inherited ? (
+              <Button size="small" disabled={busy || loading || !selected.length} onClick={() => void batchPreference('inherit')}>批量跟随全局</Button>
+            ) : (
+              <Button size="small" danger disabled={busy || loading || !selected.length} onClick={batchDelete}>批量删除</Button>
+            )}
+          </ExtensionSelectionBar>
+        )}
 
         {errors.map((item) => (
           <div key={item} className="mcp-alert">
@@ -244,6 +330,13 @@ export default function SkillsPanel({ workDir, lockScope }: Props) {
           skills.map((skill) => (
             <div key={skill.path} className="skill-row">
               <div className="skill-row-head">
+                <Checkbox
+                  className="extension-row-choice"
+                  aria-label={`选择技能 ${skill.name}`}
+                  checked={selection.checked.has(skill.name)}
+                  disabled={busy || loading || (inherited && !selection.isSelectable(skill))}
+                  onChange={event => selection.choose([skill.name], event.target.checked)}
+                />
                 <span className="skill-row-name">
                   <ReadOutlined /> {skill.name}
                 </span>
@@ -257,7 +350,7 @@ export default function SkillsPanel({ workDir, lockScope }: Props) {
                 </span>
                 {inherited ? (
                   <OverrideSelect label={`本项目使用技能 ${skill.name}`} state={skill}
-                    disabled={loading || busy || !skill.active}
+                    disabled={loading || busy || !skill.active || !skill.defaultEnabled}
                     onChange={mode => void save({ kind: 'skill', names: [skill.name], mode })} />
                 ) : (
                   <Space size={2} className="mcp-row-actions">

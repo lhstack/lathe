@@ -82,6 +82,9 @@ func TestMCPImportToolWritesProjectConfig(t *testing.T) {
 		t.Fatalf("输出 = %q", out)
 	}
 
+	if _, err := os.Stat(filepath.Join(workDir, ".lathe", "mcp.json")); err != nil {
+		t.Fatalf("未写入项目配置目录: %v", err)
+	}
 	configs, errs := loadProjectConfig(t, service, workDir)
 	if len(errs) != 0 {
 		t.Fatalf("配置解析错误: %v", errs)
@@ -129,7 +132,7 @@ func TestManagementToolsRejectUnknownScope(t *testing.T) {
 			t.Fatalf("%s 的错误没有说明 scope: %v", name, err)
 		}
 	}
-	if _, err := os.Stat(filepath.Join(workDir, ".mcp.json")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(workDir, ".lathe", "mcp.json")); !os.IsNotExist(err) {
 		t.Fatal("非法 scope 时不应写出配置文件")
 	}
 }

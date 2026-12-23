@@ -170,7 +170,7 @@ func mcpSaveTool(workDirOf func() (string, error), s *Service) agent.Tool {
 		Name: toolMCPSave,
 		Description: "写入或更新一台 MCP 服务器配置。" +
 			"stdio 用 command + args；http 用 url。env / headers 传了就覆盖、省略则保留原值。" +
-			"scope 为 project（本会话工作目录的 .mcp.json）或 global（数据目录的 mcp.json）。" +
+			"scope 为 project（本会话工作目录的 .lathe/mcp.json）或 global（数据目录的 mcp.json）。" +
 			"只有 JSON 配置文件会被写入，TOML 配置只读。",
 		Policy: agent.PolicyWrite,
 		Params: mustSchema(`{

@@ -288,6 +288,9 @@ func Move(rawPaths []string, rawDestination string) error {
 		if filepath.Dir(src) == src {
 			return errors.New("不能移动文件系统根目录")
 		}
+		if filepath.Dir(src) == destination || src == destination {
+			continue
+		}
 		if info.IsDir() {
 			rel, err := filepath.Rel(src, destination)
 			if err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {

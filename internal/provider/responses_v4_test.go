@@ -39,10 +39,12 @@ func TestResponsesV4CacheIsolationAndAudio(t *testing.T) {
 		t.Fatal(err)
 	}
 	payload := gjson.ParseBytes(b)
-	if payload.Get("prompt_cache_options.comparison_response_id").String() != "resp_one" || payload.Get("prompt_cache_options.mode").String() != "implicit" || strings.Count(string(b), `"prompt_cache_breakpoint"`) != 3 || payload.Get("input.1.content.0.prompt_cache_breakpoint").Exists() {
+	if payload.Get("instructions").String() != "system" || payload.Get("input.#").Int() != 3 ||
+		payload.Get("prompt_cache_options.comparison_response_id").String() != "resp_one" || payload.Get("prompt_cache_options.mode").String() != "implicit" ||
+		strings.Count(string(b), `"prompt_cache_breakpoint"`) != 2 || payload.Get("input.0.content.0.prompt_cache_breakpoint").Exists() {
 		t.Fatalf("request: %s", b)
 	}
-	for _, key := range []string{"input.2.content.0", "input.3.output.0"} {
+	for _, key := range []string{"input.1.content.0", "input.2.output.0"} {
 		if payload.Get(key+".prompt_cache_breakpoint.ttl").String() != "12h" || payload.Get(key+".audio_url").String() != "data:audio/mp4;base64,YWJj" {
 			t.Fatalf("%s: %s", key, b)
 		}
@@ -57,9 +59,16 @@ func TestResponsesV4CacheIsolationAndAudio(t *testing.T) {
 		}
 	}
 	creds.Responses = config.ResponsesOptions{}
-	plain, _ := newResponsesModel(creds).request(input, nil)
-	b, _ = json.Marshal(plain)
-	if strings.Contains(string(b), "prompt_cache_options") || strings.Contains(string(b), "prompt_cache_breakpoint") || gjson.GetBytes(b, "input.0.content").String() != "system" {
+	plain, err := newResponsesModel(creds).request(input, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err = json.Marshal(plain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), "prompt_cache_options") || strings.Contains(string(b), "prompt_cache_breakpoint") ||
+		gjson.GetBytes(b, "instructions").String() != "system" || gjson.GetBytes(b, "input.0.content").String() != "old" {
 		t.Fatalf("default request: %s", b)
 	}
 }

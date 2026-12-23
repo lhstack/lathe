@@ -388,18 +388,27 @@ for (const transport of ['wails', 'web'] as const) {
     const permission = dialog.getByRole('checkbox', { name: /允许执行命令/ })
     await expect(permission).not.toBeChecked()
     await dialog.getByPlaceholder(/名称，供模型/).fill('reviewer')
+    const instruction = '仅报告有证据的问题。输出为 JSON：{"result":"..."}'
+    const system = dialog.getByRole('textbox', { name: '系统提示词' })
+    await system.fill(instruction)
     await permission.check()
     await expect(dialog).toContainText('全自动模式下不会询问')
     await dialog.screenshot({ path: info.outputPath('bash-permission.png') })
     await dialog.locator('.ant-modal-footer .ant-btn-primary').click()
     await expect(section.locator('.session-config-agent-name')).toHaveText('reviewer · Bash')
     await section.getByRole('button', { name: /编\s*辑/ }).click()
+    await expect(system).toHaveValue(instruction)
     await expect(permission).toBeChecked()
     await permission.uncheck()
     await dialog.locator('.ant-modal-footer .ant-btn-primary').click()
     await expect(section.locator('.session-config-agent-name')).toHaveText('reviewer')
     expect(await page.evaluate(() => window.__e2eCalls.filter(call => call.method === 'SaveSubAgent')
-      .map(call => (call.args[0] as { allowBash: boolean }).allowBash))).toEqual([true, false])
+      .map(call => {
+        const item = call.args[0] as { allowBash: boolean; instruction: string }
+        return { allowBash: item.allowBash, instruction: item.instruction }
+      }))).toEqual([
+      { allowBash: true, instruction }, { allowBash: false, instruction },
+    ])
 
     await page.evaluate(() => {
       const request = { sessionId: 'e2e-session', callId: 'same-call', toolName: 'bash', policy: 'exec' }

@@ -85,17 +85,25 @@ func (s *Service) subAgentTools(ctx context.Context, target taskTarget, workDir,
 				if err := decodeToolArgs(arguments, &in); err != nil {
 					return "", err
 				}
-				def, ok := findSubAgent(defs, in.Name)
-				if !ok {
-					return "", fmt.Errorf("没有名为%s的子代理，请先用 list_subagents 确认", quoteValue(in.Name))
+				def, err := findSubAgent(defs, in.Name)
+				if err != nil {
+					return "", err
 				}
 				prompt := strings.TrimSpace(in.Prompt)
 				if prompt == "" {
 					return "", fmt.Errorf("交给子代理的任务描述不能为空")
 				}
+				// 工具表按主模型请求固定，但系统提示词在子代理真正启动时读取，
+				// 避免用户刚保存的提示词被本轮创建工具时的旧快照覆盖。
+				runDef := def
+				current, err := s.store.GetSubAgent(runCtx, runDef.ID)
+				if err != nil {
+					return "", fmt.Errorf("读取子代理%s设置失败：%w", quoteValue(runDef.Name), err)
+				}
+				runDef.Instruction = current.Instruction
 
 				run := func(runnerCtx context.Context, progress *subagent.Progress) (string, error) {
-					return s.runSubAgent(runnerCtx, def, workDir, shellID, prompt, settings, progress)
+					return s.runSubAgent(runnerCtx, runDef, workDir, shellID, prompt, settings, progress)
 				}
 				progress, result := s.subagents.Start(runCtx, subagent.Request{
 					SessionID: target.sessionID, OriginID: target.originID, AgentName: def.Name, Prompt: prompt,
@@ -277,15 +285,23 @@ func (s *Service) enabledSubAgents(ctx context.Context, sessionID string) ([]sto
 	return out, nil
 }
 
-// findSubAgent 按名称查找子代理（同名时取第一个）。
-func findSubAgent(defs []store.SubAgent, name string) (store.SubAgent, bool) {
+// findSubAgent 按名称查找子代理；重复名称必须显式报错，不能误用旧定义的提示词。
+func findSubAgent(defs []store.SubAgent, name string) (store.SubAgent, error) {
 	want := strings.TrimSpace(name)
+	var found store.SubAgent
 	for _, def := range defs {
-		if def.Name == want {
-			return def, true
+		if def.Name != want {
+			continue
 		}
+		if found.ID != "" {
+			return store.SubAgent{}, fmt.Errorf("子代理名称%s重复，请先分别重命名后再运行", quoteValue(want))
+		}
+		found = def
 	}
-	return store.SubAgent{}, false
+	if found.ID == "" {
+		return store.SubAgent{}, fmt.Errorf("没有名为%s的子代理，请先用 list_subagents 确认", quoteValue(want))
+	}
+	return found, nil
 }
 
 // runSubAgent 用子代理自己的供应商与模型跑一次任务，返回最终文本。

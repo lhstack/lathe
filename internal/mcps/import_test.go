@@ -39,6 +39,9 @@ func TestImportJSONWritesWholeDocument(t *testing.T) {
 		t.Fatalf("configs = %+v", configs)
 	}
 	for _, item := range configs {
+		if item.Source != filepath.Join(workDir, ".lathe", "mcp.json") || item.Scope != ScopeProject {
+			t.Fatalf("unexpected import source: %q (%s)", item.Source, item.Scope)
+		}
 		switch item.Name {
 		case "local":
 			if item.Command != "npx" || len(item.Args) != 2 {
@@ -85,7 +88,7 @@ func TestImportJSONRejectsInvalidEntryWithoutWriting(t *testing.T) {
 		t.Fatal("字段自相矛盾的条目应当被拒绝")
 	}
 
-	path := filepath.Join(workDir, ".mcp.json")
+	path := filepath.Join(workDir, ".lathe", "mcp.json")
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatalf("校验失败时不应写盘：%v", err)
 	}

@@ -31,50 +31,35 @@ interface Props {
   defaultAction?: { hint: string; onClick: () => void }
   /** 提供文件列表时进入文件选择模式，不调用系统选择框。 */
   browseFiles?: (path: string) => Promise<DirectoryFiles>
+  /** 自定义目录浏览器；工作区移动等受限场景不应走宿主文件系统浏览器。 */
+  browseDirectories?: (path: string) => Promise<DirTree>
+  /** workspace 模式隐藏主目录、桌面和系统选择框，只允许调用方提供的目录范围。 */
+  mode?: 'host' | 'workspace'
 }
 
-/** 面包屑的一段：显示名 + 该段自己的绝对路径。 */
+/** 面包屑显示名和该级目录对应的浏览路径。 */
 interface Crumb {
   name: string
-  /** 点这一跳时传给后端的路径（绝对路径）。 */
   path: string
 }
 
-/**
- * 把路径拆成可点击的面包屑。
- *
- * 每段必须携带自己的完整路径：只管段名而无路径的话，
- * 用户就只能用「上一级」逐级退，路径一深就非常低效。
- *
- * 同时处理 Windows（`D:\a\b`）与 POSIX（`/a/b`）两种形式：
- * 盘符单独成段且带尾部反斜杠（`D:\` 才是合法绝对路径）。
- */
+/** 仅盘符绝对路径和 UNC 共享有 Windows 根；工作区路径由 BrowseDir 统一以 / 分隔。 */
 function pathCrumbs(path: string): Crumb[] {
-  if (!path) return []
-  const parts = path.split(/[\\/]+/).filter(Boolean)
-  if (parts.length === 0) return []
-
-  // POSIX 根目录：/a/b 的首段是绝对路径 /a。
-  const posix = path.startsWith('/')
-  const crumbs: Crumb[] = []
-
-  if (posix) {
-    let acc = ''
-    for (const part of parts) {
-      acc += `/${part}`
-      crumbs.push({ name: part, path: acc })
-    }
-    return crumbs
+  const unc = /^\\\\[^\\/]+[\\/]+[^\\/]+/.test(path)
+  if (!unc && !/^[a-z]:[\\/]/i.test(path)) {
+    // 直接取原路径的前缀，保留 POSIX 开头的 /，不给相对路径补根或尾部分隔符。
+    return Array.from(path.matchAll(/[^/]+/g), part => ({
+      name: part[0], path: path.slice(0, part.index + part[0].length),
+    }))
   }
 
   // Windows 桌面可能重定向到网络共享，\\服务器\共享名 必须作为一个完整的根。
-  const unc = path.startsWith('\\\\') && parts.length >= 2
+  const parts = path.split(/[\\/]+/).filter(Boolean)
   const root = unc ? `\\\\${parts[0]}\\${parts[1]}` : parts[0]
   const rest = parts.slice(unc ? 2 : 1)
   let acc = `${root}\\`
-  crumbs.push({ name: root, path: acc })
+  const crumbs: Crumb[] = [{ name: root, path: acc }]
   for (const part of rest) {
-    // 第一段已经带尾部反斜杠，后续拼接时去掉多余的那个。
     acc = acc.endsWith('\\') ? `${acc}${part}` : `${acc}\\${part}`
     crumbs.push({ name: part, path: acc })
   }
@@ -104,6 +89,8 @@ export default function DirectoryPicker({
   zIndex,
   defaultAction,
   browseFiles,
+  browseDirectories,
+  mode = 'host',
 }: Props) {
   const [tree, setTree] = useState<(DirTree & Partial<DirectoryFiles>) | null>(null)
   const [selectedFile, setSelectedFile] = useState<DirNode>()
@@ -117,7 +104,8 @@ export default function DirectoryPicker({
   const aliveRef = useRef(true)
   const loadID = useRef(0)
   const fileMode = browseFiles !== undefined
-
+  const workspaceMode = mode === 'workspace'
+  const browseDirectory = browseDirectories ?? backend.browseDirectories
   const load = useCallback(
     async (target: string | (() => Promise<string>), errorTitle = '读取目录失败') => {
       const id = ++loadID.current
@@ -128,7 +116,7 @@ export default function DirectoryPicker({
         // 路径解析和目录读取共用一次导航序号，避免慢响应覆盖之后的跳转。
         const path = typeof target === 'string' ? target : await target()
         if (!active()) return
-        const next = await (browseFiles ?? backend.browseDirectories)(path)
+        const next = await (browseFiles ?? browseDirectory)(path)
         if (!active()) return
         setSelectedFile(undefined)
         setTree(next)
@@ -142,7 +130,7 @@ export default function DirectoryPicker({
         if (active()) setLoading(false)
       }
     },
-    [browseFiles],
+    [browseFiles, browseDirectory],
   )
 
   useEffect(() => {
@@ -187,9 +175,9 @@ export default function DirectoryPicker({
         await onConfirm(path)
         return
       }
-      const next = await backend.browseDirectories(path)
+      const next = await browseDirectory(path)
       if (!aliveRef.current) return
-      // 顺手把用户输入统一成后端解析后的绝对路径。
+      // 顺手把用户输入统一成浏览器返回的规范路径。
       verified = true
       await onConfirm(next.path)
     } catch (err) {
@@ -257,15 +245,15 @@ export default function DirectoryPicker({
       destroyOnClose
       footer={
         <div className="dir-picker-footer">
-          {!fileMode && defaultAction && (
+          {!fileMode && !workspaceMode && defaultAction && (
             <Tooltip title={defaultAction.hint}>
               <Button type="link" className="dir-picker-default" onClick={defaultAction.onClick}>
                 使用默认目录
               </Button>
             </Tooltip>
           )}
-          {!fileMode && <Button disabled={loading || confirming || !current} icon={<FolderAddOutlined />} onClick={createFolder}>新建文件夹</Button>}
-          {!fileMode && !isWeb && <Button disabled={confirming} onClick={() => void pickNative()}>系统选择框</Button>}
+          {!fileMode && !workspaceMode && <Button disabled={loading || confirming || !current} icon={<FolderAddOutlined />} onClick={createFolder}>新建文件夹</Button>}
+          {!fileMode && !workspaceMode && !isWeb && <Button disabled={confirming} onClick={() => void pickNative()}>系统选择框</Button>}
           <Button disabled={confirming} onClick={cancel}>取消</Button>
           <Button type="primary" disabled={loading || (fileMode && !selectedFile)} loading={confirming} icon={<CheckOutlined />} onClick={() => void confirm()}>
             {confirmText}
@@ -287,28 +275,32 @@ export default function DirectoryPicker({
               <ArrowUpOutlined />
             </button>
           </Tooltip>
-          <Tooltip title="用户主目录">
-            <button
-              disabled={confirming}
-              type="button"
-              className="dir-picker-crumb-btn"
-              aria-label="用户主目录"
-              onClick={() => void load('')}
-            >
-              <HomeOutlined />
-            </button>
-          </Tooltip>
-          <Tooltip title={desktopLabel}>
-            <button
-              type="button"
-              className="dir-picker-crumb-btn"
-              aria-label={desktopLabel}
-              disabled={confirming}
-              onClick={() => void load(backend.desktopDirectory, `打开${desktopLabel}失败`)}
-            >
-              <DesktopOutlined aria-hidden="true" />
-            </button>
-          </Tooltip>
+          {!workspaceMode && (
+            <>
+              <Tooltip title="用户主目录">
+                <button
+                  disabled={confirming}
+                  type="button"
+                  className="dir-picker-crumb-btn"
+                  aria-label="用户主目录"
+                  onClick={() => void load('')}
+                >
+                  <HomeOutlined />
+                </button>
+              </Tooltip>
+              <Tooltip title={desktopLabel}>
+                <button
+                  type="button"
+                  className="dir-picker-crumb-btn"
+                  aria-label={desktopLabel}
+                  disabled={confirming}
+                  onClick={() => void load(backend.desktopDirectory, `打开${desktopLabel}失败`)}
+                >
+                  <DesktopOutlined aria-hidden="true" />
+                </button>
+              </Tooltip>
+            </>
+          )}
           <span className="dir-picker-crumb-list" title={current}>
             {pathCrumbs(current).map((crumb, index, all) => (
               <span key={crumb.path} className="dir-picker-crumb-item">
@@ -381,7 +373,7 @@ export default function DirectoryPicker({
             disabled={confirming}
             onChange={(e) => setManual(e.target.value)}
             onPressEnter={() => fileMode ? goToDirectory() : void confirm()}
-            placeholder="绝对路径，可直接输入"
+            placeholder={workspaceMode ? '工作区内相对路径，可直接输入' : '绝对路径，可直接输入'}
             prefix={<FolderOutlined style={{ color: 'var(--text-muted)', fontSize: 12 }} />}
           />
           {fileMode && <Button disabled={loading || confirming || !manual.trim()} onClick={goToDirectory}>前往目录</Button>}

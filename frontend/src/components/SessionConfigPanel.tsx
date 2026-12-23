@@ -4,7 +4,6 @@ import {
   App as AntApp,
   Button,
   Checkbox,
-  Empty,
   Input,
   Modal,
   Select,
@@ -13,10 +12,13 @@ import {
 } from 'antd'
 import {
   CaretRightOutlined,
+  DeleteOutlined,
+  EditOutlined,
   LoadingOutlined,
   PlusOutlined,
   RobotOutlined,
   ScissorOutlined,
+  StopOutlined,
 } from '@ant-design/icons'
 import {
   backend,
@@ -27,6 +29,7 @@ import {
 import type { SubagentLink } from '../types/chat'
 import { actionError } from '../lib/errors'
 import BackgroundTasks from './BackgroundTasks'
+import RunElapsed from './RunElapsed'
 
 const { Text } = Typography
 
@@ -51,7 +54,7 @@ export default function SessionConfigPanel({ session, commands, providers, onCha
   const [enabled, setEnabled] = useState<string[]>([])
   const [editing, setEditing] = useState<SubAgentView | null>(null)
   const [saving, setSaving] = useState(false)
-  const { message } = AntApp.useApp()
+  const { message, modal } = AntApp.useApp()
 
   const sessionId = session?.id ?? ''
   const [stopping, setStopping] = useState<ReadonlySet<string>>(new Set())
@@ -87,7 +90,6 @@ export default function SessionConfigPanel({ session, commands, providers, onCha
     void load()
   }, [load])
 
-
   /** 勾选变化立即落库：勾选本身就表达「这一轮生效」，不该再点保存。 */
   const toggleAgent = async (id: string, checked: boolean) => {
     const next = checked ? [...enabled, id] : enabled.filter((item) => item !== id)
@@ -99,7 +101,7 @@ export default function SessionConfigPanel({ session, commands, providers, onCha
     } catch (err) {
       // 写库失败必须回退勾选，否则界面会显示一个后端并不认的启用集。
       setEnabled(previous)
-      message.error(err instanceof Error ? err.message : '保存子代理选择失败')
+      message.error(actionError('保存子代理选择失败', err))
     }
   }
 
@@ -139,18 +141,26 @@ export default function SessionConfigPanel({ session, commands, providers, onCha
       await load()
       message.success('已保存')
     } catch (err) {
-      message.error(err instanceof Error ? err.message : '保存子代理失败')
+      message.error(actionError('保存子代理失败', err))
     }
   }
 
-  const removeAgent = async (id: string) => {
-    try {
-      await backend.deleteSubAgent(id)
-      await load()
-      message.success('已删除')
-    } catch (err) {
-      message.error(err instanceof Error ? err.message : '删除子代理失败')
-    }
+  const removeAgent = (agent: SubAgentView) => {
+    modal.confirm({
+      title: `删除子代理「${agent.name}」？`,
+      content: '此操作也会从所有会话中移除该子代理。',
+      okText: '删除', cancelText: '取消', okButtonProps: { danger: true },
+      onOk: async () => {
+        try {
+          await backend.deleteSubAgent(agent.id)
+          await load()
+          message.success('已删除')
+        } catch (err) {
+          message.error(actionError('删除子代理失败', err))
+          throw err
+        }
+      },
+    })
   }
 
   const stopSubagent = async (id: string) => {
@@ -172,25 +182,33 @@ export default function SessionConfigPanel({ session, commands, providers, onCha
     <>
       {runningSubagents?.length ? (
         <section className="context-section" aria-label="运行中的子代理">
-          <div className="context-head"><RobotOutlined /> 运行中的子代理 · {runningSubagents.length}</div>
-          <div className="subagent-links">
+          <div className="context-head">
+            <RobotOutlined /> 运行中的子代理 <span className="bg-task-count">{runningSubagents.length}</span>
+          </div>
+          <ul className="subagent-links">
             {runningSubagents.map((run) => (
-              <div key={run.id} className="subagent-link-row">
-                <button type="button" className="subagent-link" title={run.prompt}
-                  onClick={() => onOpenSubagent(run.id)}>
-                  <LoadingOutlined />
-                  <span><strong>{run.name}</strong><span>{run.prompt}</span></span>
+              <li key={run.id} className="subagent-link-row">
+                <button type="button" className="subagent-link" title={run.prompt || run.name}
+                  aria-label={`查看子代理 ${run.name}${run.prompt ? `：${run.prompt}` : ''}`} onClick={() => onOpenSubagent(run.id)}>
+                  <LoadingOutlined aria-hidden />
+                  <span className="subagent-link-main">
+                    <span className="subagent-link-title">
+                      <strong title={run.name}>{run.name}</strong>
+                      <span className="subagent-link-status">{stopping.has(run.id) ? '正在取消' : '运行中'}</span>
+                    </span>
+                    {run.prompt && <span className="subagent-link-prompt">{run.prompt}</span>}
+                    <span className="subagent-link-meta"><span>{run.activity}</span><RunElapsed startedAt={run.startedAt} /></span>
+                  </span>
                   <CaretRightOutlined />
                 </button>
-                <Button type="text" danger size="small" className="subagent-cancel"
+                <button type="button" className="icon-btn bg-task-stop subagent-cancel"
                   aria-label={`取消子代理 ${run.name}`} title={`取消子代理：${run.prompt || run.name}`}
-                  disabled={stopping.has(run.id)} loading={stopping.has(run.id)}
-                  onClick={() => void stopSubagent(run.id)}>
-                  取消
-                </Button>
-              </div>
+                  disabled={stopping.has(run.id)} onClick={() => void stopSubagent(run.id)}>
+                  <StopOutlined />
+                </button>
+              </li>
             ))}
-          </div>
+          </ul>
         </section>
       ) : null}
       <section className="context-section">
@@ -249,14 +267,17 @@ export default function SessionConfigPanel({ session, commands, providers, onCha
         />
       </section>
 
-      <section className="context-section">
+      <section className="context-section" aria-label="子代理">
         <div className="context-head">
           <RobotOutlined /> 子代理
+          {agents.length > 0 && (
+            <span className="bg-task-count" title="已启用 / 总数">{enabled.length}/{agents.length}</span>
+          )}
           <Button
             size="small"
             type="text"
             icon={<PlusOutlined />}
-            style={{ marginLeft: 'auto' }}
+            className="subagent-create"
             onClick={() =>
               setEditing({
                 id: '',
@@ -274,38 +295,35 @@ export default function SessionConfigPanel({ session, commands, providers, onCha
             新建
           </Button>
         </div>
-        <Text className="context-hint">
-          勾选后可让助手调用子代理。后台运行结束后，结果会发回此会话，主模型将自动继续。
-        </Text>
         {agents.length === 0 ? (
-          <Empty
-            image={Empty.PRESENTED_IMAGE_SIMPLE}
-            description={<span style={{ fontSize: 12 }}>还没有定义子代理</span>}
-          />
+          <div className="context-hint">还没有定义子代理。</div>
         ) : (
-          <div className="session-config-agents">
-            {agents.map((agent) => (
-              <div key={agent.id} className="session-config-agent">
-                <div className="session-config-agent-head">
-                  <Checkbox
-                    checked={enabled.includes(agent.id)}
-                    onChange={(event) => void toggleAgent(agent.id, event.target.checked)}
-                  >
-                    <span className="session-config-agent-name">{agent.name}{agent.allowBash && ' · Bash'}</span>
-                  </Checkbox>
-                  <Button size="small" type="text" onClick={() => setEditing(agent)}>
-                    编辑
-                  </Button>
-                  <Button size="small" type="text" danger onClick={() => void removeAgent(agent.id)}>
-                    删除
-                  </Button>
-                </div>
-                {agent.description ? (
-                  <div className="session-config-agent-desc">{agent.description}</div>
-                ) : null}
-              </div>
-            ))}
-          </div>
+          <>
+            <div className="context-hint">勾选后助手可调用。后台任务结束后，助手会在本会话继续处理结果。</div>
+            <ul className="session-config-agents">
+              {agents.map((agent) => {
+                const checked = enabled.includes(agent.id)
+                return (
+                  <li key={agent.id} className={`session-config-agent${checked ? ' enabled' : ''}`}>
+                    <div className="session-config-agent-head">
+                      <Checkbox checked={checked} onChange={event => void toggleAgent(agent.id, event.target.checked)}>
+                        <span className="session-config-agent-name" title={agent.name}>
+                          <span>{agent.name}</span>{agent.allowBash && <span className="session-config-bash"> · Bash</span>}
+                        </span>
+                      </Checkbox>
+                      <button type="button" className="icon-btn" aria-label={`编辑子代理 ${agent.name}`} title="编辑子代理"
+                        onClick={() => setEditing(agent)}><EditOutlined /></button>
+                      <button type="button" className="icon-btn danger" aria-label={`删除子代理 ${agent.name}`} title="删除子代理"
+                        onClick={() => removeAgent(agent)}><DeleteOutlined /></button>
+                    </div>
+                    {agent.description && (
+                      <div className="session-config-agent-desc" title={agent.description}>{agent.description}</div>
+                    )}
+                  </li>
+                )
+              })}
+            </ul>
+          </>
         )}
       </section>
 
@@ -393,11 +411,13 @@ function SubAgentEditor({
           </div>
         </div>
         <Input.TextArea
+          aria-label="系统提示词"
           rows={5}
           placeholder="系统提示词：这个子代理的角色与输出要求。留空使用默认提示词。"
           value={form.instruction}
           onChange={(e) => setForm({ ...form, instruction: e.target.value })}
         />
+        <div className="context-hint">系统提示词在子代理启动时读取；已启动的任务不会因保存而改变。</div>
       </Space>
     </Modal>
   )
