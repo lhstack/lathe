@@ -1,6 +1,4 @@
-// MCP 服务器的管理端用例：列表、保存、删除。
-//
-// 这里只做「把界面的一次操作落到配置文件」，读取和连接复用在探测或对话开始时进行。
+// MCP 服务器的管理端用例：列表、调试、保存、删除。
 //
 // 定位参数是工作目录而不是会话：项目级配置本来就属于目录，
 // 侧栏按目录进入时根本没有「当前会话」可用。
@@ -8,7 +6,11 @@ package chat
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"lathe/internal/mcps"
@@ -45,10 +47,12 @@ type MCPServerView struct {
 // MCPToolView 是一台服务器提供的工具。
 type MCPToolView struct {
 	extensionState
-	Server      string `json:"server"`
-	Name        string `json:"name"`
-	ExposedName string `json:"exposedName"`
-	Description string `json:"description"`
+	Server      string         `json:"server"`
+	Name        string         `json:"name"`
+	ExposedName string         `json:"exposedName"`
+	Description string         `json:"description"`
+	ConfigID    string         `json:"configId"`
+	InputSchema map[string]any `json:"inputSchema,omitempty"`
 }
 
 // MCPStatus 是某个工作目录下 MCP 的完整状态。
@@ -117,10 +121,76 @@ func (s *Service) MCPStatus(ctx context.Context, workDir string, retry bool) (MC
 				Name:           info.Name,
 				ExposedName:    info.Exposed,
 				Description:    info.Description,
+				ConfigID:       conn.configID,
+				InputSchema:    info.InputSchema,
 			})
 		}
 	}
 	return status, nil
+}
+
+// MCPDebugRequest 只接受列表中的服务器和原始工具名，不接受连接地址或凭据。
+type MCPDebugRequest struct {
+	ConfigID  string `json:"configId"`
+	Server    string `json:"server"`
+	Name      string `json:"name"`
+	Arguments string `json:"arguments"`
+}
+
+type MCPDebugResult struct {
+	Content string `json:"content"`
+	IsError bool   `json:"isError"`
+}
+
+// DebugMCPTool 只在用户明确执行时调用一次，不通过模型，也不写入会话。
+func (s *Service) DebugMCPTool(ctx context.Context, workDir string, req MCPDebugRequest) (MCPDebugResult, error) {
+	if req.ConfigID == "" || strings.TrimSpace(req.Server) == "" || strings.TrimSpace(req.Name) == "" {
+		return MCPDebugResult{}, errors.New("请从 MCP 服务器列表中选择要调试的工具")
+	}
+	if strings.TrimSpace(req.Arguments) == "" {
+		return MCPDebugResult{}, errors.New("请填写 JSON 对象，无参数时使用 {}")
+	}
+	if workDir != "" {
+		if _, err := preferenceDirectory(workDir, "project"); err != nil {
+			return MCPDebugResult{}, err
+		}
+	}
+	policy, err := s.extensionPolicy(ctx, workDir)
+	if err != nil {
+		return MCPDebugResult{}, err
+	}
+	connections, errs := s.acquireMCP(workDir, policy)
+	defer s.releaseMCP(workDir, connections)
+	for _, conn := range connections {
+		if conn.config.Name != req.Server || conn.configID != req.ConfigID {
+			continue
+		}
+		if !policy.tool(conn.config, req.Name).Enabled {
+			return MCPDebugResult{}, errors.New("此 MCP 工具已停用，请先启用再调试")
+		}
+		return conn.debugTool(ctx, req)
+	}
+	if err := errors.Join(errs...); err != nil {
+		return MCPDebugResult{}, fmt.Errorf("找不到原 MCP 服务器，请检查配置：%w", err)
+	}
+	return MCPDebugResult{}, errors.New("MCP 服务器已停用或配置已变更，请刷新列表后重新选择工具")
+}
+
+func (conn *mcpConnection) debugTool(ctx context.Context, req MCPDebugRequest) (MCPDebugResult, error) {
+	probeCtx, cancel := context.WithTimeout(ctx, mcpProbeTimeout)
+	defer cancel()
+	tools, err := conn.registry.Probe(probeCtx, conn.config)
+	if err != nil {
+		return MCPDebugResult{}, fmt.Errorf("读取 MCP 工具列表失败：%w", err)
+	}
+	if !slices.ContainsFunc(tools, func(tool mcps.ToolInfo) bool { return tool.Name == req.Name }) {
+		return MCPDebugResult{}, errors.New("服务器未提供此工具，请刷新列表后重新选择")
+	}
+	result, err := conn.registry.CallWithResult(ctx, req.Server, req.Name, req.Arguments)
+	if err != nil {
+		return MCPDebugResult{}, fmt.Errorf("调试 MCP 工具失败：%w", err)
+	}
+	return MCPDebugResult{Content: result.Content, IsError: result.IsError}, nil
 }
 
 // mcpServerView 把带作用域的配置转成界面视图，剥掉凭据值。

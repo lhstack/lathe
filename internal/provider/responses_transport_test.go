@@ -21,6 +21,10 @@ import (
 )
 
 func socketTestModel(t *testing.T, serve func(context.Context, *websocket.Conn, []byte)) *responsesModel {
+	return newResponsesModel(socketTestCredentials(t, serve))
+}
+
+func socketTestCredentials(t *testing.T, serve func(context.Context, *websocket.Conn, []byte)) Credentials {
 	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/responses" || r.Header.Get("Authorization") != "Bearer test" {
@@ -45,15 +49,28 @@ func socketTestModel(t *testing.T, serve func(context.Context, *websocket.Conn, 
 		serve(ctx, conn, data)
 	}))
 	t.Cleanup(server.Close)
-	return newResponsesModel(Credentials{APIKey: "test", ModelName: "model", BaseURL: server.URL + "/v1", Responses: config.ResponsesOptions{Transport: config.TransportWS}})
+	return Credentials{Protocol: config.ProtocolOpenAIResponses, APIKey: "test", ModelName: "model", BaseURL: server.URL + "/v1", Responses: config.ResponsesOptions{Transport: config.TransportWS}}
 }
 
 func TestResponsesSocketStreamAndGenerate(t *testing.T) {
+	for _, mode := range []string{config.InstructionNative, config.InstructionCompat} {
+		t.Run(mode, func(t *testing.T) { checkResponsesSocketInstructions(t, mode) })
+	}
+}
+
+func checkResponsesSocketInstructions(t *testing.T, mode string) {
 	var calls atomic.Int32
-	m := socketTestModel(t, func(ctx context.Context, conn *websocket.Conn, data []byte) {
+	creds := socketTestCredentials(t, func(ctx context.Context, conn *websocket.Conn, data []byte) {
 		calls.Add(1)
-		if gjson.GetBytes(data, "instructions").String() != "仅回复问候" || gjson.GetBytes(data, "input.0.content").String() != "hello" {
-			t.Errorf("input: %s", data)
+		body := gjson.ParseBytes(data)
+		if mode == config.InstructionCompat {
+			if body.Get("instructions").Exists() || body.Get("input.#").Int() != 2 ||
+				body.Get("input.0.role").String() != "user" || body.Get("input.0.content").String() != InstructionPrefix+"仅回复问候" ||
+				body.Get("input.1.role").String() != "user" || body.Get("input.1.content").String() != "hello" {
+				t.Error("socket compatibility mode must use two user messages and omit instructions")
+			}
+		} else if body.Get("instructions").String() != "仅回复问候" || body.Get("input.#").Int() != 1 || body.Get("input.0.content").String() != "hello" {
+			t.Error("socket native mode lost system instructions or duplicated them in input")
 		}
 		for _, event := range []string{
 			`{"type":"response.output_text.delta","delta":"hello"}`,
@@ -68,6 +85,11 @@ func TestResponsesSocketStreamAndGenerate(t *testing.T) {
 	})
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
+	creds.Responses.InstructionMode = mode
+	m, err := NewChatModel(ctx, creds)
+	if err != nil {
+		t.Fatal(err)
+	}
 	input := []*schema.Message{schema.SystemMessage("仅回复问候"), schema.UserMessage("hello")}
 	msg, err := m.Generate(ctx, input)
 	if err != nil || msg.Content != "hello" || msg.ResponseMeta.Usage.TotalTokens != 15 {

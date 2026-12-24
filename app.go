@@ -1013,6 +1013,22 @@ func (a *App) ListPrompts(keyword string, page, size int) (store.PromptPage, err
 	return service.ListPrompts(a.ctx, keyword, page, size)
 }
 
+func (a *App) ListPromptPreviews(keyword string, page, size int) (chat.PromptPreviewPage, error) {
+	service, err := a.chatService()
+	if err != nil {
+		return chat.PromptPreviewPage{}, err
+	}
+	return service.ListPromptPreviews(a.ctx, keyword, page, size)
+}
+
+func (a *App) GetPrompt(id string) (store.Prompt, error) {
+	service, err := a.chatService()
+	if err != nil {
+		return store.Prompt{}, err
+	}
+	return service.GetPrompt(a.ctx, id)
+}
+
 func (a *App) PromptOptions() ([]store.PromptOption, error) {
 	service, err := a.chatService()
 	if err != nil {
@@ -1688,6 +1704,15 @@ func (a *App) MCPStatus(workDir string, retry bool) (chat.MCPStatus, error) {
 		return chat.MCPStatus{}, err
 	}
 	return service.MCPStatus(a.ctx, strings.TrimSpace(workDir), retry)
+}
+
+// DebugMCPTool 保留当前项目目录，继承的全局工具也要遵守该项目的开关。
+func (a *App) DebugMCPTool(workDir string, req chat.MCPDebugRequest) (chat.MCPDebugResult, error) {
+	service, err := a.chatService()
+	if err != nil {
+		return chat.MCPDebugResult{}, err
+	}
+	return service.DebugMCPTool(a.ctx, strings.TrimSpace(workDir), req)
 }
 
 // SaveMCPServer 写入或更新一台 MCP 服务器。

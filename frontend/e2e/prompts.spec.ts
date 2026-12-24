@@ -24,11 +24,14 @@ for (const [kind, width, transport] of [['desktop', 1280, 'wails'], ['tablet', 8
       const api = window.__e2eHandlers
       let rows = seed
       let options = rows.map(({ id, name }) => ({ id, name }))
-      api.ListPrompts = async (keyword, page, size) => {
+      api.ListPromptPreviews = async (keyword, page, size) => {
         const filtered = rows.filter(item => `${item.name} ${item.content}`.toLowerCase().includes(String(keyword).toLowerCase()))
           .sort((a, b) => b.updatedAt - a.updatedAt || b.id.localeCompare(a.id))
-        return { items: filtered.slice((Number(page) - 1) * Number(size), Number(page) * Number(size)), total: filtered.length }
+        const items = filtered.slice((Number(page) - 1) * Number(size), Number(page) * Number(size))
+          .map(({ content, ...item }) => ({ ...item, excerpt: content.slice(0, 120), charCount: Array.from(content).length }))
+        return { items, total: filtered.length }
       }
+      api.GetPrompt = async id => rows.find(item => item.id === id)
       api.PromptOptions = async () => options
       api.SavePrompt = async value => {
         const prompt = value as Prompt
@@ -112,6 +115,7 @@ for (const [kind, width, transport] of [['desktop', 1280, 'wails'], ['tablet', 8
     await expect(page.getByText('写作助手', { exact: true })).toBeVisible()
     await page.getByRole('button', { name: '编辑 代码审查' }).click()
     const editor = page.getByRole('dialog', { name: '编辑提示词' })
+    await expect(editor.getByLabel('提示词内容')).toHaveValue(first.content)
     await editor.getByLabel('提示词内容').fill('只报告能定位的问题。')
     await editor.getByRole('button', { name: /保\s?存/ }).click()
     await expect(editor).toBeHidden()
@@ -156,4 +160,124 @@ for (const [kind, width, transport] of [['desktop', 1280, 'wails'], ['tablet', 8
     expect(box.document).toBeLessThanOrEqual(width + 1)
     expect(errors).toEqual([])
   })
+
+  test(`long prompts load on demand, wrap, copy and edit in full on ${kind}`, async ({ page }) => {
+    const height = 660
+    await page.setViewportSize({ width, height })
+    await page.goto(`/e2e/app.html?fourTurns=1${transport === 'web' ? '&transport=web' : ''}`)
+    const name = `长提示${'A'.repeat(90)}`
+    const text = `首行📝\n\n  ${'1'.repeat(12000)}\n关键词\n${'字'.repeat(2000)}\n最后一行`
+    const charCount = Array.from(text).length
+    await page.evaluate(({ name, text, charCount }) => {
+      let clipboard = ''
+      Object.defineProperty(navigator, 'clipboard', { value: {
+        writeText: async (s: string) => { clipboard = s }, readText: async () => clipboard,
+      } })
+      const api = window.__e2eHandlers
+      const dates = { createdAt: 1700000000000, updatedAt: 1700000000000 }
+      api.ListPromptPreviews = async (keyword, page, size) => ({
+        total: keyword ? 20 : 24,
+        items: Array.from({ length: Number(size) }, (_, i) => {
+          const id = String((Number(page) - 1) * Number(size) + i + 1)
+          return { id, name: id === '20' ? name : `长提示 ${id}`, charCount, ...dates,
+            excerpt: `${keyword ? '…关键词' : '首行📝'} ${'1'.repeat(100)}…` }
+        }),
+      })
+      api.GetPrompt = async id => ({ id, name, content: text, ...dates })
+      api.SavePrompt = async item => item
+    }, { name, text, charCount })
+    if (kind === 'phone') await page.getByRole('button', { name: /更多/ }).click()
+    await page.getByRole('button', { name: '提示词管理' }).click()
+    const search = page.getByRole('textbox', { name: '搜索提示词' })
+    await search.fill('关键词')
+    await expect(page.locator('.catalog-search')).toContainText('共 20 条')
+    const pagination = page.locator('.model-catalog-pagination')
+    await pagination.getByRole('listitem', { name: '2' }).click()
+    const list = page.locator('.prompts-page .model-catalog-content')
+    const view = list.getByRole('button', { name: `查看全文 ${name}` })
+    await expect(view).toContainText(`${charCount} 字符`)
+    await expect(view).toContainText('…关键词')
+    await expect(list).not.toContainText('最后一行')
+    expect(await page.evaluate(() => window.__e2eCalls.some(c => ['ListPrompts', 'GetPrompt'].includes(c.method)))).toBe(false)
+    const selection = list.getByRole('checkbox', { name: `选择 ${name}` })
+    await selection.check()
+    const scrollTop = await list.evaluate(el => {
+      el.scrollTop = el.scrollHeight
+      return el.scrollTop
+    })
+    expect(scrollTop).toBeGreaterThan(0)
+    expect(await list.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
+    expect(await view.evaluate(el => el.clientHeight)).toBeLessThan(76)
+    await view.click()
+    const dialog = page.getByRole('dialog', { name: '提示词详情' })
+    const body = dialog.getByRole('region', { name: '提示词全文' })
+    await expect(body).toBeVisible()
+    expect(await body.textContent()).toBe(text)
+    expect(await dialog.locator('.ant-modal-body').evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
+    expect(await dialog.locator('strong').evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
+    expect(await page.evaluate(() => window.__e2eCalls.filter(c => c.method === 'GetPrompt').at(-1)?.args)).toEqual(['20'])
+    const bounds = await body.evaluate(el => {
+      el.scrollTop = el.scrollHeight
+      return { overflow: el.scrollWidth - el.clientWidth, scroll: el.scrollTop, wrap: getComputedStyle(el).whiteSpace }
+    })
+    expect(bounds.scroll).toBeGreaterThan(0)
+    expect(bounds.overflow).toBeLessThanOrEqual(1)
+    expect(bounds.wrap).toBe('pre-wrap')
+    await expect(dialog.getByRole('button', { name: '复制全文' })).toBeInViewport({ ratio: 1 })
+    await dialog.getByRole('button', { name: '复制全文' }).click()
+    await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(text)
+    await dialog.getByRole('button', { name: /关\s*闭/ }).click()
+    await expect(dialog).toBeHidden()
+    await expect(search).toHaveValue('关键词')
+    await expect(selection).toBeChecked()
+    await expect(pagination.locator('.ant-pagination-item-active')).toHaveText('2')
+    expect(await list.evaluate(el => el.scrollTop)).toBe(scrollTop)
+
+    await view.click()
+    await dialog.getByRole('button', { name: /编\s*辑/ }).click()
+    const editor = page.getByRole('dialog', { name: '编辑提示词' })
+    const field = editor.getByLabel('提示词内容')
+    await expect(field).toHaveValue(text)
+    expect(await field.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
+    expect(await editor.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
+    const save = editor.getByRole('button', { name: /保\s*存/ })
+    await expect(save).toBeInViewport({ ratio: 1 })
+    await editor.getByLabel('提示词名称').fill('改名不截断')
+    await save.click()
+    await expect(editor).toBeHidden()
+    expect(await page.evaluate(() => window.__e2eCalls.filter(c => c.method === 'SavePrompt').at(-1)?.args[0])).toMatchObject({ id: '20', name: '改名不截断', content: text })
+    await expect(search).toHaveValue('关键词')
+  })
 }
+
+test('closed, failed or stale full-text requests cannot overwrite another prompt', async ({ page }) => {
+  await page.goto('/e2e/app.html?fourTurns=1')
+  await page.evaluate(() => {
+    const api = window.__e2eHandlers
+    const items = ['加载中', '已删除', '正常'].map(id => ({ id, name: id, excerpt: '片段…', charCount: 100, createdAt: 1, updatedAt: 1 }))
+    api.ListPromptPreviews = async () => ({ items, total: items.length })
+    let finish: () => void
+    const wait = new Promise<void>(resolve => { finish = resolve })
+    api.FinishRead = async () => finish()
+    api.GetPrompt = async id => {
+      if (id === '加载中') await wait
+      if (id === '已删除') throw new Error('提示词已不存在，请刷新后重试')
+      return { id, name: id, content: `${id}的完整正文`, createdAt: 1, updatedAt: 1 }
+    }
+  })
+  await page.getByRole('button', { name: '提示词管理' }).click()
+  await page.getByRole('button', { name: '查看全文 加载中' }).click()
+  const dialog = page.getByRole('dialog')
+  await expect(dialog.getByText('正在读取提示词…')).toBeVisible()
+  await dialog.getByRole('button', { name: /关\s*闭/ }).click()
+  await page.getByRole('button', { name: '编辑 已删除' }).click()
+  await expect(dialog.getByText(/提示词已不存在/)).toBeVisible()
+  await expect(dialog.getByRole('button', { name: /保\s*存/ })).toHaveCount(0)
+  await dialog.getByRole('button', { name: /取\s*消/ }).click()
+  await page.getByRole('button', { name: '编辑 正常' }).click()
+  const field = dialog.getByLabel('提示词内容')
+  await expect(field).toHaveValue('正常的完整正文')
+  await field.fill('正在编辑')
+  await page.evaluate(() => window.__e2eHandlers.FinishRead())
+  await expect(field).toHaveValue('正在编辑')
+})

@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tidwall/gjson"
+
 	"lathe/internal/config"
 	"lathe/internal/events"
 	"lathe/internal/provider"
@@ -62,6 +64,10 @@ func TestDedicatedSummaryModes(t *testing.T) {
 					if !strings.HasPrefix(req.CacheKey, "lathe:summary:") || strings.Contains(string(req.Messages), marker) || strings.Contains(string(req.Messages), strings.TrimSpace(provider.InstructionPrefix)) {
 						t.Error("summary inherited chat instructions or cache key")
 					}
+					messages := gjson.ParseBytes(req.Messages)
+					if messages.Get(`#(role=="system")`).Exists() || messages.Get(`#(role=="developer")`).Exists() || messages.Get("0.role").String() != "user" {
+						t.Error("compatible summary request must not send system or developer messages")
+					}
 					if mode == "automatic" && strings.Contains(string(req.Messages), "继续本次请求") {
 						t.Error("pending prompt was summarized")
 					}
@@ -95,7 +101,8 @@ func TestDedicatedSummaryModes(t *testing.T) {
 			if err := st.UpdateProvider(ctx, store.Provider{ID: "p1", Name: "main", BaseURL: server.URL + "/main", Protocol: config.ProtocolOpenAIResponses}); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := st.CreateProvider(ctx, store.Provider{ID: "p2", Name: "summary", BaseURL: server.URL + "/summary", APIKey: "summary-key", Protocol: config.ProtocolOpenAIChat}); err != nil {
+			if _, err := st.CreateProvider(ctx, store.Provider{ID: "p2", Name: "summary", BaseURL: server.URL + "/summary", APIKey: "summary-key", Protocol: config.ProtocolOpenAIChat,
+				Responses: config.ResponsesOptions{InstructionMode: config.InstructionCompat}}); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := st.CreateModel(ctx, store.Model{ID: "m2", ProviderID: "p2", Name: "deepseek-flash", ContextWindow: 252000, MaxOutputTokens: 32768, Reasoning: "xhigh"}); err != nil {

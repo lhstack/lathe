@@ -80,7 +80,7 @@ const protocolURLs: Record<string, string> = {
   gemini: 'https://generativelanguage.googleapis.com',
 }
 
-const defaultResponses: ResponsesOptions = { instructionMode: '', transport: 'sse', cacheTTL: '', diagnostics: false }
+const defaultResponses: ResponsesOptions = { instructionMode: 'native', transport: 'sse', cacheTTL: '', diagnostics: false }
 
 // 静态 confirm 弹窗不会随外层变量变化重绘，协议说明和地址提示由表单自己维护。
 function ProtocolFields({ initial, url, onProtocol, onURL, responses, onResponses }: {
@@ -123,13 +123,13 @@ function ProtocolFields({ initial, url, onProtocol, onURL, responses, onResponse
       <div className="responses-options">
         <Text>系统指令</Text>
         <Segmented<NonNullable<ResponsesOptions['instructionMode']>>
-          block aria-label="系统指令传递方式" value={options.instructionMode ?? ''}
-          options={[{ value: '', label: '自动' }, { value: 'native', label: '原生' }, { value: 'compat', label: '兼容' }]}
+          block aria-label="系统指令传递方式" value={options.instructionMode || 'native'}
+          options={[{ value: 'native', label: '原生' }, { value: 'compat', label: '兼容' }]}
           onChange={instructionMode => changeOptions({ instructionMode })}
         />
       </div>
       <Text type="secondary" style={{ fontSize: 11.5 }}>
-        自动仅对非 Gemini 协议的 deepseek-flash 启用兼容。兼容会保留系统字段，并在请求开头附加一份指令，可能增加输入用量。网关正常时可选原生。
+        原生模式使用协议的系统指令字段。兼容模式不发送系统字段，只把指令作为独立的首条用户消息发送，不修改对话记录。
       </Text>
       {protocol === 'openai-responses' && (
         <>

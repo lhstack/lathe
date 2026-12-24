@@ -16,12 +16,9 @@ import (
 // maxResultRunes 限制单次工具结果的字符数，避免把整份文件塞进上下文。
 const maxResultRunes = 60 * 1024
 
-// decodeArguments 把模型给出的 JSON 参数解析成 map。
-//
-// 只接受 JSON 对象：数组或标量无法作为工具参数，
-// 直接报错比让服务器收到奇怪的结构更容易排查。
-func decodeArguments(raw string) (map[string]any, error) {
-	var out map[string]any
+// 只接受 JSON 对象。保留各字段原文，避免把调试输入中的长整数 ID 转成 float64。
+func decodeArguments(raw string) (map[string]json.RawMessage, error) {
+	var out map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(raw), &out); err != nil {
 		return nil, fmt.Errorf("工具参数不是合法的 JSON 对象：%w", err)
 	}
@@ -29,6 +26,19 @@ func decodeArguments(raw string) (map[string]any, error) {
 		return nil, errors.New("工具参数是空值")
 	}
 	return out, nil
+}
+
+func formatToolResult(result *mcp.CallToolResult) (ToolResult, error) {
+	items := result.Content
+	// 同时提供正文和结构化结果时沿用正文，不重复显示同一份数据。
+	if len(items) == 0 && result.StructuredContent != nil {
+		raw, err := json.Marshal(result.StructuredContent)
+		if err != nil {
+			return ToolResult{}, fmt.Errorf("格式化 MCP 结构化结果失败：%w", err)
+		}
+		items = []mcp.Content{&mcp.TextContent{Text: string(raw)}}
+	}
+	return ToolResult{Content: formatContent(items), IsError: result.IsError}, nil
 }
 
 // formatContent 把 MCP 返回的内容块拼成一段文本。

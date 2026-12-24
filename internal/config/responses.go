@@ -26,7 +26,7 @@ func (o ResponsesOptions) ForProtocol(protocol string) (ResponsesOptions, error)
 	switch o.InstructionMode {
 	case "", InstructionNative, InstructionCompat:
 	default:
-		return ResponsesOptions{}, errors.New("系统指令模式必须是自动、原生或兼容")
+		return ResponsesOptions{}, errors.New("系统指令模式必须是原生或兼容")
 	}
 	if Protocol(protocol) != ProtocolOpenAIResponses {
 		return ResponsesOptions{Transport: TransportSSE, InstructionMode: o.InstructionMode}, nil

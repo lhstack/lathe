@@ -25,6 +25,7 @@ import {
 import { backend, type MCPServerView, type MCPStatus, type MCPToolView } from '../api/backend'
 import type { ExtensionMode } from '../api/backend'
 import { ExtensionSelectionBar, OverrideSelect, runExtensionBatch, useExtensionControls, useExtensionSelection } from './ExtensionControls'
+import MCPToolDebugModal from './MCPToolDebugModal'
 import { actionError } from '../lib/errors'
 import { SCOPE_LABELS, TRANSPORT_LABELS, parseArgs, parsePairs } from './adminShared'
 
@@ -80,6 +81,7 @@ export default function MCPServersPanel({ workDir, lockScope, showWorkDir = fals
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState(false)
   const [editing, setEditing] = useState<{ scope: MCPScope; original: string } | null>(null)
+  const [debugTool, setDebugTool] = useState<MCPToolView | null>(null)
   const [form, setForm] = useState<ServerForm>(EMPTY_FORM)
   const { message, modal } = AntApp.useApp()
 
@@ -516,6 +518,7 @@ export default function MCPServersPanel({ workDir, lockScope, showWorkDir = fals
 
                 {server.active && (serverTools.length > 0 ? (
                   <ToolList server={server.name} tools={serverTools} inherited={inherited} disabled={busy || loading}
+                    onDebug={setDebugTool}
                     onChange={(names, mode) => void save({ kind: 'tool', server: server.name, names, mode })} />
                 ) : failure ? null : (
                   <div className="mcp-tools-empty">这台服务器没有提供工具</div>
@@ -532,6 +535,11 @@ export default function MCPServersPanel({ workDir, lockScope, showWorkDir = fals
           </div>
         ) : null}
       </div>
+
+      {debugTool && (
+        <MCPToolDebugModal key={`${debugTool.configId}:${debugTool.name}`}
+          workDir={workDir} tool={debugTool} onClose={() => setDebugTool(null)} />
+      )}
 
       <Modal
         open={editing !== null}
@@ -635,11 +643,12 @@ export default function MCPServersPanel({ workDir, lockScope, showWorkDir = fals
   )
 }
 
-function ToolList({ server, tools, inherited, disabled, onChange }: {
+function ToolList({ server, tools, inherited, disabled, onDebug, onChange }: {
   server: string
   tools: MCPToolView[]
   inherited: boolean
   disabled: boolean
+  onDebug: (tool: MCPToolView) => void
   onChange: (names: string[], mode: ExtensionMode) => void
 }) {
   const [query, setQuery] = useState('')
@@ -663,11 +672,15 @@ function ToolList({ server, tools, inherited, disabled, onChange }: {
             <code className="mcp-tool-name" title={tool.exposedName}>{tool.name}</code>
             <div className="mcp-tool-desc" title={tool.description}>{tool.description || '（无描述）'}</div>
           </div>
-          {inherited ? <OverrideSelect label={`本项目使用工具 ${server} ${tool.name}`} state={tool} disabled={disabled}
-            onChange={mode => onChange([tool.name], mode)} /> : (
-            <Switch size="small" aria-label={`启用 MCP 工具 ${server} ${tool.name}`} checked={tool.enabled}
-              disabled={disabled} onChange={enabled => onChange([tool.name], enabled ? 'on' : 'off')} />
-          )}
+          <div className="mcp-tool-controls">
+            <Button type="link" size="small" aria-label={`调试 MCP 工具 ${server} ${tool.name}`}
+              disabled={disabled} onClick={() => onDebug(tool)}>调试</Button>
+            {inherited ? <OverrideSelect label={`本项目使用工具 ${server} ${tool.name}`} state={tool} disabled={disabled}
+              onChange={mode => onChange([tool.name], mode)} /> : (
+              <Switch size="small" aria-label={`启用 MCP 工具 ${server} ${tool.name}`} checked={tool.enabled}
+                disabled={disabled} onChange={enabled => onChange([tool.name], enabled ? 'on' : 'off')} />
+            )}
+          </div>
         </div>
       ))}
     </div>

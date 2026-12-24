@@ -122,7 +122,7 @@ export interface AttachmentInput {
 }
 
 export interface ResponsesOptions {
-  instructionMode?: '' | 'native' | 'compat'
+  instructionMode?: 'native' | 'compat'
   transport: 'sse' | 'ws'
   cacheTTL: '' | '30m' | '12h'
   diagnostics: boolean
@@ -155,6 +155,16 @@ export interface Prompt extends PromptOption {
 export interface PromptPage {
   total: number
   items: Prompt[]
+}
+
+export interface PromptPreview extends Omit<Prompt, 'content'> {
+  excerpt: string
+  charCount: number
+}
+
+export interface PromptPreviewPage {
+  total: number
+  items: PromptPreview[]
 }
 
 export interface Session {
@@ -507,6 +517,20 @@ export interface MCPToolView extends ExtensionState {
   name: string
   exposedName: string
   description: string
+  configId: string
+  inputSchema?: Record<string, unknown>
+}
+
+export interface MCPDebugRequest {
+  configId: string
+  server: string
+  name: string
+  arguments: string
+}
+
+export interface MCPDebugResult {
+  content: string
+  isError: boolean
 }
 
 /** 某个工作目录下的 MCP 完整状态，与 internal/chat.MCPStatus 一一对应。 */
@@ -805,6 +829,8 @@ declare global {
 
           // 会话提示词
           ListPrompts(keyword: string, page: number, size: number): Promise<PromptPage>
+          ListPromptPreviews(keyword: string, page: number, size: number): Promise<PromptPreviewPage>
+          GetPrompt(id: string): Promise<Prompt>
           PromptOptions(): Promise<PromptOption[] | null>
           SavePrompt(item: Prompt): Promise<Prompt>
           DeletePrompts(ids: string[]): Promise<void>
@@ -848,6 +874,7 @@ declare global {
 
           // MCP 与 Skills
           MCPStatus(workDir: string, retry: boolean): Promise<MCPStatus>
+          DebugMCPTool(workDir: string, request: MCPDebugRequest): Promise<MCPDebugResult>
           SaveMCPServer(
             workDir: string,
             scope: string,
@@ -914,13 +941,14 @@ function hasNativeTools(selection: TurnToolSelection) {
 
 export const backend = {
   listProviders: async () => (await app().ListProviders()) ?? [],
-  createProvider: (name: string, baseURL: string, apiKey: string, modelName: string, protocol: string, responses?: ResponsesOptions) =>
-    protocol === 'openai-responses' && responses
-      ? app().CreateProviderWithOptions(name, baseURL, apiKey, modelName, protocol, responses)
+  // 系统指令适用于所有协议。仅未提交选项的操作（如单独换密钥）使用旧接口。
+  createProvider: (name: string, baseURL: string, apiKey: string, modelName: string, protocol: string, options?: ResponsesOptions) =>
+    options
+      ? app().CreateProviderWithOptions(name, baseURL, apiKey, modelName, protocol, options)
       : app().CreateProvider(name, baseURL, apiKey, modelName, protocol),
-  updateProvider: (providerId: string, name: string, baseURL: string, apiKey: string, protocol: string, responses?: ResponsesOptions) =>
-    protocol === 'openai-responses' && responses
-      ? app().UpdateProviderWithOptions(providerId, name, baseURL, apiKey, protocol, responses)
+  updateProvider: (providerId: string, name: string, baseURL: string, apiKey: string, protocol: string, options?: ResponsesOptions) =>
+    options
+      ? app().UpdateProviderWithOptions(providerId, name, baseURL, apiKey, protocol, options)
       : app().UpdateProvider(providerId, name, baseURL, apiKey, protocol),
   deleteProvider: (providerId: string) => app().DeleteProvider(providerId),
   clearProviderKey: (providerId: string) => app().ClearProviderKey(providerId),
@@ -1142,6 +1170,8 @@ export const backend = {
   resolveAsk: (requestId: string, answer: string) => app().ResolveAsk(requestId, answer),
 
   listPrompts: (keyword: string, page: number, size: number) => app().ListPrompts(keyword, page, size),
+  listPromptPreviews: (keyword: string, page: number, size: number) => app().ListPromptPreviews(keyword, page, size),
+  getPrompt: (id: string) => app().GetPrompt(id),
   promptOptions: async () => (await app().PromptOptions()) ?? [],
   savePrompt: (item: Prompt) => app().SavePrompt(item),
   deletePrompts: (ids: string[]) => app().DeletePrompts(ids),
@@ -1169,6 +1199,7 @@ export const backend = {
     app().StopBackgroundTask(sessionId, taskId),
 
   mcpStatus: (workDir: string, retry = false) => app().MCPStatus(workDir, retry),
+  debugMCPTool: (workDir: string, request: MCPDebugRequest) => app().DebugMCPTool(workDir, request),
   saveMCPServer: (
     workDir: string,
     scope: string,

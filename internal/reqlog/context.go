@@ -89,6 +89,6 @@ func (l *Logger) WriteContext(entry ContextEntry) {
 	now := time.Now()
 	entry.Time = now.Format("2006-01-02 15:04:05.000")
 	if line, err := json.Marshal(entry); err == nil {
-		_ = l.append("context", now, line, false)
+		_ = l.append(contextLog, now, line, false)
 	}
 }

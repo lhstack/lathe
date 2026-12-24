@@ -91,6 +91,10 @@ func (s *Store) PromptOptions(ctx context.Context) ([]PromptOption, error) {
 	return out, nil
 }
 
+func (s *Store) GetPrompt(ctx context.Context, id string) (Prompt, error) {
+	return readPrompt(ctx, s.db, id)
+}
+
 func (s *Store) SavePrompt(ctx context.Context, p Prompt) (Prompt, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -160,13 +164,9 @@ func (s *Store) ExportPrompts(ctx context.Context, ids []string, maxBytes int) (
 	defer tx.Rollback()
 	out := make([]Prompt, 0, len(ids))
 	for _, id := range ids {
-		var p Prompt
-		err := tx.QueryRowContext(ctx, `SELECT id,name,content,created_at,updated_at FROM prompts WHERE id=?`, id).Scan(&p.ID, &p.Name, &p.Content, &p.CreatedAt, &p.UpdatedAt)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, ErrNotFound
-		}
+		p, err := readPrompt(ctx, tx, id)
 		if err != nil {
-			return nil, fmt.Errorf("store: read export prompt: %w", err)
+			return nil, err
 		}
 		maxBytes -= len(p.Name) + len(p.Content)
 		if maxBytes < 0 {
@@ -175,6 +175,20 @@ func (s *Store) ExportPrompts(ctx context.Context, ids []string, maxBytes int) (
 		out = append(out, p)
 	}
 	return out, nil
+}
+
+func readPrompt(ctx context.Context, db interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, id string) (Prompt, error) {
+	var p Prompt
+	err := db.QueryRowContext(ctx, `SELECT id,name,content,created_at,updated_at FROM prompts WHERE id=?`, id).Scan(&p.ID, &p.Name, &p.Content, &p.CreatedAt, &p.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Prompt{}, ErrNotFound
+	}
+	if err != nil {
+		return Prompt{}, fmt.Errorf("store: read prompt: %w", err)
+	}
+	return p, nil
 }
 
 var ErrPromptExportSize = errors.New("store: prompt export too large")

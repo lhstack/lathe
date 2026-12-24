@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/tidwall/gjson"
 
@@ -109,29 +110,79 @@ func TestPromptJSONRoundTrip(t *testing.T) {
 	}
 }
 
-// 模拟接受原生字段却不执行的网关，校验两条真实 Runner 路径，尤其是绑定工具之后。
+func TestPromptPreviewsAndFullText(t *testing.T) {
+	s, _, _, _ := newTestService(t)
+	defer s.Close()
+	ctx := t.Context()
+	text := "开头\n\t    " + strings.Repeat("K📝中", 5000) + "Needle%_" + strings.Repeat("1", 8000) + "结尾"
+	p, err := s.SavePrompt(ctx, store.Prompt{Name: "长正文", Content: text})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(keyword, prefix string) {
+		t.Helper()
+		page, err := s.ListPromptPreviews(ctx, keyword, 1, 10)
+		if err != nil || page.Total != 1 || len(page.Items) != 1 {
+			t.Fatal(page, err)
+		}
+		preview := page.Items[0]
+		if preview.ID != p.ID || preview.Name != p.Name || preview.CreatedAt != p.CreatedAt || preview.UpdatedAt != p.UpdatedAt || preview.CharCount != utf8.RuneCountInString(text) {
+			t.Fatalf("incorrect preview metadata: %+v", preview)
+		}
+		if !utf8.ValidString(preview.Excerpt) || utf8.RuneCountInString(preview.Excerpt) != 120 || !strings.HasPrefix(preview.Excerpt, prefix) || !strings.HasSuffix(preview.Excerpt, "…") {
+			t.Fatalf("incorrect excerpt for %q: %q", keyword, preview.Excerpt)
+		}
+	}
+	check("", "开头 K📝中")
+	check("长正文", "开头 K📝中")
+	check("  nEEDle%_  ", "…📝中K📝中K📝中Needle%_")
+	if _, err := s.ListPromptPreviews(ctx, "", 0, 10); err == nil {
+		t.Fatal("invalid pagination accepted")
+	}
+	if got, err := s.GetPrompt(ctx, p.ID); err != nil || got != p {
+		t.Fatal("preview altered full prompt", err)
+	}
+	if err := s.DeletePrompts(ctx, []string{p.ID}); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{p.ID, " "} {
+		if _, err := s.GetPrompt(ctx, id); err == nil {
+			t.Fatalf("unexpected prompt for %q", id)
+		}
+	}
+}
+
+// 验证多行会话指令只作为独立的 user 消息发送，子代理仍使用自己的指令。
 func TestInstructionCompatibilityThroughChatAndChild(t *testing.T) {
 	ctx := t.Context()
 	var calls atomic.Int32
 	s, id, dir := contextGateway(t, config.ProtocolOpenAIResponses, 100000, func(w http.ResponseWriter, r *http.Request) {
-		raw, _ := io.ReadAll(r.Body)
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+			return
+		}
 		body := gjson.ParseBytes(raw)
 		want, question := Instruction+"\n\nparent\n\n以下是当前工作区的项目约定，如有冲突以上面的会话提示词为准：\n\nproject", "question"
 		if calls.Add(1) == 2 {
 			want, question = "child", "task"
 		}
-		if body.Get("instructions").String() != want || body.Get("input.#").Int() != 2 || body.Get("input.0.role").String() != "user" || body.Get("input.0.content").String() != provider.InstructionPrefix+want || body.Get("input.1.content").String() != question {
-			t.Error("system, mirror or task did not survive tool binding")
+		if body.Get("instructions").Exists() || body.Get("input.#").Int() != 2 ||
+			body.Get("input.0.role").String() != "user" || body.Get("input.0.content").String() != provider.InstructionPrefix+want ||
+			body.Get("input.1.role").String() != "user" || body.Get("input.1.content").String() != question {
+			t.Error("expected separate user messages for the instruction and task, without Responses instructions")
 		}
 		writeCacheReply(w, config.ProtocolOpenAIResponses, "", true)
 	})
 	if err := os.WriteFile(filepath.Join(dir, "AGENTS.md"), []byte("project"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.store.CreateModel(ctx, store.Model{ID: "flash", ProviderID: "p1", Name: config.DeepSeekFlash, ContextWindow: 100000}); err != nil {
+	gateway, err := s.store.GetProvider(ctx, "p1")
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.SetSessionModel(ctx, id, "p1", "flash", ""); err != nil {
+	gateway.Responses.InstructionMode = config.InstructionCompat
+	if err := s.store.UpdateProvider(ctx, gateway); err != nil {
 		t.Fatal(err)
 	}
 	p, err := s.SavePrompt(ctx, store.Prompt{Name: "main", Content: "parent"})
@@ -147,9 +198,9 @@ func TestInstructionCompatibilityThroughChatAndChild(t *testing.T) {
 	checkContextDone(t, s, id)
 	msgs, err := s.store.ListMessages(ctx, id)
 	if err != nil || len(msgs) != 2 || msgs[0].Content != "question" {
-		t.Fatal("mirror must not persist in chat history", err)
+		t.Fatal("compatibility instruction must not persist in chat history", err)
 	}
-	def, err := s.SaveSubAgent(ctx, store.SubAgent{Name: "review", ProviderID: "p1", ModelID: "flash", Instruction: "child"})
+	def, err := s.SaveSubAgent(ctx, store.SubAgent{Name: "review", ProviderID: "p1", ModelID: "m1", Instruction: "child"})
 	if err != nil {
 		t.Fatal(err)
 	}

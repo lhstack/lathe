@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 )
 
@@ -105,7 +106,7 @@ type Entry struct {
 	ErrorDetail *ErrorDetail `json:"errorDetail,omitempty"`
 }
 
-// Logger 按天写 JSONL 到 <dir>/requests-YYYY-MM-DD.log。
+// Logger 将请求、提示词和上下文日志分别按本地日期写入 JSONL 文件。
 //
 // 未启用（dir 为空）时所有方法都是空操作：
 // 让调用点不必到处判断「要不要记日志」。
@@ -116,11 +117,20 @@ type Entry struct {
 // 每个请求只写几条记录，开销可以忽略。
 type Logger struct {
 	dir string
+
+	cleanupMu    sync.Mutex
+	cleanupAt    time.Time
+	cleanupTimer *time.Timer
+	closed       bool
 }
 
 // New 构造日志记录器。dir 为空表示不记录任何东西。
 func New(dir string) *Logger {
-	return &Logger{dir: dir}
+	l := &Logger{dir: dir}
+	if l.Enabled() {
+		l.cleanupIfDue(time.Now())
+	}
+	return l
 }
 
 // Enabled 报告是否真的会写日志。
@@ -143,15 +153,17 @@ func (l *Logger) Write(entry Entry) {
 	if err != nil {
 		return
 	}
-	_ = l.append("requests", now, line, entry.ErrorDetail != nil)
+	_ = l.append(requestLog, now, line, entry.ErrorDetail != nil)
 }
 
 // append 把一行写入当天的文件。
 func (l *Logger) append(prefix string, now time.Time, line []byte, private bool) error {
+	// 电脑休眠或系统时间前跳时，跨日后的首次写入也能及时补清。
+	l.cleanupIfDue(now)
 	if err := os.MkdirAll(l.dir, 0o700); err != nil {
 		return fmt.Errorf("reqlog: create log dir: %w", err)
 	}
-	path := filepath.Join(l.dir, prefix+"-"+now.Format("2006-01-02")+".log")
+	path := filepath.Join(l.dir, prefix+"-"+now.Format(time.DateOnly)+".log")
 	file, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
 		return fmt.Errorf("reqlog: open log file: %w", err)
@@ -170,10 +182,16 @@ func (l *Logger) append(prefix string, now time.Time, line []byte, private bool)
 	return nil
 }
 
-// Close 保留为接口的一部分，当前无需释放任何资源。
-//
-// 句柄是逐次开关的（见 Logger 的说明），因此没有收尾工作；
-// 保留该方法让调用点的生命周期约定保持稳定。
+// Close 停止每日清理。文件句柄仍由每次写入自行关闭。
 func (l *Logger) Close() error {
+	if l == nil {
+		return nil
+	}
+	l.cleanupMu.Lock()
+	defer l.cleanupMu.Unlock()
+	l.closed = true
+	if l.cleanupTimer != nil {
+		l.cleanupTimer.Stop()
+	}
 	return nil
 }

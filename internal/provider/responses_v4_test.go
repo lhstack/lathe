@@ -88,6 +88,48 @@ func TestResponsesV4UnknownReporting(t *testing.T) {
 	}
 }
 
+func TestResponsesVideoInstructionMode(t *testing.T) {
+	for _, mode := range []string{config.InstructionNative, config.InstructionCompat} {
+		t.Run(mode, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case "/files":
+					io.WriteString(w, `{"id":"video-id"}`)
+				case "/files/video-id":
+					io.WriteString(w, `{"deleted":true}`)
+				case "/responses":
+					raw, err := io.ReadAll(r.Body)
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					body := gjson.ParseBytes(raw)
+					items := body.Get("input").Array()
+					if mode == config.InstructionCompat {
+						if body.Get("instructions").Exists() || len(items) != 2 || items[0].Get("role").String() != "user" || !strings.Contains(items[0].Get("content.0.text").String(), "video_read") {
+							t.Error("expected separate video instruction without native field")
+						}
+					} else if !strings.Contains(body.Get("instructions").String(), "video_read") || len(items) != 1 {
+						t.Error("expected native video instruction")
+					}
+					if len(items) == 0 || items[len(items)-1].Get("content.0.file_id").String() != "video-id" || items[len(items)-1].Get("content.1.text").String() != "focus" {
+						t.Error("lost video or focus")
+					}
+					io.WriteString(w, `{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}]}`)
+				default:
+					t.Errorf("unexpected route %s", r.URL.Path)
+				}
+			}))
+			defer server.Close()
+			creds := Credentials{ModelName: "video", BaseURL: server.URL, APIKey: "test", Responses: config.ResponsesOptions{InstructionMode: mode}}
+			if _, err := ReadResponseVideo(t.Context(), creds, "video/mp4", "focus", []byte("mp4")); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestResponsesVideoCleanupAfterCancelOrError(t *testing.T) {
 	for _, mode := range []string{"cancel", "failure", "upload rejected", "cleanup rejected"} {
 		t.Run(mode, func(t *testing.T) {

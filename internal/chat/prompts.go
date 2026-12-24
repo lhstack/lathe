@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"lathe/internal/fileops"
@@ -22,6 +23,47 @@ func (s *Service) ListPrompts(ctx context.Context, keyword string, page, size in
 		return store.PromptPage{}, errors.New("请输入有效页码，每页 1 至 50 条")
 	}
 	return s.store.ListPrompts(ctx, strings.TrimSpace(keyword), page, size)
+}
+
+// PromptPreview 刻意不含 content，不能把列表里的片段误当成可保存的正文。
+type PromptPreview struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Excerpt   string `json:"excerpt"`
+	CharCount int    `json:"charCount"`
+	CreatedAt int64  `json:"createdAt"`
+	UpdatedAt int64  `json:"updatedAt"`
+}
+
+type PromptPreviewPage struct {
+	Items []PromptPreview `json:"items"`
+	Total int             `json:"total"`
+}
+
+// ListPromptPreviews 保留原有全文检索、分页与排序，但不通过 RPC 传输整页正文。
+func (s *Service) ListPromptPreviews(ctx context.Context, keyword string, page, size int) (PromptPreviewPage, error) {
+	full, err := s.ListPrompts(ctx, keyword, page, size)
+	if err != nil {
+		return PromptPreviewPage{}, err
+	}
+	keyword = strings.ToLower(strings.TrimSpace(keyword))
+	result := PromptPreviewPage{Items: make([]PromptPreview, 0, len(full.Items)), Total: full.Total}
+	for _, p := range full.Items {
+		count := utf8.RuneCountInString(p.Content)
+		result.Items = append(result.Items, PromptPreview{
+			ID: p.ID, Name: p.Name, CreatedAt: p.CreatedAt, UpdatedAt: p.UpdatedAt,
+			Excerpt: promptExcerpt(p.Content, keyword, count), CharCount: count,
+		})
+	}
+	return result, nil
+}
+
+func (s *Service) GetPrompt(ctx context.Context, id string) (store.Prompt, error) {
+	if strings.TrimSpace(id) == "" {
+		return store.Prompt{}, errors.New("请先选择提示词")
+	}
+	p, err := s.store.GetPrompt(ctx, id)
+	return p, promptError(err)
 }
 
 func (s *Service) PromptOptions(ctx context.Context) ([]store.PromptOption, error) {
@@ -101,6 +143,41 @@ func (s *Service) PlanPromptDownload(ctx context.Context, ids []string) (fileops
 		return fileops.Download{}, promptError(store.ErrPromptExportSize)
 	}
 	return fileops.TextDownload("prompts.json", "application/json;charset=utf-8", string(data)), nil
+}
+
+// 搜索长正文时保留命中位置前的少量上下文。大小写转换可能改变字节数，
+// 因此按字符而非字节定位；空白折叠和截断只作用于列表片段。
+func promptExcerpt(text, keyword string, count int) string {
+	const limit = 120
+	start := 0
+	if keyword != "" && count > limit {
+		lower := strings.ToLower(text)
+		if i := strings.Index(lower, keyword); i >= 0 {
+			start = max(0, utf8.RuneCountInString(lower[:i])-8)
+		}
+	}
+	part := make([]rune, 0, limit)
+	if start > 0 {
+		part = append(part, '…')
+	}
+	for _, r := range text {
+		if start > 0 {
+			start--
+			continue
+		}
+		if unicode.IsSpace(r) {
+			if len(part) == 0 || part[len(part)-1] == ' ' {
+				continue
+			}
+			r = ' '
+		}
+		if len(part) == limit {
+			part[limit-1] = '…'
+			break
+		}
+		part = append(part, r)
+	}
+	return string(part)
 }
 
 func normalizePrompt(p *store.Prompt) error {

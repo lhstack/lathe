@@ -40,7 +40,7 @@ func (l *Logger) WritePrompt(entry PromptEntry, body []byte) {
 	if err != nil {
 		return
 	}
-	_ = l.append("prompts", now, line, true)
+	_ = l.append(promptLog, now, line, true)
 }
 
 func sanitizePromptBody(raw []byte) json.RawMessage {

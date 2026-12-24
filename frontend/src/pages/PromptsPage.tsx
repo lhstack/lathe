@@ -1,7 +1,7 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Alert, App as AntApp, Button, Checkbox, Empty, Input, Modal, Pagination, Spin } from 'antd'
-import { DeleteOutlined, DownloadOutlined, EditOutlined, PlusOutlined, ReloadOutlined, SearchOutlined, UploadOutlined } from '@ant-design/icons'
-import { backend, type Prompt, type PromptPage } from '../api/backend'
+import { CopyOutlined, DeleteOutlined, DownloadOutlined, EditOutlined, EyeOutlined, PlusOutlined, ReloadOutlined, SearchOutlined, UploadOutlined } from '@ant-design/icons'
+import { backend, type Prompt, type PromptPreview, type PromptPreviewPage } from '../api/backend'
 import { isWeb } from '../api/web'
 import DirectoryPicker from '../components/DirectoryPicker'
 import { promptDownload, useDownload } from '../components/DownloadProvider'
@@ -10,7 +10,8 @@ import { CatalogAction } from './ModelCatalogPage'
 import './PromptsPage.css'
 
 const emptyPrompt: Prompt = { id: '', name: '', content: '', createdAt: 0, updatedAt: 0 }
-const emptyPage: PromptPage = { items: [], total: 0 }
+const emptyPage: PromptPreviewPage = { items: [], total: 0 }
+type PromptTarget = { id: string; mode: 'view' | 'edit' }
 const date = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'short', hour12: false })
 
 export default function PromptsPage({ onChanged }: { onChanged: () => void }) {
@@ -26,7 +27,7 @@ export default function PromptsPage({ onChanged }: { onChanged: () => void }) {
   const [error, setError] = useState('')
   const [{ items, total }, setResult] = useState(emptyPage)
   const [selected, setSelected] = useState(new Set<string>())
-  const [editing, setEditing] = useState<Prompt>()
+  const [target, setTarget] = useState<PromptTarget>()
   const [importing, setImporting] = useState(false)
 
   useEffect(() => {
@@ -39,10 +40,14 @@ export default function PromptsPage({ onChanged }: { onChanged: () => void }) {
   }, [query, keyword])
 
   useEffect(() => {
+    if (content.current) content.current.scrollTop = 0
+  }, [keyword, page, size])
+
+  useEffect(() => {
     let cancelled = false
     setLoading(true)
     setError('')
-    void backend.listPrompts(keyword, page, size).then(result => {
+    void backend.listPromptPreviews(keyword, page, size).then(result => {
       if (cancelled) return
       const last = Math.max(1, Math.ceil(result.total / size))
       if (page > last) {
@@ -50,7 +55,6 @@ export default function PromptsPage({ onChanged }: { onChanged: () => void }) {
         return
       }
       setResult(result)
-      if (content.current) content.current.scrollTop = 0
     }).catch(err => {
       if (cancelled) return
       setResult(emptyPage)
@@ -61,15 +65,18 @@ export default function PromptsPage({ onChanged }: { onChanged: () => void }) {
 
   const refresh = () => setRevision(n => n + 1)
   const saved = () => {
-    setEditing(undefined)
+    setTarget(undefined)
     setImporting(false)
-    setPage(1)
-    setKeyword('')
-    setQuery('')
+    if (!target?.id) {
+      setPage(1)
+      setKeyword('')
+      setQuery('')
+      if (content.current) content.current.scrollTop = 0
+    }
     refresh()
     onChanged()
   }
-  const choose = (rows: Prompt[], checked: boolean) => {
+  const choose = (rows: PromptPreview[], checked: boolean) => {
     const next = new Set(selected)
     for (const { id } of rows) {
       if (checked) next.add(id)
@@ -130,7 +137,7 @@ export default function PromptsPage({ onChanged }: { onChanged: () => void }) {
         {selected.size > 0 && <Button type="text" size="small" onClick={() => setSelected(new Set())}>清空选择</Button>}
       </div>
       <div className="catalog-actions" role="group" aria-label="提示词操作">
-        <CatalogAction label="新增" icon={<PlusOutlined />} onClick={() => setEditing(emptyPrompt)} />
+        <CatalogAction label="新增" icon={<PlusOutlined />} onClick={() => setTarget({ id: '', mode: 'edit' })} />
         <CatalogAction label="批量导入" icon={<UploadOutlined />} onClick={() => setImporting(true)} />
         <CatalogAction label="批量导出" icon={<DownloadOutlined />} disabled={loading || !selected.size}
           onClick={() => download(promptDownload([...selected]))} />
@@ -145,15 +152,22 @@ export default function PromptsPage({ onChanged }: { onChanged: () => void }) {
           {items.map(item => <article key={item.id} role="listitem" className={`model-preset prompt-row${selected.has(item.id) ? ' selected' : ''}`}>
             <Checkbox className="model-preset-check" aria-label={`选择 ${item.name}`} checked={selected.has(item.id)}
               onChange={e => choose([item], e.target.checked)} />
-            <div className="model-preset-name"><strong>{item.name}</strong></div>
-            <p className="prompt-excerpt">{item.content}</p>
+            <button type="button" className="prompt-summary" aria-label={`查看全文 ${item.name}`} aria-haspopup="dialog"
+              onClick={() => setTarget({ id: item.id, mode: 'view' })}>
+              <span className="prompt-heading">
+                <strong title={item.name}>{item.name}</strong>
+                <small>{item.charCount} 字符</small>
+                <span className="prompt-view"><EyeOutlined /> 查看全文</span>
+              </span>
+              <span className="prompt-excerpt">{item.excerpt}</span>
+            </button>
             <div className="prompt-dates">
               <small>创建 {date.format(item.createdAt)}</small>
               <small>更新 {date.format(item.updatedAt)}</small>
             </div>
             <div className="model-preset-actions">
               <Button className="catalog-action catalog-edit" size="small" icon={<EditOutlined />} aria-label={`编辑 ${item.name}`}
-                onClick={() => setEditing(item)}>编辑</Button>
+                onClick={() => setTarget({ id: item.id, mode: 'edit' })}>编辑</Button>
               <Button className="catalog-action catalog-delete" size="small" danger icon={<DeleteOutlined />} aria-label={`删除 ${item.name}`}
                 onClick={() => remove([item.id], item.name)}>删除</Button>
             </div>
@@ -168,7 +182,7 @@ export default function PromptsPage({ onChanged }: { onChanged: () => void }) {
           setSize(count)
         }} />
     </footer>
-    {editing && <PromptEditor initial={editing} onClose={() => setEditing(undefined)} onSaved={saved} />}
+    {target && <PromptDialog key={target.id} target={target} onClose={() => setTarget(undefined)} onSaved={saved} />}
     {importing && <PromptImport onClose={() => setImporting(false)} onSaved={saved} />}
   </section>
 }
@@ -178,13 +192,37 @@ interface DialogProps {
   onSaved: () => void
 }
 
-function PromptEditor({ initial, onClose, onSaved }: DialogProps & { initial: Prompt }) {
+function PromptDialog({ target: { id, mode }, onClose, onSaved }: DialogProps & { target: PromptTarget }) {
   const { message } = AntApp.useApp()
-  const [draft, setDraft] = useState(initial)
+  const [editing, setEditing] = useState(mode === 'edit')
+  const [draft, setDraft] = useState<Prompt | undefined>(id ? undefined : emptyPrompt)
+  const charCount = useMemo(() => Array.from(draft?.content ?? '').length, [draft?.content])
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
+
+  useEffect(() => {
+    if (!id) return
+    let cancelled = false
+    void backend.getPrompt(id).then(prompt => {
+      if (cancelled) return
+      if (prompt?.id !== id || typeof prompt.content !== 'string') throw new Error('未获取到完整正文，请刷新后重试')
+      setDraft(prompt)
+    }).catch(err => {
+      if (!cancelled) setError(actionError('读取提示词失败', err))
+    })
+    return () => { cancelled = true }
+  }, [id])
+
+  const copy = async (text: string) => {
+    try {
+      await navigator.clipboard.writeText(text)
+      message.success('已复制全文')
+    } catch (err) {
+      message.error(actionError('复制失败，请手动选择正文复制', err))
+    }
+  }
   const save = async () => {
-    if (saving) return
+    if (!draft || !editing || saving) return
     setSaving(true)
     setError('')
     try {
@@ -197,13 +235,31 @@ function PromptEditor({ initial, onClose, onSaved }: DialogProps & { initial: Pr
       setSaving(false)
     }
   }
-  return <Modal open centered width={680} className="prompt-dialog" title={draft.id ? '编辑提示词' : '新增提示词'}
-    okText="保存" cancelText="取消" onCancel={() => { if (!saving) onClose() }} onOk={() => void save()}
-    confirmLoading={saving} okButtonProps={{ disabled: !draft.name.trim() || !draft.content.trim() }}>
-    <label>提示词名称<Input autoFocus placeholder="例如：代码审查" disabled={saving} value={draft.name}
-      onChange={e => setDraft({ ...draft, name: e.target.value })} /></label>
-    <label>提示词内容<Input.TextArea disabled={saving} rows={12} value={draft.content} placeholder="输入角色、任务约束或输出格式…"
-      onChange={e => setDraft({ ...draft, content: e.target.value })} /></label>
+
+  const title = !id ? '新增提示词' : editing ? '编辑提示词' : '提示词详情'
+  const footer = <>
+    <Button disabled={saving} onClick={onClose}>{editing ? '取消' : '关闭'}</Button>
+    {draft && (editing ? <Button type="primary" loading={saving} onClick={() => void save()}
+      disabled={!draft.name.trim() || !draft.content.trim()}>保存</Button> : <>
+      <Button icon={<CopyOutlined />} onClick={() => void copy(draft.content)}>复制全文</Button>
+      <Button type="primary" icon={<EditOutlined />} onClick={() => setEditing(true)}>编辑</Button>
+    </>)}
+  </>
+  return <Modal open centered width={840} className="prompt-dialog" title={title} footer={footer}
+    onCancel={() => { if (!saving) onClose() }}>
+    {!draft && !error && <div className="prompt-loading" role="status"><Spin />正在读取提示词…</div>}
+    {draft && (editing ? <>
+      <label>提示词名称<Input autoFocus={!id} placeholder="例如：代码审查" disabled={saving} value={draft.name}
+        onChange={e => setDraft({ ...draft, name: e.target.value })} /></label>
+      <label className="prompt-body-field">
+        <span className="prompt-heading">提示词内容<small aria-hidden="true">{charCount} 字符</small></span>
+        <Input.TextArea disabled={saving} value={draft.content} placeholder="输入角色、任务约束或输出格式…"
+          onChange={e => setDraft({ ...draft, content: e.target.value })} />
+      </label>
+    </> : <>
+      <div className="prompt-heading"><strong>{draft.name}</strong><small>{charCount} 字符</small></div>
+      <div className="prompt-full-text" role="region" aria-label="提示词全文" tabIndex={0}>{draft.content}</div>
+    </>)}
     {error && <Alert type="error" message={error} showIcon />}
   </Modal>
 }

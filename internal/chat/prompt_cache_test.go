@@ -11,10 +11,28 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/cloudwego/eino/schema"
+
+	"lathe/internal/agent"
 	"lathe/internal/config"
 	"lathe/internal/provider"
 	"lathe/internal/store"
 )
+
+func TestCompatibilityInstructionTokenEstimate(t *testing.T) {
+	creds := provider.Credentials{Responses: config.ResponsesOptions{InstructionMode: config.InstructionCompat}}
+	for _, text := range []string{"规则", strings.Repeat("长提示词", 4096) + "abc"} {
+		_, extra := conversationModel(nil, creds, provider.RetryPolicy{}, text)
+		got := agent.EstimateMessageTokens(schema.SystemMessage(text)) + extra
+		want := agent.EstimateMessageTokens(schema.UserMessage(provider.InstructionPrefix + text))
+		if got != want {
+			t.Fatalf("instruction budget = %d, want %d", got, want)
+		}
+	}
+	if _, extra := conversationModel(nil, creds, provider.RetryPolicy{}, " "); extra != 0 {
+		t.Fatal("blank system message consumed extra budget")
+	}
+}
 
 func TestPromptCacheKeyBySessionAndPurpose(t *testing.T) {
 	ctx := t.Context()

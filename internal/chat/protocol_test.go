@@ -26,12 +26,12 @@ func TestChatAndSubagentSystemInstructions(t *testing.T) {
 
 func checkSystemInstructions(t *testing.T, mode string) {
 	const childInstruction = "只返回审查结果。"
-	for _, tc := range []struct{ protocol, instruction, first, second string }{
-		{config.ProtocolOpenAIChat, "messages.0.content", "messages.1.content", "messages.2.content"},
-		{config.ProtocolOpenAIResponses, "instructions", "input.0.content", "input.1.content"},
-		{config.ProtocolDeepSeekResponses, "instructions", "input.0.content", "input.1.content"},
-		{config.ProtocolAnthropic, "system.0.text", "messages.0.content.0.text", "messages.1.content.0.text"},
-		{config.ProtocolGemini, "systemInstruction.parts.0.text", "contents.0.parts.0.text", "contents.1.parts.0.text"},
+	for _, tc := range []struct{ protocol, instruction, messages, content string }{
+		{config.ProtocolOpenAIChat, "messages.0.content", "messages", "content"},
+		{config.ProtocolOpenAIResponses, "instructions", "input", "content"},
+		{config.ProtocolDeepSeekResponses, "instructions", "input", "content"},
+		{config.ProtocolAnthropic, "system.0.text", "messages", "content.0.text"},
+		{config.ProtocolGemini, "systemInstruction.parts.0.text", "contents", "parts.0.text"},
 	} {
 		t.Run(tc.protocol, func(t *testing.T) {
 			ctx := t.Context()
@@ -47,18 +47,29 @@ func checkSystemInstructions(t *testing.T, mode string) {
 				if requests.Add(1) == 2 {
 					want, prompt = childInstruction, "检查变更"
 				}
-				user, copies := tc.first, 1
+				messages := body.Get(tc.messages).Array()
 				if mode == config.InstructionCompat {
-					if body.Get(tc.first).String() != provider.InstructionPrefix+want {
-						t.Errorf("first user input at %s is not the instruction copy", tc.first)
+					for _, key := range []string{"instructions", "system", "systemInstruction", "system_instruction"} {
+						if body.Get(key).Exists() {
+							t.Errorf("compatibility request retained %s", key)
+						}
 					}
-					user, copies = tc.second, 2
+					if len(messages) != 2 || messages[0].Get("role").String() != "user" || messages[0].Get(tc.content).String() != provider.InstructionPrefix+want {
+						t.Error("expected one independent instruction as the first user message")
+					}
+				} else {
+					if body.Get(tc.instruction).String() != want {
+						t.Error("native system instruction was not preserved")
+					}
+					if tc.protocol == config.ProtocolOpenAIChat && len(messages) > 0 && messages[0].Get("role").String() == "system" {
+						messages = messages[1:]
+					}
+					if len(messages) != 1 {
+						t.Error("expected only the original user question after native instructions")
+					}
 				}
-				if body.Get(tc.instruction).String() != want || body.Get(user).String() != prompt || strings.Count(string(raw), want) != copies {
-					t.Errorf("wrong instruction or user input at %s / %s", tc.instruction, user)
-				}
-				if tc.protocol == config.ProtocolOpenAIChat && (body.Get("messages.0.role").String() != "system" || body.Get(`messages.#(role=="developer")`).Exists()) {
-					t.Error("OpenAI Chat must use the system role")
+				if len(messages) == 0 || messages[len(messages)-1].Get("role").String() != "user" || messages[len(messages)-1].Get(tc.content).String() != prompt {
+					t.Error("original user question was not preserved")
 				}
 				writeCacheReply(w, tc.protocol, "", true)
 			})

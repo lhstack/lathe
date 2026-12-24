@@ -61,6 +61,10 @@ func WithRetry(inner model.ToolCallingChatModel, policy RetryPolicy) model.ToolC
 	if inner == nil {
 		return inner
 	}
+	// 兼容转换应在重试外层只执行一次，确保每次诊断与协议收到同一份输入。
+	if m, ok := inner.(*instructionModel); ok {
+		return &instructionModel{ToolCallingChatModel: WithRetry(m.ToolCallingChatModel, policy), prefix: m.prefix}
+	}
 	return &retryableModel{inner: inner, policy: policy}
 }
 

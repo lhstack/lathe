@@ -208,27 +208,40 @@ func (r *Registry) FilteredAgentTools(ctx context.Context, enabled func(ToolInfo
 	return out
 }
 
-// Call 调用一个 MCP 工具，返回合并后的文本结果。
-//
-// arguments 是模型给出的 JSON 原文，直接交给服务器解析：
-// 在这里二次解析会丢掉服务器自己支持的扩展字段。
+// Call 保持 Agent 工具的约定：工具自身的 isError 也作为 Go 错误上报。
 func (r *Registry) Call(ctx context.Context, server, tool, arguments string) (string, error) {
-	cfg, ok := r.configOf(server)
-	if !ok {
-		return "", fmt.Errorf("未找到 MCP 服务器「%s」", server)
+	if strings.TrimSpace(arguments) == "" {
+		arguments = "{}"
 	}
-	session, err := r.sessionFor(ctx, cfg)
+	result, err := r.CallWithResult(ctx, server, tool, arguments)
 	if err != nil {
 		return "", err
 	}
+	if result.IsError {
+		return result.Content, fmt.Errorf("MCP 服务器「%s」返回错误", server)
+	}
+	return result.Content, nil
+}
 
-	args := map[string]any{}
-	if trimmed := strings.TrimSpace(arguments); trimmed != "" {
-		parsed, err := decodeArguments(trimmed)
-		if err != nil {
-			return "", err
-		}
-		args = parsed
+// ToolResult 保留工具返回的状态和正文，便于调试时原样展示错误详情。
+type ToolResult struct {
+	Content string
+	IsError bool
+}
+
+// CallWithResult 只发起一次调用，参数或传输错误与工具级错误分开返回。
+func (r *Registry) CallWithResult(ctx context.Context, server, tool, arguments string) (ToolResult, error) {
+	cfg, ok := r.configOf(server)
+	if !ok {
+		return ToolResult{}, fmt.Errorf("未找到 MCP 服务器「%s」", server)
+	}
+	args, err := decodeArguments(arguments)
+	if err != nil {
+		return ToolResult{}, err
+	}
+	session, err := r.sessionFor(ctx, cfg)
+	if err != nil {
+		return ToolResult{}, err
 	}
 
 	callCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
@@ -237,14 +250,10 @@ func (r *Registry) Call(ctx context.Context, server, tool, arguments string) (st
 	if err != nil {
 		// 调用出错通常意味着连接已坏，直接丢弃以便下次重连。
 		r.onSessionError(server, session, callCtx, err)
-		return "", fmt.Errorf("调用 MCP 工具 %s 失败：%w", tool, err)
+		return ToolResult{}, fmt.Errorf("调用 MCP 工具 %s 失败：%w", tool, err)
 	}
 	r.touch(server)
-
-	if result.IsError {
-		return formatContent(result.Content), fmt.Errorf("MCP 服务器「%s」返回错误", server)
-	}
-	return formatContent(result.Content), nil
+	return formatToolResult(result)
 }
 
 // Close 关闭全部连接。应用退出时调用。

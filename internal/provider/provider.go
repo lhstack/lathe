@@ -116,6 +116,17 @@ const MockModelName = mockmodel.Name
 
 // NewChatModel 构造一个支持工具调用、按推理级别配置的 ChatModel。
 func NewChatModel(ctx context.Context, creds Credentials) (model.ToolCallingChatModel, error) {
+	cm, err := newProtocolModel(ctx, creds)
+	if err != nil {
+		return nil, err
+	}
+	if !creds.usesUserInstructions() {
+		return cm, nil
+	}
+	return &instructionModel{ToolCallingChatModel: cm, prefix: creds.UserInstructionPrefix()}, nil
+}
+
+func newProtocolModel(ctx context.Context, creds Credentials) (model.ToolCallingChatModel, error) {
 	if strings.TrimSpace(creds.ProviderName) == MockProviderName {
 		return mockmodel.ForModel(creds.ModelName), nil
 	}

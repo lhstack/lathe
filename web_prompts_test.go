@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"lathe/internal/chat"
 	"lathe/internal/config"
 	"lathe/internal/store"
 )
@@ -20,11 +21,24 @@ func TestWebPromptLifecycle(t *testing.T) {
 		t.Fatal(session, err)
 	}
 	var p store.Prompt
-	if err := json.Unmarshal(call("SavePrompt", map[string]string{"name": "翻译", "content": "仅输出译文"}), &p); err != nil || p.ID == "" {
+	text := strings.Repeat("📝", 200) + "\n仅输出译文"
+	if err := json.Unmarshal(call("SavePrompt", map[string]string{"name": "翻译", "content": text}), &p); err != nil || p.ID == "" || p.Content != text {
 		t.Fatal(p, err)
 	}
-	if raw := string(call("PromptOptions")); !strings.Contains(raw, p.ID) || strings.Contains(raw, p.Content) {
+	if raw := string(call("PromptOptions")); !strings.Contains(raw, p.ID) || strings.Contains(raw, "译文") {
 		t.Fatal("prompt selector must receive only ID and name")
+	}
+	var previews chat.PromptPreviewPage
+	raw := call("ListPromptPreviews", "译文", 1, 10)
+	if err := json.Unmarshal(raw, &previews); err != nil || previews.Total != 1 || len(previews.Items) != 1 || strings.Contains(string(raw), `"content"`) {
+		t.Fatal("invalid preview page", err)
+	}
+	if item := previews.Items[0]; item.ID != p.ID || item.CharCount != 206 || !strings.HasSuffix(item.Excerpt, "仅输出译文") || item.Excerpt == text {
+		t.Fatalf("invalid preview: %+v", item)
+	}
+	var full store.Prompt
+	if err := json.Unmarshal(call("GetPrompt", p.ID), &full); err != nil || full != p {
+		t.Fatal("full text changed", err)
 	}
 	call("SetSessionPrompt", session.ID, p.ID)
 	if err := json.Unmarshal(call("GetSession", session.ID), &session); err != nil || session.PromptID != p.ID {

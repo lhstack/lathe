@@ -16,6 +16,7 @@ import (
 func responsesWebCaller(t *testing.T) func(string, ...any) []byte {
 	t.Helper()
 	app, _ := newTestApp(t)
+	t.Cleanup(app.service.Close)
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /api/call/{method}", webRPC(app))
 	return func(method string, args ...any) []byte {
@@ -37,18 +38,26 @@ func responsesWebCaller(t *testing.T) func(string, ...any) []byte {
 }
 
 func TestWebResponsesOptionsRoundTrip(t *testing.T) {
-	call := responsesWebCaller(t)
-	opts := config.ResponsesOptions{Transport: "ws", CacheTTL: "30m", Diagnostics: true, InstructionMode: config.InstructionCompat}
-	var p ProviderView
-	if err := json.Unmarshal(call("CreateProviderWithOptions", "provider", "", "fixture-never-return-key", "", config.ProtocolOpenAIResponses, opts), &p); err != nil || p.Responses != opts {
-		t.Fatalf("create: %+v %v", p, err)
-	}
-	opts.Transport = "sse"
-	opts.InstructionMode = config.InstructionNative
-	call("UpdateProviderWithOptions", p.ID, p.Name, p.BaseURL, "", p.Protocol, opts)
-	var views []ProviderView
-	if err := json.Unmarshal(call("ListProviders"), &views); err != nil || len(views) != 1 || views[0].Responses != opts || !views[0].HasAPIKey {
-		t.Fatalf("update: %+v %v", views, err)
+	for _, protocol := range config.Protocols() {
+		t.Run(protocol, func(t *testing.T) {
+			call := responsesWebCaller(t)
+			opts := config.ResponsesOptions{Transport: "sse", InstructionMode: config.InstructionCompat}
+			if protocol == config.ProtocolOpenAIResponses {
+				opts.Transport, opts.CacheTTL, opts.Diagnostics = "ws", "30m", true
+			}
+			var p ProviderView
+			if err := json.Unmarshal(call("CreateProviderWithOptions", "provider", "", "fixture-never-return-key", "", protocol, opts), &p); err != nil || p.Responses != opts {
+				t.Fatalf("create: %+v %v", p, err)
+			}
+			for _, mode := range []string{config.InstructionNative, config.InstructionCompat} {
+				opts.Transport, opts.InstructionMode = "sse", mode
+				call("UpdateProviderWithOptions", p.ID, p.Name, p.BaseURL, "", p.Protocol, opts)
+				var views []ProviderView
+				if err := json.Unmarshal(call("ListProviders"), &views); err != nil || len(views) != 1 || views[0].Responses != opts || !views[0].HasAPIKey {
+					t.Fatalf("update %s: %+v %v", mode, views, err)
+				}
+			}
+		})
 	}
 }
 

@@ -2,10 +2,14 @@ package mcps
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"os/exec"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 // requireNode 跳过需要 node 的用例；没有 node 时不能假装验证过进程联动。
@@ -70,6 +74,24 @@ func TestRegistryListsAndCallsTool(t *testing.T) {
 	// 工具级错误必须变成 Go 错误，而不是谎报成功的空结果。
 	if _, err := registry.Call(ctx, "mini", "boom", `{}`); err == nil {
 		t.Fatal("工具返回 isError 时应当报错")
+	}
+}
+
+func TestRegistryCallWithResultPreservesIDsAndStructuredContent(t *testing.T) {
+	server := mcp.NewServer(&mcp.Implementation{Name: "structured", Version: "1"}, nil)
+	server.AddTool(&mcp.Tool{Name: "lookup", InputSchema: map[string]any{"type": "object"}},
+		func(_ context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			return &mcp.CallToolResult{StructuredContent: map[string]string{"received": string(req.Params.Arguments)}}, nil
+		})
+	httpServer := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server },
+		&mcp.StreamableHTTPOptions{JSONResponse: true}))
+	t.Cleanup(httpServer.Close)
+	cfg := ScopedConfig{ServerConfig: ServerConfig{Name: "structured", Transport: TransportHTTP, URL: httpServer.URL}, Scope: ScopeGlobal}
+	registry := NewRegistry([]ScopedConfig{cfg}, t.TempDir())
+	t.Cleanup(registry.Close)
+	result, err := registry.CallWithResult(t.Context(), cfg.Name, "lookup", `{"id":9007199254740993}`)
+	if err != nil || result.IsError || result.Content != `{"received":"{\"id\":9007199254740993}"}` {
+		t.Fatalf("got %+v, err=%v", result, err)
 	}
 }
 

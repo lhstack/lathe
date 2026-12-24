@@ -3,12 +3,16 @@ package chat
 import (
 	"reflect"
 
+	"github.com/google/uuid"
+
 	"lathe/internal/mcps"
 )
 
 // mcpConnection 持有一台服务器的运行态。config 只用于判断能否复用 registry；
-// users 由 mcpMu 保护，覆盖一次管理探测或一整轮对话。
+// users 由 mcpMu 保护，覆盖一次管理探测、调试调用或一整轮对话。
 type mcpConnection struct {
+	// 配置或作用域变更会创建新 ID，防止旧弹窗把入参发给同名的新服务器。
+	configID string
 	config   mcps.ScopedConfig
 	registry *mcps.Registry
 	users    int
@@ -35,7 +39,11 @@ func (s *Service) acquireMCPInventory(workDir string, policy extensionPolicy) ([
 		}
 		conn := previous[cfg.Name]
 		if conn == nil || !reflect.DeepEqual(conn.config, cfg) {
-			conn = &mcpConnection{config: cfg, registry: mcps.NewRegistry([]mcps.ScopedConfig{cfg}, s.cfg.DataDir)}
+			conn = &mcpConnection{
+				configID: uuid.NewString(),
+				config:   cfg,
+				registry: mcps.NewRegistry([]mcps.ScopedConfig{cfg}, s.cfg.DataDir),
+			}
 		}
 		conn.users++
 		current[cfg.Name] = conn

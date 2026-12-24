@@ -200,6 +200,7 @@ func TestMCPRemovedConnectionClosesAfterLastUser(t *testing.T) {
 type localMCP struct {
 	URL    string
 	opens  atomic.Int32
+	calls  atomic.Int32
 	closes atomic.Int32
 }
 
@@ -211,6 +212,8 @@ func newLocalMCP(t *testing.T, toolNames ...string) *localMCP {
 		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
 			if method == "initialize" {
 				local.opens.Add(1)
+			} else if method == "tools/call" {
+				local.calls.Add(1)
 			}
 			return next(ctx, method, req)
 		}
