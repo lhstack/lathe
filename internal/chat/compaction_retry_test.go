@@ -172,7 +172,8 @@ func testResponsesCompactionFailure(t *testing.T, stop, synchronous bool) {
 			http.Error(w, "bad request", http.StatusBadRequest)
 			return
 		}
-		if input := string(body.Input); strings.Count(input, "精简交接摘要") != 1 || strings.Contains(input, "4096 个字符") != (attempt == 1) {
+		targets := [...]string{"8192 个字符", "4096 个字符"}
+		if input := string(body.Input); strings.Count(input, "精简交接文档") != 1 || attempt > int32(len(targets)) || !strings.Contains(input, targets[attempt-1]) {
 			t.Errorf("wrong summary instruction or target on attempt %d", attempt)
 		}
 		if synchronous {
@@ -327,10 +328,11 @@ func TestResponsesCompactionRetryProgress(t *testing.T) {
 		if !strings.Contains(string(body.Input), "secret-history") || strings.Contains(string(body.Input), "pending question") {
 			t.Error("wrong summary input")
 		}
-		if attempt <= 3 && !strings.Contains(string(body.Input), []string{"4096 个字符", "2048 个字符", "1024 个字符"}[attempt-1]) {
+		targets := [...]string{"8192 个字符", "4096 个字符", "2048 个字符"}
+		if attempt > len(targets) || !strings.Contains(string(body.Input), targets[attempt-1]) {
 			t.Errorf("attempt %d did not shorten the summary target", attempt)
 		}
-		if strings.Count(string(body.Input), "精简交接摘要") != 1 || strings.Contains(string(body.Input), "未完成的摘要") {
+		if strings.Count(string(body.Input), "精简交接文档") != 1 || strings.Contains(string(body.Input), "未完成的摘要") {
 			t.Errorf("attempt %d must use a single handoff instruction without partial output", attempt)
 		}
 		p := s.SessionCompaction(id)

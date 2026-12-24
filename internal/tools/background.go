@@ -67,7 +67,7 @@ func BackgroundToolsForOrigin(workDir, shellID string, manager *process.Manager,
 			Name:        "list_background_tasks",
 			Description: "列出当前会话启动的后台命令，供定位要停止的任务。不要轮询。",
 			Policy:      agent.PolicyRead,
-			Params:      nil,
+			Params:      mustSchema(`{"type":"object","properties":{}}`),
 			Run: func(ctx context.Context, _ string) (string, error) {
 				tasks := manager.List()
 				if len(tasks) == 0 {

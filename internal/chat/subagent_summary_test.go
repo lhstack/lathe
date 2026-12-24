@@ -69,7 +69,7 @@ func TestSubAgentSummaryUsesOwnModel(t *testing.T) {
 		}
 		last := req.Messages[len(req.Messages)-1]
 		w.Header().Set("Content-Type", "text/event-stream")
-		if strings.Contains(last.Content, "精简交接摘要") {
+		if strings.Contains(last.Content, "精简交接文档") {
 			n := run.summaries.Add(1)
 			if req.Model == "stop" && n == 1 {
 				close(started)
@@ -84,12 +84,12 @@ func TestSubAgentSummaryUsesOwnModel(t *testing.T) {
 					t.Error("temporary instruction or failed attempt leaked into summary input")
 				}
 			}
-			target, body, finish := "4096 个字符", "第二次交接", "stop"
+			target, body, finish := "8192 个字符", "第二次交接", "stop"
 			switch n {
 			case 1:
 				body, finish = "残缺片段", "length"
 			case 2:
-				target, body = "2048 个字符", long
+				target, body = "4096 个字符", long
 			}
 			if req.Model != "narrow" || n > 3 || !strings.Contains(last.Content, target) {
 				t.Errorf("unexpected summary: model=%s request=%d target=%s", req.Model, n, target)

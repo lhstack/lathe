@@ -207,7 +207,8 @@ func TestHandoffCharacterBudget(t *testing.T) {
 					}
 					n := requests.Add(1)
 					instruction := body.Messages[len(body.Messages)-1].Content
-					if strings.Contains(instruction, "<analysis>") || (n == 1 && !strings.Contains(instruction, "4096")) || (n == 2 && !strings.Contains(instruction, "2048")) {
+					targets := [...]string{"8192 个字符", "4096 个字符"}
+					if strings.Contains(instruction, "<analysis>") || n > int32(len(targets)) || !strings.Contains(instruction, targets[n-1]) {
 						t.Errorf("unexpected summary instruction on request %d", n)
 					}
 					if !strings.Contains(instruction, "执行状态") || !strings.Contains(instruction, "第一个可执行的具体步骤") || !strings.Contains(instruction, "授权") {

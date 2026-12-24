@@ -2,6 +2,7 @@ package chat
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -102,6 +103,94 @@ func checkSystemInstructions(t *testing.T, mode string) {
 				t.Fatalf("child result: %q (%v), requests=%d", out, err, requests.Load())
 			}
 		})
+	}
+}
+
+// 校验 SDK 实际发出的定义，并用空对象调用两个系统工具，检查回执能否传回模型。
+func TestNoArgSystemToolsAcrossProtocols(t *testing.T) {
+	const (
+		responsesTool   = `tools.#(name==%q).parameters`
+		responsesResult = `input.@reverse.#(call_id==%q).output`
+	)
+	for _, tc := range []struct{ protocol, params, result string }{
+		{config.ProtocolOpenAIChat, `tools.#(function.name==%q).function.parameters`, `messages.#(tool_call_id==%q).content`},
+		{config.ProtocolOpenAIResponses, responsesTool, responsesResult},
+		{config.ProtocolDeepSeekResponses, responsesTool, responsesResult},
+		{config.ProtocolAnthropic, `tools.#(name==%q).input_schema`, `messages.@reverse.0.content.#(tool_use_id==%q).content`},
+		{config.ProtocolGemini, `tools.#(functionDeclarations).functionDeclarations.#(name==%q).parametersJsonSchema`, `contents.@reverse.0.parts.#(functionResponse.name==%q).functionResponse.response`},
+	} {
+		t.Run(tc.protocol, func(t *testing.T) {
+			ctx := t.Context()
+			calls := []struct{ name, want string }{
+				{"list_background_tasks", "还没有后台任务"},
+				{"list_subagents", "review-fixture"},
+			}
+			var requests atomic.Int32
+			s, id, _ := contextGateway(t, tc.protocol, 100000, func(w http.ResponseWriter, r *http.Request) {
+				raw, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				body := gjson.ParseBytes(raw)
+				step := int(requests.Add(1)) - 1
+				for _, call := range calls {
+					params := body.Get(fmt.Sprintf(tc.params, call.name))
+					props := params.Get("properties")
+					if params.Get("type").String() != "object" || !props.IsObject() || len(props.Map()) != 0 || len(params.Get("required").Array()) != 0 {
+						t.Errorf("request %d: %s needs an empty object schema, got %q", step+1, call.name, params.Raw)
+					}
+				}
+				if step > 0 && step <= len(calls) {
+					prev := calls[step-1]
+					if !strings.Contains(body.Get(fmt.Sprintf(tc.result, prev.name)).Raw, prev.want) {
+						t.Errorf("request %d: missing %s result", step+1, prev.name)
+					}
+				}
+				if step < len(calls) {
+					writeNoArgToolCall(w, tc.protocol, calls[step].name)
+					return
+				}
+				writeCacheReply(w, tc.protocol, "", true)
+			})
+			def, err := s.SaveSubAgent(ctx, store.SubAgent{Name: "review-fixture", ProviderID: "p1", ModelID: "m1"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := s.SetSessionSubAgents(ctx, id, []string{def.ID}); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.Send(ctx, id, "列出后台任务和子代理", "", nil); err != nil {
+				t.Fatal(err)
+			}
+			checkContextDone(t, s, id)
+			if got := int(requests.Load()); got != len(calls)+1 {
+				t.Fatalf("requests = %d, want %d", got, len(calls)+1)
+			}
+		})
+	}
+}
+
+func writeNoArgToolCall(w http.ResponseWriter, protocol, name string) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	switch protocol {
+	case config.ProtocolOpenAIChat:
+		fmt.Fprintf(w, `data: {"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":%[1]q,"type":"function","function":{"name":%[1]q,"arguments":"{}"}}]},"finish_reason":"tool_calls"}]}`+"\n\ndata: [DONE]\n\n", name)
+	case config.ProtocolOpenAIResponses, config.ProtocolDeepSeekResponses:
+		fmt.Fprintf(w, `data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"function_call","id":"fc_%[1]s","call_id":%[1]q,"name":%[1]q,"arguments":"{}"}]}}`+"\n\n", name)
+	case config.ProtocolGemini:
+		fmt.Fprintf(w, `data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":%q,"args":{}}}]},"finishReason":"STOP"}]}`+"\n\n", name)
+	case config.ProtocolAnthropic:
+		for _, event := range []string{
+			`{"type":"message_start","message":{"type":"message","role":"assistant","content":[]}}`,
+			fmt.Sprintf(`{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":%[1]q,"name":%[1]q,"input":{}}}`, name),
+			`{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{}"}}`,
+			`{"type":"content_block_stop","index":0}`,
+			`{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":5}}`,
+			`{"type":"message_stop"}`,
+		} {
+			fmt.Fprintf(w, "event: %s\ndata: %s\n\n", gjson.Get(event, "type").String(), event)
+		}
 	}
 }
 

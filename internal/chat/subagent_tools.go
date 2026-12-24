@@ -46,7 +46,7 @@ func (s *Service) subAgentTools(ctx context.Context, target taskTarget, workDir,
 			Name:        "list_subagents",
 			Description: "列出当前会话启用的子代理及其用途。需要专门的分工（例如独立调研、代码审查）时先用它确认可用代理。",
 			Policy:      agent.PolicyRead,
-			Params:      nil,
+			Params:      mustSchema(`{"type":"object","properties":{}}`),
 			Run: func(_ context.Context, _ string) (string, error) {
 				var b strings.Builder
 				for _, def := range defs {

@@ -30,16 +30,34 @@ async function stableToolGroup(page: Page) {
 async function expectNestedWheelHandoff(page: Page, scroller: Locator) {
   const thread = page.locator('.thread-virtual')
   await scroller.scrollIntoViewIfNeeded()
+  const hoverScroller = async () => {
+    const position = await scroller.evaluate(el => ({
+      x: Math.max(1, el.clientWidth - 3),
+      y: Math.max(1, Math.min(8, el.clientHeight - 2)),
+    }))
+    await scroller.hover({ position })
+  }
   const range = await scroller.evaluate(el => el.scrollHeight - el.clientHeight)
   expect(range).toBeGreaterThan(40)
 
   await scroller.evaluate(el => { el.scrollTop = Math.floor((el.scrollHeight - el.clientHeight) / 2) })
+  await hoverScroller()
   const innerStart = await scroller.evaluate(el => el.scrollTop)
   const outerStart = await thread.evaluate(el => el.scrollTop)
-  await scroller.hover()
+  const ancestorPositions = () => scroller.evaluate(el => {
+    const thread = el.closest<HTMLElement>('.thread-virtual')!
+    const positions: number[] = []
+    for (let node = el.parentElement; node && node !== thread; node = node.parentElement) {
+      if (node.scrollHeight > node.clientHeight) positions.push(node.scrollTop)
+    }
+    return positions
+  })
+  const ancestorsAtMiddle = await ancestorPositions()
   await page.mouse.wheel(0, 60)
   await expect.poll(() => scroller.evaluate(el => el.scrollTop)).toBeGreaterThan(innerStart)
   await expect.poll(async () => Math.abs(await thread.evaluate(el => el.scrollTop) - outerStart)).toBeLessThanOrEqual(1)
+  expect(await ancestorPositions()).toEqual(ancestorsAtMiddle)
+  await page.waitForTimeout(140)
 
   await thread.evaluate(el => { el.scrollTop = el.scrollHeight })
   await scroller.scrollIntoViewIfNeeded()
@@ -47,21 +65,147 @@ async function expectNestedWheelHandoff(page: Page, scroller: Locator) {
     const thread = el.closest<HTMLElement>('.thread-virtual')!
     for (let node: HTMLElement | null = el; node && node !== thread; node = node.parentElement) node.scrollTop = 0
   })
+  await hoverScroller()
   const topStart = await thread.evaluate(el => el.scrollTop)
   expect(topStart).toBeGreaterThan(40)
-  await scroller.hover()
   await page.mouse.wheel(0, -120)
+  await page.waitForTimeout(140)
   await expect.poll(() => thread.evaluate(el => el.scrollTop)).toBeLessThan(topStart - 40)
 
   await scroller.evaluate(el => {
     const thread = el.closest<HTMLElement>('.thread-virtual')!
     for (let node: HTMLElement | null = el; node && node !== thread; node = node.parentElement) node.scrollTop = node.scrollHeight
   })
+  await hoverScroller()
   const bottomStart = await thread.evaluate(el => el.scrollTop)
-  await scroller.hover()
   await page.mouse.wheel(0, 120)
   await expect.poll(() => thread.evaluate(el => el.scrollTop)).toBeGreaterThan(bottomStart + 40)
 }
+
+async function emitSearchScrollFixture(page: Page) {
+  await page.evaluate(() => {
+    const emit = window.__e2eEmit
+    const sessionId = 'e2e-session'
+    const userSeq = 2001
+    emit('agent:user', { sessionId, seq: userSeq, messageId: 'search-scroll-user', content: '核对长搜索详情' })
+    emit('agent:queued', { sessionId, running: true, activeUserSeq: userSeq, queueRevision: 1, pending: 0, steer: false, tasks: [] })
+    const record = { id: 'scroll-search', revision: 1, status: 'running', steps: [{ kind: 'search', query: '长搜索详情' }] }
+    emit('agent:search', { sessionId, userSeq, search: record })
+    const pages = Array.from({ length: 64 }, (_, index) => ({ title: `资料来源 ${index + 1}`, url: `https://example.org/search/${index}` }))
+    emit('agent:search', { sessionId, userSeq, search: { ...record, revision: 2, status: 'ok', pages, citations: pages.slice(0, 1) } })
+    emit('agent:delta', { sessionId, userSeq, content: '搜索完成。' })
+  })
+}
+
+async function emitSearchGroupScrollFixture(page: Page) {
+  await page.evaluate(() => {
+    const emit = window.__e2eEmit
+    const sessionId = 'e2e-session'
+    const userSeq = 2001
+    emit('agent:user', { sessionId, seq: userSeq, messageId: 'search-group-scroll-user', content: '检查搜索列表' })
+    emit('agent:queued', { sessionId, running: true, activeUserSeq: userSeq, queueRevision: 1, pending: 0, steer: false, tasks: [] })
+    for (let index = 0; index < 12; index++) {
+      const record = { id: `scroll-search-${index}`, revision: 1, status: 'running', steps: [{ kind: 'search', query: `资料 ${index + 1}` }] }
+      emit('agent:search', { sessionId, userSeq, search: record })
+      const pages = [{ title: `来源 ${index + 1}`, url: `https://example.org/group/${index}` }]
+      emit('agent:search', { sessionId, userSeq, search: { ...record, revision: 2, status: 'ok', pages } })
+    }
+    emit('agent:delta', { sessionId, userSeq, content: '搜索列表已就绪。' })
+  })
+}
+
+async function emitTaskScrollFixture(page: Page) {
+  await page.evaluate(() => {
+    const emit = window.__e2eEmit
+    const sessionId = 'e2e-session'
+    const originId = 'task-scroll-user'
+    const userSeq = 2001
+    const now = Date.now() - 5000
+    emit('agent:user', { sessionId, seq: userSeq, messageId: originId, content: '检查后台任务' })
+    const call = { sessionId, userSeq, index: 0, callId: 'scroll-command-launch', toolName: 'run_command_background', arguments: '{}' }
+    emit('agent:tool', { ...call, status: 'running' })
+    emit('agent:tool', { ...call, status: 'ok', content: '已启动' })
+    const tasks = Array.from({ length: 12 }, (_, index) => ({
+      id: `scroll-command-${index}`, originId, kind: 'command', name: `后台检查 ${index + 1}`,
+      status: 'success', startedAt: now + index, finishedAt: now + index + 500,
+    }))
+    emit('agent:queued', { sessionId, running: true, activeUserSeq: userSeq, queueRevision: 1, pending: 0, steer: false, tasks })
+    emit('agent:delta', { sessionId, userSeq, content: '后台检查完成。' })
+  })
+}
+
+async function emitSubagentScrollFixture(page: Page) {
+  await page.evaluate(() => {
+    const emit = window.__e2eEmit
+    const sessionId = 'e2e-session'
+    const originId = 'subagent-scroll-user'
+    const userSeq = 2001
+    const now = Date.now() - 5000
+    emit('agent:user', { sessionId, seq: userSeq, messageId: originId, content: '核对子代理报告' })
+    const call = { sessionId, userSeq, index: 0, callId: 'scroll-subagent-launch', toolName: 'run_subagent', arguments: '{}' }
+    emit('agent:tool', { ...call, status: 'running' })
+    emit('agent:tool', { ...call, status: 'ok', content: '已启动' })
+    emit('agent:queued', { sessionId, running: true, activeUserSeq: userSeq, queueRevision: 1, pending: 0, steer: false, tasks: [] })
+    emit('agent:subagent', {
+      sessionId, originId, id: 'scroll-subagent', name: 'reviewer', prompt: '核对长报告', revision: 1,
+      status: 'success', startedAt: now, finishedAt: now + 4000,
+      content: Array.from({ length: 54 }, (_, index) => `子代理报告第 ${index + 1} 段：${'证据与结论。'.repeat(10)}`).join('\n\n'),
+    })
+    emit('agent:delta', { sessionId, userSeq, content: '子代理检查完成。' })
+  })
+}
+
+for (const [transport, mobile] of [['wails', false], ['web', true]] as const) {
+  test(`${transport}${mobile ? ' phone' : ''}: search detail scroll boundaries hand off to chat`, async ({ page }) => {
+    const errors = await openChat(page, transport, mobile)
+    await emitSearchScrollFixture(page)
+    const reply = page.locator('.msg-assistant').last()
+    const card = reply.locator('.search-card')
+    await expect(card).toHaveCount(1)
+    await card.locator('.tool-group-head').click()
+    const detail = card.locator('.search-detail')
+    await expect(detail).toBeVisible()
+    await expectNestedWheelHandoff(page, detail)
+    expect(errors).toEqual([])
+  })
+
+  test(`${transport}${mobile ? ' phone' : ''}: search group list scroll boundaries hand off to chat`, async ({ page }) => {
+    const errors = await openChat(page, transport, mobile)
+    await emitSearchGroupScrollFixture(page)
+    const reply = page.locator('.msg-assistant').last()
+    const group = reply.locator('.search-group')
+    await group.locator('.activity-group-head').click()
+    const list = group.locator('.msg-tools.activity-items')
+    await expect(list.locator('.search-card')).toHaveCount(12)
+    await expectNestedWheelHandoff(page, list)
+    expect(errors).toEqual([])
+  })
+
+  test(`${transport}${mobile ? ' phone' : ''}: background task scroll boundaries hand off to chat`, async ({ page }) => {
+    const errors = await openChat(page, transport, mobile)
+    await emitTaskScrollFixture(page)
+    const reply = page.locator('.msg-assistant').last()
+    const group = reply.locator('.task-group')
+    await group.locator('.activity-group-head').click()
+    const tasks = group.locator('.msg-tools.activity-items')
+    await expect(tasks.locator('.msg-task')).toHaveCount(12)
+    await expectNestedWheelHandoff(page, tasks)
+    expect(errors).toEqual([])
+  })
+
+  test(`${transport}${mobile ? ' phone' : ''}: subagent transcript scroll boundaries hand off to chat`, async ({ page }) => {
+    const errors = await openChat(page, transport, mobile)
+    await emitSubagentScrollFixture(page)
+    const reply = page.locator('.msg-assistant').last()
+    const subagent = reply.locator('[data-task-id="scroll-subagent"]')
+    await subagent.locator('.msg-task-head').click()
+    const transcript = subagent.locator('.subagent-transcript')
+    await expect(transcript).toBeVisible()
+    await expectNestedWheelHandoff(page, transcript)
+    expect(errors).toEqual([])
+  })
+}
+
 
 for (const transport of ['wails', 'web'] as const) {
   test(`${transport}: tool group hands wheel scrolling to the conversation at its edges`, async ({ page }) => {
@@ -409,11 +553,10 @@ for (const transport of ['wails', 'web'] as const) {
     if (!mobile) {
       await group.click()
       await expect.poll(gap).toBeLessThanOrEqual(1)
-      await tools.evaluate(el => { el.scrollTop = 0 })
-      await tools.locator('.tool-head').first().dispatchEvent('wheel', { deltaY: -80, bubbles: true })
-      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
-      await expect(page.locator('.scroll-bottom')).toHaveCount(0)
-      expect(await gap()).toBeLessThanOrEqual(1)
+      await tools.locator('.tool-head').first().hover()
+      await page.mouse.wheel(0, -80)
+      await expect.poll(gap).toBeGreaterThan(40)
+      await expect(page.locator('.scroll-bottom')).toBeVisible()
     }
     expect(errors).toEqual([])
   })
