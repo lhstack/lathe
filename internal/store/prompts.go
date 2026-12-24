@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	_ "embed"
 	"errors"
 	"fmt"
 	"strings"
@@ -30,6 +31,9 @@ type PromptOption struct {
 }
 
 var ErrPromptNameTaken = errors.New("store: prompt name already in use")
+
+//go:embed programming_prompt.md
+var programmingPromptMarkdown string
 
 // ListPrompts 的计数与分页来自同一份快照。搜索按字面值匹配名称和正文。
 func (s *Store) ListPrompts(ctx context.Context, keyword string, page, size int) (PromptPage, error) {
@@ -140,6 +144,34 @@ func (s *Store) ImportPrompts(ctx context.Context, items []Prompt) error {
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("store: commit prompt import: %w", err)
+	}
+	return nil
+}
+
+// 初始化记录独立于提示词，用户改名或删除后不再补回。已有同名内容也视为已初始化。
+func seedProgrammingPrompt(ctx context.Context, db *sql.DB) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("store: begin programming prompt seed: %w", err)
+	}
+	defer tx.Rollback()
+	result, err := tx.ExecContext(ctx, `INSERT INTO prompt_seeds(seed_key) VALUES ('programming') ON CONFLICT(seed_key) DO NOTHING`)
+	if err != nil {
+		return fmt.Errorf("store: record programming prompt seed: %w", err)
+	}
+	added, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("store: check programming prompt seed: %w", err)
+	}
+	if added == 0 {
+		return nil
+	}
+	p := Prompt{Name: "编程", Content: strings.TrimSpace(programmingPromptMarkdown)}
+	if _, err := insertPrompt(ctx, tx, p); err != nil && !errors.Is(err, ErrPromptNameTaken) {
+		return fmt.Errorf("store: insert programming prompt: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("store: commit programming prompt seed: %w", err)
 	}
 	return nil
 }

@@ -106,6 +106,10 @@ CREATE TABLE IF NOT EXISTS prompts (
 );
 CREATE INDEX IF NOT EXISTS idx_prompts_updated ON prompts(updated_at DESC, id DESC);
 
+CREATE TABLE IF NOT EXISTS prompt_seeds (
+	seed_key TEXT NOT NULL PRIMARY KEY
+);
+
 CREATE TABLE IF NOT EXISTS sessions (
 	id               TEXT PRIMARY KEY,
 	title            TEXT NOT NULL DEFAULT '',
@@ -492,6 +496,10 @@ func Open(dataDir string) (*Store, error) {
 	if _, err := db.Exec(modelCapabilityCatalogSQL, false); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("store: initialize model capability catalog: %w", err)
+	}
+	if err := seedProgrammingPrompt(context.Background(), db); err != nil {
+		db.Close()
+		return nil, err
 	}
 	// 旧版本的压缩边界可能停在轮次中间，回放会被上游以协议错误拒绝。
 	if err := repairSummarizedBoundaries(context.Background(), db); err != nil {

@@ -901,7 +901,7 @@ body {
   min-height: 0;
   max-height: min(440px, 46vh);
   overflow-y: auto;
-  overscroll-behavior: contain;
+  overscroll-behavior: auto;
   overflow-anchor: none;
   padding: 2px 6px 8px 0;
   color: var(--text-primary);
@@ -914,7 +914,7 @@ body {
   margin: 6px 0 10px;
   max-height: min(132px, 16vh);
   overflow-y: auto;
-  overscroll-behavior: contain;
+  overscroll-behavior: auto;
 }
 .subagent-detail .msg-task-meta { border-top: 1px solid var(--border-subtle); }
 .subagent-detail .msg-task-meta > span { min-width: 0; }
@@ -1114,18 +1114,15 @@ body {
   gap: 6px;
 }
 
-/* 工具卡的滚动区：展开后最多显示 8 张，溢出在区内滚动。
- * 一次复杂任务几十个调用时，全铺平会把回复正文挤出视野——
- * 用户明确要求「溢出给滚动条」，而不是靠再点一层展开。
- * 高度 322px = 8 × （约 37px 卡头）+ 7 × 6px 间距。 */
+/* 工具卡的滚动区：到达自身边界后，把剩余滚动交给聊天记录。 */
 .msg-tools {
   display: flex;
   flex-direction: column;
   gap: 6px;
   max-height: 322px;
   overflow-y: auto;
-  /* 滚到底时不要连带把外部消息区一起滚。 */
-  overscroll-behavior: contain;
+  /* 内层到边界后继续滚动聊天记录，聊天区自身仍阻止页面跟滚。 */
+  overscroll-behavior: auto;
   padding-right: 2px;
 }
 

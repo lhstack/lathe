@@ -35,7 +35,8 @@ func TestModelCapabilityCatalogInitializesExistingDatabaseAndKeepsEdits(t *testi
 	}
 	reopen()
 	presets, err := s.ListModelCapabilityPresets(ctx)
-	if err != nil || len(presets) != 37 {
+	const wantPresets = 39
+	if err != nil || len(presets) != wantPresets {
 		t.Fatalf("catalog length = %d, err = %v", len(presets), err)
 	}
 	for _, p := range presets {
@@ -60,7 +61,7 @@ func TestModelCapabilityCatalogInitializesExistingDatabaseAndKeepsEdits(t *testi
 	}
 	reopen()
 	presets, err = s.ListModelCapabilityPresets(ctx)
-	if err != nil || len(presets) != 37 || presets[0] != edited {
+	if err != nil || len(presets) != wantPresets || presets[0] != edited {
 		t.Fatalf("catalog did not preserve edit: %+v, %v", presets, err)
 	}
 	if !slices.ContainsFunc(presets, func(p ModelCapabilityPreset) bool {
@@ -70,6 +71,29 @@ func TestModelCapabilityCatalogInitializesExistingDatabaseAndKeepsEdits(t *testi
 	}
 	if model, err := s.GetModel(ctx, original.ID); err != nil || model != original {
 		t.Fatalf("existing model changed: %+v, %v", model, err)
+	}
+}
+
+func TestClaude56PresetsMatchClaude55Capabilities(t *testing.T) {
+	presets, err := newTestStore(t).ListModelCapabilityPresets(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	byID := make(map[string]ModelCapabilityPreset, len(presets))
+	for _, p := range presets {
+		byID[p.ModelID] = p
+	}
+	for _, family := range []string{"opus", "sonnet"} {
+		prefix := "claude-" + family + "-"
+		want, ok := byID[prefix+"5-5"]
+		if !ok {
+			t.Fatalf("missing reference preset %s5-5", prefix)
+		}
+		want.ModelID = prefix + "5-6"
+		want.Label = strings.Replace(want.Label, "5.5", "5.6", 1)
+		if got := byID[want.ModelID]; got != want {
+			t.Errorf("%s: got %+v, want %+v", want.ModelID, got, want)
+		}
 	}
 }
 

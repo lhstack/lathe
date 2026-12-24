@@ -943,7 +943,7 @@ function MessageList({
     const el = visibleScrollerRef.current
     // 弹窗的事件也会沿 React 树冒泡；工具区和代码块内的滚动优先交给内层。
     if (!el || !(target instanceof Element) || !el.contains(target)) return false
-    // pre 等内层滚到边界后，外面还可能包着一个禁止滚动传递的工具组。
+    // 滚动会经过多个嵌套容器；只有整条路径到达边界且允许交接时，才滚动聊天区。
     for (const inner of innerScrollers(target, el)) {
       const max = inner.scrollHeight - inner.clientHeight
       if (max <= 0) continue

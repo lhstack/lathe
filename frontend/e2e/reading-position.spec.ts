@@ -27,6 +27,53 @@ async function stableToolGroup(page: Page) {
   return group
 }
 
+async function expectNestedWheelHandoff(page: Page, scroller: Locator) {
+  const thread = page.locator('.thread-virtual')
+  await scroller.scrollIntoViewIfNeeded()
+  const range = await scroller.evaluate(el => el.scrollHeight - el.clientHeight)
+  expect(range).toBeGreaterThan(40)
+
+  await scroller.evaluate(el => { el.scrollTop = Math.floor((el.scrollHeight - el.clientHeight) / 2) })
+  const innerStart = await scroller.evaluate(el => el.scrollTop)
+  const outerStart = await thread.evaluate(el => el.scrollTop)
+  await scroller.hover()
+  await page.mouse.wheel(0, 60)
+  await expect.poll(() => scroller.evaluate(el => el.scrollTop)).toBeGreaterThan(innerStart)
+  await expect.poll(async () => Math.abs(await thread.evaluate(el => el.scrollTop) - outerStart)).toBeLessThanOrEqual(1)
+
+  await thread.evaluate(el => { el.scrollTop = el.scrollHeight })
+  await scroller.scrollIntoViewIfNeeded()
+  await scroller.evaluate(el => {
+    const thread = el.closest<HTMLElement>('.thread-virtual')!
+    for (let node: HTMLElement | null = el; node && node !== thread; node = node.parentElement) node.scrollTop = 0
+  })
+  const topStart = await thread.evaluate(el => el.scrollTop)
+  expect(topStart).toBeGreaterThan(40)
+  await scroller.hover()
+  await page.mouse.wheel(0, -120)
+  await expect.poll(() => thread.evaluate(el => el.scrollTop)).toBeLessThan(topStart - 40)
+
+  await scroller.evaluate(el => {
+    const thread = el.closest<HTMLElement>('.thread-virtual')!
+    for (let node: HTMLElement | null = el; node && node !== thread; node = node.parentElement) node.scrollTop = node.scrollHeight
+  })
+  const bottomStart = await thread.evaluate(el => el.scrollTop)
+  await scroller.hover()
+  await page.mouse.wheel(0, 120)
+  await expect.poll(() => thread.evaluate(el => el.scrollTop)).toBeGreaterThan(bottomStart + 40)
+}
+
+for (const transport of ['wails', 'web'] as const) {
+  test(`${transport}: tool group hands wheel scrolling to the conversation at its edges`, async ({ page }) => {
+    const errors = await openChat(page, transport)
+    const group = page.locator('.tool-group-head').filter({ hasText: '12 次工具调用' })
+    await group.click()
+    const tools = page.locator('.tool-group.open .msg-tools').first()
+    await expect(tools.locator('.tool-card')).toHaveCount(12)
+    await expectNestedWheelHandoff(page, tools)
+    expect(errors).toEqual([])
+  })
+}
 // 从真实点击开始采样，避免只比较最终位置，漏掉跳走又回来的帧。
 async function clickWithoutJump(head: Locator) {
   const samples = await head.evaluateHandle(node => {

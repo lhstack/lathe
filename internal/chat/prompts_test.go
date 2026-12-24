@@ -79,7 +79,7 @@ func TestPromptJSONRoundTrip(t *testing.T) {
 		t.Fatal(n, err)
 	}
 	options, err := s.PromptOptions(ctx)
-	if err != nil || len(options) != 2 || options[0].ID == "foreign" {
+	if err != nil || len(options) != 3 || options[0].ID == "foreign" || options[2].Name != "编程" {
 		t.Fatal(options, err)
 	}
 	ids := []string{options[0].ID, options[1].ID}
@@ -114,6 +114,11 @@ func TestPromptPreviewsAndFullText(t *testing.T) {
 	s, _, _, _ := newTestService(t)
 	defer s.Close()
 	ctx := t.Context()
+	initial, err := s.ListPromptPreviews(ctx, "", 1, 10)
+	if err != nil || initial.Total != 1 || len(initial.Items) != 1 || initial.Items[0].Name != "编程" ||
+		!strings.HasPrefix(initial.Items[0].Excerpt, "# 通用编码任务执行规则") {
+		t.Fatal("initial prompt preview", initial, err)
+	}
 	text := "开头\n\t    " + strings.Repeat("K📝中", 5000) + "Needle%_" + strings.Repeat("1", 8000) + "结尾"
 	p, err := s.SavePrompt(ctx, store.Prompt{Name: "长正文", Content: text})
 	if err != nil {
@@ -133,7 +138,7 @@ func TestPromptPreviewsAndFullText(t *testing.T) {
 			t.Fatalf("incorrect excerpt for %q: %q", keyword, preview.Excerpt)
 		}
 	}
-	check("", "开头 K📝中")
+	check("开头", "开头 K📝中")
 	check("长正文", "开头 K📝中")
 	check("  nEEDle%_  ", "…📝中K📝中K📝中Needle%_")
 	if _, err := s.ListPromptPreviews(ctx, "", 0, 10); err == nil {
