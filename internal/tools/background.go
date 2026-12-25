@@ -3,7 +3,6 @@ package tools
 import (
 	"context"
 	"fmt"
-	"strings"
 
 	"lathe/internal/agent"
 	"lathe/internal/process"
@@ -61,23 +60,6 @@ func BackgroundToolsForOrigin(workDir, shellID string, manager *process.Manager,
 					return "", err
 				}
 				return fmt.Sprintf("已在后台启动，任务 id：%s\n完成、失败或用户手动取消后会自动通知本会话。可以继续其他工作或结束本轮，不要轮询。", task.ID), nil
-			},
-		},
-		{
-			Name:        "list_background_tasks",
-			Description: "列出当前会话启动的后台命令，供定位要停止的任务。不要轮询。",
-			Policy:      agent.PolicyRead,
-			Params:      mustSchema(`{"type":"object","properties":{}}`),
-			Run: func(ctx context.Context, _ string) (string, error) {
-				tasks := manager.List()
-				if len(tasks) == 0 {
-					return "还没有后台任务", nil
-				}
-				var b strings.Builder
-				for _, task := range tasks {
-					fmt.Fprintf(&b, "- %s [%s] %s\n", task.ID, task.Status, task.Command)
-				}
-				return b.String(), nil
 			},
 		},
 		{

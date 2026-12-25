@@ -329,7 +329,7 @@ function AppShell() {
     const request = ++runtimeRequest.current
     try {
       const info = await backend.runtimeInfo(sessionId)
-      if (request === runtimeRequest.current) setRuntime(info)
+      if (request === runtimeRequest.current) setRuntime({ ...info, sessionId })
     } catch (err) {
       if (request !== runtimeRequest.current) return
       message.error(actionError('读取运行状态失败', err))
@@ -1005,10 +1005,11 @@ function AppShell() {
   const contextPanel = showContext ? (
     <ContextPanel
       session={activeSession}
+      providers={providers}
       onPromptChanged={handleSessionChanged}
       context={context}
       workDir={workDir}
-      runtime={runtime}
+      runtime={runtime?.sessionId === activeId ? runtime : null}
       refreshKey={refreshKey}
       collapsed={!contextExpanded}
       onToggle={toggleContextOpen}
@@ -1111,6 +1112,7 @@ function AppShell() {
           <ChatPanel commands={commands}
             key={activeSession.id}
             session={activeSession}
+            polishModelId={runtime?.sessionId === activeSession.id ? runtime.polishModelId : undefined}
             providers={providers}
             onFinished={handleFinished}
             pendingTools={pendingTools[activeSession.id]}

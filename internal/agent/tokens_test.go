@@ -148,6 +148,9 @@ func TestSummarizeHandlerBuilds(t *testing.T) {
 func TestContextTokensIncompleteUsage(t *testing.T) {
 	msg := schema.AssistantMessage("回答", nil)
 	msg.ResponseMeta = &schema.ResponseMeta{Usage: &schema.TokenUsage{PromptTokens: 100}}
+	if got, estimated := ContextTokenUsage(msg); got != 102 || !estimated {
+		t.Fatalf("input-only usage must mark the estimated reply: %d %t", got, estimated)
+	}
 	if got := ContextTokens(msg); got != 102 {
 		t.Fatalf("input only: %d", got)
 	}

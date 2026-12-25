@@ -122,7 +122,7 @@ func TestNoArgSystemToolsAcrossProtocols(t *testing.T) {
 		t.Run(tc.protocol, func(t *testing.T) {
 			ctx := t.Context()
 			calls := []struct{ name, want string }{
-				{"list_background_tasks", "还没有后台任务"},
+				{"skill_list", "没有任何技能包"},
 				{"list_subagents", "review-fixture"},
 			}
 			var requests atomic.Int32
@@ -133,6 +133,18 @@ func TestNoArgSystemToolsAcrossProtocols(t *testing.T) {
 					return
 				}
 				body := gjson.ParseBytes(raw)
+				if strings.Contains(string(raw), "list_background_tasks") || strings.Contains(string(raw), "read_attachment") {
+					t.Error("retired tool in request or attachment hint")
+				}
+				if !strings.Contains(string(raw), "ordinary.txt") || strings.Contains(string(raw), "dGVzdC1maWxl") {
+					t.Error("ordinary file must be included as metadata only")
+				}
+				for _, name := range []string{"read_img", "read_audio", "read_video"} {
+					want := name == "read_img" || (tc.protocol != config.ProtocolAnthropic && tc.protocol != config.ProtocolDeepSeekResponses)
+					if got := body.Get(fmt.Sprintf(tc.params, name)).Exists(); got != want {
+						t.Errorf("media tool %s registered=%t, want %t", name, got, want)
+					}
+				}
 				step := int(requests.Add(1)) - 1
 				for _, call := range calls {
 					params := body.Get(fmt.Sprintf(tc.params, call.name))
@@ -153,6 +165,14 @@ func TestNoArgSystemToolsAcrossProtocols(t *testing.T) {
 				}
 				writeCacheReply(w, tc.protocol, "", true)
 			})
+			model, err := s.store.GetModel(ctx, "m1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			model.Capabilities = "text,image,audio,video"
+			if err := s.store.UpdateModel(ctx, model); err != nil {
+				t.Fatal(err)
+			}
 			def, err := s.SaveSubAgent(ctx, store.SubAgent{Name: "review-fixture", ProviderID: "p1", ModelID: "m1"})
 			if err != nil {
 				t.Fatal(err)
@@ -160,7 +180,16 @@ func TestNoArgSystemToolsAcrossProtocols(t *testing.T) {
 			if err := s.SetSessionSubAgents(ctx, id, []string{def.ID}); err != nil {
 				t.Fatal(err)
 			}
-			if err := s.Send(ctx, id, "列出后台任务和子代理", "", nil); err != nil {
+			info, err := s.RuntimeInfo(ctx, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			info.Preferences.DisabledTools = []string{}
+			if err := s.SaveSessionPreferences(ctx, id, info.Preferences); err != nil {
+				t.Fatal(err)
+			}
+			files := []Attachment{{Name: "ordinary.txt", MimeType: "text/plain", Base64Data: "dGVzdC1maWxl"}}
+			if err := s.Send(ctx, id, "列出技能和子代理", "", files); err != nil {
 				t.Fatal(err)
 			}
 			checkContextDone(t, s, id)

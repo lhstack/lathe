@@ -5,11 +5,14 @@ import { actionError } from '../lib/errors'
 import { checkAttachmentFile, pasteWithAttachments, readAttachmentFile } from '../lib/images'
 import type { AttachmentDraft } from '../types/chat'
 
+export type AttachmentReads = { pending: number; onIdle?: () => void }
+
 /** 发送和队列编辑共用；旧草稿的异步回调不能把文件追加到下一条消息。 */
-export function useAttachmentInput(draftKey: string, setDrafts: Dispatch<SetStateAction<AttachmentDraft[]>>) {
+export function useAttachmentInput(draftKey: string, setDrafts: Dispatch<SetStateAction<AttachmentDraft[]>>, shared?: AttachmentReads) {
   const { message } = AntApp.useApp()
-  const reads = useRef({ pending: 0 })
-  useEffect(() => () => { reads.current = { pending: 0 } }, [draftKey])
+  // Only session drafts outlive the panel. Queue edits and polish references stay local.
+  const reads = useRef<AttachmentReads>(shared ?? { pending: 0 })
+  useEffect(() => () => { if (!shared) reads.current = { pending: 0 } }, [draftKey, shared])
 
   const importFiles = useCallback(async (source: File[] | ClipboardEvent<HTMLTextAreaElement>) => {
     const batch = reads.current
@@ -38,6 +41,7 @@ export function useAttachmentInput(draftKey: string, setDrafts: Dispatch<SetStat
       if (reads.current === batch) message.error(actionError('添加附件失败', err))
     } finally {
       batch.pending--
+      if (!batch.pending) batch.onIdle?.()
     }
   }, [message, setDrafts])
 

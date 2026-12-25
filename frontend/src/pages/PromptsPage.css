@@ -1,5 +1,9 @@
 .context-kv.session-prompt { align-items: center; padding-block: 5px; }
 .session-prompt .ant-select { flex: 1; min-width: 0; max-width: 78%; }
+.session-prompt-preview {
+  width: min(420px, 76vw); max-height: 44dvh; overflow: auto; overscroll-behavior: contain;
+  white-space: pre-wrap; overflow-wrap: anywhere; user-select: text;
+}
 .prompts-page .model-catalog-toolbar { flex-wrap: wrap; }
 .prompts-page .model-catalog-pagination .ant-pagination { flex-wrap: wrap; row-gap: 6px; }
 .prompts-page .prompt-row { grid-template-columns: 18px minmax(0, 1fr) auto auto; }
@@ -62,5 +66,8 @@
   .prompt-dialog .ant-modal-footer { display: flex; justify-content: flex-end; flex-wrap: wrap; row-gap: 6px; }
   .prompts-page .model-catalog-pagination .ant-pagination { justify-content: center; }
   .prompts-page .model-catalog-pagination { justify-content: center; }
-  .session-prompt .ant-select-selector { min-height: 32px; align-items: center; }
+  .context-kv.session-prompt { min-height: 38px; padding-block: 4px; }
+  .session-prompt .ant-select.ant-select-sm { height: 26px; max-width: min(74%, 240px); font-size: 12px; }
+  .session-prompt .ant-select .ant-select-selector { min-height: 0; height: 26px; align-items: center; border-radius: 6px; }
+  .session-prompt .ant-select-selection-item { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 }

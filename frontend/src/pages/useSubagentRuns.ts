@@ -2,8 +2,8 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { EVENT_SUBAGENT, onEvent, type SubagentPayload, type SubagentRun } from '../api/events'
 import { subagentActivity, type SubagentLink } from '../types/chat'
 
-/** ChatPanel 按会话 ID 挂载。事件和挂载查询共用任务版本，不取决于主轮是否还在运行。 */
-export function useSubagentRuns(sessionId: string) {
+/** 对话和调试分别按会话 ID 挂载。事件与查询共用版本判定，不混用两类快照。 */
+export function useSubagentRuns(sessionId: string, eventName = EVENT_SUBAGENT) {
   const revisions = useRef(new Map<string, number>())
   const [runs, setRuns] = useState(new Map<string, SubagentRun>())
   const [links, setLinks] = useState<SubagentLink[]>([])
@@ -29,6 +29,6 @@ export function useSubagentRuns(sessionId: string) {
     })
   }, [sessionId])
 
-  useEffect(() => onEvent<SubagentPayload>(EVENT_SUBAGENT, receive), [receive])
+  useEffect(() => onEvent<SubagentPayload>(eventName, receive), [eventName, receive])
   return { runs, links, receive }
 }

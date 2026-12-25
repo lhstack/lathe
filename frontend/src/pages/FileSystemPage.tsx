@@ -278,8 +278,8 @@ export default function FileSystemPage({ compact }: { compact: boolean }) {
       <span className="fs-toolbar-spacer" />
       <Button icon={<ScissorOutlined />} disabled={!selected.length} onClick={() => startMove(selected)}>移动</Button>
       <Button icon={<DownloadOutlined />} disabled={!selected.length} onClick={() => void download(selected)}>压缩下载</Button>
-      {compact && <Button icon={<FolderAddOutlined />} aria-label="新建文件夹" onClick={() => { setCreateKind('directory'); setCreateName('') }} />}
-      <Button icon={<FileAddOutlined />} onClick={() => { setCreateKind('file'); setCreateName('') }}>新建</Button>
+      <Button icon={<FolderAddOutlined />} onClick={() => { setCreateKind('directory'); setCreateName('') }}>新建文件夹</Button>
+      <Button icon={<FileAddOutlined />} onClick={() => { setCreateKind('file'); setCreateName('') }}>新建文件</Button>
     </div>
     {listing?.truncated ? <div className="filesystem-notice">目录项目超过 1000 个，仅显示前 1000 项。</div> : null}
     <div className="filesystem-list-region" onContextMenu={(event) => {

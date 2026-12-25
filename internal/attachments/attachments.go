@@ -137,17 +137,12 @@ func (s *Store) PlanDownload(name, rel, dataURL string) (fileops.Download, error
 			return err
 		}), nil
 	}
-	abs, err := s.absPath(rel)
-	if err != nil || filepath.Dir(abs) != filepath.Join(s.dataDir, "attachments") || dataURL != "" {
+	if dataURL != "" {
 		return fileops.Download{}, errors.New("附件路径无效")
 	}
-	dir, err := os.Lstat(filepath.Dir(abs))
-	if err != nil || !dir.IsDir() {
-		return fileops.Download{}, errors.New("附件目录不可用")
-	}
-	info, err := os.Lstat(abs)
-	if err != nil || !info.Mode().IsRegular() {
-		return fileops.Download{}, errors.New("附件文件不可用")
+	abs, err := s.AbsolutePath(rel)
+	if err != nil {
+		return fileops.Download{}, err
 	}
 	return fileops.NamedFileDownload(name, abs, config.MaxAttachmentBytes), nil
 }
@@ -164,20 +159,22 @@ func (s *Store) Remove(item store.Attachment) error {
 	return nil
 }
 
-// absPath 把相对路径解析到数据目录内，并拒绝越界路径。
-// AbsolutePath 返回附件在磁盘上的绝对路径。
-//
-// 与 absPath 的区别是公开且会校验路径仍指向真实文件：
-// 界面用它做「复制路径」与「在系统中打开」，指向不存在的路径没有意义。
+// AbsolutePath 为定位、复制和另存为解析原件。只接受附件目录直属的普通文件，
+// 不能让调用方借附件目录或文件的符号链接指向其他位置。
 func (s *Store) AbsolutePath(rel string) (string, error) {
 	abs, err := s.absPath(rel)
-	if err != nil {
-		return "", err
+	if err != nil || filepath.FromSlash(rel) != filepath.Join("attachments", filepath.Base(abs)) {
+		return "", errors.New("附件路径无效")
 	}
-	if _, err := os.Stat(abs); err != nil {
-		return "", fmt.Errorf("attachments: stat %s: %w", rel, err)
+	dir, err := os.Lstat(filepath.Dir(abs))
+	if err != nil || !dir.IsDir() {
+		return "", errors.New("附件目录不可用")
 	}
-	return abs, nil
+	info, err := os.Lstat(abs)
+	if err != nil || !info.Mode().IsRegular() {
+		return "", errors.New("附件文件不可用")
+	}
+	return filepath.Abs(abs)
 }
 
 // absPath 把相对路径解析成数据目录下的绝对路径，并拒绝越界。

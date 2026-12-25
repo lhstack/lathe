@@ -7,6 +7,7 @@ export const EVENT_USER = 'agent:user'
 export const EVENT_COMMAND = 'agent:command'
 export const EVENT_TASK = 'agent:task'
 export const EVENT_SUBAGENT = 'agent:subagent'
+export const EVENT_SUBAGENT_DEBUG = 'subagent:debug'
 export const EVENT_TOOL = 'agent:tool'
 export const EVENT_SEARCH = 'agent:search'
 export const EVENT_DONE = 'agent:done'
@@ -50,6 +51,7 @@ export interface SearchPayload {
 }
 
 export interface DeltaPayload {
+  revision?: number
   /** 断流重试时用已确认的正文和思考替换预览。 */
   replace?: boolean
   sessionId: string
@@ -112,6 +114,8 @@ interface SubagentIdentity {
 /** 仅供观测的累计快照。重试撤回时用整份新内容替换，不能追加到主对话。 */
 export interface SubagentRun extends SubagentIdentity {
   removed?: false
+  /** 独立调试记录所属的子代理，不是本次运行 ID。 */
+  agentId?: string
   name: string
   prompt?: string
   status: 'running' | TaskNotice['status']
@@ -368,6 +372,7 @@ declare global {
     runtime?: {
       EventsOn(name: string, callback: (payload: unknown) => void): () => void
       EventsOff(name: string, ...additionalNames: string[]): void
+      ClipboardSetText(text: string): Promise<boolean>
     }
   }
 }

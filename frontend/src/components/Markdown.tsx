@@ -1,4 +1,6 @@
 import { isValidElement, memo, useEffect, useRef, useState, type ReactNode } from 'react'
+import { createContext, useContext, useMemo } from 'react'
+import { Equation, mathMarkdown } from './MathText'
 import { CheckOutlined, CopyOutlined } from '@ant-design/icons'
 import ReactMarkdown, { type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
@@ -63,6 +65,8 @@ const CodeBlock = memo(function CodeBlock({ language, code }: CodeBlockProps) {
   )
 })
 
+const Equations = createContext<ReturnType<typeof mathMarkdown>['formulas']>(new Map())
+
 // react-markdown 会把渲染函数当作组件类型。退出跟随或流式追加时若重建 pre/code，
 // WebKit 会在旧代码块被移除的瞬间截短外层 scrollTop，导致上滚一次跳过整块代码。
 const codeRenderers: Components = {
@@ -72,6 +76,8 @@ const codeRenderers: Components = {
   // 行内代码保持原样，只有真正的链接语法才参与路径解析。
   code({ className, children, node }) {
     const text = String(children ?? '').replace(/\n$/, '')
+    const equation = useContext(Equations).get(text)
+    if (equation) return <Equation value={equation} />
     // `c++` / `objective-c` / `f#` 这类语言名带非单词字符，`\w+` 会截断。
     const match = /language-([\w+#.-]+)/.exec(className ?? '')
     const isBlock = Boolean(node?.position) && (text.includes('\n') || Boolean(match))
@@ -219,6 +225,7 @@ function LocalHTMLMedia({
 
 /** Markdown 正文渲染器，支持安全 HTML、表格、代码高亮与路径引用打开。 */
 function Markdown({ content, searches, sessionId, onOpenPath }: Props) {
+  const math = useMemo(() => mathMarkdown(content), [content])
   const htmlSchema = {
     ...defaultSchema,
     tagNames: [...(defaultSchema.tagNames ?? []), 'audio', 'video', 'source', 'track'],
@@ -240,6 +247,7 @@ function Markdown({ content, searches, sessionId, onOpenPath }: Props) {
   }
   return (
     <div className="md-body">
+      <Equations.Provider value={math.formulas}>
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
         rehypePlugins={[rehypeRaw, normalizeLinkTargets, [renderCitations, searches], [rehypeSanitize, htmlSchema]]}
@@ -338,8 +346,9 @@ function Markdown({ content, searches, sessionId, onOpenPath }: Props) {
           },
         }}
       >
-        {content}
+        {math.text}
       </ReactMarkdown>
+      </Equations.Provider>
     </div>
   )
 }

@@ -77,12 +77,17 @@ export function modelCapabilityTemplateDownload(): DownloadJob {
   }
 }
 
-export function attachmentDownload(item: { name?: string; path?: string }, dataUrl: string): DownloadJob {
+export function attachmentDownload(item: { name?: string; path?: string; mimeType: string }, dataUrl: string): DownloadJob {
   const name = item.name || 'attachment'
   const path = item.path || ''
   return {
     save: directory => backend.saveAttachmentDownload(name, path, path ? '' : dataUrl, directory),
-    browser: async () => clickDownload(name, dataUrl),
+    browser: async () => {
+      // 卡片右键下载时通常还没预览过；只在浏览器真正下载时读取原件。
+      const src = dataUrl || (path && await backend.readAttachment(path, item.mimeType))
+      if (!src || !/^data:[^,]*;base64,/i.test(src)) throw new Error('附件数据不可用')
+      clickDownload(name, src)
+    },
   }
 }
 

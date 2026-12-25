@@ -40,7 +40,8 @@ func newProgress(req Request, task Task, publish func(events.Subagent)) *Progres
 		sessionID: req.SessionID, publish: publish,
 		view: events.Subagent{
 			SessionID: req.SessionID, OriginID: req.OriginID, ID: task.ID,
-			Name: excerpt(task.AgentName, 1024), Prompt: excerpt(task.Prompt, 4096),
+			AgentID: req.AgentID,
+			Name:    excerpt(task.AgentName, 1024), Prompt: excerpt(task.Prompt, 4096),
 			Status: StatusRunning, StartedAt: task.StartedAt,
 		},
 	}

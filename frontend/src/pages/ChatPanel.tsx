@@ -84,9 +84,10 @@ import { actionError, humanizeError } from '../lib/errors'
 import { draftToAttachment } from '../lib/images'
 import { DraftAttachments } from '../components/AttachmentPreview'
 import { useAttachmentInput } from '../components/useAttachmentInput'
+import { useComposerDraft } from '../components/useComposerDraft'
+import PolishButton from '../components/PolishButton'
 import { CANCELLED_TOOL_RESULT, DENIED_TOOL_RESULT, INTERRUPTED_TOOL_RESULT, TOOL_FAILURE_RESULT, isTurnInput, toolCallView, turnStarts } from '../types/chat'
 import type {
-  AttachmentDraft,
   AttachmentView,
   ChatContextState,
   ChatItem,
@@ -97,6 +98,7 @@ import type {
 } from '../types/chat'
 
 interface Props {
+  polishModelId?: string
   commands: Commands
   session: Session
   providers: ProviderView[]
@@ -219,6 +221,7 @@ function settleTurn(items: ChatItem[], { payload, id, elapsed, at, stopped }: Co
 export default function ChatPanel({
   commands,
   session,
+  polishModelId,
   providers,
   onFinished,
   pendingTools,
@@ -247,19 +250,9 @@ export default function ChatPanel({
       items: typeof update === 'function' ? update(current.items) : update,
     }))
   }, [])
-  const [input, updateInput] = useState('')
-  const [drafts, updateDrafts] = useState<AttachmentDraft[]>([])
-  // 一次编辑或发送使此前发送请求的自动恢复失效，正文与附件始终成组处理。
-  const draftRevision = useRef(0)
-  const setInput = useCallback((value: Parameters<typeof updateInput>[0]) => {
-    draftRevision.current++
-    updateInput(value)
-  }, [])
-  const setDrafts = useCallback((value: Parameters<typeof updateDrafts>[0]) => {
-    draftRevision.current++
-    updateDrafts(value)
-  }, [])
-  const [failedDraft, setFailedDraft] = useState<{ input: string; drafts: AttachmentDraft[] } | null>(null)
+  const composer = useComposerDraft(session.id)
+  const { input, drafts, setInput, setDrafts, failedDraft, setFailedDraft, beginSend } = composer
+  const polishModel = providers.flatMap(p => p.models ?? []).find(m => m.id === polishModelId)
   const [chatRunning, setRunning] = useState(false)
   const [persistent, setPersistent] = useState<PersistentReasoning>()
   // ChatPanel 按会话 id 挂载。首批历史与实时消息合并后再显示列表；刷新时保留阅读位置。
@@ -376,6 +369,8 @@ export default function ChatPanel({
   const streamIdRef = useRef('')
   const streamIdsByUserSeqRef = useRef(new Map<number, string>())
   const activeTurnUserSeqRef = useRef(0)
+  const openingDeltas = useRef<DeltaPayload[] | null>(null)
+  const lastDelta = useRef({ seq: 0, revision: 0 })
   const turnStartedAtByUserSeqRef = useRef(new Map<number, number>())
   // 本轮用户气泡的本地占位 id，等后端回传落库 id/seq 后消掉。
   // 忙时可能连发多条：后端按落库顺序推 agent:user，因此这里必须按队列保存，
@@ -683,6 +678,8 @@ export default function ChatPanel({
     streamIdsByUserSeqRef.current.clear()
     turnStartedAtByUserSeqRef.current.clear()
     activeTurnUserSeqRef.current = 0
+    openingDeltas.current = []
+    lastDelta.current = { seq: 0, revision: 0 }
     historyLoadingRef.current = false
     loadingOlderRef.current = false
     setHistoryPhase('opening')
@@ -707,6 +704,9 @@ export default function ChatPanel({
     void (async () => {
       runEndedRef.current = false
       try {
+        // 让同一次挂载的事件订阅先就绪；Wails 绑定可在调用期间同步推送事件。
+        await Promise.resolve()
+        if (!active) return
         const state = await backend.sessionRunState(sessionId)
         if (!active) return
         state.subagents?.forEach(receiveSubagent)
@@ -720,9 +720,26 @@ export default function ChatPanel({
         })
         setCompacting((live) => live === undefined ? state.compacting ?? null : live)
         const runningNow = state.running && !state.compacting?.manual && !runEndedRef.current
-        // running 也包含排队交接。晚到的快照不能覆盖已收到的新轮首或结束事件。
-        if (runningNow && state.activeUserSeq > 0 && (state.queueRevision ?? 0) >= queueRevision.current) {
+        // 排队变化会推进队列版本，但同一执行轮的正文快照仍有效。结束或交接后不能接回旧轮。
+        const sameTurn = state.activeUserSeq === activeTurnUserSeqRef.current && openingDeltas.current !== null
+        if (runningNow && state.activeUserSeq > 0 && (sameTurn || (state.queueRevision ?? 0) >= queueRevision.current)) {
           activeTurnUserSeqRef.current = Math.max(activeTurnUserSeqRef.current, state.activeUserSeq)
+          const preview = state.preview
+          if (preview?.revision && preview.sessionId === sessionId && preview.userSeq === activeTurnUserSeqRef.current
+            && preview.userSeq === state.activeUserSeq) {
+            const id = ensureStreamId(preview.userSeq)
+            resetTypewriter(id)
+            let content = preview.content, reasoning = preview.reasoning ?? '', revision = preview.revision
+            // 快照与增量可能交叉抵达。只重放快照之后的部分，包括重试撤回。
+            for (const delta of openingDeltas.current ?? []) {
+              if (delta.userSeq !== preview.userSeq || !delta.revision || delta.revision <= revision) continue
+              content = (delta.replace ? '' : content) + delta.content
+              reasoning = (delta.replace ? '' : reasoning) + (delta.reasoning ?? '')
+              revision = delta.revision
+            }
+            lastDelta.current = { seq: preview.userSeq, revision }
+            setItems(items => items.map(item => item.id === id ? { ...item, content, reasoning, fullPreview: true } : item))
+          }
           state.searches?.forEach(applySearch)
         }
         if ((state.queueRevision ?? 0) > queueRevision.current) {
@@ -736,6 +753,8 @@ export default function ChatPanel({
         }
       } catch (err) {
         if (active) message.error(actionError('读取会话运行状态失败', err))
+      } finally {
+        if (active) openingDeltas.current = null
       }
       if (!active) return
       const loaded = await loadHistory()
@@ -778,7 +797,7 @@ export default function ChatPanel({
       active = false
       historyRequestRef.current.invalidate()
     }
-  }, [applySearch, loadHistory, loadUsage, loadTodos, message, receiveSubagent, resetTypewriter, sessionId])
+  }, [applySearch, ensureStreamId, loadHistory, loadUsage, loadTodos, message, receiveSubagent, resetTypewriter, sessionId, setItems])
 
   // 事件只在当前会话内生效。
   useEffect(() => {
@@ -786,6 +805,12 @@ export default function ChatPanel({
 
     const offDelta = onEvent<DeltaPayload>(EVENT_DELTA, (payload) => {
       if (!isCurrent(payload.sessionId)) return
+      if (payload.userSeq && payload.revision) {
+        const last = lastDelta.current
+        if (payload.userSeq === last.seq && payload.revision <= last.revision) return
+        lastDelta.current = { seq: payload.userSeq, revision: payload.revision }
+        openingDeltas.current?.push(payload)
+      }
       // 首个增量就是「这一轮真的开始了」的权威信号：
       // 发送后到首个 delta 之间可能有一段空窗（排队、建连、模型预热），
       // 那条路径上界面不能先变成空闲，否则停止按钮会消失、用户以为发丢了。
@@ -807,7 +832,7 @@ export default function ChatPanel({
         const id = ensureStreamId(payload.userSeq)
         resetTypewriter(id)
         setItems((prev) => prev.map((it) => it.id === id
-          ? { ...it, content: payload.content, reasoning: payload.reasoning ?? '', fullPreview: true }
+          ? { ...it, content: payload.content, reasoning: payload.reasoning ?? '', fullPreview: Boolean(payload.revision) }
           : it))
         return
       }
@@ -961,6 +986,8 @@ export default function ChatPanel({
         && (payload.queueRevision == null || payload.queueRevision >= queueRevision.current)
       if (payload.queueRevision != null) queueRevision.current = Math.max(queueRevision.current, payload.queueRevision)
       if (isActiveTurn) {
+        lastDelta.current = { seq: 0, revision: 0 }
+        openingDeltas.current = null
         liveRunRef.current = true
         runEndedRef.current = !payload.more
         setPersistent(payload.more ? undefined : payload.persistent)
@@ -1271,12 +1298,12 @@ export default function ChatPanel({
     [sessionId, onSessionChanged, message],
   )
 
-  const { importFiles, readingAttachments } = useAttachmentInput(sessionId, setDrafts)
+  const { importFiles, readingAttachments } = useAttachmentInput(sessionId, setDrafts, composer.reads)
   const localSequence = useRef(0)
 
   const handleSend = useCallback(
     async (steer = false) => {
-      if (readingAttachments()) return
+      if (!composer.ready || readingAttachments()) return
       const text = input.trim()
       // 允许只发附件。
       if (!text && drafts.length === 0) return
@@ -1285,9 +1312,7 @@ export default function ChatPanel({
       const pendingFiles = drafts
       const busy = running || pending > 0 || pendingUserIdsRef.current.length > 0
       scrollToBottom()
-      setInput('')
-      setDrafts([])
-      const revision = draftRevision.current
+      const finishSend = beginSend()
       const localUserId = `user-${Date.now()}-${++localSequence.current}`
       // 记住这个占位 id：后端把用户消息落库后会推 agent:user 回来。
       // 注意：这里**不**先插本地气泡。排队期间消息只应出现在队列抽屉里，
@@ -1315,6 +1340,7 @@ export default function ChatPanel({
         } else {
           await backend.sendTrackedMessage(sessionId, text, '', localUserId, files, turnTools)
         }
+        finishSend(true)
         // 进入执行态：空闲时后端会立即开始，首条 delta 之前也要能看到停止按钮。
         // 忙时这次只是排队，不置 running（真正的开始信号来自 delta 或队列变化）。
         if (!running && pending === 0 && pendingUserIdsRef.current.includes(localUserId)) {
@@ -1327,16 +1353,11 @@ export default function ChatPanel({
         // 这条没发出去：后端不会再推它的 agent:user，把占位 id 与草稿清掉即可。
         pendingUserIdsRef.current = pendingUserIdsRef.current.filter((id) => id !== localUserId)
         pendingUserDraftsRef.current.delete(localUserId)
-        if (draftRevision.current === revision) {
-          setInput(input)
-          setDrafts(pendingFiles)
-        } else {
-          setFailedDraft({ input, drafts: pendingFiles })
-        }
+        finishSend(false)
         message.error(actionError('发送失败', err))
       }
     },
-    [input, drafts, sessionId, message, running, pending, turnTools, scrollToBottom, readingAttachments],
+    [input, drafts, sessionId, message, running, pending, turnTools, scrollToBottom, readingAttachments, beginSend, composer.ready],
   )
 
   const handleMoveQueued = useCallback(async (item: QueuedItem, direction: -1 | 1) => {
@@ -1768,7 +1789,8 @@ export default function ChatPanel({
     }
   }, [message, sessionId])
 
-  const canSend = (input.trim().length > 0 || drafts.length > 0) && !running
+  const hasDraft = composer.ready && (input.trim().length > 0 || drafts.length > 0)
+  const canSend = hasDraft && !running
   const showEmpty = !loading && items.length === 0
   const totalTurns = earlierTurns + turns.length
   const currentTurn = turnCursor > 0 ? Math.min(turnCursor, totalTurns) : totalTurns
@@ -2013,10 +2035,22 @@ export default function ChatPanel({
 
       {/* 输入区不再被审批卡替换：审批可能多个并存，放在抽屉里
           既不遮挡上下文，也不会让用户以为必须先裁决才能输入。 */}
+      {composer.error && <div role="alert" className="msg-error">
+        {composer.error} <button type="button" onClick={() => void composer.retry()}>重试</button>
+        {composer.ready && <button type="button" onClick={() => modal.confirm({
+          title: '重新载入已保存的草稿？', content: '将替换本窗口尚未保存的文字和附件，请先备份需要保留的内容。',
+          okText: '重新载入', cancelText: '取消', onOk: composer.reload,
+        })}>重新载入</button>}
+      </div>}
+      {composer.missing.length > 0 && <div role="alert" className="msg-error">
+        草稿附件缺失：{composer.missing.join('、')}。请恢复文件后重试，或移除缺失的附件继续编辑。
+        <button type="button" onClick={() => void composer.retry()}>重试</button>
+        <button type="button" onClick={composer.keepAvailable}>仅保留可用内容</button>
+      </div>}
       {failedDraft && (
         <div className="status-bar">
           <span>上一条发送失败，附件 {failedDraft.drafts.length} 个</span>
-          <button type="button" className="stop-btn" disabled={Boolean(input || drafts.length)}
+          <button type="button" className="stop-btn" disabled={!composer.ready || Boolean(input || drafts.length)}
             title="输入框为空时可恢复" onClick={() => {
               setInput(failedDraft.input)
               setDrafts(failedDraft.drafts)
@@ -2038,8 +2072,9 @@ export default function ChatPanel({
             />
           ) : null}
           <div className="composer">
-            <DraftAttachments drafts={drafts} onRemove={removeDraft} />
+            {composer.ready && <DraftAttachments drafts={drafts} onRemove={removeDraft} />}
             <Input.TextArea
+              readOnly={!composer.ready}
               ref={(node) => {
                 inputRef.current = node?.resizableTextArea?.textArea ?? null
               }}
@@ -2049,7 +2084,7 @@ export default function ChatPanel({
                 const caret = e.target.selectionStart ?? e.target.value.length
                 setCompletion(detectCompletion(e.target.value, caret, completion))
               }}
-              onBlur={() => setCompletion(null)}
+              onBlur={() => { setCompletion(null); void composer.flush() }}
               onSelect={(e) => {
                 if (!completion) return
                 const { selectionStart, selectionEnd } = e.currentTarget
@@ -2061,7 +2096,7 @@ export default function ChatPanel({
               autoSize={{ minRows: 1, maxRows: 10 }}
               variant="borderless"
               style={{ padding: 0, background: 'transparent', fontSize: 14 }}
-              onPaste={importFiles}
+              onPaste={composer.ready ? importFiles : undefined}
               onKeyDown={(e) => {
                 if (e.nativeEvent.isComposing || e.keyCode === 229 || e.shiftKey) return
                 if (e.key === 'Enter' && e.repeat) {
@@ -2100,6 +2135,7 @@ export default function ChatPanel({
                 <input
                   ref={fileInputRef}
                   type="file"
+                  disabled={!composer.ready}
                   multiple
                   style={{ display: 'none' }}
                   onChange={(event) => {
@@ -2114,6 +2150,8 @@ export default function ChatPanel({
                     <button
                       type="button"
                       className="composer-icon-btn"
+                      aria-label="添加附件"
+                      disabled={!composer.ready}
                       onClick={() => fileInputRef.current?.click()}
                     >
                       <PictureOutlined />
@@ -2131,13 +2169,16 @@ export default function ChatPanel({
                     </button>
                   </Tooltip>
                 ) : null}
+                {composer.ready && polishModel && <PolishButton key={polishModel.id} sessionId={sessionId} modelId={polishModel.id}
+                  modelLabel={polishModel.label || polishModel.name} text={input} files={drafts} reading={readingAttachments}
+                  apply={(next, attachments) => { composer.replace(next, attachments); setCompletion(null); inputRef.current?.focus() }} />}
                 {running ? (
                   <>
                     <Tooltip title="排到队尾：当前回合结束后依次发送">
                       <button
                         type="button"
                         className="stop-btn"
-                        disabled={input.trim().length === 0 && drafts.length === 0}
+                        disabled={!hasDraft}
                         onClick={() => void handleSend()}
                       >
                         <PlusOutlined /> 排队
@@ -2244,9 +2285,9 @@ function receiveSteering(items: ChatItem[], payload: UserPayload, createdAt: num
 // 已封口的段以历史为准。只合并同一引导后的在途文字，不能用整轮前缀判断：
 // 两次模型请求完全可能以相同的字句开头。
 function mergeStreamText(saved: ChatItem, live: ChatItem, stored?: SteeringInput[], current?: SteeringInput[]) {
-  // replace 自带自轮首起的全部文字，不是重挂载后才收到的增量。
+  // 有版本的快照和重试撤回包含完整轮次；无版本的替换仅覆盖本地预览，仍需合并持久段。
   const cut = stored?.[stored.length - 1]
-  if (cut && live.fullPreview) return { content: live.content, reasoning: live.reasoning }
+  if (live.fullPreview) return { content: live.content, reasoning: live.reasoning }
   const local = cut && current?.find(input => input.id === cut.id)
   function merge(key: 'content' | 'reasoning') {
     const offset = cut?.before[key] ?? 0

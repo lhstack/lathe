@@ -95,7 +95,7 @@ func browseDirectory(rawPath, extension string) (DirectoryFiles, error) {
 				continue
 			}
 			tree.Dirs = append(tree.Dirs, DirNode{Name: name, Path: filepath.Join(abs, name)})
-		} else if extension != "" && entry.Type().IsRegular() && strings.EqualFold(filepath.Ext(name), extension) {
+		} else if extension != "" && entry.Type().IsRegular() && (extension == "*" || strings.EqualFold(filepath.Ext(name), extension)) {
 			if len(tree.Files) == maxDirectoryEntries {
 				tree.FilesTruncated = true
 				continue

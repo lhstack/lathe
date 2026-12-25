@@ -182,6 +182,20 @@ func TestContextReplayWire(t *testing.T) {
 				t.Fatal(err)
 			}
 			checkContextDone(t, s, id)
+			b, err := s.ContextBreakdown(ctx, id)
+			if err != nil || b.CapturedAt == 0 || b.SnapshotUsed <= 0 {
+				t.Fatalf("missing paired context snapshot: %+v %v", b, err)
+			}
+			switch tc.mode {
+			case "missing-usage":
+				if b.Source != "estimated" {
+					t.Fatalf("unreported usage labeled as real: %+v", b)
+				}
+			case "next", "manual":
+				if b.Source != "reported" || b.SnapshotUsed != 7510 {
+					t.Fatalf("model usage should not add cached tokens twice: %+v", b)
+				}
+			}
 			state, err := s.store.LoadSummary(ctx, id)
 			if err != nil || tc.mode != "turn-end" && (state.SummarizedUntil != 0 || state.CoveredUntil() != 7) {
 				t.Fatalf("first turn state=%+v err=%v", state, err)
@@ -196,6 +210,10 @@ func TestContextReplayWire(t *testing.T) {
 			if tc.mode == "manual" {
 				if _, err := s.Compact(ctx, id); err != nil {
 					t.Fatal(err)
+				}
+				b, err := s.ContextBreakdown(ctx, id)
+				if err != nil || b.Source != "summary" || b.SnapshotUsed != int64(b.System) || b.System <= 0 || b.Assistant != 0 || b.Tools != 0 {
+					t.Fatalf("stale breakdown after summary: %+v %v", b, err)
 				}
 			}
 			if tc.mode != "steer" {

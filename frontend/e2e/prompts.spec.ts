@@ -76,6 +76,16 @@ for (const [kind, width, transport] of [['desktop', 1280, 'wails'], ['tablet', 8
     }
     await expect(page.getByRole('heading', { name: '提示词管理' })).toBeVisible()
     await expect(page.getByText('代码审查')).toBeVisible()
+    if (kind === 'phone') {
+      const toolbar = page.locator('.model-catalog-toolbar')
+      const height = await toolbar.evaluate(el => el.clientHeight)
+      const toggle = toolbar.getByRole('checkbox', { name: '全选本页' })
+      await toggle.check()
+      await expect(toolbar.getByText('清空选择')).toBeHidden()
+      expect(await toolbar.evaluate(el => el.clientHeight)).toBe(height)
+      await toggle.uncheck()
+      await expect(toolbar.getByText('已选 0 条')).toBeVisible()
+    }
     const listing = page.getByRole('list', { name: '提示词列表' })
     const pagination = page.locator('.model-catalog-pagination')
     const secondPage = pagination.getByRole('listitem', { name: '2' })

@@ -1,6 +1,7 @@
 package terminal
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -26,6 +27,7 @@ type Snapshot struct {
 	Offset          int64  `json:"offset"`
 	Exited          bool   `json:"exited"`
 	OutputTruncated bool   `json:"outputTruncated"`
+	Cleared         bool   `json:"cleared,omitempty"`
 	ExitText        string `json:"exitText,omitempty"`
 }
 
@@ -42,6 +44,8 @@ type session struct {
 	output    []byte
 	base      int64
 	offset    int64
+	clearEnd  int64
+	alternate bool
 	exited    bool
 	exit      string
 	changed   chan struct{}
@@ -184,19 +188,53 @@ func (s *session) readOutput() {
 		n, err := s.pty.Read(buf)
 		if n > 0 {
 			s.mu.Lock()
-			s.output = append(s.output, buf[:n]...)
-			s.offset += int64(n)
-			if len(s.output) > maxOutputBytes {
-				drop := len(s.output) - maxOutputBytes
-				s.output = append([]byte(nil), s.output[drop:]...)
-				s.base += int64(drop)
-			}
+			s.appendOutputLocked(buf[:n])
 			s.signalChangedLocked()
 			s.mu.Unlock()
 		}
 		if err != nil {
 			return
 		}
+	}
+}
+
+// 只识别主屏上的整屏清除。保留短前缀以处理被 PTY 拆开的控制序列；
+// 仍使用绝对字节偏移，旧读者与重新连接的读者都从清屏点开始。
+func (s *session) appendOutputLocked(data []byte) {
+	previous := len(s.output)
+	s.output = append(s.output, data...)
+	s.offset += int64(len(data))
+	const clear = "\x1b[H\x1b[2J"
+	const homeClear = "\x1b[1;1H\x1b[2J"
+	const reverse = "\x1b[2J\x1b[H"
+	drop := 0
+	for i := max(0, previous-12); i < len(s.output); i++ {
+		if s.output[i] != '\x1b' {
+			continue
+		}
+		for _, seq := range []string{"\x1b[?1049h", "\x1b[?1049l", "\x1b[?47h", "\x1b[?47l", "\x1b[?1047h", "\x1b[?1047l", clear, homeClear, reverse} {
+			end := i + len(seq)
+			if end <= previous || !bytes.HasPrefix(s.output[i:], []byte(seq)) {
+				continue
+			}
+			switch seq[len(seq)-1] {
+			case 'h':
+				s.alternate = true
+			case 'l':
+				s.alternate = false
+			default:
+				if !s.alternate {
+					drop = end
+					s.clearEnd = s.base + int64(end)
+				}
+			}
+			break
+		}
+	}
+	drop = max(drop, len(s.output)-maxOutputBytes)
+	if drop > 0 {
+		s.output = append([]byte(nil), s.output[drop:]...)
+		s.base += int64(drop)
 	}
 }
 
@@ -318,6 +356,10 @@ func (s *session) snapshot(offset int64) Snapshot {
 }
 
 func (s *session) snapshotLocked(offset int64) Snapshot {
+	cleared := offset < s.clearEnd
+	if cleared {
+		offset = s.clearEnd
+	}
 	outputTruncated := offset < s.base
 	if outputTruncated {
 		offset = s.base
@@ -326,7 +368,7 @@ func (s *session) snapshotLocked(offset int64) Snapshot {
 		offset = s.offset
 	}
 	start := offset - s.base
-	return Snapshot{ID: s.id, ShellID: s.shellID, WorkDir: s.workDir,
+	return Snapshot{ID: s.id, ShellID: s.shellID, WorkDir: s.workDir, Cleared: cleared,
 		Output: string(s.output[start:]), Offset: s.offset, Exited: s.exited, OutputTruncated: outputTruncated, ExitText: s.exit}
 }
 

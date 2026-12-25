@@ -162,6 +162,21 @@ func newTestStore(t *testing.T) *Store {
 	return st
 }
 
+func TestCreateSessionRollsBackOnPreferenceFailure(t *testing.T) {
+	ctx := t.Context()
+	st := newTestStore(t)
+	if _, err := st.db.ExecContext(ctx, `CREATE TRIGGER fail_prefs BEFORE INSERT ON session_extras WHEN NEW.kind='preferences' BEGIN SELECT RAISE(ABORT, 'reject preferences'); END`); err != nil {
+		t.Fatal(err)
+	}
+	_, err := st.CreateSessionWithPreferences(ctx, Session{ID: "incomplete", Title: "test"}, SessionPreferences{SkillsOnDemand: true})
+	if err == nil || !strings.Contains(err.Error(), "reject preferences") {
+		t.Fatalf("unexpected preference error: %v", err)
+	}
+	if _, err := st.GetSession(ctx, "incomplete"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("incomplete session left behind: %v", err)
+	}
+}
+
 // seedProvider 插入一个供应商与模型，返回两者 id。
 func seedProvider(t *testing.T, st *Store) (string, string) {
 	t.Helper()

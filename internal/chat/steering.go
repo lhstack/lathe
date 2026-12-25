@@ -137,10 +137,6 @@ func (d *steeringDelivery) BeforeModelRewriteState(ctx context.Context, state *a
 			}
 		}
 	}
-	// 本轮第一份普通文件可能来自引导；未提供时不向模型暴露读取工具。
-	if d.files != nil && !d.files.hasOrdinaryFile() {
-		after.ToolInfos = slices.DeleteFunc(slices.Clone(state.ToolInfos), func(t *schema.ToolInfo) bool { return t.Name == toolReadAttachment })
-	}
 	return ctx, &after, ctx.Err()
 }
 
@@ -150,13 +146,10 @@ func (d *steeringDelivery) appendInputs(ctx context.Context, seq int64, batch []
 	}
 	s := d.service
 	rows := make([]store.Message, 0, len(batch))
+	files := outgoingAttachments{service: s, sessionID: d.id}
 	defer func() {
 		if err != nil {
-			for _, row := range rows {
-				for _, file := range row.Attachments {
-					_ = s.files.Remove(file)
-				}
-			}
+			err = errors.Join(err, files.remove())
 			for _, msg := range batch {
 				s.emitter.Emit(events.NameAgentError, events.Error{SessionID: d.id, LocalID: msg.LocalID, Message: "追加引导失败：" + err.Error()})
 			}
@@ -164,7 +157,7 @@ func (d *steeringDelivery) appendInputs(ctx context.Context, seq int64, batch []
 		s.emitQueue(d.id, false)
 	}()
 	for _, msg := range batch {
-		saved, err := s.saveAttachments(msg.Files)
+		saved, err := files.save(ctx, msg.Files)
 		if err != nil {
 			return nil, err
 		}

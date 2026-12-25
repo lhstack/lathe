@@ -11,6 +11,7 @@ import (
 
 	"lathe/internal/agent"
 	"lathe/internal/events"
+	"lathe/internal/media"
 	"lathe/internal/store"
 	"lathe/internal/subagent"
 	"lathe/internal/tools"
@@ -216,6 +217,10 @@ func (s *Service) clearTaskRuns(sessionID string) {
 	for _, progress := range s.subagents.Runs(sessionID) {
 		s.discardRun(progress)
 	}
+	for _, progress := range s.debugSubagents.Runs(sessionID) {
+		_ = s.debugSubagents.Stop(progress.ID())
+		progress.Remove()
+	}
 }
 
 // 删除目标可以是轮内任一助手或工具消息。只检查当前会话已有任务的两个锚点，
@@ -306,10 +311,14 @@ func findSubAgent(defs []store.SubAgent, name string) (store.SubAgent, error) {
 // runSubAgent 用子代理自己的供应商与模型跑一次任务，返回最终文本。
 // 子代理默认只读；授权 Bash 后仍由 agent 的统一执行入口进行审批。
 func (s *Service) runSubAgent(ctx context.Context, def store.SubAgent, workDir, shellID, prompt string, settings store.Settings, progress *subagent.Progress) (string, error) {
+	return s.runSubAgentInput(ctx, def, workDir, shellID, prompt, settings, progress, nil)
+}
+
+func (s *Service) runSubAgentInput(ctx context.Context, def store.SubAgent, workDir, shellID, prompt string, settings store.Settings, progress *subagent.Progress, files []store.Attachment) (string, error) {
 	if strings.TrimSpace(def.ProviderID) == "" || strings.TrimSpace(def.ModelID) == "" {
 		return "", fmt.Errorf("子代理%s还没有配置供应商与模型", quoteValue(def.Name))
 	}
-	creds, _, err := s.credentials(ctx, def.ProviderID, def.ModelID, "")
+	creds, model, err := s.credentials(ctx, def.ProviderID, def.ModelID, "")
 	if err != nil {
 		return "", err
 	}
@@ -332,14 +341,18 @@ func (s *Service) runSubAgent(ctx context.Context, def store.SubAgent, workDir, 
 		_ = adk.SendEvent(streamCtx, &adk.AgentEvent{Action: &adk.AgentAction{CustomizedAction: streamPreview{chunk: chunk}}})
 	}
 	chatModel, extraPromptTokens := conversationModel(chatModel, creds, policy, instruction)
-	a, err := agent.Build(ctx, agent.Options{
+	prefs, err := s.store.SessionPreferences(ctx, progress.SessionID())
+	if err != nil {
+		return "", err
+	}
+	opts := agent.Options{
 		Model:             chatModel,
 		SummaryModel:      s.subAgentSummaryModel(creds, progress.ID(), policy),
 		ContextTokens:     effectiveContextTokens(settings.ContextTokens, creds.ContextWindow),
 		Instruction:       instruction,
 		ExtraPromptTokens: extraPromptTokens,
 		MaxIterations:     settings.MaxIterations,
-		Tools:             subAgentBuiltins(workDir, shellID, def.AllowBash),
+		Tools:             enabledSystemTools(subAgentBuiltins(workDir, shellID, def.AllowBash), prefs),
 		Approver:          s.subAgentApprover(progress.SessionID(), def),
 		OnToolStart: func(_ context.Context, call agent.ToolCallEvent) {
 			progress.Tool(toolStartSnapshot(progress.SessionID(), 0, call))
@@ -347,13 +360,22 @@ func (s *Service) runSubAgent(ctx context.Context, def store.SubAgent, workDir, 
 		OnToolEnd: func(_ context.Context, call agent.ToolCallEvent) {
 			progress.Tool(toolEndSnapshot(progress.SessionID(), 0, call))
 		},
-	})
+	}
+	if len(files) > 0 {
+		// 调试只能读取本次明确上传的媒体；不开通额外工作区、历史或联网能力。
+		loader := media.NewLoader()
+		input := media.Options{Loader: loader, Attachments: &turnAttachments{files: s.files, items: files}}
+		opts.Tools = append(opts.Tools, modelMediaTools(creds, model.Capabilities, input, nil)...)
+		opts.PendingMedia = loader.Peek
+		opts.Middlewares = []adk.ChatModelAgentMiddleware{media.NewInjectionHandler(loader)}
+	}
+	a, err := agent.Build(ctx, opts)
 	if err != nil {
 		return "", err
 	}
 
 	runner := adk.NewRunner(ctx, adk.RunnerConfig{Agent: a, EnableStreaming: true})
-	iter := runner.Run(ctx, []*schema.Message{schema.UserMessage(prompt)})
+	iter := runner.Run(ctx, []*schema.Message{schema.UserMessage(withAttachmentList(prompt, files))})
 
 	var answer strings.Builder
 	for {

@@ -273,13 +273,19 @@ func (s *Store) SetSessionPrompt(ctx context.Context, sessionID, promptID string
 
 // SessionPrompt 每轮读取最新正文，悬空引用与未选择的行为相同。
 func (s *Store) SessionPrompt(ctx context.Context, sessionID string) (string, error) {
-	var text string
-	err := s.db.QueryRowContext(ctx, `SELECT COALESCE(p.content,'') FROM sessions s LEFT JOIN prompts p ON p.id=s.prompt_id WHERE s.id=?`, sessionID).Scan(&text)
+	p, err := s.SelectedPrompt(ctx, sessionID)
+	return p.Content, err
+}
+
+// SelectedPrompt 同一条查询读取标题和正文，避免预览与本次注入的提示词串版。
+func (s *Store) SelectedPrompt(ctx context.Context, sessionID string) (Prompt, error) {
+	var p Prompt
+	err := s.db.QueryRowContext(ctx, `SELECT COALESCE(p.name,''), COALESCE(p.content,'') FROM sessions s LEFT JOIN prompts p ON p.id=s.prompt_id WHERE s.id=?`, sessionID).Scan(&p.Name, &p.Content)
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", ErrNotFound
+		return Prompt{}, ErrNotFound
 	}
 	if err != nil {
-		return "", fmt.Errorf("store: read session prompt: %w", err)
+		return Prompt{}, fmt.Errorf("store: read session prompt: %w", err)
 	}
-	return text, nil
+	return p, nil
 }

@@ -199,6 +199,13 @@ CREATE TABLE IF NOT EXISTS settings (
 	value TEXT NOT NULL DEFAULT ''
 );
 
+CREATE TABLE IF NOT EXISTS session_extras (
+	session_id TEXT NOT NULL,
+	kind TEXT NOT NULL,
+	payload TEXT NOT NULL,
+	PRIMARY KEY(session_id,kind)
+);
+
 -- 个人偏好不写入第三方配置或项目仓库；空目录表示全局默认，缺行表示继承。
 CREATE TABLE IF NOT EXISTS extension_preferences (
 	work_dir TEXT NOT NULL,
@@ -724,7 +731,7 @@ type Message struct {
 // Attachment 是一条附件的元信息。
 //
 // 只描述文件本身，不包含二进制：模型拿到的是名字、类型、大小与路径，
-// 具体内容由 media 工具按需读取，再由中间件在请求时注入上下文。
+// 附件用工作区副本供工具跨轮访问，媒体仍由 media 工具按需注入。
 // Path 是相对于数据目录的路径，避免库里写入绝对路径导致数据目录整体搬迁后失效。
 type Attachment struct {
 	// ID 是数据目录下的文件名（不含扩展名）。
@@ -735,6 +742,8 @@ type Attachment struct {
 	MimeType string `json:"mimeType"`
 	// Path 是相对于数据目录的存储路径。
 	Path string `json:"path"`
+	// WorkspacePath 是已发送附件相对会话工作区的副本路径；历史原件仍使用 Path。
+	WorkspacePath string `json:"workspacePath,omitempty"`
 	// Bytes 是原始字节数，用于界面展示与体积上限校验。
 	Bytes int64 `json:"bytes"`
 }
@@ -1008,6 +1017,15 @@ func scanModels(rows *sql.Rows) ([]Model, error) {
 
 // CreateSession 新建会话。
 func (s *Store) CreateSession(ctx context.Context, sess Session) (Session, error) {
+	return s.createSession(ctx, sess, nil)
+}
+
+// CreateSessionWithPreferences 在同一事务中创建会话及其初始偏好。
+func (s *Store) CreateSessionWithPreferences(ctx context.Context, sess Session, prefs SessionPreferences) (Session, error) {
+	return s.createSession(ctx, sess, &prefs)
+}
+
+func (s *Store) createSession(ctx context.Context, sess Session, prefs *SessionPreferences) (Session, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return Session{}, fmt.Errorf("store: begin create session: %w", err)
@@ -1017,6 +1035,11 @@ func (s *Store) CreateSession(ctx context.Context, sess Session) (Session, error
 	created, err := s.createSessionTx(ctx, tx, sess)
 	if err != nil {
 		return Session{}, err
+	}
+	if prefs != nil {
+		if err := writeSessionExtra(ctx, tx, created.ID, "preferences", *prefs); err != nil {
+			return Session{}, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return Session{}, fmt.Errorf("store: commit create session: %w", err)
@@ -1278,6 +1301,9 @@ func (s *Store) ClearMessages(ctx context.Context, sessionID string) (int, error
 	deleted, err := res.RowsAffected()
 	if err != nil {
 		return 0, fmt.Errorf("store: clear messages: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM session_extras WHERE session_id=? AND kind='breakdown'`, sessionID); err != nil {
+		return 0, fmt.Errorf("store: clear context breakdown: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx,
 		`UPDATE sessions SET summary = '', summarized_until = 0, summary_through = 0, context_used = 0, updated_at = ? WHERE id = ?`,
@@ -1981,6 +2007,9 @@ func (s *Store) BranchSession(ctx context.Context, sourceID, newID, title string
 	if err != nil {
 		return Session{}, err
 	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO session_extras(session_id,kind,payload) SELECT ?,kind,payload FROM session_extras WHERE session_id=? AND kind='preferences'`, newID, sourceID); err != nil {
+		return Session{}, fmt.Errorf("store: copy session preferences: %w", err)
+	}
 
 	// 界面以助手消息的序号分支。额外取紧邻的工具结果，不跨入下一条非工具消息。
 	rows, err := tx.QueryContext(ctx, `SELECT `+messageColumns+` FROM messages
@@ -2427,6 +2456,9 @@ func (s *Store) DeleteSession(ctx context.Context, sessionID string) error {
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM session_subagents WHERE session_id = ?`, sessionID); err != nil {
 		return fmt.Errorf("store: delete session subagents: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM session_extras WHERE session_id=?`, sessionID); err != nil {
+		return fmt.Errorf("store: delete session extras: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE id = ?`, sessionID); err != nil {
 		return fmt.Errorf("store: delete session: %w", err)

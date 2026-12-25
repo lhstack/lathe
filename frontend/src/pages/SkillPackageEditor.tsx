@@ -49,7 +49,7 @@ export function CreateSkillDialog({ workDir, scope, root, onClose, onCreated }: 
           <Input.TextArea rows={12} spellCheck={false} value={content} disabled={busy}
             onChange={event => setContent(event.target.value)} />
         </label>
-        <span>目录名可用小写字母、数字、连字符和下划线。不填 name 时使用目录名；description 用来说明何时使用技能。</span>
+        <span>目录名可用汉字、小写字母、数字、连字符和下划线。不填 name 时使用目录名；description 用来说明何时使用技能。</span>
       </div>
     </Modal>
   )

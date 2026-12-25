@@ -756,6 +756,7 @@ func (a *App) QueuedMessageDetail(sessionID, localID string) (events.QueuedItem,
 type SessionRunState struct {
 	Persistent     *events.PersistentReasoning `json:"persistent,omitempty"`
 	ActiveUserSeq  int64                       `json:"activeUserSeq"`
+	Preview        *events.Delta               `json:"preview,omitempty"`
 	SteeringTarget *events.SteeringTarget      `json:"steeringTarget,omitempty"`
 	Subagents      []events.Subagent           `json:"subagents,omitempty"`
 	Searches       []events.Search             `json:"searches,omitempty"`
@@ -781,6 +782,7 @@ func (a *App) SessionRunState(sessionID string) (SessionRunState, error) {
 	return SessionRunState{
 		Persistent:     snapshot.Persistent,
 		ActiveUserSeq:  snapshot.ActiveUserSeq,
+		Preview:        snapshot.Preview,
 		SteeringTarget: snapshot.SteeringTarget,
 		Subagents:      service.SubagentRuns(id),
 		Searches:       searches,
@@ -845,6 +847,15 @@ func (a *App) RevealAttachment(path string) error {
 		return err
 	}
 	return revealInFileManager(abs)
+}
+
+// CopyAttachmentFile 只向桌面剪贴板写入已验证的附件原件，不接受工作区路径。
+func (a *App) CopyAttachmentFile(path string) error {
+	abs, err := a.AttachmentPath(path)
+	if err != nil {
+		return err
+	}
+	return clipboard.CopyFile(abs)
 }
 
 // ReadClipboardImage 在粘贴事件缺少图片文件时读取系统位图。
@@ -1136,6 +1147,30 @@ func (a *App) SetSessionSubAgents(sessionID string, ids []string) error {
 	return service.SetSessionSubAgents(a.ctx, sessionID, ids)
 }
 
+func (a *App) StartSubagentDebug(sessionID string, req chat.SubagentDebugRequest) (events.Subagent, error) {
+	service, err := a.chatService()
+	if err != nil {
+		return events.Subagent{}, err
+	}
+	return service.StartSubagentDebug(a.ctx, sessionID, req)
+}
+
+func (a *App) SubagentDebugRuns(sessionID string) ([]events.Subagent, error) {
+	service, err := a.chatService()
+	if err != nil {
+		return nil, err
+	}
+	return service.SubagentDebugRuns(a.ctx, sessionID)
+}
+
+func (a *App) StopSubagentDebug(sessionID, id string) error {
+	service, err := a.chatService()
+	if err != nil {
+		return err
+	}
+	return service.StopSubagentDebug(a.ctx, sessionID, id)
+}
+
 // BackgroundTasks 返回会话工作目录下的后台命令任务。
 func (a *App) BackgroundTasks(sessionID string) ([]chat.BackgroundTaskView, error) {
 	service, err := a.chatService()
@@ -1393,6 +1428,59 @@ func (a *App) SaveDefaultSessionModel(in store.DefaultSessionModel) error {
 		return err
 	}
 	return service.SaveDefaultSessionModel(a.ctx, in)
+}
+
+func (a *App) SaveDefaultPolishModel(id string) error {
+	s, err := a.chatService()
+	if err != nil {
+		return err
+	}
+	return s.SaveDefaultPolishModel(a.ctx, id)
+}
+func (a *App) SaveSessionPreferences(id string, p store.SessionPreferences) error {
+	s, err := a.chatService()
+	if err != nil {
+		return err
+	}
+	return s.SaveSessionPreferences(a.ctx, id, p)
+}
+func (a *App) BrowseRuleFiles(path string) (tools.DirectoryFiles, error) {
+	return tools.BrowseDirectoryFiles(path, "*")
+}
+func (a *App) ContextBreakdown(id string) (store.ContextBreakdown, error) {
+	s, err := a.chatService()
+	if err != nil {
+		return store.ContextBreakdown{}, err
+	}
+	return s.ContextBreakdown(a.ctx, id)
+}
+func (a *App) SystemPromptPreview(id string) (chat.SystemPromptView, error) {
+	s, err := a.chatService()
+	if err != nil {
+		return chat.SystemPromptView{}, err
+	}
+	return s.SystemPromptPreview(a.ctx, id)
+}
+func (a *App) ComposerDraft(id string) (chat.ComposerDraft, error) {
+	s, err := a.chatService()
+	if err != nil {
+		return chat.ComposerDraft{}, err
+	}
+	return s.ComposerDraft(a.ctx, id)
+}
+func (a *App) SaveComposerDraft(id string, d chat.DraftChange) (string, error) {
+	s, err := a.chatService()
+	if err != nil {
+		return "", err
+	}
+	return s.SaveComposerDraft(a.ctx, id, d)
+}
+func (a *App) PolishDraft(id string, in chat.PolishRequest) ([]string, error) {
+	s, err := a.chatService()
+	if err != nil {
+		return nil, err
+	}
+	return s.PolishDraft(a.ctx, id, in)
 }
 
 // ShellCatalog 返回当前平台可用的命令 shell 目录。

@@ -9,7 +9,7 @@ async function openApp(page: Page, transport: 'wails' | 'web') {
 
 test('global skill creation opens a directory editor with independent drafts and file actions', async ({ page }) => {
   await openApp(page, 'wails')
-  const entry = '---\nname: release-guide\ndescription: Review\nmetadata: preserved\n---\n\n# Check\n'
+  const entry = '---\nname: release-guide\ndescription: 发布审查\nmetadata: preserved\n---\n\n# 检查中文正文\n'
   await page.evaluate(() => {
     const api = window.__e2eHandlers
     const base = api.SkillStatus
@@ -43,10 +43,10 @@ test('global skill creation opens a directory editor with independent drafts and
   await page.getByRole('button', { name: '技能（全局）', exact: true }).click()
   await page.getByRole('button', { name: '新建技能' }).click()
   const create = page.getByRole('dialog', { name: '新建技能' })
-  await create.getByRole('textbox', { name: '技能目录名称' }).fill('release-pack')
+  await create.getByRole('textbox', { name: '技能目录名称' }).fill('发布指南-pack')
   await create.getByRole('textbox', { name: 'SKILL.md' }).fill(entry)
   await create.getByRole('button', { name: '创建并编辑' }).click()
-  const editor = page.getByRole('dialog', { name: '编辑技能目录「release-pack」' })
+  const editor = page.getByRole('dialog', { name: '编辑技能目录「发布指南-pack」' })
   const tree = editor.getByRole('complementary', { name: '技能文件列表' })
   const field = editor.getByRole('textbox', { name: '文件内容' })
   await expect(field).toHaveValue(entry)
@@ -82,11 +82,11 @@ test('global skill creation opens a directory editor with independent drafts and
   expect(await page.evaluate(() => window.__e2eCalls.filter(call =>
     ['CreateSkillPackage', 'CreateSkillEntry', 'SaveSkillFile', 'DeleteSkillEntry'].includes(call.method))))
     .toEqual([
-      { method: 'CreateSkillPackage', args: ['', 'global', 'release-pack', entry] },
-      { method: 'CreateSkillEntry', args: ['', 'global', 'release-pack', 'references', true] },
-      { method: 'CreateSkillEntry', args: ['', 'global', 'release-pack', 'references/guide.md', false] },
-      { method: 'SaveSkillFile', args: ['', 'global', 'release-pack', 'references/guide.md', '配套说明\n', 'asset-r1'] },
-      { method: 'DeleteSkillEntry', args: ['', 'global', 'release-pack', 'references/guide.md'] },
+      { method: 'CreateSkillPackage', args: ['', 'global', '发布指南-pack', entry] },
+      { method: 'CreateSkillEntry', args: ['', 'global', '发布指南-pack', 'references', true] },
+      { method: 'CreateSkillEntry', args: ['', 'global', '发布指南-pack', 'references/guide.md', false] },
+      { method: 'SaveSkillFile', args: ['', 'global', '发布指南-pack', 'references/guide.md', '配套说明\n', 'asset-r1'] },
+      { method: 'DeleteSkillEntry', args: ['', 'global', '发布指南-pack', 'references/guide.md'] },
     ])
 })
 

@@ -15,9 +15,12 @@ import { formatRelativeTime, formatTokens, type ChatContextState } from '../type
 import { APPROVAL_LABELS } from './labels'
 import PersistentReasoningCard from './PersistentReasoningCard'
 import SessionPromptPicker from './SessionPromptPicker'
+import type { ProviderView } from '../api/backend'
+import { SessionExtras, TokenDetails } from './SessionExtras'
 
 interface Props {
   session: Session | null
+  providers: ProviderView[]
   onPromptChanged: () => void
   context: ChatContextState
   workDir: string
@@ -35,6 +38,7 @@ interface Props {
 /** 右侧上下文面板：本轮用量、上下文占用、工作区信息与最近审批。 */
 export default function ContextPanel({
   session,
+  providers,
   onPromptChanged,
   context,
   workDir,
@@ -106,7 +110,7 @@ export default function ContextPanel({
           </span>
         </div>
         <div className="context-kv">
-          <span>上下文占用</span>
+          <span>上下文占用{session && <TokenDetails key={session.id} id={session.id} used={used} />}</span>
           <span className="context-value">
             {used ? formatTokens(used) : '—'}
             {limit > 0 ? ` / ${formatTokens(limit)}` : ''}
@@ -173,13 +177,15 @@ export default function ContextPanel({
           <span>目录来源</span>
           <span className="context-value">{workDirSourceLabel(runtime?.workDirSource)}</span>
         </div>
-        {session && <SessionPromptPicker key={session.id} session={session} onChanged={onPromptChanged} />}
+        {session && <SessionPromptPicker key={`prompt:${session.id}`} session={session} onChanged={onPromptChanged} />}
+        {session && runtime?.preferences ? <SessionExtras key={session.id} id={session.id} providers={providers} info={runtime} onChanged={onPromptChanged} /> : (
         <div className="context-kv">
           <span>AGENTS.md</span>
           <span className="context-value">
             {runtime?.agentsMDInjected ? `已注入 ${formatTokens(runtime.agentsMDRunes)} 字符` : '未注入'}
           </span>
         </div>
+        )}
         {session ? (
           <div className="context-kv">
             <span>最后更新</span>

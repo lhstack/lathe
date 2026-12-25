@@ -51,6 +51,7 @@ export interface TerminalSnapshot {
   offset: number
   exited: boolean
   outputTruncated: boolean
+  cleared?: boolean
   exitText?: string
 }
 
@@ -109,6 +110,8 @@ export interface MessageAttachment {
   mimeType: string
   /** 相对数据目录的存储路径。 */
   path: string
+  /** 已发送附件在工作区的副本，不用于原件预览或下载。 */
+  workspacePath?: string
   bytes: number
 }
 
@@ -391,8 +394,40 @@ export interface ShellCatalog {
   choices: ShellOption[]
 }
 
+export interface RuleFile { kind: 'global' | 'project' | 'custom'; path: string; enabled: boolean }
+export interface SessionPreferences {
+  rules: RuleFile[]
+  polishModelId: string
+  skillsOnDemand: boolean
+  disabledTools: string[] | null
+}
+export interface ContextBreakdown {
+  system: number; tools: number; calls: number; results: number; user: number; assistant: number; reasoning: number
+  images: number; audio: number; video: number; other: number; capturedAt: number
+  promptSnapshotId?: string
+  snapshotUsed?: number
+  source?: 'input' | 'reported' | 'estimated' | 'mixed' | 'summary'
+}
+export interface ComposerDraft { text: string; revision: string; files: import('../types/chat').AttachmentDraft[]; missingFiles?: string[] }
+export interface PromptSection { label: string; path?: string; separator: string; text: string }
+export interface SystemPromptView {
+  current: PromptSection[] | null
+  currentError?: string
+  warnings?: string[]
+  snapshot?: PromptSection[]
+  snapshotId?: string
+}
+export interface DraftChange { text: string; revision: string; files: AttachmentInput[]; replaceFiles: boolean }
+export interface PolishRequest { modelId: string; text: string; extra: string; files: AttachmentInput[] }
+export interface SubagentDebugRequest { agentId: string; prompt: string; files: AttachmentInput[] }
+
 /** 运行期生效状态，与 internal/chat.RuntimeInfo 一一对应。 */
 export interface RuntimeInfo {
+  sessionId?: string
+  polishModelId?: string
+  preferences?: SessionPreferences
+  ruleFiles?: (RuleFile & { exists: boolean; error?: string })[]
+  systemTools?: string[]
   dataDir: string
   workDir: string
   workDirSource: string
@@ -696,6 +731,7 @@ declare global {
           // 会话真实的后台执行与排队状态。
           SessionRunState(sessionId: string): Promise<{
             activeUserSeq: number
+            preview?: import('./events').DeltaPayload
             steeringTarget?: SteeringTarget
             persistent?: PersistentReasoning
             queueRevision: number
@@ -793,6 +829,8 @@ declare global {
           AttachmentPath(path: string): Promise<string>
           /** 在系统文件管理器中定位该附件。 */
           RevealAttachment(path: string): Promise<void>
+          /** 仅桌面端：把已落盘的附件原件作为文件复制到系统剪贴板。 */
+          CopyAttachmentFile(path: string): Promise<void>
 
           // 全局设置与运行期状态
           GetSettings(): Promise<Settings>
@@ -801,6 +839,14 @@ declare global {
           SaveDefaultSessionModel(selection: DefaultSessionModel): Promise<void>
           ShellCatalog(): Promise<ShellCatalog>
           RuntimeInfo(sessionId: string): Promise<RuntimeInfo>
+          SaveDefaultPolishModel(id: string): Promise<void>
+          SaveSessionPreferences(id: string, prefs: SessionPreferences): Promise<void>
+          BrowseRuleFiles(path: string): Promise<DirectoryFiles>
+          ContextBreakdown(id: string): Promise<ContextBreakdown>
+          SystemPromptPreview(id: string): Promise<SystemPromptView>
+          ComposerDraft(id: string): Promise<ComposerDraft>
+          SaveComposerDraft(id: string, draft: DraftChange): Promise<string>
+          PolishDraft(id: string, request: PolishRequest): Promise<string[]>
 
           // 重新生成与内容检索
           RegenerateMessage(sessionId: string): Promise<void>
@@ -849,6 +895,9 @@ declare global {
             sessionId: string,
           ): Promise<{ agents: SubAgentView[] | null; enabled: string[] | null }>
           SetSessionSubAgents(sessionId: string, ids: string[]): Promise<void>
+          StartSubagentDebug(sessionId: string, req: SubagentDebugRequest): Promise<SubagentRun>
+          SubagentDebugRuns(sessionId: string): Promise<SubagentRun[] | null>
+          StopSubagentDebug(sessionId: string, id: string): Promise<void>
 
           // 后台命令
           BackgroundTasks(sessionId: string): Promise<BackgroundTaskView[] | null>
@@ -1131,6 +1180,7 @@ export const backend = {
   readAttachment: (path: string, mimeType: string) => app().ReadAttachment(path, mimeType),
   attachmentPath: (path: string) => app().AttachmentPath(path),
   revealAttachment: (path: string) => app().RevealAttachment(path),
+  copyAttachmentFile: (path: string) => app().CopyAttachmentFile(path),
 
   getSettings: () => app().GetSettings(),
   saveSettings: (settings: Settings) => app().SaveSettings(settings),
@@ -1154,6 +1204,14 @@ export const backend = {
   createWorkspaceFile: (sessionId: string, parentPath: string, name: string) => app().CreateWorkspaceFile(sessionId, parentPath, name),
   createWorkspaceDirectory: (sessionId: string, parentPath: string, name: string) => app().CreateWorkspaceDirectory(sessionId, parentPath, name),
   runtimeInfo: (sessionId: string) => app().RuntimeInfo(sessionId),
+  saveDefaultPolishModel: (id: string) => app().SaveDefaultPolishModel(id),
+  saveSessionPreferences: (id: string, prefs: SessionPreferences) => app().SaveSessionPreferences(id, prefs),
+  browseRuleFiles: (path: string) => app().BrowseRuleFiles(path),
+  contextBreakdown: (id: string) => app().ContextBreakdown(id),
+  systemPromptPreview: (id: string) => app().SystemPromptPreview(id),
+  composerDraft: (id: string) => app().ComposerDraft(id),
+  saveComposerDraft: (id: string, draft: DraftChange) => app().SaveComposerDraft(id, draft),
+  polishDraft: (id: string, request: PolishRequest) => app().PolishDraft(id, request),
 
   setMessageFeedback: (messageId: string, feedback: string) =>
     app().SetMessageFeedback(messageId, feedback),
@@ -1190,6 +1248,9 @@ export const backend = {
   },
   setSessionSubAgents: (sessionId: string, ids: string[]) =>
     app().SetSessionSubAgents(sessionId, ids),
+  startSubagentDebug: (sessionId: string, req: SubagentDebugRequest) => app().StartSubagentDebug(sessionId, req),
+  subagentDebugRuns: async (sessionId: string) => (await app().SubagentDebugRuns(sessionId)) ?? [],
+  stopSubagentDebug: (sessionId: string, id: string) => app().StopSubagentDebug(sessionId, id),
 
   backgroundTasks: async (sessionId: string) =>
     (await app().BackgroundTasks(sessionId)) ?? [],

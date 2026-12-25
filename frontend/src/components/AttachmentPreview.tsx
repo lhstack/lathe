@@ -1,4 +1,4 @@
-import { memo, useState, type ReactNode } from 'react'
+import { memo, useState, type ReactElement, type ReactNode } from 'react'
 import { Button, Spin } from 'antd'
 import { backend, type FileContent } from '../api/backend'
 import { actionError } from '../lib/errors'
@@ -43,13 +43,15 @@ interface TriggerProps {
   /** 队列列表只有元数据，点开时才取该条消息的详情。 */
   read?: () => Promise<string | undefined>
   className: string
+  /** 只包装卡片按钮，避免预览弹窗里的右键事件冒泡到消息菜单。 */
+  wrapTrigger?: (button: ReactElement) => ReactNode
   children: ReactNode
 }
 
 type PreviewState = { dataUrl?: string; error?: string }
 
 /** 草稿、本地回显和历史消息共用。关闭时卸载播放器，迟到的读取结果不能重新打开弹窗。 */
-export function AttachmentPreviewButton({ item, read, className, children }: TriggerProps) {
+export function AttachmentPreviewButton({ item, read, className, children, wrapTrigger }: TriggerProps) {
   const [preview, setPreview] = useState<PreviewState>()
   const requestDownload = useDownload()
   const name = item.name || item.mimeType || '附件'
@@ -67,12 +69,15 @@ export function AttachmentPreviewButton({ item, read, className, children }: Tri
     }
   }
   const dataUrl = preview?.dataUrl
+  const button = (
+    <button type="button" className={`attachment-trigger ${className}`} onClick={open}
+      aria-label={label} title={item.bytes ? `${label} · ${formatBytes(item.bytes)}` : label}>
+      {children}
+    </button>
+  )
   return (
     <>
-      <button type="button" className={`attachment-trigger ${className}`} onClick={open}
-        aria-label={label} title={item.bytes ? `${label} · ${formatBytes(item.bytes)}` : label}>
-        {children}
-      </button>
+      {wrapTrigger ? wrapTrigger(button) : button}
       {preview && (
         <PreviewModal path={name} width={attachmentKind(item) === 'audio' ? 540 : 860}
           onClose={() => setPreview(undefined)}

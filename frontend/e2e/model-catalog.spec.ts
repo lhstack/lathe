@@ -166,9 +166,15 @@ for (const [layout, width] of [['desktop', 1280], ['phone', 390]] as const) {
     const calls = () => page.evaluate(() => window.__e2eCalls.filter(c => c.method.startsWith('Delete')).map(c => [c.method, ...c.args]))
 
     await expect(batch).toBeDisabled()
+    const toolbar = catalog.locator('.model-catalog-toolbar')
+    const before = await toolbar.evaluate(el => el.clientHeight)
     await all.check()
     await expect(catalog.getByText('已选 10 条')).toBeVisible()
-    await catalog.getByRole('button', { name: '清空选择' }).click()
+    if (page.viewportSize()!.width < 768) {
+      await expect(catalog.getByRole('button', { name: '清空选择' })).toHaveCount(0)
+      expect(await toolbar.evaluate(el => el.clientHeight)).toBe(before)
+      await all.uncheck()
+    } else await catalog.getByRole('button', { name: '清空选择' }).click()
     await expect(batch).toBeDisabled()
     await catalog.getByRole('checkbox', { name: `选择 ${first.label}` }).check()
     await expect(all).toHaveJSProperty('indeterminate', true)

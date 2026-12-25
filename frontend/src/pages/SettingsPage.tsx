@@ -1,3 +1,4 @@
+import { PolishModelPicker } from '../components/SessionExtras'
 import { useCallback, useEffect, useState } from 'react'
 import {
   App as AntApp,
@@ -290,6 +291,16 @@ export default function SettingsPage({ onChanged }: Props) {
             {missingModel ? <div className="settings-card-desc" role="alert">原默认模型已不可用。请选择其他模型或恢复自动选择，再新建会话。</div>
               : invalidReasoning ? <div className="settings-card-desc" role="alert">原推理级别不适用于当前模型，请重新选择。</div>
               : modelGroups.length === 0 ? <div className="settings-hint">还没有可用模型，请先在「供应商」页添加。</div> : null}
+          </section>
+
+          <section className="settings-card">
+            <div className="settings-card-head">默认润色模型</div>
+            <div className="settings-card-desc">会话单独选择的模型优先。未配置时隐藏润色按钮。点击润色会将当前会话上下文、草稿与附件发送给所选模型。</div>
+            <PolishModelPicker global providers={providers} value={runtime?.polishModelId ?? ''} save={async id => {
+              await backend.saveDefaultPolishModel(id)
+              setRuntime(prev => prev && { ...prev, polishModelId: id })
+              onChanged()
+            }} />
           </section>
 
           <section className="settings-card">

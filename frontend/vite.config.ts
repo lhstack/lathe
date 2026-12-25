@@ -22,6 +22,7 @@ export default defineConfig({
           // highlight.js 引用的是整包（`highlight.js`）而不是 `lib/common`：
           // 预览弹窗要支持尽量多的文件格式，整包才能认全 193 种语言。
           markdown: ['react-markdown', 'remark-gfm', 'highlight.js'],
+          math: ['katex'],
           // 文档解码器单独分块，避免把 PDF.js、表格与 DOCX 解析器塞进入口包。
           documents: ['pdfjs-dist', '@e965/xlsx', 'mammoth']
         },

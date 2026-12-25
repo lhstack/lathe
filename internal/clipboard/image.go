@@ -1,4 +1,4 @@
-// Package clipboard 在 WebView 没有提供图片文件时读取系统剪贴板位图。
+// Package clipboard 负责桌面文件复制和 WebView 缺少图片文件时的系统位图读取。
 package clipboard
 
 import (

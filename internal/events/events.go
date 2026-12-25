@@ -12,6 +12,7 @@ const (
 	NameAgentCommand        = "agent:command"
 	NameAgentTask           = "agent:task"
 	NameAgentSubagent       = "agent:subagent"
+	NameSubagentDebug       = "subagent:debug"
 	NameAgentTool           = "agent:tool"
 	NameAgentSearch         = "agent:search"
 	NameAgentDone           = "agent:done"
@@ -96,6 +97,7 @@ type SearchLink struct {
 
 // Delta 是模型输出的增量文本。
 type Delta struct {
+	Revision uint64 `json:"revision,omitempty"`
 	// Replace 用已完成请求的前缀替换当前回合的临时正文和思考，保留工具卡片。
 	Replace   bool   `json:"replace,omitempty"`
 	SessionID string `json:"sessionId"`
@@ -142,11 +144,12 @@ type User struct {
 }
 
 type UserAttachment struct {
-	ID       string `json:"id"`
-	Name     string `json:"name"`
-	MimeType string `json:"mimeType"`
-	Path     string `json:"path"`
-	Bytes    int64  `json:"bytes"`
+	ID            string `json:"id"`
+	Name          string `json:"name"`
+	MimeType      string `json:"mimeType"`
+	Path          string `json:"path"`
+	WorkspacePath string `json:"workspacePath,omitempty"`
+	Bytes         int64  `json:"bytes"`
 }
 
 // TaskNotice 是一条后台任务终态。排队快照只带元数据，落库后的 Task 才带输出。
@@ -166,6 +169,7 @@ type TaskNotice struct {
 type Subagent struct {
 	SessionID    string `json:"sessionId"`
 	OriginID     string `json:"originId"`
+	AgentID      string `json:"agentId,omitempty"` // 逐代理调试使用，不代替运行 ID。
 	ID           string `json:"id"`
 	Revision     uint64 `json:"revision"`
 	Name         string `json:"name"`
@@ -305,7 +309,9 @@ type PersistentReasoning struct {
 type Queued struct {
 	Persistent *PersistentReasoning `json:"persistent,omitempty"`
 	// ActiveUserSeq 为 0 表示尚无执行中的轮首，即使交接期间 Running 为真。
-	ActiveUserSeq  int64           `json:"activeUserSeq"`
+	ActiveUserSeq int64 `json:"activeUserSeq"`
+	// 仅 RunSnapshot 回读时附加；普通队列广播不携带正文。
+	Preview        *Delta          `json:"preview,omitempty"`
 	SteeringTarget *SteeringTarget `json:"steeringTarget,omitempty"`
 	QueueRevision  uint64          `json:"queueRevision"`
 	Running        bool            `json:"running"`

@@ -37,7 +37,7 @@ func ScopeDir(dataDir, workDir, scope string) (string, error) {
 
 // validateName 校验技能名能否安全地当作目录名。
 //
-// 只允许小写字母、数字、连字符与下划线：技能名同时是 read_skill 的调用参数，
+// 只允许汉字、小写字母、数字、连字符与下划线：技能名同时是 read_skill 的调用参数，
 // 出现空格或路径分隔符既难调用也可能越出技能目录。
 func validateName(name string) (string, error) {
 	trimmed := strings.TrimSpace(name)
@@ -48,10 +48,10 @@ func validateName(name string) (string, error) {
 		return "", fmt.Errorf("技能名过长，最多 %d 个字符", maxNameRunes)
 	}
 	for _, r := range trimmed {
-		if unicode.IsLower(r) || unicode.IsDigit(r) || r == '-' || r == '_' {
+		if unicode.Is(unicode.Han, r) || unicode.IsLower(r) || unicode.IsDigit(r) || r == '-' || r == '_' {
 			continue
 		}
-		return "", fmt.Errorf("技能名只能用小写字母、数字、连字符与下划线，不接受「%c」", r)
+		return "", fmt.Errorf("技能名只能用汉字、小写字母、数字、连字符与下划线，不接受「%c」", r)
 	}
 	return trimmed, nil
 }

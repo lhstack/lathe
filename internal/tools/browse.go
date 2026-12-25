@@ -11,6 +11,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"lathe/internal/config"
 	"lathe/internal/textfile"
 )
 
@@ -380,6 +381,8 @@ func mimeOf(path string) string {
 		return "audio/mp4"
 	case ".flac":
 		return "audio/flac"
+	case ".weba":
+		return "audio/webm"
 	case ".pdf":
 		return "application/pdf"
 	default:
@@ -433,13 +436,18 @@ func (b *Browser) ReadRaw(rawPath string) (RawFile, error) {
 	}
 	defer handle.Close()
 
-	buf := make([]byte, maxPreviewBytes+1)
+	// 模型工具可以读取完整的 32 MiB 视频，不能沿用界面预览的 24 MiB 截断点。
+	limit := maxPreviewBytes
+	if strings.HasPrefix(out.MimeType, "video/") {
+		limit = config.MaxVideoBytes
+	}
+	buf := make([]byte, limit+1)
 	n, readErr := io.ReadFull(handle, buf)
 	if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
 		return RawFile{}, readErr
 	}
-	if n > maxPreviewBytes {
-		n = maxPreviewBytes
+	if n > limit {
+		n = limit
 		out.Truncated = true
 	}
 	out.Data = buf[:n]

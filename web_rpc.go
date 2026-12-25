@@ -27,11 +27,13 @@ RenewPersistentReasoning StopPersistentReasoning
 SetMessageFeedback DeleteMessage BranchSession CompactSession ClearSessionMessages SetSessionCompactionModel SetSessionCompactionSync ResolveAsk
 ListPrompts ListPromptPreviews GetPrompt PromptOptions SavePrompt DeletePrompts ImportPrompts ExportPrompts SetSessionPrompt
 ListSubAgents SaveSubAgent DeleteSubAgent SessionSubAgents SetSessionSubAgents BackgroundTasks StopBackgroundTask StopSubagentTask
+StartSubagentDebug SubagentDebugRuns StopSubagentDebug
 StartTerminal WriteTerminal ResizeTerminal PollTerminal StopTerminal
 FileSystemList FileSystemPreview FileSystemSaveText FileSystemDelete FileSystemMove FileSystemRename FileSystemDownload FileSystemCreateFile
 ReasoningLevels Protocols ProtocolReasoningLevels ReasoningLevelsForProtocol ApprovalModes SetSessionApproval ResolveApproval ListApprovals
 SessionUsage UsageTotals UsageBySession WorkDir GetSettings SaveSettings ShellCatalog RuntimeInfo BrowseDir WorkspaceFilePaths ReadWorkspaceFile
 GetDefaultSessionModel SaveDefaultSessionModel
+SaveDefaultPolishModel SaveSessionPreferences BrowseRuleFiles ContextBreakdown SystemPromptPreview ComposerDraft SaveComposerDraft PolishDraft
 DesktopDirectory
 SetExtensionPreference ResetProjectOverrides
 ReadWorkspaceBinary BrowseDirectories CreateDirectory DeleteWorkspace RenameWorkspace MoveWorkspace DownloadWorkspace DownloadPreviewWorkspace WorkspacePathInfo CreateWorkspaceFile CreateWorkspaceDirectory SaveWorkspaceText SessionTodos
@@ -44,7 +46,7 @@ const webAttachmentRequestBytes = 320 << 20
 func webRPCBodyLimit(method string) int64 {
 	switch method {
 	case "SendMessage", "SendTrackedMessage", "SendTrackedMessageWithOptions",
-		"SendQueuedMessage", "SendTrackedQueuedMessage", "EditQueuedMessage":
+		"SendQueuedMessage", "SendTrackedQueuedMessage", "EditQueuedMessage", "SaveComposerDraft", "PolishDraft", "StartSubagentDebug":
 		return webAttachmentRequestBytes
 	case "ImportPrompts":
 		return chat.PromptFileMaxBytes*6 + 1024

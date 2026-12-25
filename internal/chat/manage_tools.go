@@ -343,7 +343,7 @@ func skillListTool(items []skills.Skill) agent.Tool {
 func skillSaveTool(workDirOf func() (string, error), s *Service) agent.Tool {
 	return agent.Tool{
 		Name: toolSkillSave,
-		Description: "写入或更新一个技能包（SKILL.md）。名字只允许小写字母、数字、连字符与下划线。" +
+		Description: "写入或更新一个技能包（SKILL.md）。名字只允许汉字、小写字母、数字、连字符与下划线。" +
 			"scope 为 project（本会话工作目录 .lathe/skills）或 global（数据目录 skills）。",
 		Policy: agent.PolicyWrite,
 		Params: mustSchema(`{

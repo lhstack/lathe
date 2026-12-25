@@ -918,6 +918,17 @@ body {
 }
 .subagent-detail .msg-task-meta { border-top: 1px solid var(--border-subtle); }
 .subagent-detail .msg-task-meta > span { min-width: 0; }
+.subagent-debug-modal .ant-modal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: min(70dvh, calc(100dvh - 160px));
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+}
+.subagent-debug-modal .ant-modal-body > * { flex: none; min-width: 0; }
+.subagent-debug-modal .subagent-detail { border-top: 1px solid var(--border-subtle); padding-top: 10px; }
+.subagent-debug-modal .subagent-transcript { max-height: min(360px, 36dvh); margin-top: 8px; }
 
 /* 错误块：显式边框与底色，不与普通正文混淆。 */
 .msg-error {
@@ -1655,6 +1666,10 @@ body {
   max-height: 360px;
   overflow-y: auto;
 }
+
+/* 组内只有列表和输出两级滚动，避免正文再形成一层比列表更高的滚动框。 */
+.msg-tools .tool-body { max-height: none; overflow: visible; }
+.msg-tools .tool-body :is(pre, .diff-block) { max-height: min(232px, 32dvh); overscroll-behavior-y: auto; }
 
 .tool-body-error {
   color: var(--danger);
@@ -6182,8 +6197,10 @@ code.detail-value {
   .providers-page .provider-touch-menu { width: 42px; height: 42px; font-size: 20px; }
   .provider-row-body { padding: 8px 9px 10px; }
   .provider-models-head { gap: 6px; align-items: center; justify-content: space-between; }
-  .provider-model-add-actions { gap: 6px; }
-  .provider-model-add-actions .ant-btn { min-height: 40px; }
+  .provider-model-add-actions { gap: 5px; align-items: center; flex-wrap: nowrap; }
+  .provider-model-add-actions .ant-btn, .model-table .model-selection-bar .model-batch-delete {
+    min-height: 30px; height: 30px; width: auto; padding-inline: 8px; font-size: 12px; gap: 4px; border-radius: 7px;
+  }
   .provider-model-add-actions .provider-manual-models { border-color: var(--border-default); background: var(--bg-panel); }
   .provider-model-add-actions .provider-remote-models { color: var(--accent); }
 
@@ -6192,7 +6209,7 @@ code.detail-value {
   .model-table .model-search input { font-size: 16px; }
   .model-table .model-selection-bar { gap: 2px 7px; }
   .model-table .model-selection-bar > .ant-checkbox-wrapper { min-width: 0; min-height: 40px; align-items: center; }
-  .model-selection-bar .model-clear-selection, .model-selection-bar .model-batch-delete { min-height: 40px; }
+  .model-selection-bar .model-clear-selection { height: 30px; padding-inline: 5px; font-size: 12px; }
   .model-batch-delete { margin-inline-start: auto; }
   .model-table .model-selection-count { order: 1; flex-basis: 100%; }
 
@@ -6426,7 +6443,7 @@ code.detail-value {
   .msg-actions-buttons, .msg-user-actions { opacity: 1; }
   .suggestion-grid { grid-template-columns: minmax(0, 1fr); }
   .msg-tools {
-    max-height: 84px;
+    max-height: min(414px, 58dvh);
     overscroll-behavior-y: auto;
   }
 
@@ -6534,9 +6551,11 @@ code.detail-value {
   .filesystem-pathbar { flex-wrap: wrap; gap: 6px; padding: 8px 10px; }
   .filesystem-pathbar .ant-input { flex: 1 1 calc(100% - 70px); min-width: 0; }
   .fs-path-current { flex: 1 0 100%; margin-left: 0; }
-  .filesystem-toolbar { flex-wrap: wrap; gap: 4px; min-height: 0; padding: 6px 8px; }
+  .filesystem-toolbar { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 5px; min-height: 0; padding: 6px 8px; }
+  .filesystem-toolbar .fs-selection-count { grid-column: 1 / -1; }
   .filesystem-toolbar .fs-toolbar-spacer { display: none; }
-  .filesystem-toolbar .ant-btn { padding-inline: 7px; }
+  .filesystem-toolbar .ant-btn { flex-direction: column; min-width: 0; height: 49px; gap: 2px; padding: 4px 0; font-size: 11px; }
+  .filesystem-toolbar .ant-btn .anticon { font-size: 15px; }
   .filesystem-list-region { padding: 4px 6px 12px; }
   .filesystem-table .ant-table-thead > tr > th { padding-inline: 6px; }
   .filesystem-preview-modal .ant-modal-body { max-height: 72vh; }
@@ -6808,3 +6827,9 @@ code.detail-value {
 .files-row.multi-selected { background: var(--accent-soft); outline: 1px solid color-mix(in srgb, var(--accent) 42%, transparent); }
 .files-path.drop-target { border-radius: var(--radius-xs); outline: 1px solid var(--accent); background: var(--accent-soft); }
 .files-row.drop-target { background: var(--accent-soft); outline: 1px solid var(--accent); outline-offset: -1px; }
+
+.chat-equation { display: inline-block; vertical-align: middle; max-width: 100%; overflow-x: auto; overflow-y: hidden; white-space: normal; }
+.chat-equation.block { display: block; margin: .6em 0; }
+.chat-equation .katex-display { margin: .25em 0; }
+.chat-equation.block .katex-display > .katex { text-align: left; }
+.chat-equation .katex { font-size: 1.12em; line-height: 1.4; }

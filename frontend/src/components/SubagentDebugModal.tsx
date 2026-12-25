@@ -1,0 +1,106 @@
+import { useEffect, useRef, useState } from 'react'
+import { Alert, Button, Input, Modal, Select, Tag } from 'antd'
+import { PaperClipOutlined, PlayCircleOutlined, StopOutlined } from '@ant-design/icons'
+import { backend, type SubAgentView } from '../api/backend'
+import { EVENT_SUBAGENT_DEBUG } from '../api/events'
+import { actionError, humanizeError } from '../lib/errors'
+import { useSubagentRuns } from '../pages/useSubagentRuns'
+import { subagentActivity, TASK_STATUS_LABELS, type AttachmentDraft } from '../types/chat'
+import { DraftAttachments } from './AttachmentPreview'
+import { SubagentTranscript } from './MessageList'
+import { useAttachmentInput } from './useAttachmentInput'
+
+interface Props {
+  sessionId: string
+  target: SubAgentView
+  enabled: boolean
+  onClose: () => void
+}
+
+export default function SubagentDebugModal({ sessionId, target, enabled, onClose }: Props) {
+  const { runs, receive } = useSubagentRuns(sessionId, EVENT_SUBAGENT_DEBUG)
+  const [prompt, setPrompt] = useState('')
+  const [files, setFiles] = useState<AttachmentDraft[]>([])
+  const chooser = useRef<HTMLInputElement>(null)
+  const { importFiles, readingAttachments } = useAttachmentInput(sessionId, setFiles)
+  const [selectedId, setSelectedId] = useState<string>()
+  const [loading, setLoading] = useState(true)
+  const [starting, setStarting] = useState(false)
+  const [stopping, setStopping] = useState('')
+  const [error, setError] = useState('')
+
+  useEffect(() => {
+    let active = true
+    void backend.subagentDebugRuns(sessionId).then(items => {
+      if (active) items.forEach(receive)
+    }).catch(err => {
+      if (active) setError(actionError('读取调试记录失败，请重新打开窗口', err))
+    }).finally(() => { if (active) setLoading(false) })
+    return () => { active = false }
+  }, [sessionId, receive])
+
+  const sessionRuns = [...runs.values()]
+  const history = sessionRuns.filter(run => run.agentId === target.id).sort((a, b) => b.startedAt - a.startedAt)
+  const running = history.find(item => item.status === 'running')
+  const otherRunning = sessionRuns.find(run => run.agentId !== target.id && run.status === 'running')
+  const current = running ?? (selectedId ? history.find(run => run.id === selectedId) : history[0])
+  const busy = !enabled || loading || starting || Boolean(running || otherRunning)
+  const canStart = !busy && (prompt.trim() || files.length)
+
+  async function start() {
+    if (!canStart || readingAttachments()) return
+    setStarting(true)
+    setError('')
+    try {
+      const view = await backend.startSubagentDebug(sessionId, {
+        agentId: target.id, prompt, files: files.map(f => ({ name: f.name, mimeType: f.mimeType, base64Data: f.dataUrl })),
+      })
+      receive(view)
+      setSelectedId(view.id)
+      setFiles([])
+    } catch (err) {
+      setError(actionError('启动子代理调试失败', err))
+    } finally {
+      setStarting(false)
+    }
+  }
+
+  async function stop(id: string) {
+    setStopping(id)
+    setError('')
+    try {
+      await backend.stopSubagentDebug(sessionId, id)
+    } catch (err) {
+      setStopping('')
+      setError(actionError('取消调试失败', err))
+    }
+  }
+
+  return <Modal title="调试子代理" className="subagent-debug-modal" open centered width={720} onCancel={onClose}
+    footer={<>
+      <Button onClick={onClose}>关闭</Button>
+      {running ? <Button danger icon={<StopOutlined />} loading={stopping === running.id}
+        onClick={() => void stop(running.id)}>取消调试</Button>
+        : <Button type="primary" icon={<PlayCircleOutlined />} disabled={!canStart} loading={starting}
+          onClick={() => void start()}>开始调试</Button>}
+    </>}>
+    <strong aria-label="调试目标">{target.name} · {target.allowBash ? 'Bash 遵循会话审批' : '只读'}</strong>
+    {!enabled && <Alert type="info" message="请先在本会话勾选启用该子代理" />}
+    {otherRunning && <Alert type="info" message={`本会话正在调试「${otherRunning.name}」，请等待结束或在对应条目中取消。`} />}
+    <Input.TextArea aria-label="调试任务" value={prompt} disabled={busy} placeholder="输入交给子代理的任务，可粘贴附件"
+      autoSize={{ minRows: 2, maxRows: 6 }} onChange={e => setPrompt(e.target.value)} onPaste={e => void importFiles(e)} />
+    <DraftAttachments drafts={files} onRemove={id => setFiles(prev => prev.filter(f => f.id !== id))} />
+    <input type="file" hidden multiple ref={chooser} disabled={busy}
+      onChange={e => { void importFiles(Array.from(e.target.files ?? [])); e.target.value = '' }} />
+    <div><Button size="small" icon={<PaperClipOutlined />} disabled={busy} onClick={() => chooser.current?.click()}>添加附件</Button></div>
+    <div className="feature-hint">调试会实际调用模型和工具，不写入聊天记录。附件在工作区临时存放，调试结束后清理，媒体按模型能力读取。关闭窗口不会停止调试；如需审批，请关闭窗口后在原会话处理。</div>
+    {error && <Alert type="error" message={error} />}
+    {history.length > 1 && <Select aria-label="调试记录" value={current?.id} disabled={busy} onChange={setSelectedId}
+      options={history.map(item => ({ value: item.id, label: `${new Date(item.startedAt).toLocaleString()} · ${item.name} · ${TASK_STATUS_LABELS[item.status]}` }))} />}
+    {current && <section className="subagent-detail" aria-label="调试输出">
+      <div role="status"><Tag>{TASK_STATUS_LABELS[current.status]}</Tag>{running && subagentActivity(running)}</div>
+      <SubagentTranscript key={current.id} run={current} sessionId={sessionId} />
+      {current.error && <div role="alert" className="msg-error">{humanizeError(current.error)}</div>}
+    </section>}
+  </Modal>
+}

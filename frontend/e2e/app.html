@@ -71,7 +71,7 @@
           for (const call of calls) {
             seq += 1
             messages.push({
-              id: `message-${seq}`, sessionId: session.id, seq, role: 'tool', content: `命令 ${call.id} 完成`,
+              id: `message-${seq}`, sessionId: session.id, seq, role: 'tool', content: new URLSearchParams(location.search).has('longTool') ? '逐行输出\n'.repeat(120) + '最后一行' : `命令 ${call.id} 完成`,
               reasoning: '', toolName: call.name, toolCallId: call.id, toolCalls: [], attachments: [], feedback: '',
               stopped: false, error: '', promptTokens: 0, completionTokens: 0,
               createdAt: now - (400 - seq) * 60000,
@@ -95,6 +95,13 @@
           stopped: false, error: '', promptTokens: 120, completionTokens: 80,
           createdAt: now - (400 - seq) * 60000,
         })
+      }
+      if (new URLSearchParams(location.search).has('math')) {
+        messages.at(-2).content = '用户 $x^2$，价格 $10 到 $20。'
+        messages.at(-1).content = '行内 \\(x_1+1\\) 与 $a^2$\n\n$$\\frac{1}{2}$$\n\n\\[x^2+y^2\\]\n\n`$code$`\n\n```js\nconst s = "$no$"\n```\n\n$\\notARealCommand{}$'
+        if (new URLSearchParams(location.search).has('mathEdges')) {
+          messages.at(-1).content += '\n\n    const price = "$literal$";\n    const amount = 10;\n\n``embedded ` $inner$ ` tick``\n\n\\$escape\\$\n\n$$' + 'x+'.repeat(70) + 'y$$'
+        }
       }
       let externalContent = '外层文件初始内容'
       let externalRevision = 1
@@ -176,6 +183,11 @@
           nextBeforeSeq: firstSeq,
         }
       }
+      const draftStore = new Map(), prefStore = new Map()
+      let polishDefault = new URLSearchParams(location.search).has('polish') ? model.id : ''
+      const defaultPrefs = { skillsOnDemand: false, disabledTools: [], polishModelId: '', rules: [
+        { path: '/data/AGENTS.md', kind: 'global', enabled: true }, { path: runtimeInfo.agentsMDPath, kind: 'project', enabled: true },
+      ] }
       const handlers = {
         ListProviders: async () => providers,
         NativeToolRules: async () => [
@@ -199,7 +211,28 @@
           item.webSearch = enabled
         },
         ProtocolReasoningLevels: async () => ({ 'openai-chat': ['none', 'minimal', 'low', 'medium', 'high'] }),
-        RuntimeInfo: async () => runtimeInfo,
+        RuntimeInfo: async id => {
+          const preferences = prefStore.get(id) ?? defaultPrefs
+          return { ...runtimeInfo, preferences, ruleFiles: preferences.rules.map(r => ({ ...r, exists: r.kind !== 'global' })),
+            systemTools: ['read', 'write', 'bash', 'read_skill', 'skill_list'], polishModelId: preferences.polishModelId || polishDefault }
+        },
+        SaveSessionPreferences: async (id, prefs) => { prefStore.set(id, prefs) },
+        SaveDefaultPolishModel: async id => { polishDefault = id },
+        BrowseRuleFiles: async path => ({ path, parent: '/', dirs: [], files: ['a.md', 'b.txt'].map(name => ({ name, path: `${path}/${name}` })) }),
+        ContextBreakdown: async () => ({ system: 310, tools: 50, calls: 20, results: 10, user: 4, assistant: 16, reasoning: 0, images: 1200, audio: 0, video: 0, other: 0, capturedAt: now }),
+        ComposerDraft: async id => {
+          if (new URLSearchParams(location.search).has('holdDraft') && !draftStore.has(id)) {
+            await new Promise(resolve => window.addEventListener('release-draft', resolve, { once: true }))
+            return { revision: '3', text: '恢复的正文', files: [], missingFiles: ['missing.txt'] }
+          }
+          return draftStore.get(id) ?? { revision: '', text: '', files: [] }
+        },
+        SaveComposerDraft: async (id, d) => {
+          const revision = String(Number(d.revision) + 1)
+          const files = d.replaceFiles ? d.files.map((f, i) => ({ ...f, id: `draft-${i}`, dataUrl: f.base64Data, bytes: 42 })) : draftStore.get(id)?.files ?? []
+          draftStore.set(id, { text: d.text, revision, files }); return revision
+        },
+        PolishDraft: async (id, req) => Array.from({ length: 5 }, (_, i) => `候选${i + 1} ${req.text} ${req.extra}`.trim()),
         SessionRunState: async (id) => {
           const params = new URLSearchParams(location.search)
           const running = id === 'second-session' && params.has('running')

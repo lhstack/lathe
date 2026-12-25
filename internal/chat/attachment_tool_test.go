@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -14,7 +15,7 @@ import (
 	"lathe/internal/store"
 )
 
-func TestOrdinaryAttachmentOnlyReadOnDemand(t *testing.T) {
+func TestOrdinaryAttachmentIsMetadataOnly(t *testing.T) {
 	ctx := t.Context()
 	s, db, _, modelID := newTestService(t)
 	id := newSession(t, db, modelID).ID
@@ -32,20 +33,16 @@ func TestOrdinaryAttachmentOnlyReadOnDemand(t *testing.T) {
 			t.Error("base64 leaked into the model request")
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
-		if calls.Add(1) == 1 {
-			for _, want := range []string{"notes.txt", "record.wav", "clip.mp4", "arch.zip", "attachments/", `"name":"read_attachment"`} {
-				if !strings.Contains(body, want) {
-					t.Errorf("initial request missing %q", want)
-				}
+		calls.Add(1)
+		for _, want := range []string{"notes.txt", "record.wav", "clip.mp4", "arch.zip", "attachments/", "普通文件仅提供元数据", "工具=read_audio", "工具=read_video"} {
+			if !strings.Contains(body, want) {
+				t.Errorf("initial request missing %q", want)
 			}
-			if strings.Contains(body, text) {
-				t.Error("content was sent before tool invocation")
-			}
-			io.WriteString(w, `data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"function_call","id":"fc_1","call_id":"call_1","name":"read_attachment","arguments":"{\"path\":\"notes.txt\"}"}]}}`+"\n\n")
-			return
 		}
-		if !strings.Contains(body, text) || !strings.Contains(body, "function_call_output") {
-			t.Error("text missing from tool result")
+		for _, forbidden := range append([]string{text, "read_attachment", "list_background_tasks"}, managementToolNames...) {
+			if strings.Contains(body, forbidden) {
+				t.Errorf("unexpected tool or attachment content %q", forbidden)
+			}
 		}
 		io.WriteString(w, `data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}]}}`+"\n\n")
 	}))
@@ -72,24 +69,27 @@ func TestOrdinaryAttachmentOnlyReadOnDemand(t *testing.T) {
 	}
 	waitIdleSession(t, s, id)
 	messages, err := db.ListMessages(ctx, id)
-	if err != nil || calls.Load() != 2 || len(messages) != 4 || len(messages[0].Attachments) != len(files) || messages[3].Content != "ok" {
+	if err != nil || calls.Load() != 1 || len(messages) != 2 || len(messages[0].Attachments) != len(files) || messages[1].Content != "ok" {
 		t.Fatalf("requests=%d messages=%d err=%v", calls.Load(), len(messages), err)
 	}
 	replay, err := s.toSchemaMessage(messages[0])
-	if err != nil || len(replay.UserInputMultiContent) != 0 || strings.Contains(replay.Content, text) || strings.Contains(replay.Content, encoded) || !strings.Contains(replay.Content, "notes.txt") {
+	if err != nil || len(replay.UserInputMultiContent) != 0 || strings.Contains(replay.Content, text) || strings.Contains(replay.Content, encoded) || strings.Contains(replay.Content, "read_attachment") || !strings.Contains(replay.Content, "notes.txt") {
 		t.Fatalf("user message replay must only contain metadata: %v", err)
+	}
+	for _, file := range messages[0].Attachments {
+		if !strings.HasPrefix(file.WorkspacePath, ".lathe/attachments/") || !strings.Contains(replay.Content, "path="+file.WorkspacePath) || strings.Contains(replay.Content, "path="+file.Path) {
+			t.Fatal("every attachment must advertise only its workspace path", replay.Content)
+		}
 	}
 }
 
-func TestAttachmentReaderIsBoundedAndTurnScoped(t *testing.T) {
+func TestMediaAttachmentLookupIsTurnScoped(t *testing.T) {
 	ctx := t.Context()
 	s, db, _, modelID := newTestService(t)
 	id := newSession(t, db, modelID).ID
 	items, err := s.saveAttachments([]Attachment{
-		{Name: "previous.txt", Base64Data: "YQ=="},
-		{Name: "log.txt", Base64Data: base64.StdEncoding.EncodeToString([]byte(strings.Repeat("字", 12000) + "末尾"))},
-		{Name: "report.pdf", MimeType: "application/pdf", Base64Data: "JVBERi0="},
-		{Name: "blob", Base64Data: "AAEC"},
+		{Name: "previous.png", MimeType: "image/png", Base64Data: "YQ=="},
+		{Name: "image.png", MimeType: "image/png", Base64Data: "Yg=="},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -100,20 +100,43 @@ func TestAttachmentReaderIsBoundedAndTurnScoped(t *testing.T) {
 		}
 	}
 	current := s.turnAttachments(ctx, id, 2)
-	if current == nil || !current.hasOrdinaryFile() {
+	if current == nil {
 		t.Fatal("missing current turn attachments")
 	}
-	for _, tc := range []struct{ path, want string }{
-		{items[0].Path, "未找到本轮附件"}, {"../log.txt", "未找到本轮附件"},
-		{"report.pdf", "二进制"}, {"blob", "二进制"}, {items[1].Path, "offset=12000"},
-	} {
-		out, err := current.readText(ctx, fmt.Sprintf(`{"path":%q}`, tc.path))
-		if err != nil || !strings.Contains(out, tc.want) || strings.Contains(out, "末尾") {
-			t.Fatalf("unexpected result for %q: %v", tc.path, err)
+	for _, path := range []string{items[0].Path, "previous.png", "../image.png"} {
+		if _, ok := current.AttachmentByPath(path); ok {
+			t.Errorf("unexpected attachment: %s", path)
 		}
 	}
-	out, err := current.readText(ctx, `{"path":"log.txt","offset":12000}`)
-	if out != "末尾" || err != nil {
-		t.Fatalf("wrong next page: %q, %v", out, err)
+	item, ok := current.AttachmentByPath("image.png")
+	if !ok || item.Path != items[1].Path {
+		t.Fatal("current attachment missing")
+	}
+}
+
+func TestSystemToolDefaultsAndExplicitOptIn(t *testing.T) {
+	ctx := t.Context()
+	s, db, _, m := newTestService(t)
+	id := newSession(t, db, m).ID
+	info, err := s.RuntimeInfo(ctx, id)
+	if err != nil || len(info.Preferences.DisabledTools) != 8 {
+		t.Fatalf("default preferences: %+v %v", info.Preferences, err)
+	}
+	p := info.Preferences
+	for _, name := range []string{"read_img", "read_audio", "read_video", "read_attachment", "list_background_tasks"} {
+		p.DisabledTools = []string{name}
+		if slices.Contains(info.SystemTools, name) || s.SaveSessionPreferences(ctx, id, p) == nil {
+			t.Errorf("configurable: %s", name)
+		}
+	}
+	for _, disabled := range [][]string{{}, {"read_img", "bash", "read_attachment"}} {
+		p.DisabledTools = disabled
+		if err := db.SetSessionPreferences(ctx, id, p); err != nil {
+			t.Fatal(err)
+		}
+		got, err := s.RuntimeInfo(ctx, id)
+		if err != nil || len(got.Preferences.DisabledTools) != min(1, len(disabled)) || (len(disabled) > 0 && got.Preferences.DisabledTools[0] != "bash") {
+			t.Fatalf("saved preferences: %+v %v", got.Preferences, err)
+		}
 	}
 }

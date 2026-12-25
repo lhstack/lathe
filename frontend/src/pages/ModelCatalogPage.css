@@ -132,11 +132,14 @@
 @media (max-width: 767px) {
   .catalog-native-tools { grid-template-columns: minmax(0, 1fr); }
   .model-catalog-toolbar, .model-catalog-pagination { padding-inline: 12px; }
-  .model-catalog-toolbar { flex-wrap: wrap; gap: 8px; }
-  .catalog-search { flex-basis: 100%; order: -1; }
+  .model-catalog .model-catalog-toolbar { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 8px 5px; }
+  .catalog-search { grid-column: 1 / -1; order: -1; }
   .catalog-search .ant-input-affix-wrapper { width: 100%; }
-  .catalog-selection { gap: 4px; }
-  .catalog-selection .ant-btn-text { padding-inline: 4px; }
+  .catalog-selection { margin: 0; min-width: 0; height: 36px; line-height: 16px; }
+  .catalog-selection > span { overflow: hidden; text-overflow: ellipsis; }
+  .catalog-selection .ant-btn-text { display: none; }
+  .catalog-page-check.ant-checkbox-wrapper > span:last-child { padding-inline: 4px 0; }
+  .catalog-actions { gap: 3px; }
   .model-catalog-content { padding: 0 4px; }
   .model-preset { grid-template-columns: 16px minmax(0, 1fr) auto; gap: 6px 10px; padding: 12px 8px; }
   .model-preset-check.ant-checkbox-wrapper { align-self: start; padding-block: 3px; }
@@ -156,4 +159,9 @@
 @media (max-width: 480px) {
   .model-catalog .model-preset-actions .ant-btn { width: 34px; padding: 0; font-size: 15px; }
   .model-preset-actions .ant-btn > span:not(.ant-btn-icon) { display: none; }
+}
+@media (max-width: 359px) {
+  .model-catalog .model-catalog-toolbar { padding-inline: 7px; }
+  .model-catalog .catalog-actions .catalog-action.ant-btn { width: 30px; }
+  .catalog-selection { font-size: 11px; }
 }

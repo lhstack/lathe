@@ -20,6 +20,7 @@ import {
 import { wheelScroll } from '../lib/wheelScroll'
 import { hideCitations } from '../lib/citations'
 import Markdown from './Markdown'
+import { MathText } from './MathText'
 import SearchCard, { SEARCH_STATUS, searchLabel } from './SearchCard'
 import MessageAttachments from './MessageAttachments'
 import RunElapsed from './RunElapsed'
@@ -92,7 +93,7 @@ interface Props {
 }
 
 /** 思考内容：默认折叠，与 Codex 一致，避免占据过多版面。 */
-const innerScrollSelector = '.msg-tools, .search-detail, .reasoning-body, .subagent-transcript, .subagent-detail > .msg-error, pre'
+const innerScrollSelector = '.msg-tools, .tool-body, .diff-block, .search-detail, .reasoning-body, .subagent-transcript, .subagent-detail > .msg-error, pre'
 
 function* innerScrollers(target: Element, thread: HTMLElement) {
   let node = target.closest<HTMLElement>(innerScrollSelector)
@@ -642,7 +643,7 @@ const AssistantMessage = memo(function AssistantMessage(props: {
 })
 
 /** 只渲染子代理自己的对话内容，不嵌套主会话的导航、消息操作和取消按钮。 */
-function SubagentTranscript({ run, sessionId, onOpenPath }: {
+export function SubagentTranscript({ run, sessionId, onOpenPath }: {
   run: SubagentRun
   sessionId?: string
   onOpenPath?: Props['onOpenPath']
@@ -746,7 +747,7 @@ function TaskMessage({ task, run, item, output, index, onDelete, sessionId, onOp
 function UserContent({ item }: { item: Pick<ChatItem, 'attachments' | 'content'> }) {
   return <>
     <MessageAttachments items={item.attachments} />
-    {item.content ? <div className="msg-user-bubble">{item.content}</div> : null}
+    {item.content ? <div className="msg-user-bubble"><MathText text={item.content} /></div> : null}
   </>
 }
 
@@ -946,7 +947,7 @@ function MessageList({
     // 滚动会经过多个嵌套容器；只有整条路径到达边界且允许交接时，才滚动聊天区。
     for (const inner of innerScrollers(target, el)) {
       const max = inner.scrollHeight - inner.clientHeight
-      if (max <= 0) continue
+      if (max <= 0 || !/^(auto|scroll)$/.test(getComputedStyle(inner).overflowY)) continue
       if (down ? inner.scrollTop < max - 1 : inner.scrollTop > 0) return false
       if (getComputedStyle(inner).overscrollBehaviorY !== 'auto') return false
     }

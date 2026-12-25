@@ -11,23 +11,29 @@ import (
 // ContextTokens 使用最近一次完整请求的用量（已包含系统提示、工具定义和回复）。
 // 适配器已把缓存读写计入输入，不再额外叠加。只有输入时补估本条回复。
 func ContextTokens(msg *schema.Message) int {
+	tokens, _ := ContextTokenUsage(msg)
+	return tokens
+}
+
+// ContextTokenUsage 同时标明本条回复是否由本地估算补足，避免把部分实报当成完整实报。
+func ContextTokenUsage(msg *schema.Message) (tokens int, estimatedReply bool) {
 	if msg == nil || msg.Role != schema.Assistant || msg.ResponseMeta == nil || msg.ResponseMeta.Usage == nil {
-		return 0
+		return 0, false
 	}
 	u := msg.ResponseMeta.Usage
 	// 流式分片可能分别回报输入和输出，合并后的 total 只是其中较大的一个。
 	// 部分网关把唯一上报的一项同时填入 total，不能把纯输出当成整个窗口，
 	// 也不能因 total == prompt 而漏算刚刚生成的回复。
 	if u.TotalTokens > u.PromptTokens+u.CompletionTokens {
-		return u.TotalTokens
+		return u.TotalTokens, false
 	}
 	if u.PromptTokens <= 0 {
-		return 0
+		return 0, false
 	}
 	if u.CompletionTokens > 0 {
-		return u.PromptTokens + u.CompletionTokens
+		return u.PromptTokens + u.CompletionTokens, false
 	}
-	return u.PromptTokens + EstimateMessageTokens(msg)
+	return u.PromptTokens + EstimateMessageTokens(msg), true
 }
 
 // EstimateRequest 诊断适配器收到的输入。此时工具返回的媒体已经注入；摘要输入
@@ -72,6 +78,16 @@ func anchoredEstimate(messages []*schema.Message, pending func(string) []schema.
 		}
 	}
 	return 0, 0
+}
+
+// ToolTokens is the full tool schema estimate, independent of the usage anchor.
+func ToolTokens(tools []*schema.ToolInfo) int {
+	tokens, _ := toolDefinitionSize(tools)
+	return tokens
+}
+
+func PartTokens(kind schema.ChatMessagePartType, text string) int {
+	return estimatePart(kind, text)
 }
 
 // ParamsOneOf 没有 String 方法；必须按模型使用的 JSON Schema 展开参数定义。

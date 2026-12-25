@@ -11,6 +11,7 @@ import {
   Typography,
 } from 'antd'
 import {
+  BugOutlined,
   CaretRightOutlined,
   DeleteOutlined,
   EditOutlined,
@@ -30,6 +31,7 @@ import type { SubagentLink } from '../types/chat'
 import { actionError } from '../lib/errors'
 import BackgroundTasks from './BackgroundTasks'
 import RunElapsed from './RunElapsed'
+import SubagentDebugModal from './SubagentDebugModal'
 
 const { Text } = Typography
 
@@ -53,10 +55,12 @@ export default function SessionConfigPanel({ session, commands, providers, onCha
   const [agents, setAgents] = useState<SubAgentView[]>([])
   const [enabled, setEnabled] = useState<string[]>([])
   const [editing, setEditing] = useState<SubAgentView | null>(null)
+  const [debugging, setDebugging] = useState<{ sessionId: string; agentId: string } | null>(null)
   const [saving, setSaving] = useState(false)
   const { message, modal } = AntApp.useApp()
 
   const sessionId = session?.id ?? ''
+  const debugTarget = debugging?.sessionId === sessionId ? agents.find(agent => agent.id === debugging.agentId) : undefined
   const [stopping, setStopping] = useState<ReadonlySet<string>>(new Set())
   // 停止请求被接受并不代表已经退出，直到终态或切换会话才移除等待标记。
   useEffect(() => {
@@ -87,6 +91,7 @@ export default function SessionConfigPanel({ session, commands, providers, onCha
   }, [sessionId])
 
   useEffect(() => {
+    setDebugging(null)
     void load()
   }, [load])
 
@@ -311,6 +316,9 @@ export default function SessionConfigPanel({ session, commands, providers, onCha
                           <span>{agent.name}</span>{agent.allowBash && <span className="session-config-bash"> · Bash</span>}
                         </span>
                       </Checkbox>
+                      <button type="button" className="icon-btn" aria-label={`调试子代理 ${agent.name}`}
+                        title={checked ? '调试子代理' : '请先勾选启用子代理'} disabled={!sessionId}
+                        onClick={() => setDebugging({ sessionId, agentId: agent.id })}><BugOutlined /></button>
                       <button type="button" className="icon-btn" aria-label={`编辑子代理 ${agent.name}`} title="编辑子代理"
                         onClick={() => setEditing(agent)}><EditOutlined /></button>
                       <button type="button" className="icon-btn danger" aria-label={`删除子代理 ${agent.name}`} title="删除子代理"
@@ -327,6 +335,8 @@ export default function SessionConfigPanel({ session, commands, providers, onCha
         )}
       </section>
 
+      {debugTarget && <SubagentDebugModal key={`${sessionId}:${debugTarget.id}`} sessionId={sessionId}
+        target={debugTarget} enabled={enabled.includes(debugTarget.id)} onClose={() => setDebugging(null)} />}
       <BackgroundTasks commands={commands} />
 
       <SubAgentEditor

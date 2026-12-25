@@ -1,11 +1,9 @@
-// 图片附件的右键菜单与复制动作。
-//
-// 右键菜单只在缩略图上弹出：对话正文里的图片本来就是「缩略图 + 大图预览」，
-// 用户在那儿右键最想要的是拿走图片本身或它的路径。
+// 消息附件共用的右键菜单。文件操作使用已落盘的原件，复制图片则使用预览像素。
 
 import { Dropdown } from 'antd'
 import {
   CopyOutlined,
+  FileOutlined,
   FileImageOutlined,
   FolderOpenOutlined,
   SaveOutlined,
@@ -55,7 +53,8 @@ export async function copyImage(item: AttachmentView, dataUrl: string): Promise<
 /** 复制附件的绝对路径（后端给出真实磁盘路径）。 */
 export async function copyAttachmentPath(item: AttachmentView): Promise<void> {
   const abs = await backend.attachmentPath(item.path)
-  await navigator.clipboard.writeText(abs)
+  if (isWeb) return navigator.clipboard.writeText(abs)
+  if (!await window.runtime?.ClipboardSetText(abs)) throw new Error('复制文件路径失败')
 }
 
 /** 在系统文件管理器中定位附件。 */
@@ -65,14 +64,14 @@ export async function revealAttachment(item: AttachmentView): Promise<void> {
 
 interface ContextMenuProps {
   item: AttachmentView
-  /** 当前可用的 data URL；为空表示还没读回来，复制/另存为要禁用。 */
-  dataUrl: string
+  /** 仅图片缩略图和大图预览传入；普通附件即使有本地数据也不显示复制图片。 */
+  imageDataUrl?: string
   children: React.ReactNode
   onError: (message: string) => void
 }
 
 /** 右键菜单的一个动作键。 */
-export type AttachmentActionKey = 'copy-image' | 'copy-path' | 'reveal' | 'save'
+export type AttachmentActionKey = 'copy-image' | 'copy-file' | 'copy-path' | 'reveal' | 'save'
 
 /**
  * 执行一个附件动作。
@@ -96,46 +95,50 @@ export function runAttachmentAction(
   }
 
   if (key === 'copy-image') run(() => copyImage(item, dataUrl))
+  if (key === 'copy-file') run(() => backend.copyAttachmentFile(item.path))
   if (key === 'copy-path') run(() => copyAttachmentPath(item))
   if (key === 'reveal') run(() => revealAttachment(item))
   if (key === 'save') requestDownload(attachmentDownload(item, dataUrl))
 }
 
-/** 右键菜单的四项；缩略图与预览层共用同一份定义。 */
-export function attachmentMenuItems(dataUrl: string) {
+/** 未落盘的附件没有可定位的文件，只允许使用已有的本地数据。 */
+function attachmentMenuItems(item: AttachmentView, imageDataUrl?: string) {
+  const desktopFile = !!item.path && !isWeb
+  const canCopyPath = !!item.path && (!isWeb || !!navigator.clipboard?.writeText)
   return [
-    {
+    ...(imageDataUrl ? [{
       key: 'copy-image',
       icon: <FileImageOutlined />,
       label: '复制图片',
-      // 数据还没读回来时不能假装能复制。
-      disabled: !dataUrl,
-    },
-    {
+    }] : []),
+    ...(desktopFile ? [{
+      key: 'copy-file',
+      icon: <FileOutlined />,
+      label: '复制文件',
+    }] : []),
+    ...(canCopyPath ? [{
       key: 'copy-path',
       icon: <CopyOutlined />,
       label: '复制文件路径',
-      // 未落盘的草稿没有磁盘路径，复制路径对它无意义。
-    },
-    ...(isWeb ? [] : [{
+    }] : []),
+    ...(desktopFile ? [{
       key: 'reveal',
       icon: <FolderOpenOutlined />,
-      label: '在系统中打开',
-    }]),
-    { type: 'divider' as const },
+      label: '在系统中打开所在目录',
+    }] : []),
+    ...(imageDataUrl || desktopFile || canCopyPath ? [{ type: 'divider' as const }] : []),
     {
       key: 'save',
       icon: <SaveOutlined />,
-      label: '另存为…',
-      disabled: !dataUrl,
+      label: isWeb ? '下载' : '另存为…',
+      disabled: !item.path && !imageDataUrl && !item.dataUrl,
     },
   ]
 }
 
-/** 图片右键菜单：复制图片 / 复制路径 / 在系统中打开 / 另存为。 */
 export default function AttachmentContextMenu({
   item,
-  dataUrl,
+  imageDataUrl,
   children,
   onError,
 }: ContextMenuProps) {
@@ -144,9 +147,11 @@ export default function AttachmentContextMenu({
     <Dropdown
       trigger={['contextMenu']}
       menu={{
-        items: attachmentMenuItems(dataUrl),
-        onClick: ({ key }) =>
-          runAttachmentAction(key as AttachmentActionKey, item, dataUrl, onError, requestDownload),
+        items: attachmentMenuItems(item, imageDataUrl),
+        onClick: ({ key, domEvent }) => {
+          domEvent.stopPropagation()
+          runAttachmentAction(key as AttachmentActionKey, item, imageDataUrl ?? item.dataUrl ?? '', onError, requestDownload)
+        },
       }}
     >
       {children}

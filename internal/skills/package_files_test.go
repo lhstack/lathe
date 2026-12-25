@@ -196,3 +196,27 @@ func TestSkillPackageFilesRejectSymlinks(t *testing.T) {
 		t.Fatalf("outside file changed: %q, %v", data, err)
 	}
 }
+
+func TestHanSkillNameAndBodyRoundTrip(t *testing.T) {
+	p := PackageFiles{DataDir: t.TempDir(), Scope: ScopeGlobal, Directory: "发布指南-go_1"}
+	const text = "---\nname: 代码审查\ndescription: 检查代码\n---\n\n先阅读说明。\n"
+	if err := p.Create(text); err != nil {
+		t.Fatal(err)
+	}
+	entry, err := p.Read(FileName)
+	if err != nil || entry.Content != text {
+		t.Fatalf("%+v %v", entry, err)
+	}
+	if _, err := p.Save(FileName, text+"再执行检查。\n", entry.Revision); err != nil {
+		t.Fatal(err)
+	}
+	items, errs := LoadConfigured(p.DataDir, "")
+	if len(errs) != 0 || len(items) != 1 || items[0].Name != "代码审查" || !strings.Contains(items[0].Body, "再执行检查。") {
+		t.Fatalf("%+v %v", items, errs)
+	}
+	for _, name := range []string{"中文/目录", `中文\路径`, "..", "大写A", strings.Repeat("字", 65)} {
+		if _, err := validateName(name); err == nil {
+			t.Errorf("accepted %q", name)
+		}
+	}
+}

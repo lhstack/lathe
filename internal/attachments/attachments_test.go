@@ -95,6 +95,59 @@ func TestReadRejectsEscapingPath(t *testing.T) {
 	}
 }
 
+func TestAbsolutePathOnlyAcceptsStoredFiles(t *testing.T) {
+	dir := t.TempDir()
+	st := NewStore(dir)
+	item, err := st.Save(Input{Name: "notes.txt", Base64Data: "YQ=="})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := filepath.Join(dir, filepath.FromSlash(item.Path))
+	if got, err := st.AbsolutePath(item.Path); err != nil || got != want {
+		t.Fatalf("AbsolutePath = %q, %v; want %q", got, err, want)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "other.txt"), []byte("b"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "attachments", "subdir"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, rel := range []string{"", want, "../other.txt", "other.txt", "attachments/../other.txt",
+		"attachments/subdir", "attachments/missing", "attachments/subdir/../" + filepath.Base(want)} {
+		if _, err := st.AbsolutePath(rel); err == nil {
+			t.Errorf("accepted %q", rel)
+		}
+	}
+}
+
+func TestAbsolutePathRejectsSymlinks(t *testing.T) {
+	outside := t.TempDir()
+	file := filepath.Join(outside, "notes.txt")
+	if err := os.WriteFile(file, []byte("a"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range []string{file, outside} {
+		dir := t.TempDir()
+		link := filepath.Join(dir, "attachments")
+		if target == file {
+			if err := os.Mkdir(link, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			link = filepath.Join(link, "notes.txt")
+		}
+		if err := os.Symlink(target, link); err != nil {
+			t.Skipf("cannot create symlink: %v", err)
+		}
+		st := NewStore(dir)
+		if _, err := st.AbsolutePath("attachments/notes.txt"); err == nil {
+			t.Fatalf("accepted symlink %q", link)
+		}
+		if _, err := st.PlanDownload("notes.txt", "attachments/notes.txt", ""); err == nil {
+			t.Fatalf("accepted download via symlink %q", link)
+		}
+	}
+}
+
 func TestRemoveIsIdempotent(t *testing.T) {
 	st := NewStore(t.TempDir())
 	item, err := st.Save(Input{MimeType: "image/png", Base64Data: tinyPNG})

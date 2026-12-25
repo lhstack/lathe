@@ -1621,6 +1621,9 @@ test('provider menus, model cards and bulk actions fit on a phone', async ({ pag
     expect(geometry.modelMenu.height).toBeGreaterThanOrEqual(40)
     expect(geometry.model.right).toBeLessThan(geometry.modelMenu.left)
     expect(geometry.search.width).toBeCloseTo(geometry.toolbar.width, 0)
+    const heights = await row.locator('.provider-model-add-actions button, .model-batch-delete').evaluateAll(nodes => nodes.map(el => el.getBoundingClientRect().height))
+    expect(heights).toHaveLength(3)
+    expect(heights.every(h => h >= 28 && h <= 34)).toBe(true)
     expect(await overflow()).toEqual([])
   }
   await row.getByRole('button', { name: '供应商操作' }).click()
@@ -1752,7 +1755,9 @@ test('mobile expanded tool calls are capped and release scrolling to the convers
   const tools = page.locator('.msg-tools').filter({ has: page.locator('.tool-card') }).first()
   await expect(tools.locator('.tool-card')).toHaveCount(12)
   const metrics = await tools.evaluate((element) => ({ height: element.clientHeight, scrollHeight: element.scrollHeight }))
-  expect(metrics.height).toBeLessThanOrEqual(100)
+  const rows = await tools.evaluate(el => el.clientHeight / (el.children[1].getBoundingClientRect().top - el.children[0].getBoundingClientRect().top))
+  expect(rows).toBeGreaterThanOrEqual(9)
+  expect(rows).toBeLessThan(11.5)
   expect(metrics.scrollHeight).toBeGreaterThan(metrics.height)
 
   const conversation = page.locator('.thread-virtual')
@@ -1763,17 +1768,23 @@ test('mobile expanded tool calls are capped and release scrolling to the convers
   await expect.poll(() => conversation.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop)).toBeGreaterThan(60)
   await tools.evaluate((element) => { element.scrollTop = 0 })
   const beforeTop = await conversation.evaluate((element) => element.scrollTop)
-  const bounds = await tools.boundingBox()
-  expect(bounds).not.toBeNull()
-  await page.mouse.move(bounds!.x + bounds!.width / 2, bounds!.y + bounds!.height / 2)
+  const hoverVisibleTools = async () => {
+    const point = await tools.evaluate(el => {
+      const frame = el.closest('.thread-virtual')!.getBoundingClientRect()
+      const rect = el.getBoundingClientRect()
+      const x = rect.left + rect.width / 2, y = (Math.max(frame.top, rect.top) + Math.min(frame.bottom, rect.bottom)) / 2
+      return { x, y, hit: el.contains(document.elementFromPoint(x, y)) }
+    })
+    expect(point.hit).toBe(true)
+    await page.mouse.move(point.x, point.y)
+  }
+  await hoverVisibleTools()
   await page.mouse.wheel(0, -180)
   await expect.poll(() => conversation.evaluate((element) => element.scrollTop)).toBeLessThan(beforeTop)
 
   await tools.evaluate((element) => { element.scrollTop = element.scrollHeight })
   const beforeBottom = await conversation.evaluate((element) => element.scrollTop)
-  const bottomBounds = await tools.boundingBox()
-  expect(bottomBounds).not.toBeNull()
-  await page.mouse.move(bottomBounds!.x + bottomBounds!.width / 2, bottomBounds!.y + bottomBounds!.height / 2)
+  await hoverVisibleTools()
   await page.mouse.wheel(0, 180)
   await expect.poll(() => conversation.evaluate((element) => element.scrollTop)).toBeGreaterThan(beforeBottom)
 })
@@ -2061,7 +2072,7 @@ test('tasks scope, settings theme, terminal stop, and file creation interactions
 
   await page.getByRole('button', { name: '文件', exact: true }).click()
   await expect(page.locator('.page-title')).toHaveText('文件')
-  await page.getByRole('button', { name: /新建/ }).click()
+  await page.locator('.filesystem-toolbar').getByRole('button', { name: /新建文件$/ }).click()
   await expect(page.getByRole('dialog')).toContainText('新建文件')
   await page.getByPlaceholder('文件名（可包含扩展名）').fill('e2e-created.txt')
   await page.locator('.ant-modal-footer button').nth(1).click()
@@ -2324,6 +2335,140 @@ for (const transport of ['wails', 'web'] as const) {
     await page.getByRole('dialog').locator('.ant-btn-primary').click()
     await expect.poll(() => page.evaluate(() => window.__e2eCalls.find(c => c.method === 'EditQueuedMessage')?.args)).toEqual(['e2e-session', 'b', '乙已编辑', []])
     expect(errors).toEqual([])
+  })
+
+  test(`attachment menu uses the stored file without opening a preview (${transport})`, async ({ page }) => {
+    await openApp(page, { width: 1280, height: 840 }, transport)
+    const files = [
+      { id: 'sound', name: '录音.wav', mimeType: 'audio/wav', path: 'attachments/a.wav', bytes: 20 },
+      { id: 'movie', name: '视频.mp4', mimeType: 'video/mp4', path: 'attachments/v.mp4', bytes: 30 },
+      { id: 'notes', name: '笔记.txt', mimeType: 'text/plain', path: 'attachments/n.bin', bytes: 5 },
+    ]
+    await page.evaluate(files => {
+      const record = (method: string, text: string) => window.__e2eCalls.push({ method, args: [text] })
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: {
+        writeText: async (text: string) => { record('BrowserWriteText', text) },
+      } })
+      window.runtime!.ClipboardSetText = async text => { record('ClipboardSetText', text); return true }
+      window.__e2eHandlers.AttachmentPath = async path => `/data/${path}`
+      window.__e2eHandlers.CopyAttachmentFile = async () => {}
+      window.__e2eHandlers.RevealAttachment = async () => {}
+      window.__e2eHandlers.ReadAttachment = async () => `data:text/plain;base64,${btoa('notes')}`
+      window.__e2eHandlers.BrowseDirectories = async () => ({ path: '/home/test', parent: '/', dirs: [] })
+      window.__e2eHandlers.SaveAttachmentDownload = async () => ({ path: '/home/test/笔记.txt' })
+      window.__e2eEmit('agent:user', {
+        sessionId: 'e2e-session', seq: 2001, messageId: 'files', content: '附件',
+        attachments: files.map(file => ({ ...file, workspacePath: `.lathe/attachments/${file.name}` })),
+      })
+    }, files)
+    const menu = page.locator('.ant-dropdown:visible [role=menu]')
+    const entry = (name: string) => menu.getByText(name, { exact: true })
+    const card = (name: string) => page.getByRole('button', { name: `预览 ${name}`, exact: true })
+    const calls = (method: string) => page.evaluate(method =>
+      window.__e2eCalls.filter(call => call.method === method).map(call => call.args), method)
+    await expect(card(files[0].name)).toBeVisible()
+    await waitForThreadToSettle(page)
+    for (const [index, file] of files.entries()) {
+      await card(file.name).locator(index === 1 ? '.msg-attachment.file' : '.msg-attachment-caption').click({ button: 'right' })
+      await expect(entry('复制文件路径')).toBeVisible()
+      await expect(entry('复制图片')).toHaveCount(0)
+      await expect(entry('复制文件')).toHaveCount(transport === 'web' ? 0 : 1)
+      await expect(entry('在系统中打开所在目录')).toHaveCount(transport === 'web' ? 0 : 1)
+      await expect(entry(transport === 'web' ? '下载' : '另存为…')).toBeEnabled()
+      await entry('复制文件路径').click()
+      await expect(menu).toHaveCount(0)
+      await expect(page.getByRole('dialog')).toHaveCount(0)
+    }
+    expect(await calls('AttachmentPath')).toEqual(files.map(file => [file.path]))
+    await expect.poll(() => calls(transport === 'web' ? 'BrowserWriteText' : 'ClipboardSetText'))
+      .toEqual(files.map(file => [`/data/${file.path}`]))
+    if (transport === 'wails') {
+      await card(files[0].name).click({ button: 'right' })
+      await entry('复制文件').click()
+      await expect(menu).toHaveCount(0)
+      await card(files[1].name).click({ button: 'right' })
+      await entry('在系统中打开所在目录').click()
+      await expect(menu).toHaveCount(0)
+    }
+    expect(await calls('CopyAttachmentFile')).toEqual(transport === 'web' ? [] : [[files[0].path]])
+    expect(await calls('RevealAttachment')).toEqual(transport === 'web' ? [] : [[files[1].path]])
+    await card(files[2].name).click({ button: 'right' })
+    await expect(menu).toBeVisible()
+    expect(await calls('ReadAttachment')).toEqual([])
+    if (transport === 'web') {
+      const [download] = await Promise.all([page.waitForEvent('download'), entry('下载').click()])
+      expect(download.suggestedFilename()).toBe(files[2].name)
+      expect(await calls('ReadAttachment')).toEqual([[files[2].path, files[2].mimeType]])
+      expect(await calls('SaveAttachmentDownload')).toEqual([])
+    } else {
+      await entry('另存为…').click()
+      const picker = page.getByRole('dialog', { name: '选择下载目录' })
+      await picker.getByRole('button', { name: '保存到此目录' }).click()
+      await expect(picker).toBeHidden()
+      expect(await calls('SaveAttachmentDownload')).toEqual([[files[2].name, files[2].path, '', '/home/test']])
+      expect(await calls('ReadAttachment')).toEqual([])
+    }
+    await expect(menu).toHaveCount(0)
+    await card(files[2].name).click()
+    await expect(page.getByRole('dialog').locator('.preview-code-text')).toHaveText('notes')
+  })
+
+  test(`attachment menu reports failures and does not substitute a text copy (${transport})`, async ({ page }) => {
+    await openApp(page, { width: 1280, height: 840 }, transport)
+    await page.evaluate(() => {
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined })
+      window.__e2eHandlers.CopyAttachmentFile = async () => { throw new Error('剪贴板正被占用') }
+      window.__e2eHandlers.ReadAttachment = async () => { throw new Error('no such file or directory') }
+      window.__e2eEmit('agent:user', {
+        sessionId: 'e2e-session', seq: 2001, messageId: 'missing', content: '',
+        attachments: [{ id: 'missing', name: 'missing.zip', path: 'attachments/missing.bin', mimeType: 'application/zip', bytes: 32 }],
+      })
+    })
+    await expect(page.getByRole('button', { name: '预览 missing.zip' })).toBeVisible()
+    await waitForThreadToSettle(page)
+    await page.getByRole('button', { name: '预览 missing.zip' }).click({ button: 'right' })
+    const menu = page.locator('.ant-dropdown:visible [role=menu]')
+    await expect(menu).toBeVisible()
+    if (transport === 'web') await expect(menu.getByText('复制文件路径')).toHaveCount(0)
+    await menu.getByText(transport === 'web' ? '下载' : '复制文件', { exact: true }).click()
+    await expect(page.locator('.ant-message-error')).toContainText(transport === 'web' ? '找不到这个文件' : '剪贴板正被占用')
+    await expect(menu).toHaveCount(0)
+    await expect(page.getByRole('dialog')).toHaveCount(0)
+    expect(await page.evaluate(() => window.__e2eCalls.filter(c => /^(CopyAttachmentFile|ReadAttachment|AttachmentPath)$/.test(c.method))))
+      .toEqual(transport === 'web'
+        ? [{ method: 'ReadAttachment', args: ['attachments/missing.bin', 'application/zip'] }]
+        : [{ method: 'CopyAttachmentFile', args: ['attachments/missing.bin'] }])
+  })
+
+  test(`attachment menu keeps image actions in the thumbnail and preview (${transport})`, async ({ page }) => {
+    await openApp(page, { width: 1280, height: 840 }, transport)
+    await page.evaluate(() => {
+      const png = document.createElement('canvas').toDataURL('image/png')
+      window.__e2eHandlers.ReadAttachment = async () => png
+      window.__e2eHandlers.AttachmentPath = async path => `/data/${path}`
+      Object.defineProperty(navigator, 'clipboard', { value: { writeText: async () => {} } })
+      window.runtime!.ClipboardSetText = async () => true
+      window.__e2eEmit('agent:user', {
+        sessionId: 'e2e-session', seq: 2001, messageId: 'picture', content: '',
+        attachments: [{ id: 'img', name: 'shot.png', path: 'attachments/p.png', mimeType: 'image/png', bytes: 80 }],
+      })
+    })
+    const thumbnail = page.locator('.msg-attachments .ant-image')
+    const preview = page.locator('.ant-image-preview-img')
+    const menu = page.locator('.ant-dropdown:visible [role=menu]')
+    await expect(thumbnail).toBeVisible()
+    await waitForThreadToSettle(page)
+    for (const image of [thumbnail, preview]) {
+      if (image === preview) await thumbnail.click()
+      await image.click({ button: 'right' })
+      await expect(menu.getByText('复制图片', { exact: true })).toBeVisible()
+      await expect(menu.getByText('复制文件', { exact: true })).toHaveCount(transport === 'web' ? 0 : 1)
+      await menu.getByText('复制文件路径').click()
+      await expect(menu).toHaveCount(0)
+      await expect(image).toBeVisible()
+    }
+    expect(await page.evaluate(() => window.__e2eCalls.filter(c => c.method === 'AttachmentPath').map(c => c.args)))
+      .toEqual([['attachments/p.png'], ['attachments/p.png']])
   })
 
   test(`attachment preview plays sent audio on demand and stops when closed (${transport})`, async ({ page }, testInfo) => {
@@ -3647,3 +3792,53 @@ for (const [transport, theme] of [['wails', 'light'], ['web', 'dark']] as const)
     await checkFit()
   })
 }
+
+test('web terminal copies selection, preserves interrupt, pastes once and drops scrollback', async ({ page }) => {
+  await openApp(page, { width: 1366, height: 860 }, 'web')
+  await page.evaluate(() => {
+    let copied = ''
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: {
+      writeText: async (text: string) => { copied = text }, readText: async () => copied,
+    } })
+    const api = window.__e2eHandlers
+    api.StartTerminal = async () => ({ id: 't', shellId: 'bash', workDir: '/tmp', offset: 500, output: 'history\r\n'.repeat(150) + 'SELECTME' })
+    api.WriteTerminal = async () => {}
+    api.PollTerminal = async (_, offset) => {
+      if (offset === 500) {
+        await new Promise(resolve => window.addEventListener('enter-editor', resolve, { once: true }))
+        return { id: 't', output: '\x1b[?1049h\x1b[H\x1b[2JEDITOR', offset: 530 }
+      }
+      await new Promise(resolve => window.addEventListener('clear-screen', resolve, { once: true }))
+      if (offset === 530) return { id: 't', cleared: true, output: 'FRESH', offset: 550 }
+      return { id: 't', output: '\x1b[?1049h\x1b[?1049l DONE', offset: 580 }
+    }
+  })
+  await page.getByRole('button', { name: '终端', exact: true }).click()
+  const rows = page.locator('.terminal-host .xterm-rows')
+  await expect(rows).toContainText('SELECTME')
+  const row = await rows.locator('div').filter({ hasText: 'SELECTME' }).last().boundingBox()
+  await page.mouse.dblclick(row!.x + 12, row!.y + row!.height / 2)
+  await page.keyboard.press('Control+c')
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe('SELECTME')
+  await page.keyboard.press('Control+Shift+v')
+  const sent = () => page.evaluate(() => window.__e2eCalls.filter(c => c.method === 'WriteTerminal').map(c => c.args[1]).join(''))
+  await expect.poll(sent).toBe('SELECTME')
+  await page.locator('.terminal-host .xterm-screen').click()
+  await page.keyboard.press('Control+c')
+  await expect.poll(sent).toBe('SELECTME\x03')
+  await page.evaluate(() => { navigator.clipboard.readText = async () => { throw new Error('权限不足') } })
+  await page.keyboard.press('Control+v')
+  await expect(page.locator('.ant-message')).toContainText('剪贴板')
+  expect(await sent()).toBe('SELECTME\x03')
+  await page.evaluate(() => window.dispatchEvent(new Event('enter-editor')))
+  await expect(rows).toContainText('EDITOR')
+  await page.evaluate(() => window.dispatchEvent(new Event('clear-screen')))
+  await expect(rows).toContainText('FRESH')
+  await page.evaluate(() => window.dispatchEvent(new Event('clear-screen')))
+  await expect(rows).toContainText('DONE')
+  await page.locator('.terminal-host .xterm-screen').hover()
+  await page.mouse.wheel(0, -2000)
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+  await expect(rows).not.toContainText('history')
+  await expect(rows).toContainText('FRESH')
+})

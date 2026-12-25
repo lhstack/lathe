@@ -26,6 +26,7 @@ interface Props {
   confirmText?: string
   onCancel: () => void
   onConfirm: (path: string) => void | Promise<void>
+  onConfirmFiles?: (paths: string[]) => void | Promise<void>
   confirmErrorTitle?: string
   zIndex?: number
   defaultAction?: { hint: string; onClick: () => void }
@@ -87,6 +88,7 @@ export default function DirectoryPicker({
   confirmText = '选择此目录',
   onCancel,
   onConfirm,
+  onConfirmFiles,
   confirmErrorTitle = '确认失败',
   zIndex,
   defaultAction,
@@ -97,6 +99,7 @@ export default function DirectoryPicker({
 }: Props) {
   const [tree, setTree] = useState<(DirTree & Partial<DirectoryFiles>) | null>(null)
   const [selectedFile, setSelectedFile] = useState<DirNode>()
+  const [pickedPaths, setPickedPaths] = useState<string[]>([])
   const [current, setCurrent] = useState('')
   const [manual, setManual] = useState('')
   const [loading, setLoading] = useState(false)
@@ -140,6 +143,7 @@ export default function DirectoryPicker({
   useEffect(() => {
     aliveRef.current = open
     if (!open) return
+    setPickedPaths([])
     void load(initialPath ?? '')
   }, [open, initialPath, load])
 
@@ -165,7 +169,7 @@ export default function DirectoryPicker({
   // 目录模式确认前校验手输路径；文件模式传回已选文件，读取由调用方负责。
   const confirm = async () => {
     if (loading || confirming) return
-    const path = fileMode ? selectedFile?.path : manual.trim()
+    const path = fileMode ? (onConfirmFiles ? pickedPaths[0] : selectedFile?.path) : manual.trim()
     if (!path) {
       setError(fileMode ? '请先选择一个文件' : '请先选择或输入一个目录')
       return
@@ -176,7 +180,8 @@ export default function DirectoryPicker({
     try {
       if (fileMode) {
         verified = true
-        await onConfirm(path)
+        if (onConfirmFiles) await onConfirmFiles(pickedPaths)
+        else await onConfirm(path)
         return
       }
       const next = await browseDirectory(path)
@@ -263,8 +268,8 @@ export default function DirectoryPicker({
           {!fileMode && !workspaceMode && <Button disabled={loading || confirming || !current} icon={<FolderAddOutlined />} onClick={createFolder}>新建文件夹</Button>}
           {!fileMode && !workspaceMode && !isWeb && <Button disabled={confirming} onClick={() => void pickNative()}>系统选择框</Button>}
           <Button disabled={confirming} onClick={cancel}>取消</Button>
-          <Button type="primary" disabled={loading || destinationDisabled || (fileMode && !selectedFile)} loading={confirming} icon={<CheckOutlined />} onClick={() => void confirm()}>
-            {confirmText}
+          <Button type="primary" disabled={loading || destinationDisabled || (fileMode && (onConfirmFiles ? !pickedPaths.length : !selectedFile))} loading={confirming} icon={<CheckOutlined />} onClick={() => void confirm()}>
+            {confirmText}{onConfirmFiles && pickedPaths.length > 0 ? ` (${pickedPaths.length})` : ''}
           </Button>
         </div>
       }
@@ -368,9 +373,13 @@ export default function DirectoryPicker({
               })}
               {files.map((file) => (
                 <button key={file.path} type="button" className="dir-picker-row" title={file.path}
-                  disabled={confirming} aria-pressed={file.path === selectedFile?.path}
-                  onClick={() => { setSelectedFile(file); setError('') }}>
-                  <FileOutlined aria-hidden="true" />
+                  disabled={confirming} aria-pressed={onConfirmFiles ? pickedPaths.includes(file.path) : file.path === selectedFile?.path}
+                  onClick={() => {
+                    if (onConfirmFiles) setPickedPaths(prev => prev.includes(file.path) ? prev.filter(p => p !== file.path) : [...prev, file.path])
+                    else setSelectedFile(file)
+                    setError('')
+                  }}>
+                  {onConfirmFiles && pickedPaths.includes(file.path) ? <CheckOutlined /> : <FileOutlined aria-hidden="true" />}
                   <span className="dir-picker-name">{file.name}</span>
                 </button>
               ))}

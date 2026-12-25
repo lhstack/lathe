@@ -1,0 +1,91 @@
+import { useEffect, useRef, useState } from 'react'
+import { Alert, Button, Input, Modal, Tabs, Tooltip } from 'antd'
+import { PaperClipOutlined, ReloadOutlined, ThunderboltOutlined } from '@ant-design/icons'
+import { backend } from '../api/backend'
+import { actionError } from '../lib/errors'
+import type { AttachmentDraft } from '../types/chat'
+import { DraftAttachments } from './AttachmentPreview'
+import { useAttachmentInput } from './useAttachmentInput'
+
+interface Props {
+  sessionId: string
+  modelId: string
+  modelLabel: string
+  text: string
+  files: AttachmentDraft[]
+  reading: () => boolean
+  apply: (text: string, files: AttachmentDraft[]) => void
+}
+
+export default function PolishButton({ sessionId, modelId, modelLabel, text, files, reading, apply }: Props) {
+  const [open, setOpen] = useState(false)
+  const [loading, setLoading] = useState(false)
+  const [confirm, setConfirm] = useState(false)
+  const [error, setError] = useState('')
+  const [extra, setExtra] = useState('')
+  const [added, setAdded] = useState<AttachmentDraft[]>([])
+  const [items, setItems] = useState<string[]>([])
+  const [tab, setTab] = useState('0')
+  const request = useRef(0)
+  const chooser = useRef<HTMLInputElement>(null)
+  const original = useRef({ text, files })
+  const { importFiles, readingAttachments } = useAttachmentInput(`${sessionId}:${open}`, setAdded)
+  useEffect(() => () => { request.current++ }, [])
+  const changed = original.current.text !== text || original.current.files !== files
+
+  async function generate() {
+    if (reading() || readingAttachments() || loading) return
+    const version = ++request.current
+    original.current = { text, files }
+    setLoading(true); setError(''); setOpen(true)
+    try {
+      const candidates = await backend.polishDraft(sessionId, {
+        modelId, text, extra, files: [...files, ...added].map(f => ({ name: f.name, mimeType: f.mimeType, base64Data: f.dataUrl })),
+      })
+      if (request.current !== version) return
+      setItems(candidates); setTab('0')
+    } catch (err) {
+      if (request.current === version) setError(actionError('生成润色建议失败', err))
+    } finally { if (request.current === version) setLoading(false) }
+  }
+  function close() {
+    request.current++
+    setOpen(false); setConfirm(false); setLoading(false); setItems([]); setExtra(''); setAdded([]); setError('')
+  }
+  function choose(clear: boolean) {
+    if (changed || !items[Number(tab)]) return
+    apply(items[Number(tab)], clear ? [] : files)
+    close()
+  }
+  return <>
+    <Tooltip title={`润色 · 将当前上下文、输入和附件发送给 ${modelLabel}`}>
+      <button type="button" className="composer-icon-btn polish-button" aria-label="润色" disabled={loading || (!text.trim() && !files.length)} onClick={() => void generate()}>
+        <ThunderboltOutlined /><span>润色</span>
+      </button>
+    </Tooltip>
+    <Modal title="润色消息" width={680} open={open} onCancel={close} centered className="polish-modal"
+      footer={<div className="polish-actions">
+        <Button onClick={close}>取消</Button>
+        <Button icon={<ReloadOutlined />} loading={loading} onClick={() => void generate()}>重新生成</Button>
+        <Button type="primary" disabled={!items.length || loading || changed} onClick={() => files.length ? setConfirm(true) : choose(false)}>使用此版本</Button>
+      </div>}>
+      <div className="feature-hint">{modelLabel} · 结合会话上下文、草稿和 {files.length} 个原附件生成，不会自动发送。</div>
+      {error && <Alert type="error" message={error} />}
+      {changed && <Alert type="warning" message="原稿已变化，请重新生成。" />}
+      {loading && <div role="status" className="feature-hint">正在整理五种表达…</div>}
+      {!!items.length && <Tabs activeKey={tab} onChange={setTab} tabBarGutter={12} items={items.map((value, i) => ({
+        key: String(i), label: `版本 ${i + 1}`, children: <div className="polish-result" tabIndex={0}>{value}</div>,
+      }))} />}
+      <Input.TextArea placeholder="补充要求，例如：突出复现步骤，保留技术术语" value={extra} disabled={loading}
+        onChange={e => setExtra(e.target.value)} onPaste={e => void importFiles(e)} autoSize={{ minRows: 2, maxRows: 5 }} />
+      <DraftAttachments drafts={added} onRemove={id => setAdded(prev => prev.filter(f => f.id !== id))} />
+      <input hidden type="file" multiple ref={chooser} onChange={e => { void importFiles(Array.from(e.target.files ?? [])); e.target.value = '' }} />
+      <Button type="text" icon={<PaperClipOutlined />} disabled={loading} onClick={() => chooser.current?.click()}>添加参考附件</Button>
+      <span className="feature-hint">仅用于润色，不随消息发送</span>
+    </Modal>
+    <Modal open={confirm} title="清除输入框中的附件？" centered onCancel={() => setConfirm(false)} footer={[
+      <Button key="keep" disabled={changed} onClick={() => choose(false)}>否，保留附件</Button>,
+      <Button key="clear" type="primary" disabled={changed} onClick={() => choose(true)}>是，清除附件</Button>,
+    ]}>将替换输入框中的文字，是否同时移除 {files.length} 个原附件？</Modal>
+  </>
+}

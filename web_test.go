@@ -159,6 +159,19 @@ func TestWebRPCRejectsWrongArgumentCount(t *testing.T) {
 	}
 }
 
+func TestWebRPCRejectsDesktopAttachmentActions(t *testing.T) {
+	handler := webRPC(NewApp(nil, nil))
+	for _, method := range []string{"CopyAttachmentFile", "RevealAttachment"} {
+		req := httptest.NewRequest(http.MethodPost, "/api/call/"+method, bytes.NewBufferString(`["attachments/test.bin"]`))
+		req.SetPathValue("method", method)
+		response := httptest.NewRecorder()
+		handler(response, req)
+		if response.Code != http.StatusNotFound {
+			t.Errorf("%s: status=%d, want 404", method, response.Code)
+		}
+	}
+}
+
 func TestWebRPCBodyLimitAllowsBase64Attachment(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /api/call/{method}", webRPC(NewApp(nil, nil)))
@@ -169,6 +182,11 @@ func TestWebRPCBodyLimitAllowsBase64Attachment(t *testing.T) {
 	}{
 		{"SendTrackedMessage", int64(base64.StdEncoding.EncodedLen(config.MaxAttachmentBytes)) + 1024, http.StatusBadRequest},
 		{"EditQueuedMessage", int64(base64.StdEncoding.EncodedLen(config.MaxAttachmentBytes)) + 1024, http.StatusBadRequest},
+		{"StartSubagentDebug", int64(base64.StdEncoding.EncodedLen(config.MaxAttachmentBytes)) + 1024, http.StatusBadRequest},
+		{"StartSubagentDebug", webAttachmentRequestBytes + 1, http.StatusRequestEntityTooLarge},
+		{"SubagentDebugRuns", 2, http.StatusBadRequest},
+		{"StopSubagentDebug", 2, http.StatusBadRequest},
+		{"SystemPromptPreview", 2, http.StatusBadRequest},
 		{"SendTrackedMessageWithOptions", webAttachmentRequestBytes + 1, http.StatusRequestEntityTooLarge},
 		{"SetSessionPinned", (128 << 20) + 1, http.StatusRequestEntityTooLarge},
 	} {

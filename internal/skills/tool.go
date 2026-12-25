@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 
 	"github.com/eino-contrib/jsonschema"
@@ -27,19 +28,21 @@ func Tool(items []Skill) agent.Tool {
 
 	return agent.Tool{
 		Name: ToolName,
-		Description: "读取一个技能包的完整步骤。参数 name 取系统提示里列出的技能名。" +
+		Description: "按技能名读取完整步骤或包内文本资源。名称来自可用技能清单或 skill_list。" +
 			"只在确实需要该技能的具体做法时才调用。",
 		Policy: agent.PolicyRead,
 		Params: mustSchema(`{
 			"type": "object",
 			"properties": {
-				"name": {"type": "string", "description": "技能名，例如 go-testing"}
+				"name": {"type": "string", "description": "技能名，例如 go-testing"},
+				"path": {"type": "string", "description": "技能目录内的相对路径，例如 references/guide.md；留空读取 SKILL.md 正文"}
 			},
 			"required": ["name"]
 		}`),
 		Run: func(_ context.Context, arguments string) (string, error) {
 			var in struct {
 				Name string `json:"name"`
+				Path string `json:"path"`
 			}
 			if strings.TrimSpace(arguments) != "" {
 				if err := json.Unmarshal([]byte(arguments), &in); err != nil {
@@ -52,7 +55,26 @@ func Tool(items []Skill) agent.Tool {
 			}
 			skill, ok := Find(available, name)
 			if !ok {
-				return "", fmt.Errorf("没有名为「%s」的技能，可用的技能见系统提示里的清单", name)
+				return "", fmt.Errorf("没有可用的技能「%s」", name)
+			}
+			if path := strings.TrimSpace(in.Path); path != "" && path != FileName {
+				entry, err := filepath.Abs(skill.Path)
+				if err != nil {
+					return "", fmt.Errorf("定位技能目录失败：%w", err)
+				}
+				if skill.Path == "" || filepath.Base(entry) != FileName {
+					return "", errors.New("无法定位技能目录")
+				}
+				dir := filepath.Dir(entry)
+				pkg := PackageFiles{Scope: skill.Scope, Directory: filepath.Base(dir)}
+				parent := filepath.Dir(filepath.Dir(dir))
+				if skill.Scope == ScopeProject {
+					pkg.WorkDir = filepath.Dir(parent)
+				} else {
+					pkg.DataDir = parent
+				}
+				resource, err := pkg.Read(path)
+				return resource.Content, err
 			}
 			if body := []rune(skill.Body); len(body) > maxBodyRunes {
 				return string(body[:maxBodyRunes]) + "\n\n[技能内容过长，已截断]", nil

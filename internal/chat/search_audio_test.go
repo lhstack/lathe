@@ -7,6 +7,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -181,22 +183,22 @@ func TestSearchTurnAcceptsQueuedAndSteeringAttachmentsDuringSetup(t *testing.T) 
 	}
 }
 
-// 用本地模型与 MCP 夹具验证同一请求中的工具声明，以及附件读取结果的回传。
+// 联网、工作区读取和媒体工具应共存，普通附件仅传元数据，重做也一样。
 func TestNativeSearchWithLocalToolsOnSendAndRegenerate(t *testing.T) {
 	const (
 		fileText = "fixture attachment text"
 		image    = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
 		source   = "https://example.org/source"
-		chatCall = `{"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_read","type":"function","function":{"name":"read_attachment","arguments":"{\"path\":\"notes.txt\"}"}}]},"finish_reason":"tool_calls"}]}`
+		chatCall = `{"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_read","type":"function","function":{"name":"read","arguments":"{\"path\":\"local.txt\"}"}}]},"finish_reason":"tool_calls"}]}`
 		chatDone = `{"choices":[{"index":0,"delta":{"role":"assistant","content":"answer","annotations":[{"type":"url_citation","url_citation":{"url":"` + source + `","title":"Fixture"}}]},"finish_reason":"stop"}]}`
-		gemCall  = `{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"read_attachment","args":{"path":"notes.txt"}}}]},"finishReason":"STOP"}]}`
+		gemCall  = `{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"read","args":{"path":"local.txt"}}}]},"finishReason":"STOP"}]}`
 		gemDone  = `{"candidates":[{"content":{"role":"model","parts":[{"text":"answer"}]},"finishReason":"STOP","groundingMetadata":{"webSearchQueries":["fixture"],"groundingSupports":[{"groundingChunkIndices":[0]}],"groundingChunks":[{"web":{"title":"Fixture","uri":"` + source + `"}}]}}]}`
 	)
 	for _, tc := range []struct {
 		protocol, model, search, function, result, call, done string
 	}{
 		{config.ProtocolOpenAIChat, "fixture-chat", "web_search_options", `tools.#(function.name==%q)`, `messages.#(tool_call_id=="call_read").content`, chatCall, chatDone},
-		{config.ProtocolGemini, "gemini-2.5-flash", `tools.#(googleSearch)`, `tools.#(functionDeclarations).functionDeclarations.#(name==%q)`, `contents.#(parts.#(functionResponse.name=="read_attachment")).parts.#(functionResponse.name=="read_attachment").functionResponse.response`, gemCall, gemDone},
+		{config.ProtocolGemini, "gemini-2.5-flash", `tools.#(googleSearch)`, `tools.#(functionDeclarations).functionDeclarations.#(name==%q)`, `contents.#(parts.#(functionResponse.name=="read")).parts.#(functionResponse.name=="read").functionResponse.response`, gemCall, gemDone},
 	} {
 		t.Run(tc.protocol, func(t *testing.T) {
 			ctx := t.Context()
@@ -217,12 +219,12 @@ func TestNativeSearchWithLocalToolsOnSendAndRegenerate(t *testing.T) {
 				if !body.Get(tc.search).Exists() {
 					t.Errorf("request %d: missing native search", n)
 				}
-				for _, tool := range []string{"glob", toolReadAttachment, "read_img", "mcp__fixture__inspect"} {
+				for _, tool := range []string{"glob", "read", "read_img", "mcp__fixture__inspect"} {
 					if !body.Get(fmt.Sprintf(tc.function, tool)).Exists() {
 						t.Errorf("request %d: missing local tool %s", n, tool)
 					}
 				}
-				if strings.Contains(string(raw), image) || strings.Contains(string(raw), encoded) {
+				if strings.Contains(string(raw), "read_attachment") || strings.Contains(string(raw), fileText) || strings.Contains(string(raw), image) || strings.Contains(string(raw), encoded) {
 					t.Errorf("request %d: unexpected attachment bytes", n)
 				}
 				w.Header().Set("Content-Type", "text/event-stream")
@@ -233,8 +235,8 @@ func TestNativeSearchWithLocalToolsOnSendAndRegenerate(t *testing.T) {
 					}
 					fmt.Fprintf(w, "data: %s\n\n", tc.call)
 				case 2, 4:
-					if got := body.Get(tc.result); !strings.Contains(got.Raw, fileText) {
-						t.Errorf("request %d: missing attachment tool result: %s", n, got.Raw)
+					if got := body.Get(tc.result); !strings.Contains(got.Raw, "workspace-result") {
+						t.Errorf("request %d: missing workspace tool result: %s", n, got.Raw)
 					}
 					fmt.Fprintf(w, "data: %s\n\n", tc.done)
 				default:
@@ -256,7 +258,11 @@ func TestNativeSearchWithLocalToolsOnSendAndRegenerate(t *testing.T) {
 				t.Fatal(err)
 			}
 			const id = "mixed-search"
-			if _, err := db.CreateSession(ctx, store.Session{ID: id, Title: "联网测试", ProviderID: "p1", ModelID: model.ID, WorkDir: t.TempDir()}); err != nil {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "local.txt"), []byte("workspace-result"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.CreateSession(ctx, store.Session{ID: id, Title: "联网测试", ProviderID: "p1", ModelID: model.ID, WorkDir: dir}); err != nil {
 				t.Fatal(err)
 			}
 			if err := s.SaveMCPServer(ctx, "", mcps.ServerConfig{Name: "fixture", Transport: mcps.TransportHTTP, URL: mcp.URL}, string(mcps.ScopeGlobal)); err != nil {

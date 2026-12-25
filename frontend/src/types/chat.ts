@@ -85,7 +85,7 @@ export interface AttachmentView {
   dataUrl?: string
 }
 
-/** 待发送的附件草稿：已读成 data URL，尚未落盘。 */
+/** 待发送附件的编辑副本，持久化时只存独立文件和元数据。 */
 export interface AttachmentDraft {
   id: string
   mimeType: string
@@ -264,15 +264,16 @@ const TOOL_LABELS: Record<string, string> = {
   bash: '执行命令',
   todo_write: '更新待办',
   read_skill: '读取技能',
+  skill_list: '列出技能', skill_save: '保存技能', skill_import: '导入技能', skill_delete: '删除技能',
+  mcp_list: '列出 MCP', mcp_save: '保存 MCP', mcp_import: '导入 MCP', mcp_delete: '删除 MCP',
+  ask_user: '询问用户',
   read_img: '读取图片',
   read_video: '读取视频',
   read_audio: '读取音频',
-  read_attachment: '读取附件',
   run_command_background: '后台执行',
   run_subagent: '调用子代理',
   list_subagents: '列出子代理',
   stop_subagent_task: '停止子代理',
-  list_background_tasks: '列出后台任务',
   stop_background_task: '停止后台任务',
 }
 

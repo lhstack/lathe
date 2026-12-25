@@ -1,16 +1,11 @@
-// 消息附件的展示：图片缩略图与右键菜单，其他附件点击后按需预览。
+// 消息附件共用右键菜单：图片展示缩略图，其他附件点击后按需预览。
 //
 // 二进制不随消息列表返回：列表只给文件名、MIME、大小与路径，
 // 图片按需向后端读 data URL 做缩略图；视频/音频只显示文件信息，
 // 不在气泡里内嵌播放器（避免一条消息撑开整个对话列）。
-//
-// 「拿走图片」这件事有两条入口，两者必须语义一致：
-//   - 缩略图上右键：直接弹菜单，不等打开预览；
-//   - 大图预览里右键 + 底部工具栏：看图时就想存下来是更自然的动作。
-// 两处共用 AttachmentContextMenu 导出的同一份菜单与动作，避免只改一侧。
 
-import { Children, cloneElement, useEffect, useMemo, useState } from 'react'
-import { App as AntApp, Dropdown, Image } from 'antd'
+import { Children, cloneElement, useCallback, useEffect, useMemo, useState } from 'react'
+import { App as AntApp, Image } from 'antd'
 import { FileImageOutlined, FileSearchOutlined, PlayCircleOutlined } from '@ant-design/icons'
 import { backend } from '../api/backend'
 import { actionError } from '../lib/errors'
@@ -18,25 +13,22 @@ import { formatBytes } from '../lib/images'
 import { AttachmentPreviewButton, attachmentKind } from './AttachmentPreview'
 import { useDownload } from './DownloadProvider'
 import type { AttachmentView } from '../types/chat'
-import AttachmentContextMenu, {
-  attachmentMenuItems,
-  runAttachmentAction,
-  type AttachmentActionKey,
-} from './AttachmentContextMenu'
+import AttachmentContextMenu, { runAttachmentAction } from './AttachmentContextMenu'
 
 interface Props {
   items: AttachmentView[]
-  /** 右键菜单或复制失败时的提示；未提供时只跳过反馈。 */
+  /** 未指定时由附件列表统一提示操作错误。 */
   onError?: (message: string) => void
 }
 
+type ItemProps = { item: AttachmentView; onError: (message: string) => void }
+
 /** 图片缩略图：已有 dataUrl 直接用，否则按路径回读一次。 */
-function Thumb({ item, onError }: { item: AttachmentView; onError?: (message: string) => void }) {
+function Thumb({ item, onError }: ItemProps) {
   const [src, setSrc] = useState(item.dataUrl ?? '')
   const [failed, setFailed] = useState(false)
   // 预览层的当前缩放/旋转由 antd 自己管，这里只需要知道「当前是不是这张图」。
   const [previewOpen, setPreviewOpen] = useState(false)
-  const { message } = AntApp.useApp()
   const requestDownload = useDownload()
 
   useEffect(() => {
@@ -64,15 +56,6 @@ function Thumb({ item, onError }: { item: AttachmentView; onError?: (message: st
     }
   }, [item.dataUrl, item.path, item.mimeType])
 
-  /** 统一的错误出口：优先交给调用方，没有调用方时自己提示。 */
-  const reportError = (text: string) => {
-    if (onError) {
-      onError(text)
-      return
-    }
-    message.error(actionError('操作失败', new Error(text)))
-  }
-
   // 预览层复用同一套动作；工具栏按钮与右键菜单点的是同一个函数。
   const previewToolbar = useMemo(
     () => ({
@@ -91,12 +74,12 @@ function Thumb({ item, onError }: { item: AttachmentView; onError?: (message: st
             aria-label="复制图片到剪贴板"
             onClick={(event) => {
               event.stopPropagation()
-              runAttachmentAction('copy-image', item, src, reportError, requestDownload)
+              runAttachmentAction('copy-image', item, src, onError, requestDownload)
             }}
             onKeyDown={(event) => {
               if (event.key === 'Enter' || event.key === ' ') {
                 event.preventDefault()
-                runAttachmentAction('copy-image', item, src, reportError, requestDownload)
+                runAttachmentAction('copy-image', item, src, onError, requestDownload)
               }
             }}
           >
@@ -106,7 +89,6 @@ function Thumb({ item, onError }: { item: AttachmentView; onError?: (message: st
       ),
     }),
     // src 变化时要重建：动作闭包拿的是当前这张图的 data URL。
-    // eslint-disable-next-line react-hooks/exhaustive-deps
     [item, src, onError, requestDownload],
   )
 
@@ -119,28 +101,18 @@ function Thumb({ item, onError }: { item: AttachmentView; onError?: (message: st
 
   // 原节点持有缩放、旋转、拖动事件和图片 ref。右键菜单只包裹它，不能换成新的 img。
   const renderPreview = (image: React.ReactElement) => (
-    <Dropdown
-      trigger={['contextMenu']}
-      menu={{
-        items: attachmentMenuItems(src),
-        onClick: ({ key, domEvent }) => {
-          // 遮罩本身有「点一下关闭」的行为，右键动作不应顺带关掉预览。
-          domEvent.stopPropagation()
-          runAttachmentAction(key as AttachmentActionKey, item, src, reportError, requestDownload)
-        },
-      }}
-    >
+    <AttachmentContextMenu item={item} imageDataUrl={src} onError={onError}>
       <span
         style={{ display: 'contents' }}
         onContextMenu={(event) => event.stopPropagation()}
       >
         {image}
       </span>
-    </Dropdown>
+    </AttachmentContextMenu>
   )
 
   return (
-    <AttachmentContextMenu item={item} dataUrl={src} onError={reportError}>
+    <AttachmentContextMenu item={item} imageDataUrl={src} onError={onError}>
       <Image
         className="msg-attachment"
         src={src}
@@ -162,13 +134,7 @@ function Thumb({ item, onError }: { item: AttachmentView; onError?: (message: st
 }
 
 /** 一个附件：图片给缩略图，其余模态给文件名与大小。 */
-function Item({
-  item,
-  onError,
-}: {
-  item: AttachmentView
-  onError?: (message: string) => void
-}) {
+function Item({ item, onError }: ItemProps) {
   const kind = attachmentKind(item)
   const label = item.name || item.mimeType
   if (kind === 'image') {
@@ -182,7 +148,13 @@ function Item({
     )
   }
   return (
-    <AttachmentPreviewButton className="msg-attachment-item" item={item}>
+    <AttachmentPreviewButton
+      className="msg-attachment-item"
+      item={item}
+      wrapTrigger={button => (
+        <AttachmentContextMenu item={item} onError={onError}>{button}</AttachmentContextMenu>
+      )}
+    >
       <span className="msg-attachment file">
         {kind === 'video' || kind === 'audio' ? <PlayCircleOutlined /> : <FileSearchOutlined />}
         {kind === 'video' ? '视频' : kind === 'audio' ? '音频' : '文件'}
@@ -196,11 +168,16 @@ function Item({
 
 /** 附件列表；没有附件时渲染 null，调用方不必判断。 */
 export default function MessageAttachments({ items, onError }: Props) {
+  const { message } = AntApp.useApp()
+  const reportError = useCallback((text: string) => {
+    if (onError) return onError(text)
+    message.error(actionError('操作失败', text))
+  }, [message, onError])
   if (items.length === 0) return null
   return (
     <div className="msg-attachments">
       {items.map((item) => (
-        <Item key={item.id} item={item} onError={onError} />
+        <Item key={item.id} item={item} onError={reportError} />
       ))}
     </div>
   )

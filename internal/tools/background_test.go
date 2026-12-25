@@ -160,9 +160,13 @@ func TestStopBackgroundTaskKeepsSessionAlive(t *testing.T) {
 		t.Fatalf("无效 ID 应当报错，实际 %v", err)
 	}
 	manager.StopAll()
-	out, err := run("list_background_tasks", "{}")
-	if ctx.Err() != nil || err != nil || !strings.Contains(out, "completed") {
-		t.Fatalf("后续工具调用失败: %q err=%v ctx=%v", out, err, ctx.Err())
+	for _, item := range tools {
+		if item.Name == "list_background_tasks" {
+			t.Fatal("removed task listing tool still registered")
+		}
+	}
+	if tasks := manager.List(); ctx.Err() != nil || len(tasks) != 1 || tasks[0].ID != task.ID {
+		t.Fatalf("后台任务面板应仍可列出任务: %+v ctx=%v", tasks, ctx.Err())
 	}
 	if after, err := manager.Snapshot(task.ID); err != nil || after != before {
 		t.Fatalf("已结束的任务不应被改变: %+v err=%v", after, err)

@@ -61,6 +61,7 @@ func (t *task) snapshot() Task {
 // Request 的路由在启动前固定，不能使用工作目录或可复用的消息序号。
 type Request struct {
 	SessionID, OriginID string
+	AgentID             string // 调试目标的稳定 ID；不用于主会话的任务路由。
 	AgentName, Prompt   string
 }
 
