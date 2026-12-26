@@ -91,21 +91,12 @@ func TestSubagentDebugStreamingAndMediaIsolation(t *testing.T) {
 	req := SubagentDebugRequest{AgentID: def.ID, Prompt: "请听附件", Files: []Attachment{
 		{Name: "input.wav", MimeType: "audio/wav", Base64Data: audio}, {Name: "note.txt", Base64Data: "YQ=="},
 	}}
-	if _, err := s.StartSubagentDebug(ctx, id, req); err == nil {
-		t.Fatal("disabled agent accepted")
+	if _, err := s.StartSubagentDebug(ctx, id, SubagentDebugRequest{AgentID: "missing", Prompt: "test"}); err == nil {
+		t.Fatal("unknown agent accepted")
 	}
-	if err := s.SetSessionSubAgents(ctx, id, []string{def.ID}); err != nil {
+	// 既没有勾选目标，也关闭了主助手的委派入口。子代理本身仍须遵守 grep 的停用设置。
+	if err := db.SetSessionPreferences(ctx, id, store.SessionPreferences{DisabledTools: []string{"run_subagent", "grep"}}); err != nil {
 		t.Fatal(err)
-	}
-	for _, tool := range []string{"run_subagent", "grep"} {
-		if err := db.SetSessionPreferences(ctx, id, store.SessionPreferences{DisabledTools: []string{tool}}); err != nil {
-			t.Fatal(err)
-		}
-		if tool == "run_subagent" {
-			if _, err := s.StartSubagentDebug(ctx, id, req); err == nil {
-				t.Fatal("disabled run_subagent bypassed")
-			}
-		}
 	}
 	start, err := s.StartSubagentDebug(ctx, id, req)
 	if err != nil {
@@ -126,8 +117,21 @@ func TestSubagentDebugStreamingAndMediaIsolation(t *testing.T) {
 		t.Fatal("debug history lost its agent ID")
 	}
 	close(release)
-	waitForDebug(t, bus, start.ID, "success", "第一段第二段")
+	last := waitForDebug(t, bus, start.ID, "success", "第一段第二段")
 	checkDebugCleanup(t, s, session.WorkDir)
+	removed, err := s.DeleteSubagentDebugRuns(ctx, id, def.ID, []string{start.ID})
+	if err != nil || len(removed) != 1 || !removed[0].Removed || removed[0].ID != start.ID || removed[0].Revision <= last.Revision {
+		t.Fatalf("delete completed run: %+v, %v", removed, err)
+	}
+	if views, err := s.SubagentDebugRuns(ctx, id); err != nil || len(views) != 0 {
+		t.Fatalf("deleted debug history reappeared: %+v, %v", views, err)
+	}
+	if defs, enabled, err := s.SessionSubAgents(ctx, id); err != nil || len(defs) != 1 || defs[0].ID != def.ID || len(enabled) != 0 {
+		t.Fatalf("debug changed agent or selection: %+v, %v, %v", defs, enabled, err)
+	}
+	if tools := s.subAgentTools(ctx, s.taskTargetFor(id, "original"), session.WorkDir, "", store.Settings{}); len(tools) != 0 {
+		t.Fatal("manual debug exposed an unchecked agent to normal chat")
+	}
 	rows, err := db.ListMessages(ctx, id)
 	if err != nil || len(rows) != 1 || rows[0].ID != "original" || requests.Load() != 2 {
 		t.Fatalf("parent changed: rows=%d requests=%d err=%v", len(rows), requests.Load(), err)
@@ -193,6 +197,9 @@ func checkDebugApproval(t *testing.T, deleteSession bool) {
 	if s.StopSubagentDebug(ctx, other.ID, start.ID) == nil || s.StopSubagentTask(ctx, session.ID, start.ID) == nil {
 		t.Fatal("debug cancellable from another session or ordinary task route")
 	}
+	if _, err := s.DeleteSubagentDebugRuns(ctx, session.ID, def.ID, []string{start.ID}); err == nil || !strings.Contains(err.Error(), "运行") {
+		t.Fatalf("deleting an active debug should require cancellation first: %v", err)
+	}
 	if deleteSession {
 		s.mu.Lock()
 		done := s.debugDone[session.ID]
@@ -223,6 +230,15 @@ func checkDebugApproval(t *testing.T, deleteSession bool) {
 		t.Fatal(err)
 	}
 	waitForDebug(t, bus, start.ID, "stopped", "")
+	if _, err := s.DeleteSubagentDebugRuns(ctx, other.ID, def.ID, []string{start.ID}); err == nil {
+		t.Fatal("another session deleted the stopped debug")
+	}
+	if _, err := s.DeleteSubagentDebugRuns(ctx, session.ID, def.ID, []string{start.ID}); err != nil {
+		t.Fatalf("delete stopped debug: %v", err)
+	}
+	if ids, err := db.ListSessionSubAgents(ctx, session.ID); err != nil || len(ids) != 1 || ids[0] != def.ID {
+		t.Fatalf("debug changed the enabled list: %v, %v", ids, err)
+	}
 	checkDebugCleanup(t, s, session.WorkDir)
 	if rows, err := db.ListMessages(ctx, session.ID); err != nil || len(rows) != 0 || len(s.PendingInteractions(session.ID).Approvals) != 0 {
 		t.Fatalf("cancelled debug leaked messages or pending approval: %v", err)

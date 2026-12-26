@@ -2,6 +2,7 @@ package subagent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -130,4 +131,72 @@ func TestProgressTrailingFrameAndStop(t *testing.T) {
 			t.Fatal("trailing output was not sent before completion")
 		}
 	}
+}
+
+func TestDeleteFinishedDebugRuns(t *testing.T) {
+	m := NewManager()
+	defer m.StopAll()
+	var sent []events.Subagent
+	publish := func(frame events.Subagent) {
+		if frame.Removed {
+			// 删除回调可重入，首个回调就应查不到整批任务。
+			if len(m.Runs(frame.SessionID)) != 2 {
+				t.Error("removal was not atomic")
+			}
+			sent = append(sent, frame)
+		}
+	}
+	finish := func(session, agent string, result error) *Progress {
+		t.Helper()
+		p, done := m.Start(t.Context(), Request{SessionID: session, AgentID: agent, Prompt: "private"},
+			func(_ context.Context, p *Progress) (string, error) {
+				p.Append("answer", "reasoning", false)
+				return "", result
+			}, publish)
+		<-done
+		p.Show()
+		return p
+	}
+	first := finish("s", "a", nil)
+	otherAgent := finish("s", "b", nil)
+	failed := finish("s", "a", errors.New("test error"))
+	otherSession := finish("other", "a", nil)
+	running, done := m.Start(t.Context(), Request{SessionID: "s", AgentID: "a"}, func(ctx context.Context, _ *Progress) (string, error) {
+		<-ctx.Done()
+		return "", ctx.Err()
+	}, publish)
+	running.Show()
+	for _, ids := range [][]string{nil, {first.ID(), first.ID()}, {first.ID(), "unknown"}, {first.ID(), otherAgent.ID()},
+		{first.ID(), otherSession.ID()}, {first.ID(), running.ID()}} {
+		if _, err := m.DeleteFinishedRuns("s", "a", ids); err == nil || len(sent) != 0 || len(m.List()) != 5 {
+			t.Fatalf("invalid batch %v affected history: %v", ids, err)
+		}
+	}
+	ids := []string{failed.ID(), first.ID()}
+	removed, err := m.DeleteFinishedRuns("s", "a", ids)
+	if err != nil || len(removed) != 2 || len(sent) != 2 {
+		t.Fatalf("delete history: %+v, %v", removed, err)
+	}
+	for i, v := range removed {
+		if v.ID != ids[i] || !v.Removed || v.SessionID != "s" || v.Revision != sent[i].Revision || v.ID != sent[i].ID ||
+			v.Content != "" || v.Reasoning != "" || v.Prompt != "" || v.Error != "" {
+			t.Fatalf("invalid deletion receipt: %+v", v)
+		}
+		if _, err := m.Snapshot(v.ID); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("removed task still available: %v", err)
+		}
+	}
+	if _, visible := first.Snapshot(); visible {
+		t.Fatal("previously obtained progress still visible after deletion")
+	}
+	if left := m.List(); len(left) != 3 || left[0].ID != otherAgent.ID() || left[1].ID != otherSession.ID() || left[2].Status != StatusRunning {
+		t.Fatalf("unselected tasks changed: %+v", left)
+	}
+	if _, err := m.DeleteFinishedRuns("s", "a", ids); !errors.Is(err, ErrNotFound) || len(sent) != 2 {
+		t.Fatalf("duplicate deletion: %v", err)
+	}
+	if err := m.Stop(running.ID()); err != nil {
+		t.Fatal(err)
+	}
+	<-done
 }

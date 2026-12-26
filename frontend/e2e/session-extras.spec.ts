@@ -108,6 +108,30 @@ for (const transport of ['web', 'wails']) {
   })
 }
 
+test('polish rejects incomplete results and keeps the draft until a valid version is selected', async ({ page }) => {
+  await open(page, 'polish&transport=web', 360)
+  await page.evaluate(() => {
+    let first = true
+    window.__e2eHandlers.PolishDraft = async () => {
+      if (first) { first = false; return ['初稿'] }
+      return ['甲', '乙', '丙', '丁', '戊']
+    }
+  })
+  const input = page.locator('.composer textarea')
+  await input.fill('草稿')
+  await page.getByRole('button', { name: '润色', exact: true }).click()
+  const dialog = page.locator('.polish-modal')
+  await expect(dialog.getByRole('alert')).toContainText('五个不同的非空版本')
+  await expect(dialog.getByRole('tab')).toHaveCount(0)
+  await expect(dialog.getByRole('button', { name: '使用此版本' })).toBeDisabled()
+  await expect(input).toHaveValue('草稿')
+  await dialog.getByRole('button', { name: '重新生成' }).click()
+  await expect(dialog.getByRole('tab')).toHaveCount(5)
+  await dialog.getByRole('tab').last().click()
+  await dialog.getByRole('button', { name: '使用此版本' }).click()
+  await expect(input).toHaveValue('戊')
+})
+
 test('mobile: rule order, multiple resources, skills, system tools and token details', async ({ page }) => {
   await open(page, 'transport=web', 360)
   await page.getByRole('button', { name: '打开会话状态面板' }).click()
@@ -135,7 +159,7 @@ test('mobile: rule order, multiple resources, skills, system tools and token det
   await expect(page.getByRole('button', { name: /提示词文件.*3\/3/ })).toBeVisible()
   await page.getByRole('switch', { name: '注入技能清单' }).click()
   await page.getByRole('button', { name: /工具管理/ }).click()
-  await page.getByRole('button', { name: '全部关闭' }).click()
+  await page.getByRole('switch', { name: '全部工具启停' }).click()
   await page.getByRole('switch', { name: 'read', exact: true }).click()
   await save.click()
   await expect(page.getByRole('button', { name: /工具管理.*1\/5/ })).toBeVisible()
@@ -397,11 +421,83 @@ test('short mobile viewport: token and preferences dialogs have only necessary s
       expect(await list.evaluate(el => el.scrollHeight > el.clientHeight)).toBe(true)
       await list.evaluate(el => { el.scrollTop = el.scrollHeight })
       await expect(list.getByRole('switch', { name: 'tool_21' })).toBeInViewport()
+      await expect.poll(() => dialog.evaluate(el => getComputedStyle(el).transform)).toBe('none')
+      const position = () => list.evaluate(el => [el.scrollTop, el.clientHeight, el.getBoundingClientRect().top])
+      const before = await position()
+      await dialog.getByRole('switch', { name: '全部工具启停' }).click()
+      await expect(dialog.locator('.tool-batch')).toContainText('已开启 0/22')
+      await expect.poll(position).toEqual(before)
+      expect(await list.evaluate(el => el.getAnimations({ subtree: true }).length)).toBe(0)
+      await dialog.getByPlaceholder('搜索名称或工具 ID').fill('tool_21')
+      await dialog.getByRole('switch', { name: '匹配项工具启停' }).click()
+      await expect(dialog.locator('.tool-batch')).toContainText('已开启 1/22')
+      await expect(list.getByRole('switch')).toBeChecked()
+      for (const part of [body, list, dialog.locator('.tool-batch')]) {
+        expect(await part.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
+      }
     } else if (name.source === '提示词文件') {
       const row = dialog.locator('.rule-row').first()
-      expect(await row.evaluate(el => el.querySelector('.rule-path')!.getBoundingClientRect().bottom <= el.querySelector('button')!.getBoundingClientRect().top)).toBe(true)
+      expect(await row.evaluate(el => {
+        const meta = el.querySelector('.rule-meta')!.getBoundingClientRect()
+        const actions = el.querySelector('.rule-actions')!.getBoundingClientRect()
+        return Math.abs(meta.top + meta.height / 2 - actions.top - actions.height / 2)
+      })).toBeLessThanOrEqual(1)
+      await row.getByRole('button', { name: '查看完整路径' }).click()
+      await expect(page.locator('.compact-path-detail')).toHaveText(await row.locator('.rule-path code').innerText())
     } else await expect(dialog).toContainText('1,610')
     await dialog.locator('.ant-modal-close').click()
+  }
+})
+
+test.describe('触屏工具管理', () => {
+  test.use({ hasTouch: true, isMobile: true })
+  for (const width of [320, 360, 393]) {
+    test(`长工具名批量启停全程不横向溢出 ${width}px`, async ({ page }) => {
+      await open(page, 'transport=web', width)
+      await page.setViewportSize({ width, height: 640 })
+      await page.evaluate(() => {
+        const api = window.__e2eHandlers, runtime = api.RuntimeInfo
+        const systemTools = Array.from({ length: 22 }, (_, i) => `group${i % 2}_${'long_tool_name_'.repeat(6)}${i}`)
+        api.RuntimeInfo = async id => ({ ...await runtime(id) as object, systemTools })
+      })
+      await page.getByRole('button', { name: '打开会话状态面板' }).tap()
+      await page.getByRole('switch', { name: '注入技能清单' }).tap()
+      await page.getByRole('button', { name: /工具管理.*22/ }).tap()
+      const dialog = page.locator('.feature-dialog:visible')
+      const all = dialog.getByRole('switch', { name: '全部工具启停' })
+      await expect(all).toBeChecked()
+      await expect.poll(() => dialog.evaluate(el => getComputedStyle(el).transform)).toBe('none')
+      await dialog.evaluate(el => {
+        const containers = [document.documentElement, el, ...el.querySelectorAll('.ant-modal-content,.ant-modal-body,.session-extras,.tool-batch,.system-tool-list,.system-tool-row')]
+        el.setAttribute('data-sampling', 'true')
+        let peak = 0
+        const measure = () => {
+          peak = Math.max(peak, ...containers.map(c => c.scrollWidth - c.clientWidth))
+          el.setAttribute('data-peak', String(peak))
+          if (el.hasAttribute('data-sampling')) requestAnimationFrame(measure)
+        }
+        measure()
+      })
+      for (const count of [0, 22, 0]) {
+        await all.tap()
+        await expect(dialog.locator('.tool-batch')).toContainText(`已开启 ${count}/22`)
+      }
+      await dialog.getByPlaceholder('搜索名称或工具 ID').fill('group1')
+      await dialog.getByRole('switch', { name: '匹配项工具启停' }).tap()
+      await expect(dialog.locator('.tool-batch')).toContainText('已开启 11/22')
+      const peak = await dialog.evaluate(async el => {
+        await Promise.all(el.getAnimations({ subtree: true }).filter(a => a.effect?.getComputedTiming().iterations !== Infinity).map(a => a.finished.catch(() => undefined)))
+        await new Promise(requestAnimationFrame)
+        el.removeAttribute('data-sampling')
+        return Number(el.getAttribute('data-peak'))
+      })
+      expect(peak).toBeLessThanOrEqual(1)
+      await dialog.getByRole('button', { name: /保\s*存/ }).tap()
+      await expect(page.getByRole('button', { name: /工具管理.*11\/22/ })).toBeVisible()
+      const prefs = await page.evaluate(() => window.__e2eCalls.filter(c => c.method === 'SaveSessionPreferences').at(-1)?.args[1] as { disabledTools: string[] })
+      expect(prefs.disabledTools).toHaveLength(11)
+      expect(prefs.disabledTools.every(n => n.startsWith('group0_'))).toBe(true)
+    })
   }
 })
 
@@ -527,8 +623,9 @@ for (const transport of ['web', 'wails']) test(`${transport} subagent debug stre
   const start = dialog.getByRole('button', { name: '开始调试' })
   const close = dialog.getByRole('button', { name: /^关\s*闭$/ })
   await page.getByRole('button', { name: '调试子代理 未启用' }).click()
-  await expect(dialog).toContainText('请先在本会话勾选启用该子代理')
-  await expect(start).toBeDisabled()
+  await expect(dialog).not.toContainText('请先在本会话勾选启用该子代理')
+  await dialog.getByRole('textbox', { name: '调试任务' }).fill('验证提示词')
+  await expect(start).toBeEnabled()
   await close.click()
   await entry.click()
   await expect(start).toBeDisabled()
@@ -539,6 +636,8 @@ for (const transport of ['web', 'wails']) test(`${transport} subagent debug stre
   await expect(dialog.getByRole('button', { name: '预览 notes.txt' })).toBeVisible()
   await start.click()
   await expect(output).toContainText('第一段')
+  await expect(dialog.getByRole('button', { name: '删除记录' })).toHaveCount(0)
+  await expect(dialog.getByRole('button', { name: '清空历史' })).toHaveCount(0)
   await output.locator('.reasoning-toggle').click()
   await expect(output).toContainText('调试推理')
   await output.locator('.tool-group-head').click()
@@ -576,10 +675,108 @@ for (const transport of ['web', 'wails']) test(`${transport} subagent debug stre
   await dialog.getByRole('button', { name: '取消调试' }).click()
   await expect(output).toContainText('已停止')
   await expect(output).toContainText('保留已输出内容')
+  await expect(dialog.getByRole('button', { name: '删除记录' })).toBeEnabled()
   const calls = await page.evaluate(() => window.__e2eCalls.filter(c => /^(StartSubagentDebug|StopSubagentDebug|StopSubagentTask|Send.*Message.*)$/.test(c.method)))
   expect(calls).toEqual([
     { method: 'StartSubagentDebug', args: [run.sessionId, { agentId: 'a', prompt: run.prompt,
       files: [{ name: attachment.name, mimeType: attachment.mimeType, base64Data: `data:text/plain;base64,${attachment.buffer.toString('base64')}` }] }] },
     { method: 'StopSubagentDebug', args: [run.sessionId, run.id] },
+  ])
+})
+
+for (const transport of ['web', 'wails']) test(`${transport} subagent debug deletes selected and finished runs without enabling the agent`, async ({ page }) => {
+  const phone = transport === 'web'
+  await open(page, `switchSessions&transport=${transport}`, phone ? 360 : 1360)
+  const base = { sessionId: 'e2e-session', agentId: 'a', name: '检查者', startedAt: Date.now(), status: 'success', revision: 1 }
+  const failed = { ...base, id: 'failed', status: 'failed', content: '失败的记录' }
+  const active = { ...base, id: 'new', startedAt: base.startedAt + 3000, status: 'running', content: '正在调试' }
+  await page.evaluate(({ base, failed, active }) => {
+    const api = window.__e2eHandlers
+    let records = [
+      { ...base, id: 'old', startedAt: base.startedAt - 1000, status: 'stopped', content: '更早的记录' },
+      failed, { ...base, id: 'latest', startedAt: base.startedAt + 1000, content: '最近的记录' },
+      { ...base, id: 'other', agentId: 'b', name: '审阅者', content: '其他子代理的记录' },
+    ]
+    let failOnce = true
+    api.SessionSubAgents = async () => ({ agents: [{ id: 'a', name: base.name }, { id: 'b', name: '审阅者' }], enabled: ['b'] })
+    api.SubagentDebugRuns = async session => records.filter(item => item.sessionId === session)
+    api.StartSubagentDebug = async () => {
+      records.push(active)
+      return active
+    }
+    api.StopSubagentDebug = async () => {
+      active.status = 'stopped'
+      active.revision++
+      window.__e2eEmit('subagent:debug', active)
+    }
+    api.DeleteSubagentDebugRuns = async (sessionId, agentId, ids) => {
+      if (failOnce) { failOnce = false; throw new Error('记录已变更') }
+      const deleting = records.filter(item => item.sessionId === sessionId && item.agentId === agentId && (ids as string[]).includes(item.id))
+      records = records.filter(item => !deleting.includes(item))
+      const removed = deleting.map(item => ({ sessionId, id: item.id, removed: true, revision: item.revision + 2 }))
+      // 单删仅回传结果；批删先收到事件再收到同版本回执。
+      if (removed.length > 1) removed.forEach(item => window.__e2eEmit('subagent:debug', item))
+      return removed
+    }
+  }, { base, failed, active })
+  await page.getByRole('button', { name: phone ? '打开会话状态面板' : '展开会话状态栏' }).click()
+  const row = page.locator('.session-config-agent-head').filter({ hasText: base.name })
+  const entry = row.getByRole('button', { name: '调试子代理 检查者' })
+  const dialog = page.locator('.subagent-debug-modal')
+  const output = dialog.getByRole('region', { name: '调试输出' })
+  const remove = dialog.getByRole('button', { name: '删除记录' })
+  const clear = dialog.getByRole('button', { name: '清空历史' })
+  const close = dialog.getByRole('button', { name: /^关\s*闭$/ })
+  const confirmDelete = page.getByRole('button', { name: '确认删除' })
+  await expect(row.getByRole('checkbox')).not.toBeChecked()
+  await entry.click()
+  await expect(output).toContainText('最近的记录')
+  expect(await dialog.locator('.ant-modal-body').evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
+  await dialog.locator('.ant-select').click()
+  await page.locator('.ant-select-item-option').filter({ hasText: '执行失败' }).click()
+  await expect(output).toContainText('失败的记录')
+  await remove.click()
+  await page.locator('.ant-modal-confirm').getByRole('button', { name: /^取\s*消$/ }).click()
+  await expect(output).toContainText('失败的记录')
+  await remove.click()
+  await confirmDelete.click()
+  await expect(dialog).toContainText('删除调试记录失败')
+  await expect(output).toContainText('失败的记录')
+  await remove.click()
+  await confirmDelete.click()
+  await expect(output).toContainText('最近的记录')
+  await page.evaluate(old => window.__e2eEmit('subagent:debug', { ...old, revision: 2 }), failed)
+  await dialog.getByRole('textbox', { name: '调试任务' }).fill('检查函数')
+  await dialog.getByRole('button', { name: '开始调试' }).click()
+  await expect(output).toContainText('正在调试')
+  await expect(remove).toHaveCount(0)
+  await clear.click()
+  await expect(page.locator('.ant-modal-confirm')).toContainText('已结束的 2 条调试记录')
+  await page.getByRole('button', { name: '确认清空' }).click()
+  await expect(clear).toHaveCount(0)
+  await expect(output).toContainText('正在调试')
+  await dialog.getByRole('button', { name: '取消调试' }).click()
+  await expect(output).toContainText('已停止')
+  await remove.click()
+  await confirmDelete.click()
+  await expect(output).toHaveCount(0)
+  await close.click()
+  await expect(row.getByRole('checkbox')).not.toBeChecked()
+  await page.getByRole('button', { name: '调试子代理 审阅者' }).click()
+  await expect(output).toContainText('其他子代理的记录')
+  await close.click()
+  if (!phone) {
+    await page.locator('.session-row-title').filter({ hasText: '另一段长对话' }).click()
+    await page.locator('.session-row-title').filter({ hasText: 'E2E 会话' }).click()
+  }
+  await entry.click()
+  await expect(dialog.getByRole('textbox', { name: '调试任务' })).toBeEditable()
+  await expect(output).toHaveCount(0)
+  const calls = await page.evaluate(() => window.__e2eCalls.filter(c => /^(SetSessionSubAgents|StartSubagentDebug|StopSubagentDebug|DeleteSubagentDebugRuns)$/.test(c.method)))
+  const deletion = (...ids: string[]) => ({ method: 'DeleteSubagentDebugRuns', args: [base.sessionId, base.agentId, ids] })
+  expect(calls).toEqual([
+    deletion('failed'), deletion('failed'),
+    { method: 'StartSubagentDebug', args: [base.sessionId, { agentId: 'a', prompt: '检查函数', files: [] }] },
+    deletion('latest', 'old'), { method: 'StopSubagentDebug', args: [base.sessionId, 'new'] }, deletion('new'),
   ])
 })

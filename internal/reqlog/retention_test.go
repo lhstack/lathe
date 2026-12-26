@@ -144,3 +144,17 @@ func checkLog(t *testing.T, dir, name string, want bool) {
 		t.Fatalf("%s: want present=%t, err=%v", name, want, err)
 	}
 }
+
+func TestDiagnosticsRetentionUsesDailyPrefix(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now()
+	old := dailyLog("diagnostics", now.AddDate(0, 0, -3))
+	current := dailyLog("diagnostics", now)
+	seedLog(t, dir, old)
+	seedLog(t, dir, current)
+	if err := pruneLogs(dir, now); err != nil {
+		t.Fatal(err)
+	}
+	checkLog(t, dir, old, false)
+	checkLog(t, dir, current, true)
+}

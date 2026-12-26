@@ -16,7 +16,7 @@ import { APPROVAL_LABELS } from './labels'
 import PersistentReasoningCard from './PersistentReasoningCard'
 import SessionPromptPicker from './SessionPromptPicker'
 import type { ProviderView } from '../api/backend'
-import { SessionExtras, TokenDetails } from './SessionExtras'
+import { SessionExtras, TokenDetails, useSessionPreferences } from './SessionExtras'
 
 interface Props {
   session: Session | null
@@ -49,6 +49,7 @@ export default function ContextPanel({
   children,
 }: Props) {
   const [approvals, setApprovals] = useState<ApprovalRecord[]>([])
+  const preferences = useSessionPreferences(session?.id, runtime?.preferences, onPromptChanged)
 
   useEffect(() => {
     if (!session) {
@@ -178,7 +179,7 @@ export default function ContextPanel({
           <span className="context-value">{workDirSourceLabel(runtime?.workDirSource)}</span>
         </div>
         {session && <SessionPromptPicker key={`prompt:${session.id}`} session={session} onChanged={onPromptChanged} />}
-        {session && runtime?.preferences ? <SessionExtras key={session.id} id={session.id} providers={providers} info={runtime} onChanged={onPromptChanged} /> : (
+        {session && runtime?.preferences ? <SessionExtras key={session.id} id={session.id} providers={providers} info={runtime} preferences={preferences} /> : (
         <div className="context-kv">
           <span>AGENTS.md</span>
           <span className="context-value">

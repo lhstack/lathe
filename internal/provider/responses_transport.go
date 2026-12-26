@@ -62,7 +62,7 @@ func (m *responsesModel) openSocket(ctx context.Context, req responses.ResponseN
 	if err != nil {
 		return responseEvents{}, err
 	}
-	m.logPrompt("WS", config.TransportWS, body)
+	m.prompt.write(ctx, "WS", "", body)
 	opening, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	conn, err := m.api.Connect(opening, responses.ResponseConnectionOptions{MaxBufferedBytes: 64 << 20, MaxBufferedEvents: 16384})

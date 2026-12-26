@@ -29,12 +29,14 @@ func (t *Tree) Kill() error {
 	return t.handle.kill()
 }
 
-// Close 释放树句柄（不终止进程）。
-func (t *Tree) Close() {
+// Close 释放树句柄。Windows 的最后一个 Job 句柄关闭时也会清理树内进程。
+func (t *Tree) Close() error {
 	if t == nil || t.handle.isZero() {
-		return
+		return nil
 	}
-	t.handle.close()
+	err := t.handle.close()
+	t.handle = treeHandle{}
+	return err
 }
 
 // AttachTree 在命令启动后把它的进程树纳入可终止管理。

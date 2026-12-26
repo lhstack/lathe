@@ -195,6 +195,7 @@ func (c *ToolCancels) Cancel(callID string) bool {
 		return false
 	}
 	// 与注销互斥，保证命中时取消信号先于结果结算。这里只发信号，不等工具退出。
+	delete(c.entries, callID)
 	cancel()
 	return true
 }

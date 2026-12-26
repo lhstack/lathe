@@ -204,7 +204,7 @@ func TestResponsesV4PersistentDeadline(t *testing.T) {
 	if msg, err := responseMessage(&result, true); msg != nil || !errors.Is(err, ErrResponsesReasoningDeadline) {
 		t.Fatalf("sync: %+v, %v", msg, err)
 	}
-	s := responseStream{persistent: true}
+	s := responseStream{clock: &testPersistentClock{}}
 	msg, done, err := s.consume(responses.ResponseStreamEventUnion{Type: "response.incomplete", Response: result})
 	if msg != nil || !done || !errors.Is(err, ErrResponsesReasoningDeadline) {
 		t.Fatalf("stream: %+v, %v, %v", msg, done, err)
@@ -221,7 +221,7 @@ func TestResponsesV4ReplayMixedPhases(t *testing.T) {
 	]}`), &result); err != nil {
 		t.Fatal(err)
 	}
-	s := responseStream{persistent: true, items: make(map[int64]responses.ResponseOutputItemUnion)}
+	s := responseStream{clock: &testPersistentClock{}, items: make(map[int64]responses.ResponseOutputItemUnion)}
 	for i, raw := range []string{
 		`{"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs_1","encrypted_content":"complete"}}`,
 		`{"type":"response.output_item.done","output_index":1,"item":{"type":"message","id":"m1","phase":"commentary"}}`,
@@ -247,7 +247,7 @@ func TestResponsesV4ReplayMixedPhases(t *testing.T) {
 		}
 	}
 	items, err := responseInput(msg, true)
-	if err != nil || len(items) != 4 {
+	if err != nil || len(items) != 3 {
 		t.Fatalf("replay count %d, %v", len(items), err)
 	}
 	raw, err := json.Marshal(items)
@@ -255,7 +255,7 @@ func TestResponsesV4ReplayMixedPhases(t *testing.T) {
 		t.Fatal(err)
 	}
 	replay := gjson.ParseBytes(raw)
-	for k, want := range map[string]string{"0.encrypted_content": "complete", "1.phase": "commentary", "1.content": "检查中", "2.type": "current_time_reminder", "3.phase": "final_answer", "3.content": "完成"} {
+	for k, want := range map[string]string{"0.encrypted_content": "complete", "1.phase": "commentary", "1.content": "检查中", "2.phase": "final_answer", "2.content": "完成"} {
 		if replay.Get(k).String() != want {
 			t.Errorf("missing replay field %s", k)
 		}

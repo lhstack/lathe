@@ -25,6 +25,9 @@ func newGeminiModel(ctx context.Context, creds Credentials) (model.ToolCallingCh
 	}
 	limit := creds.OutputBudget()
 	cfg := &gemini.Config{Client: client, Model: strings.TrimPrefix(creds.ModelName, "models/"), MaxTokens: &limit}
+	if format := creds.OutputSchema; format != nil {
+		cfg.ResponseJSONSchema = format.Schema
+	}
 	if creds.WebSearch {
 		cfg.EnableGoogleSearch = &genai.GoogleSearch{}
 	}

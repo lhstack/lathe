@@ -29,12 +29,6 @@ const (
 	ImportFailed = "failed"
 )
 
-// maxImportBytes 限制单个技能目录的体积。
-//
-// 技能包通常只有 SKILL.md 加少量脚本；一旦有人不小心挑了含 node_modules 的目录，
-// 没有上限就会把数据目录撑爆，而且模型也读不完。
-const maxImportBytes = 8 << 20
-
 // ImportResult 是单个技能目录的导入结果。
 type ImportResult struct {
 	// Name 是导入后的技能名；失败时可能是源目录名。
@@ -132,7 +126,6 @@ func importOne(target, source, dirName string) (ImportResult, bool) {
 
 // copyTree 递归复制目录，保留相对结构（技能包常带脚本与参考资料）。
 func copyTree(source, destination string) error {
-	var total int64
 	return filepath.Walk(source, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			return fmt.Errorf("读取 %s 失败：%w", path, err)
@@ -156,10 +149,6 @@ func copyTree(source, destination string) error {
 			return fmt.Errorf("%s 不是普通文件，技能包里不支持", relative)
 		}
 
-		total += info.Size()
-		if total > maxImportBytes {
-			return fmt.Errorf("技能目录超过 %d MiB，拒绝导入", maxImportBytes>>20)
-		}
 		if err := copyFile(path, targetPath); err != nil {
 			return err
 		}

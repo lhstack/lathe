@@ -39,6 +39,7 @@ type Credentials struct {
 	Comparisons *CacheComparisons
 	// Clock 仅绑定到本轮对话客户端，不能传给摘要、子代理或媒体请求。
 	Clock        PersistentClock
+	OutputSchema *OutputSchema // 仅用于要求原生结构化输出的独立请求。
 	Responses    config.ResponsesOptions
 	ProviderName string
 	BaseURL      string
@@ -192,6 +193,12 @@ func newOpenAIChatModel(ctx context.Context, creds Credentials) (model.ToolCalli
 		ExtraFields:     make(map[string]any),
 		HTTPClient:      modelHTTPClient(creds, creds.WebSearch, http.DefaultTransport),
 	}
+	if format := creds.OutputSchema; format != nil {
+		cfg.ResponseFormat = &openai.ChatCompletionResponseFormat{
+			Type:       "json_schema",
+			JSONSchema: &openai.ChatCompletionResponseFormatJSONSchema{Name: format.Name, JSONSchema: format.Schema, Strict: true},
+		}
+	}
 	if creds.PromptCacheKey != "" {
 		cfg.ExtraFields["prompt_cache_key"] = creds.PromptCacheKey
 	}
@@ -239,10 +246,12 @@ func newAnthropicModel(ctx context.Context, creds Credentials) (model.ToolCallin
 		cfg.BaseURL = &baseURL
 	}
 	cfg.HTTPClient = modelHTTPClient(creds, creds.WebSearch, anthropicModelTransport{})
+	if format := creds.OutputSchema; format != nil {
+		cfg.ResponseFormat = &claudemodel.ResponseFormat{Schema: format.Schema}
+	}
 	if level != "" && level != config.ReasoningNone {
-		cfg.AdditionalRequestFields = map[string]any{
-			"output_config": map[string]any{"effort": level},
-		}
+		// 只写 effort 子键，不能覆盖 SDK 写入的 output_config.format。
+		cfg.AdditionalRequestFields = map[string]any{"output_config.effort": level}
 	}
 
 	cm, err := claudemodel.NewChatModel(ctx, cfg)

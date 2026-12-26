@@ -1654,6 +1654,34 @@ func TestCancelToolRejectsEmptyCallID(t *testing.T) {
 	}
 }
 
+func TestStopOnlyAcceptsActiveTurn(t *testing.T) {
+	s, _, _, _ := newTestService(t)
+	if err := s.Stop("s1"); err == nil {
+		t.Fatal("accepted a missing turn")
+	}
+	ctx, finish, err := s.beginRun(t.Context(), "s1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Stop("s1"); err != nil || ctx.Err() != context.Canceled || !s.takeStopped("s1") {
+		t.Fatalf("stop: %v, context: %v", err, ctx.Err())
+	}
+	unregister := s.cancelsFor("s1").Register("late", func() { t.Fatal("late cancel") })
+	if s.Stop("s1") == nil || s.CancelTool("s1", "late") == nil {
+		t.Fatal("accepted a second stop or a late tool cancellation")
+	}
+	unregister()
+	finish()
+	ctx, finish, err = s.beginRun(t.Context(), "s1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer finish()
+	if s.takeStopped("s1") || s.Stop("s1") == nil || ctx.Err() != nil {
+		t.Fatal("stop changed a finalized turn")
+	}
+}
+
 // cancelEventRecorder 记录事件载荷，用于断言取消快照的状态字段。
 type cancelEventRecorder struct {
 	mu     sync.Mutex
@@ -1705,6 +1733,9 @@ func TestCancelToolHitsRunningCall(t *testing.T) {
 	case <-hit:
 	default:
 		t.Fatal("取消没有触发登记的 cancel 函数")
+	}
+	if service.CancelTool("s1", "call_x") == nil {
+		t.Fatal("单次调用在注销之前也只能取消一次")
 	}
 	// 注销后同一个 callID 不能再被命中：否则界面点旧卡片会取消到已结束的调用。
 	unregister()

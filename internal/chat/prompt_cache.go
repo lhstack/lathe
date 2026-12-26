@@ -14,7 +14,6 @@ import (
 
 	"lathe/internal/agent"
 	"lathe/internal/config"
-	"lathe/internal/events"
 	"lathe/internal/provider"
 	"lathe/internal/store"
 )
@@ -49,12 +48,16 @@ func (s *Service) resolveTurnModel(ctx context.Context, session store.Session, r
 	return &turnModel{creds: creds, model: selected}, nil
 }
 
+func usesClientClock(creds provider.Credentials) bool {
+	return creds.Protocol == config.ProtocolOpenAIResponses && creds.Reasoning == config.ReasoningPersistent && creds.ProviderName != provider.MockProviderName
+}
+
 func (s *Service) initTurnModel(ctx context.Context, sessionID string, turn *turnModel) error {
 	// 时钟只交给主客户端。保留干净的凭据，供独立的托管媒体请求复用。
 	clientCreds := turn.creds
 	var clock *reasoningClock
-	if clientCreds.Protocol == config.ProtocolOpenAIResponses && clientCreds.Reasoning == config.ReasoningPersistent && clientCreds.ProviderName != provider.MockProviderName {
-		clock = &reasoningClock{service: s, state: events.PersistentReasoning{SessionID: sessionID}}
+	if usesClientClock(clientCreds) {
+		clock = newReasoningClock(s, sessionID)
 		clientCreds.Clock = clock
 	}
 	client, err := s.newSessionModel(ctx, clientCreds, sessionID, "chat")

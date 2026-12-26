@@ -214,3 +214,45 @@ func TestContextLogWritesFunctionToolNames(t *testing.T) {
 		t.Fatalf("function tool names were not persisted: %+v", entry.Input)
 	}
 }
+
+func TestDiagnosticsLogWritesSafeJSONL(t *testing.T) {
+	dir := t.TempDir()
+	logger := New(dir)
+	logger.WriteDiagnostic(DiagnosticEntry{
+		Kind:         "command",
+		Phase:        "exit",
+		SessionID:    "session-1",
+		TurnSeq:      7,
+		ToolCallID:   "PRIVATE-untrusted-call-id",
+		RequestID:    "request-1",
+		Outcome:      "success",
+		DurationMs:   12,
+		TreeAttached: new(true),
+		ExitCode:     new(0),
+	})
+
+	files, err := filepath.Glob(filepath.Join(dir, "diagnostics-*.log"))
+	if err != nil || len(files) != 1 {
+		t.Fatalf("diagnostics files: %v, %v", files, err)
+	}
+	raw, err := os.ReadFile(files[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var entry DiagnosticEntry
+	if err := json.Unmarshal(raw, &entry); err != nil {
+		t.Fatalf("diagnostics is not JSON: %v", err)
+	}
+	if entry.Kind != "command" || entry.Phase != "exit" || entry.RequestID != "request-1" {
+		t.Fatalf("unexpected diagnostics entry: %+v", entry)
+	}
+	if entry.ExitCode == nil || *entry.ExitCode != 0 || entry.ToolCallID == "" || strings.Contains(string(raw), "PRIVATE-") || strings.Contains(string(raw), "commandBody") || strings.Contains(string(raw), "output") {
+		t.Fatalf("diagnostics contains forbidden payload fields: %s", raw)
+	}
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(files[0])
+		if err != nil || info.Mode().Perm() != 0o600 {
+			t.Fatalf("diagnostics permissions: %v, %v", info, err)
+		}
+	}
+}

@@ -796,7 +796,7 @@ func (a *App) SessionRunState(sessionID string) (SessionRunState, error) {
 	}, nil
 }
 
-// RenewPersistentReasoning 登记本轮下一次工具续调的 24 小时续期请求。
+// RenewPersistentReasoning 核对执行轮和旧截止点，立即刷新本轮的本地 24 小时预算。
 func (a *App) RenewPersistentReasoning(sessionID string, runID uint64, deadline string) error {
 	service, err := a.chatService()
 	if err != nil {
@@ -881,8 +881,7 @@ func (a *App) StopMessage(sessionID string) error {
 	if err != nil {
 		return err
 	}
-	service.Stop(sessionID)
-	return nil
+	return service.Stop(sessionID)
 }
 
 // CancelToolCall 单独取消本轮里的一次工具调用，回合本身继续跑。
@@ -1169,6 +1168,14 @@ func (a *App) StopSubagentDebug(sessionID, id string) error {
 		return err
 	}
 	return service.StopSubagentDebug(a.ctx, sessionID, id)
+}
+
+func (a *App) DeleteSubagentDebugRuns(sessionID, agentID string, ids []string) ([]events.Subagent, error) {
+	service, err := a.chatService()
+	if err != nil {
+		return nil, err
+	}
+	return service.DeleteSubagentDebugRuns(a.ctx, sessionID, agentID, ids)
 }
 
 // BackgroundTasks 返回会话工作目录下的后台命令任务。

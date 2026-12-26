@@ -3793,6 +3793,33 @@ for (const [transport, theme] of [['wails', 'light'], ['web', 'dark']] as const)
   })
 }
 
+test('desktop terminal copies selection without interrupt even on clipboard failure', async ({ page }) => {
+  await openApp(page, { width: 1366, height: 860 }, 'wails')
+  await page.evaluate(() => {
+    window.__e2eHandlers.StartTerminal = async () => ({ id: 't', shellId: 'bash', workDir: '/tmp', offset: 8, output: 'SELECTME' })
+    window.__e2eHandlers.PollTerminal = () => new Promise(() => {})
+    window.__e2eHandlers.WriteTerminal = async () => {}
+    window.runtime!.ClipboardSetText = async text => {
+      window.__e2eCalls.push({ method: 'ClipboardSetText', args: [text] })
+      return true
+    }
+  })
+  await page.getByRole('button', { name: '终端', exact: true }).click()
+  const row = page.locator('.terminal-host .xterm-rows > div').first()
+  await expect(row).toContainText('SELECTME')
+  await row.dblclick({ position: { x: 12, y: 6 }, force: true })
+  await page.keyboard.press('Control+c')
+  const calls = (method: string) => page.evaluate(m => window.__e2eCalls.filter(c => c.method === m).map(c => c.args), method)
+  await expect.poll(() => calls('ClipboardSetText')).toEqual([['SELECTME']])
+  await page.evaluate(() => { window.runtime!.ClipboardSetText = async () => false })
+  await page.keyboard.press('Control+c')
+  await expect(page.locator('.ant-message')).toContainText('复制终端选区失败')
+  expect(await calls('WriteTerminal')).toEqual([])
+  await page.locator('.terminal-host .xterm-screen').click()
+  await page.keyboard.press('Control+c')
+  await expect.poll(() => calls('WriteTerminal')).toEqual([['t', '\x03']])
+})
+
 test('web terminal copies selection, preserves interrupt, pastes once and drops scrollback', async ({ page }) => {
   await openApp(page, { width: 1366, height: 860 }, 'web')
   await page.evaluate(() => {

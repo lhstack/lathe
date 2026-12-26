@@ -1,105 +1,112 @@
 package provider
 
 import (
+	"fmt"
 	"time"
 
 	"github.com/cloudwego/eino/schema"
 	"github.com/openai/openai-go/v4/packages/param"
 	"github.com/openai/openai-go/v4/responses"
 
-	"lathe/internal/store"
+	"lathe/internal/config"
 )
 
-// PersistentClock 只属于一次主回合。Complete 标明主模型是否发起了工具批次；
-// Begin 按该次执行的进度决定是否续期，不从可能已压缩的输入或历史工具推断。
+// TurnTime 由主回合一次读时产生，避免刷新时提示的当前时间和截止点不一致。
+type TurnTime struct {
+	Current, Deadline time.Time
+}
+
+// PersistentClock 仅由持续推理的主客户端持有，时间预算由该执行轮计算。
 type PersistentClock interface {
-	Begin() bool
-	Observe(deadline, reason string)
+	Begin() (TurnTime, error)
 	Complete(hasTools bool)
 }
 
-const persistentDeadline = "24h"
+// 内部使用普通函数名接入 ADK 工具、审批、取消和回放，协议层才拆分命名空间。
+const (
+	ClockTimeTool  = "clock_curr_time"
+	ClockSleepTool = "clock_sleep"
+)
 
-func renewalItem(id string) responses.ResponseMediaInputItemUnionParam {
-	update := &responses.ResponseConfigurationUpdateItemParam{}
-	update.Reasoning.Experimental.Persistent.Deadline = persistentDeadline
-	if id != "" {
-		update.ID = param.NewOpt(id)
+func (m *responsesModel) addTimeBudget(req *responses.ResponseNewParams) error {
+	if m.effort != config.ReasoningPersistent || m.deepSeek {
+		return fmt.Errorf("provider: 本地时钟只用于 OpenAI Responses 持续推理")
 	}
-	return responses.ResponseMediaInputItemUnionParam{OfResponseInputItemUnion: &responses.ResponseInputItemUnionParam{OfConfigurationUpdate: update}}
+	budget, err := m.clock.Begin()
+	if err != nil {
+		return fmt.Errorf("provider: 读取本轮时间预算失败: %w", err)
+	}
+	// 只加入当前请求副本，不写历史，不打断工具与结果的配对。
+	text := budget.reminder()
+	role := responses.EasyInputMessageRoleDeveloper
+	if m.options.InstructionMode == config.InstructionCompat {
+		text, role = InstructionPrefix+text, responses.EasyInputMessageRoleUser
+	}
+	item := responses.ResponseInputItemParamOfMessage(text, role)
+	req.Input.OfMediaInputItemList = append(req.Input.OfMediaInputItemList, responses.ResponseMediaInputItemUnionParam{OfResponseInputItemUnion: &item})
+	return nil
 }
 
-// 当前请求的更新总在输入末尾，历史中已确认的更新后面还有对应的服务端输出。
-type responseClock struct {
-	observer PersistentClock
-	renewing bool
+const UTCClockFormat = "2006-01-02 15:04:05 UTC"
+
+func (b TurnTime) reminder() string {
+	return "The task deadline is " + b.Deadline.UTC().Format(UTCClockFormat) + ".\n<current_time_reminder>It is " + b.Current.UTC().Format(UTCClockFormat) + ".</current_time_reminder>"
 }
 
-func (m *responsesModel) requestClock(req responses.ResponseNewParams) responseClock {
-	items := req.Input.OfMediaInputItemList
-	if m.clock == nil || len(items) == 0 || req.Reasoning.Experimental.Persistent.Deadline == "" {
-		return responseClock{}
-	}
-	last := items[len(items)-1].OfResponseInputItemUnion
-	return responseClock{observer: m.clock, renewing: last != nil && last.OfConfigurationUpdate != nil}
+// TimeReminderSample 供上下文预检估算固定格式的额外消息，不读时、不改变预算。
+func TimeReminderSample() string {
+	return TurnTime{}.reminder()
 }
 
-func (c responseClock) observe(item responses.ResponseOutputItemUnion) bool {
-	if c.observer == nil || item.Type != "reasoning_deadline" {
-		return false
-	}
-	switch item.Reason {
-	case "activated", "turn_start", "updated":
+func clockWireName(name string) (string, bool) {
+	switch name {
+	case ClockTimeTool:
+		return "curr_time", true
+	case ClockSleepTool:
+		return "sleep", true
 	default:
-		return false
+		return name, false
 	}
-	if _, err := time.Parse(time.RFC3339, item.Deadline); err != nil {
-		return false
-	}
-	c.observer.Observe(item.Deadline, item.Reason)
-	return item.Reason == "updated"
 }
 
-func (c responseClock) message(result *responses.Response, persistent, streamed bool) (*schema.Message, error) {
-	var confirmed bool
-	var updateID string
-	if c.observer != nil && result != nil {
-		for _, item := range result.Output {
-			if c.observe(item) {
-				confirmed = true
-			}
-			if c.renewing && item.Type == "configuration_update" && item.AsConfigurationUpdate().Reasoning.Experimental.Persistent.Deadline == persistentDeadline {
-				updateID = item.ID
-			}
+func clockFunction(name, description string, parameters map[string]any) responses.NamespaceToolToolUnionParam {
+	fn := &responses.NamespaceToolToolFunctionParam{
+		Name: name, Description: param.NewOpt(description), Strict: param.NewOpt(false), Parameters: parameters,
+	}
+	if name == "curr_time" {
+		fn.OutputSchema = map[string]any{"type": "object", "required": []string{"current_time"}, "additionalProperties": false,
+			"properties": map[string]any{"current_time": map[string]any{"type": "string", "description": "YYYY-MM-DD HH:MM:SS UTC"}}}
+	}
+	return responses.NamespaceToolToolUnionParam{OfFunction: fn}
+}
+
+func localFunctionName(namespace, name string, persistent bool) (string, error) {
+	if namespace == "" {
+		if _, reserved := clockWireName(name); reserved {
+			return "", fmt.Errorf("provider: Responses 时钟调用缺少 clock 命名空间")
+		}
+		return name, nil
+	}
+	if namespace == "clock" && persistent {
+		switch name {
+		case "curr_time":
+			return ClockTimeTool, nil
+		case "sleep":
+			return ClockSleepTool, nil
 		}
 	}
-	msg, err := responseMessage(result, persistent)
-	if err != nil || c.observer == nil {
+	// 不把未注册的命名空间剥掉后派发给同名本地工具。
+	return "", fmt.Errorf("provider: Responses 未注册的命名空间工具 %q.%q", namespace, name)
+}
+
+func clockMessage(result *responses.Response, clock PersistentClock, streamed bool) (*schema.Message, error) {
+	msg, err := responseMessage(result, clock != nil)
+	if err != nil || clock == nil {
 		return msg, err
-	}
-	if c.renewing && confirmed {
-		recordRenewal(msg, updateID)
 	}
 	// 兼容仅在 delta 里给出文字的响应；真正的空流仍属于同一请求的重试。
 	if streamed || hasModelStreamOutput(msg) {
-		c.observer.Complete(len(msg.ToolCalls) != 0)
+		clock.Complete(len(msg.ToolCalls) != 0)
 	}
 	return msg, nil
-}
-
-// store=false：把确认过的输入变更放在本次输出之前，随同工具元数据或尾段一起
-// 存取。未获确认的请求不能在下次工具调用或下一轮中被悄悄再提交。
-func recordRenewal(msg *schema.Message, id string) {
-	prefix := []store.ResponseReasoningItem{{Type: "configuration_update", ID: id}}
-	if len(msg.ToolCalls) == 0 {
-		msg.Extra[responseTailKey] = append(prefix, ResponseTail(msg)...)
-		return
-	}
-	call := &msg.ToolCalls[0]
-	meta, _ := call.Extra[responseReplayKey].(store.ToolReplay)
-	meta.Reasoning = append(prefix, meta.Reasoning...)
-	if call.Extra == nil {
-		call.Extra = make(map[string]any)
-	}
-	call.Extra[responseReplayKey] = meta
 }

@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { Button, Input, Space } from 'antd'
+import { Button, Input } from 'antd'
 import { CaretDownOutlined, CaretRightOutlined, QuestionCircleOutlined } from '@ant-design/icons'
 import type { AskPayload } from '../api/events'
 
@@ -57,6 +57,12 @@ function AskCard({
 }) {
   const [custom, setCustom] = useState('')
   const options = request.options ?? []
+  const [selected, setSelected] = useState<string[]>([])
+  const answers = options.filter(option => selected.includes(option))
+  if (custom.trim()) answers.push(custom.trim())
+  const answer = request.multiple && answers.length ? JSON.stringify(answers) : custom.trim()
+  const toggle = (option: string) => setSelected(prev => prev.includes(option)
+    ? prev.filter(item => item !== option) : [...prev, option])
   const [sending, setSending] = useState(false)
   const submit = async (answer: string) => {
     if (sending || !answer.trim()) return
@@ -72,7 +78,7 @@ function AskCard({
     <div className="ask-inline">
       <div className="ask-head">
         <span className="ask-question">{request.question}</span>
-        <Button type="text" size="small" disabled={sending} onClick={() => void submit('用户跳过此回答')}>跳过</Button>
+        {request.multiple && <span>可多选</span>}
       </div>
       {options.length > 0 && (
         <div className="ask-options">
@@ -82,28 +88,30 @@ function AskCard({
               type="button"
               className="ask-option"
               disabled={sending}
-              onClick={() => void submit(option)}
+              aria-pressed={request.multiple ? selected.includes(option) : undefined}
+              onClick={() => request.multiple ? toggle(option) : void submit(option)}
             >
               {option}
             </button>
           ))}
         </div>
       )}
-      <Space.Compact style={{ width: '100%' }}>
-        <Input.TextArea
-          autoSize={{ minRows: 1, maxRows: 4 }}
-          placeholder={options.length ? '或者输入自己的答案…' : '输入你的回答'}
-          value={custom}
-          disabled={sending}
-          onChange={e => setCustom(e.target.value)}
-          onPressEnter={e => {
-            if (e.shiftKey || e.nativeEvent.isComposing || e.keyCode === 229) return
-            e.preventDefault()
-            void submit(custom)
-          }}
-        />
-        <Button type="primary" disabled={sending || !custom.trim()} onClick={() => void submit(custom)}>回答</Button>
-      </Space.Compact>
+      <Input.TextArea
+        autoSize={{ minRows: 1, maxRows: 4 }}
+        placeholder={request.multiple ? '可补充自己的答案…' : options.length ? '或者输入自己的答案…' : '输入你的回答'}
+        value={custom}
+        disabled={sending}
+        onChange={e => setCustom(e.target.value)}
+        onPressEnter={e => {
+          if (e.shiftKey || e.nativeEvent.isComposing || e.keyCode === 229) return
+          e.preventDefault()
+          void submit(answer)
+        }}
+      />
+      <div className="ask-actions">
+        <Button type="text" autoInsertSpace={false} disabled={sending} onClick={() => void submit('用户跳过此回答')}>跳过</Button>
+        <Button type="primary" autoInsertSpace={false} disabled={sending || !answer} onClick={() => void submit(answer)}>回答</Button>
+      </div>
     </div>
   )
 }

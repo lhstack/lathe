@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 
@@ -64,25 +65,26 @@ type Task struct {
 }
 
 type task struct {
-	mu       sync.Mutex
-	id       string
-	origin   string
-	command  string
-	workDir  string
-	shellID  string
-	status   string
-	code     int
-	start    time.Time
-	end      time.Time
-	output   []byte
-	revision uint64
-	changed  chan struct{}
-	done     chan struct{}
-	cancel   context.CancelFunc
-	// 任务发布后，tree 的使用、关闭和置空都必须持有 mu。
-	tree          *winproc.Tree
-	treeError     error
+	mu         sync.Mutex
+	id         string
+	origin     string
+	command    string
+	workDir    string
+	shellID    string
+	status     string
+	code       int
+	start      time.Time
+	end        time.Time
+	output     []byte
+	revision   uint64
+	changed    chan struct{}
+	done       chan struct{}
+	stopSignal chan struct{}
+	// 发布后由 stop 持锁使用；wait 持锁移交给收尾路径，避免关闭后重复树杀。
+	tree          *winproc.Command
+	stopErr       error
 	stopRequested bool
+	report        func(Diagnostic)
 	manualStop    bool
 }
 
@@ -98,7 +100,7 @@ func (t *task) snapshot() Task {
 		ManualStop: t.status == StatusStopped && t.manualStop,
 		Status:     t.status,
 		ExitCode:   t.code,
-		Output:     string(t.output),
+		Output:     strings.ToValidUTF8(string(t.output), "\uFFFD"),
 	}
 	if !t.start.IsZero() {
 		out.StartedAt = t.start.UnixMilli()
@@ -113,9 +115,15 @@ func (t *task) snapshot() Task {
 func (t *task) Write(chunk []byte) (int, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.status != StatusRunning {
+		return len(chunk), nil
+	}
 	t.output = append(t.output, chunk...)
 	if len(t.output) > maxOutputBytes {
 		t.output = t.output[len(t.output)-maxOutputBytes:]
+		for len(t.output) > 0 && !utf8.RuneStart(t.output[0]) {
+			t.output = t.output[1:]
+		}
 	}
 	t.revision++
 	select {
@@ -159,6 +167,24 @@ func (m *Manager) StartWithNotify(ctx context.Context, workDir, shellID, command
 }
 
 func (m *Manager) StartForOrigin(ctx context.Context, workDir, shellID, command, origin string, notify func(Task)) (Task, error) {
+	return m.StartWithOptions(ctx, workDir, shellID, command, StartOptions{Origin: origin, Notify: notify})
+}
+
+// Diagnostic 不包含 Task，避免任何命令、路径、输出进入诊断回调。
+type Diagnostic struct {
+	ID, Phase, Outcome, ErrorCode string
+	Duration                      time.Duration
+	ExitCode                      int
+	TreeAttached                  bool
+}
+
+type StartOptions struct {
+	Origin string
+	Notify func(Task)
+	Report func(Diagnostic)
+}
+
+func (m *Manager) StartWithOptions(ctx context.Context, workDir, shellID, command string, opts StartOptions) (Task, error) {
 	command = strings.TrimSpace(command)
 	if command == "" {
 		return Task{}, errors.New("process: command is required")
@@ -173,35 +199,29 @@ func (m *Manager) StartForOrigin(ctx context.Context, workDir, shellID, command,
 		return Task{}, err
 	}
 
-	// 后台任务不跟随单轮取消：用户停止某轮对话不应连带杀掉整条构建。
-	runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
-
-	cmd := exec.CommandContext(runCtx, invocation.Program, invocation.Args...)
-	// 与 tools.runShell 一致：宿主是无控制台的 GUI 程序，
-	// 子进程必须显式禁掉控制台窗口，否则后台任务会弹出黑框。
-	winproc.Hide(cmd)
-	if workDir != "" {
-		cmd.Dir = workDir
+	// 移交前仍须尊重本轮取消；启动后只接受独立任务的停止信号。
+	if err := ctx.Err(); err != nil {
+		return Task{}, err
 	}
-	// 必须在 Start 之前设好进程组（Unix）：启动后再设会漏掉已派生的孙进程。
-	winproc.SetProcessGroup(cmd)
-	// Wait 先回收直接子进程，孙进程即使保留写端也只允许有限的尾部排空时间。
-	t := &task{id: uuid.NewString(), command: command, origin: origin, workDir: workDir, shellID: option.ID, status: StatusRunning, start: time.Now(), done: make(chan struct{}), cancel: cancel}
+	cmd := exec.Command(invocation.Program, invocation.Args...)
+	cmd.Dir = workDir
+	t := &task{id: uuid.NewString(), command: command, origin: opts.Origin, workDir: workDir, shellID: option.ID,
+		status: StatusRunning, start: time.Now(), done: make(chan struct{}), stopSignal: make(chan struct{}), report: opts.Report}
 	if m.observe != nil {
 		t.changed = make(chan struct{}, 1)
 	}
-	cmd.Stdout, cmd.Stderr = t, t
-	cmd.WaitDelay = 300 * time.Millisecond
-	if err := cmd.Start(); err != nil {
-		cancel()
+	t.diagnose("start", "starting", "", 0, false)
+	t.tree, err = winproc.StartCommand(cmd, t)
+	if err != nil {
+		code := "process_start_failed"
+		if errors.Is(err, winproc.ErrTreeBind) {
+			code = "process_tree_bind_failed"
+			t.diagnose("tree_bind", StatusFailed, code, -1, false)
+		}
+		t.diagnose("exit", StatusFailed, code, -1, false)
 		return Task{}, fmt.Errorf("process: start command: %w", err)
 	}
-	// 启动后立刻纳入进程树管理，理由同上。
-	// 拿不到作业句柄不是启动失败：命令已在跑，停在启动前反而让用户无从回收。
-	// 但必须记下来，否则超时只会杀掉直接子进程，留下占着端口的子孙。
-	tree, treeErr := winproc.AttachTree(cmd)
-
-	t.tree, t.treeError = tree, treeErr
+	t.diagnose("tree_bind", "ok", "", 0, true)
 	m.mu.Lock()
 	m.tasks[t.id] = t
 	m.order = append(m.order, t.id)
@@ -215,43 +235,70 @@ func (m *Manager) StartForOrigin(ctx context.Context, workDir, shellID, command,
 		m.observe(started)
 		go t.observeOutput(m.observe, started.Revision)
 	}
-	go func() {
-		err := cmd.Wait()
-		if errors.Is(err, exec.ErrWaitDelay) && cmd.ProcessState.Success() {
-			err = nil
-		}
-		cancel()
-		// 与 stop 互斥：关闭句柄和发布终态必须是同一个临界区。
-		t.mu.Lock()
-		if t.tree != nil {
-			if !t.stopRequested {
-				_ = t.tree.Kill()
-			}
-			t.tree.Close()
-			t.tree = nil
-		}
-		t.end = time.Now()
-		t.status = StatusOK
-		if err != nil {
-			t.status = StatusFailed
-			t.code = cmd.ProcessState.ExitCode()
-		}
-		if t.stopRequested {
-			t.status = StatusStopped
-		}
-		t.revision++
-		t.mu.Unlock()
-		close(t.done)
-		finished := t.snapshot()
-		if m.observe != nil {
-			m.observe(finished)
-		}
-		if notify != nil {
-			notify(finished)
-		}
-	}()
+	go t.wait(m.observe, opts.Notify)
 
 	return started, nil
+}
+
+func (t *task) wait(observe, notify func(Task)) {
+	cmd := t.tree
+	t.diagnose("wait", "waiting", "", 0, true)
+	var exit winproc.Exit
+	select {
+	case exit = <-cmd.Done():
+	case <-t.stopSignal:
+		exit = cmd.WaitKilled()
+	}
+	// 排空管道时 Write 也需要 mu，先撤下句柄，后续不能再接受停止。
+	t.mu.Lock()
+	t.tree = nil
+	stopped, cleanup := t.stopRequested, t.stopErr
+	t.mu.Unlock()
+	if stopped {
+		t.diagnose("cancel", "requested", "", 0, true)
+	} else {
+		cleanup = cmd.Kill()
+	}
+	cleanup = errors.Join(cleanup, cmd.Close())
+	status, code := StatusOK, ""
+	switch {
+	case errors.Is(exit.Err, winproc.ErrWaitTimeout):
+		status, code = StatusFailed, "wait_timeout"
+		cleanup = errors.Join(cleanup, exit.Err)
+	case cleanup != nil:
+		status, code = StatusFailed, "process_cleanup_failed"
+	case stopped:
+		status = StatusStopped
+	case exit.Err != nil:
+		status, code = StatusFailed, "exit_status"
+	}
+	if cleanup != nil {
+		t.diagnose("tree_cleanup", "failed", code, exit.Code, true)
+		_, _ = t.Write([]byte("\n[后台命令清理失败：" + cleanup.Error() + "]"))
+	} else {
+		t.diagnose("tree_cleanup", "ok", "", exit.Code, true)
+	}
+	t.mu.Lock()
+	t.status, t.code, t.end = status, exit.Code, time.Now()
+	t.revision++
+	t.mu.Unlock()
+	// 已经不需要持有会话的日志回调。历史任务只保留快照。
+	t.diagnose("exit", status, code, exit.Code, true)
+	t.report = nil
+	close(t.done)
+	finished := t.snapshot()
+	if observe != nil {
+		observe(finished)
+	}
+	if notify != nil {
+		notify(finished)
+	}
+}
+
+func (t *task) diagnose(phase, outcome, code string, exit int, attached bool) {
+	if t.report != nil {
+		t.report(Diagnostic{ID: t.id, Phase: phase, Outcome: outcome, ErrorCode: code, Duration: time.Since(t.start), ExitCode: exit, TreeAttached: attached})
+	}
 }
 
 // 管道只发非阻塞变更信号。合并高频写入，静默时不启动定时器。
@@ -379,7 +426,7 @@ func (m *Manager) Stop(id string) error {
 }
 
 // RequestStop 在同一次加锁中判断任务是否已结束并发出停止请求。
-// 返回 false, nil 表示任务已经结束，不需要停止。
+// 返回 false, nil 表示已结束、正在收尾或已经请求停止。
 func (m *Manager) RequestStop(id string) (bool, error) {
 	item, err := m.get(id)
 	if err != nil {
@@ -401,26 +448,15 @@ func (m *Manager) StopByUser(id string) (bool, error) {
 func (t *task) stop(manual bool) (bool, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.status != StatusRunning {
+	if t.status != StatusRunning || t.stopRequested || t.tree == nil || t.tree.Exited() {
 		return false, nil
 	}
-	if t.stopRequested {
-		return false, nil
-	}
-	// 先终止整组，再通知 CommandContext，防止它提前结束组长。
-	if !manual {
-		defer t.cancel()
-	}
-	if t.treeError != nil {
-		return false, fmt.Errorf("process: 终止命令时拿不到进程树句柄，可能留下子进程：%w", t.treeError)
-	}
-	if err := t.tree.Kill(); err != nil {
-		return false, err
-	}
+	t.stopErr = t.tree.Kill()
 	t.stopRequested = true
 	t.manualStop = manual
-	if manual {
-		t.cancel()
+	close(t.stopSignal)
+	if t.stopErr != nil {
+		return false, t.stopErr
 	}
 	return true, nil
 }
@@ -441,5 +477,23 @@ func (m *Manager) StopOrigin(origin string) {
 	for _, item := range items {
 		// 退出时尽力清理所有运行中的任务，已完成的任务不会再碰句柄。
 		_, _ = item.stop(false)
+	}
+}
+
+// WaitForCleanup 在宿主退出预算内等待已登记命令释放管道和树句柄。
+// 不能持有 manager 锁等待，结束回调可能重新读取任务列表。
+func (m *Manager) WaitForCleanup(ctx context.Context) {
+	m.mu.Lock()
+	finished := make([]<-chan struct{}, 0, len(m.tasks))
+	for _, item := range m.tasks {
+		finished = append(finished, item.done)
+	}
+	m.mu.Unlock()
+	for _, done := range finished {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return
+		}
 	}
 }

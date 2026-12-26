@@ -18,6 +18,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"gopkg.in/yaml.v3"
 )
 
 // FileName 是技能入口文件名。
@@ -160,10 +162,10 @@ func parseFile(path, dirName, scope string) (*Skill, error) {
 
 // splitFrontMatter 拆出 frontmatter 里的 name/description 与正文。
 //
-// 只认最简单的 key: value 形式：技能的 frontmatter 惯例就这么写，
-// 引入完整 YAML 解析器对这两个字段没有必要。
+// frontmatter 使用 YAML 语法，支持 block scalar（例如 description: |）。
+// 未闭合的 frontmatter 仍按整篇正文处理，避免因为格式错误静默丢失内容。
 func splitFrontMatter(raw string) (name, description, body string) {
-	text := strings.TrimPrefix(raw, "\ufeff")
+	text := strings.TrimPrefix(strings.ReplaceAll(raw, "\r\n", "\n"), "\ufeff")
 	lines := strings.Split(text, "\n")
 	if len(lines) == 0 || strings.TrimSpace(lines[0]) != "---" {
 		return "", "", text
@@ -171,16 +173,27 @@ func splitFrontMatter(raw string) (name, description, body string) {
 
 	end := -1
 	for i := 1; i < len(lines); i++ {
-		if strings.TrimSpace(lines[i]) == "---" {
+		// 块标量内缩进的 --- 是描述的一部分，不是 frontmatter 结束符。
+		if strings.TrimRight(lines[i], " \t") == "---" {
 			end = i
 			break
 		}
 	}
 	if end < 0 {
-		// 没有闭合的 frontmatter：整篇当作正文，不静默丢弃内容。
 		return "", "", text
 	}
 
+	var frontMatter struct {
+		Name        string `yaml:"name"`
+		Description string `yaml:"description"`
+	}
+	front := strings.Join(lines[1:end], "\n")
+	if err := yaml.Unmarshal([]byte(front), &frontMatter); err == nil {
+		return frontMatter.Name, frontMatter.Description, strings.Join(lines[end+1:], "\n")
+	}
+
+	// 兼容历史上只按 key: value 读取的简单格式。格式不完整时仍保留
+	// frontmatter 边界和正文，不因为元数据解析失败而丢掉技能正文。
 	for _, line := range lines[1:end] {
 		key, value, ok := strings.Cut(line, ":")
 		if !ok {

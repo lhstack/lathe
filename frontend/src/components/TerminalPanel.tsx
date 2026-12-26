@@ -49,10 +49,24 @@ export default function TerminalPanel() {
     if (host.current) terminal.open(host.current)
 
     let active = true
-    if (isWeb) terminal.attachCustomKeyEventHandler(event => {
+    const copyDesktopSelection = async (text: string) => {
+      try {
+        if (!await window.runtime?.ClipboardSetText(text)) throw new Error('系统剪贴板写入失败')
+      } catch (err) {
+        if (active) message.error(actionError('复制终端选区失败', err))
+      }
+    }
+    terminal.attachCustomKeyEventHandler(event => {
       if (event.type !== 'keydown' || event.altKey || !(event.ctrlKey || event.metaKey)) return true
       const key = event.key.toLowerCase()
       const copy = key === 'c' && terminal.hasSelection()
+      if (!isWeb) {
+        if (!copy || !event.ctrlKey || event.metaKey) return true
+        // 拦截必须同步完成，剪贴板失败也不能把 Ctrl+C 送给前台进程。
+        event.preventDefault()
+        void copyDesktopSelection(terminal.getSelection())
+        return false
+      }
       if (!copy && key !== 'v') return true
       const clipboard = navigator.clipboard
       // 非安全上下文由浏览器原生 copy/paste 事件交给 xterm，不能把 Ctrl+V 作为控制字节发送。

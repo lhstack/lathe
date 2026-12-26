@@ -63,6 +63,9 @@ func TestResponsesV4VideoPersistentCacheAndUsage(t *testing.T) {
 		}
 		if req.Get(`tools.#(type=="video_read")`).Exists() {
 			reads.Add(1)
+			if req.Get(`tools.#(name=="clock")`).Exists() || strings.Contains(string(body), "The task deadline is ") {
+				t.Error("video subrequest inherited client clock")
+			}
 			if req.Get("tools.#").Int() != 1 || req.Get("tools.0.execution").String() != "server" || req.Get("input.0.content.0.type").String() != "input_video_reference" || req.Get("input.0.content.0.execution").String() != "server" || req.Get("input.0.content.0.file_id").String() != "file-temp" || req.Get("input.0.content.1.text").String() != "time?" {
 				t.Errorf("bad video inspection: %s", body)
 			}
@@ -71,7 +74,7 @@ func TestResponsesV4VideoPersistentCacheAndUsage(t *testing.T) {
 		}
 		n := calls.Add(1)
 		w.Header().Set("Content-Type", "text/event-stream")
-		if !req.Get(`tools.#(type=="clock")`).Exists() || req.Get("reasoning.effort").Exists() || req.Get("reasoning.experimental.persistent.deadline").String() != "24h" || req.Get(`tools.#(name=="read_video").async`).Exists() {
+		if req.Get(`tools.#(name=="clock").type`).String() != "namespace" || req.Get("reasoning.effort").String() != "disabled" || req.Get("reasoning.experimental").Exists() || req.Get(`tools.#(name=="read_video").async`).Exists() {
 			t.Errorf("persistent reasoning: %s", req.Get("reasoning"))
 		}
 		if req.Get("prompt_cache_options.ttl").String() != "30m" || !req.Get("prompt_cache_key").Exists() || strings.Count(string(body), `"prompt_cache_breakpoint"`) > 3 {
@@ -106,7 +109,7 @@ func TestResponsesV4VideoPersistentCacheAndUsage(t *testing.T) {
 			}
 		}
 		sequence := strings.Join(types, ",")
-		if !strings.Contains(sequence, "reasoning_deadline,reasoning,commentary,clock_call,clock_call_output,current_time_reminder,function_call,function_call_output") || req.Get(`input.#(type=="clock_call_output").output`).String() != "2026-12-21T10:00:00Z" || req.Get(`input.#(phase=="commentary").content`).String() != "正在检查" {
+		if !strings.Contains(sequence, "reasoning,commentary,function_call,function_call_output") || strings.Contains(sequence, "clock_call") || strings.Contains(sequence, "reasoning_deadline") || strings.Contains(sequence, "current_time_reminder") || req.Get(`input.#(phase=="commentary").content`).String() != "正在检查" {
 			t.Errorf("request %d replay: %v", n, types)
 		}
 		if strings.Contains(string(body), "only-in-turn") != (n == 2) || strings.Contains(string(body), "file-temp") || deletes.Load() != 1 {
@@ -127,7 +130,7 @@ data: {"type":"response.completed","response":{"id":"resp_2","status":"completed
 `)
 			return
 		}
-		if !strings.Contains(sequence, "function_call_output,current_time_reminder,reasoning,final_answer") || req.Get(`input.#(phase=="final_answer").content`).String() != "ok" || req.Get(`input.#(id=="rs_2").encrypted_content`).String() != "opaque-final" {
+		if !strings.Contains(sequence, "function_call_output,reasoning,final_answer") || req.Get(`input.#(phase=="final_answer").content`).String() != "ok" || req.Get(`input.#(id=="rs_2").encrypted_content`).String() != "opaque-final" {
 			t.Errorf("missing persistent final turn: %v", types)
 		}
 		io.WriteString(w, `data: {"type":"response.completed","response":{"id":"resp_3","status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}]}}`+"\n\n")

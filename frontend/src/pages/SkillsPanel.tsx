@@ -27,6 +27,7 @@ import { backend, type SkillImportResult, type SkillStatus, type SkillView } fro
 import { actionError } from '../lib/errors'
 import { SCOPE_LABELS } from './adminShared'
 import { ExtensionSelectionBar, OverrideSelect, runExtensionBatch, useExtensionControls, useExtensionSelection } from './ExtensionControls'
+import CompactPath from '../components/CompactPath'
 import SkillPackageEditor, { CreateSkillDialog } from './SkillPackageEditor'
 
 const { Text } = Typography
@@ -275,14 +276,8 @@ export default function SkillsPanel({ workDir, lockScope }: Props) {
 
       <div className="skills-body">
         <div className="skills-dirs">
-          <span>
-            全局目录：<code>{status?.globalDir || '—'}</code>
-          </span>
-          {status?.projectDir ? (
-            <span>
-              项目目录：<code>{status.projectDir}</code>
-            </span>
-          ) : null}
+          <CompactPath label="全局目录" value={status?.globalDir || '—'} />
+          {status?.projectDir && <CompactPath label="项目目录" value={status.projectDir} />}
           {lockScope === 'project' ? (
             <span className="skills-dirs-note">同名技能以项目为准，停用后也不回落到全局</span>
           ) : null}
@@ -293,16 +288,11 @@ export default function SkillsPanel({ workDir, lockScope }: Props) {
             selected={selected.length}
             disabled={busy || loading}
             onAll={checked => selection.choose(selection.available.map(skill => skill.name), checked)}
-            onClear={() => selection.replace([])}
-          >
-            <Button size="small" disabled={busy || loading || !selected.length} onClick={() => void batchToggle(true)}>批量开启</Button>
-            <Button size="small" disabled={busy || loading || !selected.length} onClick={() => void batchToggle(false)}>批量关闭</Button>
-            {inherited ? (
-              <Button size="small" disabled={busy || loading || !selected.length} onClick={() => void batchPreference('inherit')}>批量跟随全局</Button>
-            ) : (
-              <Button size="small" danger disabled={busy || loading || !selected.length} onClick={batchDelete}>批量删除</Button>
-            )}
-          </ExtensionSelectionBar>
+            enabled={selected.filter(skill => skill.enabled).length}
+            onToggle={enabled => void batchToggle(enabled)}
+            onRestore={inherited ? () => void batchPreference('inherit') : undefined}
+            onDelete={inherited ? undefined : batchDelete}
+          />
         )}
 
         {errors.map((item) => (
@@ -330,6 +320,7 @@ export default function SkillsPanel({ workDir, lockScope }: Props) {
           skills.map((skill) => (
             <div key={skill.path} className="skill-row">
               <div className="skill-row-head">
+                <span className="skill-row-name">
                 <Checkbox
                   className="extension-row-choice"
                   aria-label={`选择技能 ${skill.name}`}
@@ -337,14 +328,15 @@ export default function SkillsPanel({ workDir, lockScope }: Props) {
                   disabled={busy || loading || (inherited && !selection.isSelectable(skill))}
                   onChange={event => selection.choose([skill.name], event.target.checked)}
                 />
-                <span className="skill-row-name">
-                  <ReadOutlined /> {skill.name}
+                  <ReadOutlined /><span title={skill.name}>{skill.name}</span>
                 </span>
+                <span className="extension-row-tags">
                 <Tag bordered={false} style={{ fontSize: 10.5 }}>
                   {SCOPE_LABELS[skill.scope] ?? skill.scope}
                 </Tag>
                 {!skill.enabled && <Tag bordered={false} style={{ fontSize: 10.5 }}>已停用</Tag>}
                 {!skill.active && <Tag bordered={false} style={{ fontSize: 10.5 }}>同名项目技能优先</Tag>}
+                </span>
                 <span className="skill-row-desc">
                   {skill.description || <em>（无描述：模型难以判断何时使用）</em>}
                 </span>
@@ -385,7 +377,8 @@ export default function SkillsPanel({ workDir, lockScope }: Props) {
                 )}
               </div>
               <div className="skill-row-meta">
-                正文 {skill.body.length.toLocaleString()} 字符 · <code>{skill.path}</code>
+                <span>正文 {skill.body.length.toLocaleString()} 字符</span>
+                <CompactPath value={skill.path} />
               </div>
             </div>
           ))

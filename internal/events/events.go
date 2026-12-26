@@ -299,10 +299,9 @@ type SteeringTarget struct {
 type PersistentReasoning struct {
 	SessionID string `json:"sessionId"`
 	RunID     uint64 `json:"runId"`
-	Status    string `json:"status"`             // running / tools / finishing / stopping / completed / stopped / failed / expired
-	Deadline  string `json:"deadline,omitempty"` // 服务端 UTC 截止点；未收到前为空。
-	Reason    string `json:"reason,omitempty"`   // activated / turn_start / updated
-	Renewal   string `json:"renewal,omitempty"`  // queued / submitted / confirmed / unconfirmed / unused
+	Status    string `json:"status"`   // running / tools / finishing / stopping / completed / stopped / failed / expired
+	Deadline  string `json:"deadline"` // 客户端计算的本轮 UTC 预算截止点。
+	Reason    string `json:"reason"`   // turn_start / automatic / manual
 }
 
 // Queued 报告排队状态变化（含消息入队、开始执行、清空）。
@@ -437,6 +436,8 @@ type Ask struct {
 	RequestID string   `json:"requestId"`
 	Question  string   `json:"question"`
 	Options   []string `json:"options,omitempty"`
+	// Multiple 为真时，前端可选择多个预设选项；回答文本是 JSON 数组。
+	Multiple bool `json:"multiple,omitempty"`
 }
 
 // ApprovalClosed 按请求而非模型生成的调用 ID 撤下已裁决或取消的审批。

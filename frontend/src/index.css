@@ -927,6 +927,10 @@ body {
   overflow-wrap: anywhere;
 }
 .subagent-debug-modal .ant-modal-body > * { flex: none; min-width: 0; }
+.subagent-debug-history { display: flex; align-items: center; gap: 6px; }
+.subagent-debug-history > :first-child { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.subagent-debug-history > .ant-space.ant-space { flex: none; flex-wrap: nowrap; }
+.subagent-debug-history .ant-btn { width: 32px; height: 32px; }
 .subagent-debug-modal .subagent-detail { border-top: 1px solid var(--border-subtle); padding-top: 10px; }
 .subagent-debug-modal .subagent-transcript { max-height: min(360px, 36dvh); margin-top: 8px; }
 
@@ -2547,6 +2551,12 @@ body {
   overflow-wrap: anywhere;
 }
 
+.ask-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
 .ask-options {
   display: flex;
   flex-wrap: wrap;
@@ -2568,6 +2578,13 @@ body {
 .ask-option:hover {
   border-color: var(--accent);
   color: var(--text-primary);
+}
+
+.ask-option[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent);
 }
 
 .approval-inline-tool {
@@ -5069,6 +5086,52 @@ button.dir-picker-crumb:hover {
   line-height: 17px;
 }
 
+/* confirm 的默认正文与标题共享图标右侧的窄列。只让标题避开图标，正文和按钮铺满内宽。 */
+.ant-modal-root .ant-modal-wrap:has(> .ant-modal-confirm) {
+  display: flex;
+  align-items: safe center;
+  justify-content: center;
+  padding-block: 12px;
+}
+.ant-modal-wrap:has(> .ant-modal-confirm)::before { display: none; }
+.ant-modal-root .ant-modal-wrap .ant-modal-confirm {
+  top: auto;
+  padding: 0;
+  margin: 0;
+  max-width: calc(100% - 24px);
+  flex: none;
+}
+.ant-modal-confirm .ant-modal-confirm-body-wrapper {
+  display: flex;
+  flex-direction: column;
+  max-height: calc(var(--app-viewport-height, 100dvh) - 80px);
+}
+.ant-modal-confirm .ant-modal-confirm-body {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  text-align: start;
+}
+.ant-modal-confirm .ant-modal-confirm-body > .anticon { margin: 0 10px 0 0; align-self: start; line-height: 24px; }
+.ant-modal-confirm .ant-modal-confirm-body .ant-modal-confirm-paragraph { display: contents; }
+.ant-modal-confirm .ant-modal-confirm-body .ant-modal-confirm-title { grid-column: 2; min-width: 0; line-height: 24px; }
+.ant-modal-confirm .ant-modal-confirm-body:not(:has(> .anticon)) .ant-modal-confirm-title { grid-column: 1 / -1; }
+.ant-modal-confirm .ant-modal-confirm-body .ant-modal-confirm-content { grid-column: 1 / -1; margin-top: 12px; min-width: 0; width: 100%; }
+.ant-modal-confirm .ant-modal-confirm-btns { flex: none; display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+.ant-modal-confirm .ant-modal-confirm-btns .ant-btn + .ant-btn { margin-inline-start: 0; }
+.provider-form-dialog .ant-space-vertical, .provider-form-dialog .ant-space-vertical > .ant-space-item {
+  width: 100%; min-width: 0; max-width: 100%; flex-wrap: nowrap;
+}
+.provider-form-dialog .responses-options > * { min-width: 0; }
+.provider-form-dialog .ant-space-item > .ant-input,
+.provider-form-dialog .ant-space-item > .ant-input-affix-wrapper,
+.provider-form-dialog .ant-space-item > .ant-select { width: 100%; min-width: 0; box-sizing: border-box; }
+.provider-form-dialog .ant-select, .provider-form-dialog .ant-input-number,
+.provider-form-dialog .ant-input-affix-wrapper { width: 100%; min-width: 0; }
+
 /* 协议胶囊：行内空间紧，只放短标签，完整说明走 title。 */
 .responses-options {
   display: grid;
@@ -5611,14 +5674,21 @@ code.detail-value {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  flex-shrink: 0;
+  min-width: 0;
   max-width: 100%;
-  overflow-wrap: anywhere;
   font-size: 12.5px;
   font-weight: 600;
   color: var(--text-primary);
 }
 
+:is(.mcp-row-name, .skill-row-name) > span:last-child { min-width: 0; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
+.extension-row-tags { display: flex; gap: 4px; flex-wrap: wrap; }
+.extension-row-tags .ant-tag { margin: 0; }
+.compact-path { display: inline-flex; min-width: 0; max-width: 100%; align-items: center; white-space: nowrap; gap: 2px; }
+.compact-path > :not(code) { flex: none; }
+.compact-path code { min-width: 0; overflow: hidden; text-overflow: ellipsis; user-select: text; font-family: var(--mono); }
+.compact-path-detail { display: block; max-width: min(72vw, 520px); max-height: 50dvh; overflow: auto; overflow-wrap: anywhere; user-select: text; }
+.mcp-row-meta > span:not(.compact-path) { min-width: 0; overflow-wrap: anywhere; }
 .mcp-row-name .anticon,
 .skill-row-name .anticon {
   color: var(--text-muted);
@@ -5674,13 +5744,16 @@ code.detail-value {
 
 .extension-selection-bar {
   display: flex;
-  flex-wrap: wrap;
+  min-width: 0;
+  white-space: nowrap;
+  font-size: 12px;
   align-items: center;
   gap: 5px 8px;
   padding: 5px 0 8px;
 }
-.extension-selection-count { font-size: 11.5px; color: var(--text-secondary); }
-.extension-selection-actions { display: flex; flex-wrap: wrap; gap: 5px; margin-inline-start: auto; }
+.extension-selection-count { margin-inline-end: auto; font-size: 11.5px; color: var(--text-secondary); }
+.extension-selection-bar label, .mcp-tool-actions label { display: inline-flex; flex: none; align-items: center; gap: 5px; white-space: nowrap; }
+.extension-selection-bar .ant-btn, .mcp-tool-actions .ant-btn { flex: none; }
 .extension-row-choice { flex: 0 0 auto; margin-inline-end: 1px; }
 .extension-delete-list {
   max-height: min(32vh, 240px);
@@ -5716,8 +5789,8 @@ code.detail-value {
   color: var(--text-secondary);
 }
 
-.mcp-tool-actions { margin-top: 8px; }
-.mcp-tool-actions .ant-input-affix-wrapper { flex: 1 1 190px; min-width: 0; }
+.mcp-tool-actions { margin-top: 8px; flex-wrap: nowrap; font-size: 12px; }
+.mcp-tool-actions .ant-input-affix-wrapper { flex: 1; min-width: 0; }
 .mcp-tool-info { flex: 1 1 110px; min-width: 0; overflow-wrap: anywhere; }
 
 .mcp-tools {
@@ -5823,8 +5896,9 @@ code.detail-value {
   margin-top: 5px;
   font-size: 10.5px;
   color: var(--text-muted);
-  overflow: hidden;
-  text-overflow: ellipsis;
+  display: flex;
+  gap: 8px;
+  align-items: center;
   white-space: nowrap;
 }
 
@@ -6244,11 +6318,9 @@ code.detail-value {
 .skill-create-fields label { display: grid; gap: 4px; }
 .skill-create-fields textarea, .skill-editor-content textarea { font-family: var(--mono); }
 .skill-editor { display: flex; flex-direction: column; min-width: 0; gap: 8px; }
-.skill-editor-modal-title { display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0; padding-inline-end: 52px; box-sizing: border-box; }
-.skill-editor-modal-title-text { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.skill-editor-modal-title-actions { display: flex; flex: 0 0 auto; align-items: center; gap: 4px; }
-.skill-editor-modal-title-actions .ant-btn,
-.skill-editor-tree-actions .ant-btn,
+.skill-editor-modal .ant-modal-title { padding-inline-end: 36px; }
+.skill-editor-modal-title-text, .skill-editor-selection code { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.skill-editor-toolbar .ant-btn { flex: none; min-height: 34px; }
 .skill-editor-footer .ant-btn {
   flex: 0 0 32px;
   width: 32px;
@@ -6256,56 +6328,45 @@ code.detail-value {
   height: 32px;
   padding: 0;
 }
-.skill-editor-toolbar, .skill-editor-tree-actions, .skill-editor-footer { display: flex; gap: 6px; align-items: center; }
+.skill-editor-toolbar, .skill-editor-footer { display: flex; gap: 6px; align-items: center; }
+.skill-editor-toolbar .compact-path { flex: 1; }
+.skill-folder-list { max-height: min(60dvh, calc(var(--app-viewport-height, 100dvh) - 190px)); overflow-y: auto; overscroll-behavior: contain; }
+.skill-folder-row { display: flex; gap: 4px; align-items: center; border-bottom: 1px solid var(--border-subtle); }
+.skill-folder-row > button:first-child { flex: 1; min-width: 0; min-height: 44px; display: flex; align-items: center; gap: 8px; padding: 6px; text-align: left; background: none; border: 0; color: inherit; font: inherit; cursor: pointer; }
+.skill-folder-row > button:first-child:hover { color: var(--accent); background: var(--accent-soft); }
+.skill-folder-row > button:first-child > span:not(.anticon) { overflow-wrap: anywhere; }
+.skill-folder-row small { white-space: nowrap; color: var(--warning-solid); }
+.skill-editor > [role='status'] { font-size: 12px; color: var(--text-secondary); }
 .skill-editor-selection { flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; }
-.skill-editor-selection code { flex: 1; min-width: 0; overflow-wrap: anywhere; }
-.skill-editor-selection > [role='status'] { color: var(--warning); font-size: 12px; }
+.skill-editor-selection code { flex: 1; font: 13px/1.6 var(--mono); user-select: text; }
+.skill-editor-selection > [role='status'] { flex: none; color: var(--warning-solid); font-size: 12px; }
 .skill-editor-layout {
   display: grid;
-  grid-template-columns: minmax(215px, 27%) minmax(0, 1fr);
-  height: min(560px, 64dvh);
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  height: min(700px, 74dvh, calc(var(--app-viewport-height, 100dvh) - 160px));
+  overflow: hidden;
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-sm);
 }
-.skill-editor-layout.tree-hidden { grid-template-columns: minmax(0, 1fr); }
-.skill-editor-layout.tree-hidden .skill-editor-sidebar { display: none; }
-.skill-editor-sidebar { min-width: 0; min-height: 0; overflow: auto; border-inline-end: 1px solid var(--border-subtle); }
-.skill-editor-tree-actions { position: sticky; top: 0; z-index: 1; background: var(--bg-panel); padding: 6px; flex-wrap: wrap; }
-.skill-editor-sidebar .ant-tree { padding: 4px; background: transparent; }
-.skill-editor-sidebar .ant-tree-node-content-wrapper { min-width: 0; display: flex; align-items: baseline; gap: 3px; }
-.skill-editor-sidebar .ant-tree-title { min-width: 0; overflow-wrap: anywhere; }
-.skill-editor-content { display: flex; flex-direction: column; min-width: 0; min-height: 0; padding: 8px; gap: 5px; }
-.skill-editor-content textarea.ant-input { flex: 1 1 auto; min-height: 0; resize: none; }
+.skill-editor-footer > span { margin-inline-end: auto; font-size: 12px; color: var(--text-secondary); }
+.skill-editor-content { display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: auto; }
+.skill-editor-content textarea.ant-input { flex: 1 1 0; min-height: 0; resize: none; padding: 14px; line-height: 1.7; tab-size: 2; border-radius: 0; border: 0; box-shadow: none; }
+.skill-editor-content textarea.ant-input:focus { box-shadow: inset 0 0 0 1px var(--accent); }
 .skill-editor-content .ant-alert, .skill-editor-note { overflow-wrap: anywhere; }
 .skill-editor-note { padding: 8px; color: var(--text-secondary); }
-.skill-editor-footer { justify-content: flex-end; margin-top: auto; flex-wrap: wrap; }
+.skill-editor-footer { flex: none; justify-content: flex-end; margin-top: auto; padding: 3px 8px; border-top: 1px solid var(--border-subtle); background: var(--bg-panel); }
 
 @media (max-width: 600px) {
-  .skill-editor-modal .ant-modal-content { padding: 12px 10px; }
-  .skill-editor-modal .ant-modal-title { padding-inline-end: 0; min-width: 0; overflow: hidden; }
-  .skill-editor-modal-title { gap: 4px; padding-inline-end: 52px; }
-  .skill-editor-modal-title-actions { gap: 2px; }
-  .skill-editor-modal-title-actions .ant-btn,
-  .skill-editor-tree-actions .ant-btn,
-  .skill-editor-footer .ant-btn {
-    flex-basis: 32px;
-    width: 32px;
-    min-width: 32px;
-    height: 32px;
-    min-height: 32px;
-  }
-  .skill-editor-toolbar {
-    padding-block: 3px;
-  }
-  .skill-editor-selection { flex-basis: 100%; }
-  .skill-editor-selection code { line-height: 1.4; max-height: 2.8em; overflow: auto; }
-  .skill-editor-layout { display: flex; flex-direction: column; height: min(72dvh, calc(var(--app-viewport-height, 100dvh) - 132px)); min-height: 230px; }
-  .skill-editor-sidebar { display: none; flex: 0 1 auto; max-height: clamp(104px, 38%, 220px); border-inline-end: none; border-bottom: 1px solid var(--border-subtle); }
-  .skill-editor-sidebar.visible { display: block; }
-  .skill-editor-sidebar .ant-tree-node-content-wrapper { min-height: 40px; align-items: center; }
-  .skill-editor-sidebar .ant-tree-switcher { min-height: 40px; line-height: 40px; }
-  .skill-editor-content { flex: 1 1 0; padding: 6px; }
-  .skill-editor-footer { padding-bottom: env(safe-area-inset-bottom); }
+  .ant-modal.skill-editor-modal .ant-modal-content { padding: 12px; }
+  .skill-editor-modal .ant-modal-title { line-height: 32px; }
+  .skill-editor-toolbar .ant-btn { min-height: 36px; padding-inline: 10px; }
+  .skill-editor-selection { flex-direction: column; align-items: stretch; gap: 0; }
+  .skill-editor-selection > [role='status'] { line-height: 16px; }
+  .skill-editor-selection .compact-path .ant-btn { min-height: 24px; }
+  .skill-editor-layout { height: min(72dvh, calc(var(--app-viewport-height, 100dvh) - 164px)); }
+  .skill-editor-toolbar .ant-btn-icon-only { padding: 0; }
+  .skill-editor-footer { padding-bottom: max(3px, env(safe-area-inset-bottom)); }
   .skill-editor-content textarea.ant-input, .skill-create-fields textarea.ant-input, .skill-create-fields input.ant-input { font-size: 16px; line-height: 1.5; }
   .msg-task-head { min-height: 44px; }
   .subagent-activity { order: 5; flex-basis: 100%; max-width: none; padding-left: 24px; }
@@ -6491,18 +6552,20 @@ code.detail-value {
   .settings-enum-row { align-items: flex-start; }
   .settings-actions, .settings-card .ant-space { flex-wrap: wrap; }
   .settings-card :is(.ant-space-item, .ant-input-number-group-wrapper, .ant-select) { min-width: 0; max-width: 100%; }
-  .extension-selection-bar { align-items: flex-start; }
-  .extension-selection-actions { flex: 1 1 100%; margin-inline-start: 0; }
-  .extension-selection-actions .ant-btn { flex: 1 1 104px; min-width: 0; }
+  .extension-selection-bar { gap: 4px; }
+  .extension-selection-bar label { gap: 3px; }
+  .extension-tabs .ant-segmented { flex: none; white-space: nowrap; }
+  .skills-dirs > .compact-path { width: 100%; }
+  .skill-row-meta { flex-direction: column; align-items: stretch; gap: 0; }
 
 
   .mcp-row-head,
-  .skill-row-head { flex-wrap: wrap; }
-  .mcp-row-name,
-  .skill-row-name { min-width: 0; max-width: 100%; }
-  .mcp-row-target { flex-basis: 100%; order: 2; white-space: normal; overflow-wrap: anywhere; }
+  .skill-row-head { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 5px; }
+  :is(.mcp-row-head, .skill-row-head) > .ant-select { width: min(138px, 39vw) !important; }
+  .extension-row-tags, .mcp-row-target, .skill-row-desc { grid-column: 1 / -1; order: 1; }
+  .mcp-row-target { order: 2; }
   .mcp-row-actions { margin-left: auto; }
-  .skill-row-desc, .skill-row-meta { white-space: normal; }
+  .skill-row-desc { white-space: normal; overflow-wrap: anywhere; }
   .skill-row-desc { flex-basis: 100%; order: 2; }
   .mcp-tool-row { flex-wrap: wrap; }
   .mcp-tool-name { max-width: 100%; }

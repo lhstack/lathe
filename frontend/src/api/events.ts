@@ -254,6 +254,8 @@ export interface AskPayload {
   question: string
   /** 空数组表示自由输入。 */
   options?: string[]
+  /** 为真时允许选择多个预设选项，提交内容为 JSON 数组文本。 */
+  multiple?: boolean
 }
 
 /** 压缩进度快照，startedAt 为开始时的毫秒时间戳。 */
@@ -271,14 +273,13 @@ export interface CompactingPayload {
   finished: boolean
 }
 
-/** 只展示服务端返回的 UTC 截止点；续期意向不改变 deadline。 */
+/** 本轮客户端计算的 UTC 预算截止点，不代表上游服务保证的运行时长。 */
 export interface PersistentReasoning {
   sessionId: string
   runId: number
   status: 'running' | 'tools' | 'finishing' | 'stopping' | 'completed' | 'stopped' | 'failed' | 'expired'
-  deadline?: string
-  reason?: 'activated' | 'turn_start' | 'updated'
-  renewal?: 'queued' | 'submitted' | 'confirmed' | 'unconfirmed' | 'unused'
+  deadline: string
+  reason: 'turn_start' | 'automatic' | 'manual'
 }
 
 /** 同一轮首重做后 runId 不同。联网设置只代表此次执行，不能从会话开关推断。 */

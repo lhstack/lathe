@@ -8,6 +8,7 @@ package subagent
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"time"
 
@@ -29,6 +30,9 @@ const maxTasks = 32
 
 // ErrNotFound 表示任务不存在或已被清理。
 var ErrNotFound = errors.New("subagent: task not found")
+
+// ErrRunning 表示任务仍在运行或正在取消，尚不可删除。
+var ErrRunning = errors.New("subagent: task still running")
 
 // Task 是一次子代理执行的快照。
 type Task struct {
@@ -179,6 +183,46 @@ func (m *Manager) Runs(sessionID string) []*Progress {
 		}
 	}
 	return runs
+}
+
+// DeleteFinishedRuns 先整批核对归属和终态，全部通过才移除。回调可重入查询，
+// 必须先释放管理器锁；返回与事件相同的删除标记，供发起端直接更新。
+func (m *Manager) DeleteFinishedRuns(sessionID, agentID string, ids []string) ([]events.Subagent, error) {
+	targets, err := m.detachFinishedRuns(sessionID, agentID, ids)
+	if err != nil {
+		return nil, err
+	}
+	removed := make([]events.Subagent, len(targets))
+	for i, progress := range targets {
+		removed[i] = progress.Remove()
+	}
+	return removed, nil
+}
+
+func (m *Manager) detachFinishedRuns(sessionID, agentID string, ids []string) ([]*Progress, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if sessionID == "" || agentID == "" || len(ids) == 0 || len(ids) > len(m.tasks) {
+		return nil, ErrNotFound
+	}
+	seen := make(map[string]bool, len(ids))
+	targets := make([]*Progress, 0, len(ids))
+	for _, id := range ids {
+		item := m.tasks[id]
+		if item == nil || seen[id] {
+			return nil, ErrNotFound
+		}
+		if err := item.progress.checkFinished(sessionID, agentID); err != nil {
+			return nil, err
+		}
+		seen[id] = true
+		targets = append(targets, item.progress)
+	}
+	for _, id := range ids {
+		delete(m.tasks, id)
+	}
+	m.order = slices.DeleteFunc(m.order, func(id string) bool { return seen[id] })
+	return targets, nil
 }
 
 func (m *Manager) get(id string) (*task, error) {

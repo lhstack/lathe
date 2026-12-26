@@ -35,6 +35,61 @@ func TestSaveThenLoadRoundTrip(t *testing.T) {
 	}
 }
 
+func TestLoadSkillMultilineDescription(t *testing.T) {
+	dataDir, workDir := t.TempDir(), t.TempDir()
+	dir := filepath.Join(GlobalDir(dataDir), "multiline")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	raw := "\ufeff---\r\nname: multiline\r\ndescription: |\r\n  第一行说明\r\n  第二行说明\r\nmetadata: ignored\r\n---\r\n\r\n正文第一行\r\n正文第二行\r\n"
+	if err := os.WriteFile(filepath.Join(dir, FileName), []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	items, errs := Load(dataDir, workDir)
+	if len(errs) != 0 || len(items) != 1 {
+		t.Fatalf("load: %#v, %v", items, errs)
+	}
+	if items[0].Description != "第一行说明\n第二行说明" {
+		t.Fatalf("description = %q", items[0].Description)
+	}
+	if items[0].Body != "正文第一行\n正文第二行" {
+		t.Fatalf("body = %q", items[0].Body)
+	}
+}
+
+func TestSaveSkillMultilineDescription(t *testing.T) {
+	dataDir, workDir := t.TempDir(), t.TempDir()
+	description := "第一行说明\n  保留缩进\n第三行说明"
+	if err := Save(dataDir, workDir, ScopeGlobal, "multiline", description, "正文"); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(GlobalDir(dataDir), "multiline", FileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), "description: |-\n  第一行说明\n    保留缩进\n  第三行说明\n") {
+		t.Fatalf("description was not written as a YAML block scalar: %q", raw)
+	}
+	items, errs := Load(dataDir, workDir)
+	if len(errs) != 0 || len(items) != 1 || items[0].Description != description {
+		t.Fatalf("round trip: %#v, %v", items, errs)
+	}
+}
+
+func TestSkillDescriptionKeepsYAMLCharacters(t *testing.T) {
+	data, work := t.TempDir(), t.TempDir()
+	for _, desc := range []string{`标签 # 不应变成注释`, `null`, `"带引号"`, `key: value`, `*unknown`, "第一行\n---\n第三行"} {
+		if err := Save(data, work, ScopeGlobal, "null", desc, "正文"); err != nil {
+			t.Fatal(err)
+		}
+		items, errs := Load(data, work)
+		if len(errs) > 0 || len(items) != 1 || items[0].Name != "null" || items[0].Description != desc || items[0].Body != "正文" {
+			t.Fatalf("%q: %#v %v", desc, items, errs)
+		}
+	}
+}
+
 // TestSaveRejectsUnsafeName 验证技能名不能逃出技能目录。
 func TestSaveRejectsUnsafeName(t *testing.T) {
 	dataDir := t.TempDir()

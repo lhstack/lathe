@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/tidwall/gjson"
 
@@ -24,14 +25,12 @@ func TestPersistentReasoningRenewalSurvivesAutoSummary(t *testing.T) {
 			s, db, _, model := newTestService(t)
 			bus := newEventBus()
 			id := newSession(t, db, model).ID
-			const first = "2030-05-06T07:08:09Z"
-			const updated = "2030-05-07T07:08:09Z"
 			s.emitter = queueHook(func(name string, payload any) {
 				bus.Emit(name, payload)
 				if q, ok := payload.(events.Queued); ok && q.Persistent != nil {
 					c := q.Persistent
-					if c.Deadline == first && c.Renewal == "" && c.Status == "tools" {
-						if err := s.RenewPersistentReasoning(id, c.RunID, first); err != nil {
+					if c.Reason == "turn_start" && c.Status == "tools" {
+						if err := s.RenewPersistentReasoning(id, c.RunID, c.Deadline); err != nil {
 							t.Error(err)
 						}
 					}
@@ -50,7 +49,7 @@ func TestPersistentReasoningRenewalSurvivesAutoSummary(t *testing.T) {
 				q, _, _, _ := s.RunSnapshot(id)
 				if !req.Get("stream").Bool() {
 					summaries.Add(1)
-					if !hasTool || len(updates) != 0 || q.Persistent == nil || q.Persistent.Renewal != "queued" {
+					if !hasTool || len(updates) != 0 || q.Persistent == nil || q.Persistent.Reason != "manual" || req.Get(`tools.#(name=="clock")`).Exists() || strings.Contains(string(body), "The task deadline is ") {
 						t.Errorf("summary must consume tools but not the renewal: tool=%t updates=%v clock=%+v", hasTool, updates, q.Persistent)
 					}
 					if steer {
@@ -65,21 +64,24 @@ func TestPersistentReasoningRenewalSurvivesAutoSummary(t *testing.T) {
 				w.Header().Set("Content-Type", "text/event-stream")
 				switch n := chats.Add(1); n {
 				case 1:
-					fmt.Fprintf(w, `data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"reasoning_deadline","id":"rd1","reason":"activated","deadline":%q},{"type":"function_call","id":"fc1","call_id":"c1","name":"read","arguments":"{\"path\":\".\"}"}],"usage":{"input_tokens":94990,"output_tokens":10,"total_tokens":95000}}}`+"\n\n", first)
+					fmt.Fprint(w, `data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"function_call","id":"fc1","call_id":"c1","name":"read","arguments":"{\"path\":\".\"}"}],"usage":{"input_tokens":94990,"output_tokens":10,"total_tokens":95000}}}`+"\n\n")
 				case 2, 3:
 					if hasTool || !strings.Contains(string(body), "SUMMARY-PROBE") || strings.Contains(string(body), "steer-probe") != steer {
 						t.Errorf("request %d: expected handoff instead of raw tools (steer=%t)", n, steer)
 					}
-					inputs := req.Get("input").Array()
-					if len(updates) != 1 || inputs[len(inputs)-1].Get("reasoning.experimental.persistent.deadline").String() != "24h" ||
-						q.Persistent == nil || q.Persistent.Renewal != "submitted" || q.Persistent.Deadline != first {
+					if q.Persistent == nil {
+						t.Error("no main clock")
+						return
+					}
+					deadline, err := time.Parse(time.RFC3339Nano, q.Persistent.Deadline)
+					if err != nil || len(updates) != 0 || !strings.Contains(string(body), deadline.UTC().Format("2006-01-02 15:04:05 UTC")) || q.Persistent.Reason != "manual" || req.Get("reasoning.effort").String() != "disabled" {
 						t.Errorf("request %d: updates=%v clock=%+v", n, updates, q.Persistent)
 					}
 					if n == 2 {
 						w.WriteHeader(http.StatusServiceUnavailable)
 						return
 					}
-					fmt.Fprintf(w, `data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"configuration_update","id":"cnfu_1","reasoning":{"experimental":{"persistent":{"deadline":"24h"}}}},{"type":"reasoning_deadline","reason":"updated","deadline":%q,"id":"rd2"},{"type":"message","phase":"final_answer","role":"assistant","content":[{"type":"output_text","text":"done"}]}]}}`+"\n\n", updated)
+					fmt.Fprint(w, `data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"message","phase":"final_answer","role":"assistant","content":[{"type":"output_text","text":"done"}]}]}}`+"\n\n")
 				default:
 					t.Error("Unexpected extra request")
 					http.Error(w, "unexpected request", http.StatusBadRequest)
@@ -114,7 +116,7 @@ func TestPersistentReasoningRenewalSurvivesAutoSummary(t *testing.T) {
 			if done.Persistent == nil || done.Error != "" || done.Content != "done" {
 				t.Fatalf("unexpected end: done=%q error=%q, compactErr=%q", done.Content, done.Error, done.CompactionError)
 			}
-			if chats.Load() != 3 || summaries.Load() != 1 || done.Persistent.Renewal != "confirmed" || done.Persistent.Deadline != updated {
+			if chats.Load() != 3 || summaries.Load() != 1 || done.Persistent.Reason != "manual" || done.Persistent.Deadline == "" {
 				t.Fatalf("chats=%d summaries=%d clock=%+v", chats.Load(), summaries.Load(), done.Persistent)
 			}
 		})

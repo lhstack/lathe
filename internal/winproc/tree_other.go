@@ -48,7 +48,7 @@ func (h treeHandle) kill() error {
 }
 
 // close 在 Unix 上没有额外资源要释放。
-func (h treeHandle) close() {}
+func (h treeHandle) close() error { return nil }
 
 // SetProcessGroup 让子进程自成进程组，以便整组终止。
 //

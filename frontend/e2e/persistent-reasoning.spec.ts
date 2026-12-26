@@ -2,8 +2,8 @@ import { expect, test, type Page } from '@playwright/test'
 import type { PersistentReasoning } from '../src/api/events'
 
 const sessionId = 'e2e-session'
-const initial: PersistentReasoning = { sessionId, runId: 7, status: 'running' }
-const half: PersistentReasoning = { ...initial, status: 'tools', reason: 'activated', deadline: '2031-01-02T00:00:00Z' }
+const initial: PersistentReasoning = { sessionId, runId: 7, status: 'running', reason: 'turn_start', deadline: '2031-01-02T12:00:00Z' }
+const half: PersistentReasoning = { ...initial, status: 'tools', deadline: '2031-01-02T00:00:00Z' }
 
 async function emit(page: Page, revision: number, clock?: PersistentReasoning) {
   await page.evaluate(payload => window.__e2eEmit('agent:queued', payload), {
@@ -18,8 +18,15 @@ async function togglePanel(page: Page, mobile: boolean, open: boolean) {
   else await expect(page.locator('.context-panel-body')).not.toBeVisible()
 }
 
+async function selectPersistent(page: Page) {
+  await page.locator('.model-trigger').click()
+  await page.locator('.model-picker-section').filter({ hasText: '推理级别' }).locator('.ant-select-selector').click()
+  await page.locator('.ant-select-dropdown:visible').getByText('持久化推理', { exact: true }).click()
+  await expect(page.locator('.model-trigger')).toContainText('持久化推理')
+}
+
 for (const [mode, width] of [['wails', 1440], ['web', 390]] as const) {
-  test(`${mode}: persistent clock follows the server across renewal, local zero and stop`, async ({ page }, testInfo) => {
+  test(`${mode}: local budget follows the active run across refresh, local zero and stop`, async ({ page }, testInfo) => {
     const errors: string[] = []
     page.on('pageerror', e => errors.push(e.message))
     const mobile = width === 390
@@ -29,24 +36,23 @@ for (const [mode, width] of [['wails', 1440], ['web', 390]] as const) {
     await page.goto(`/e2e/app.html?fourTurns=1&persistent&transport=${mode}`)
     await expect(page.locator('.msg-assistant').first()).toBeVisible()
     const card = page.getByRole('region', { name: '持续推理' })
-    const renew = card.getByRole('button', { name: '续期 24 小时' })
+    const renew = card.getByRole('button', { name: '刷新 24 小时' })
     const stop = card.getByRole('button', { name: '停止推理' })
     const time = card.getByRole('timer')
     await togglePanel(page, mobile, true)
     await expect(card).toHaveCount(0) // 显式普通档位优先于模型默认的 persistent。
     if (mobile) await togglePanel(page, mobile, false)
-    await page.locator('.model-trigger').click()
-    await page.locator('.model-picker-section').filter({ hasText: '推理级别' }).locator('.ant-select-selector').click()
-    await page.locator('.ant-select-dropdown:visible').getByText('持久化推理', { exact: true }).click()
-    await expect(page.locator('.model-trigger')).toContainText('持久化推理')
+    await selectPersistent(page)
     await page.locator('.chat-turn-label').click()
     if (mobile) await togglePanel(page, mobile, true)
     await expect(card).toContainText('待开始')
     await expect(renew).toHaveCount(0)
+    await expect(card.getByRole('switch')).toHaveCount(0)
+    await expect(card).toContainText('本地预算 24 小时')
     await emit(page, 8, initial)
-    await expect(card).toContainText('等待时钟')
-    await expect(time).toHaveText('--:--:--')
-    await expect(renew).toBeDisabled()
+    await expect(card).toContainText('每满 12 小时')
+    await expect(time).toHaveText('24:00:00')
+    await expect(renew).toBeEnabled()
     await expect(stop).toBeEnabled()
     await emit(page, 9, half)
     await expect(card).toContainText('等待工具')
@@ -60,7 +66,7 @@ for (const [mode, width] of [['wails', 1440], ['web', 390]] as const) {
       const panel = el.closest('.context-panel')!.getBoundingClientRect()
       const title = el.closest('.context-panel')!.querySelector('.context-panel-title')!.getBoundingClientRect()
       const main = document.querySelector('.main-pane')!.getBoundingClientRect()
-      const [renew, stop] = Array.from(el.querySelectorAll('button'), b => b.getBoundingClientRect())
+      const [renew, stop] = Array.from(el.querySelectorAll('.reasoning-clock-actions button'), b => b.getBoundingClientRect())
       const bar = el.querySelector('[role=progressbar]')!
       return {
         inside: rect.left >= panel.left && rect.right <= panel.right + 1 && panel.right <= innerWidth + 1 && rect.bottom <= innerHeight,
@@ -82,18 +88,15 @@ for (const [mode, width] of [['wails', 1440], ['web', 390]] as const) {
     await renew.click()
     expect(await page.evaluate(() => window.__e2eCalls.filter(c => c.method === 'RenewPersistentReasoning').map(c => c.args))).toEqual([[sessionId, 7, half.deadline]])
     await expect(time).toHaveText('00:00:00')
-    await expect(card).not.toContainText('已确认续期')
-    await emit(page, 10, { ...half, renewal: 'queued' })
-    await expect(renew).toBeDisabled()
-    await expect(card).toContainText('等待下一次工具结果')
-    await emit(page, 11, { ...half, status: 'running', renewal: 'submitted' })
-    await expect(card).toContainText('等待服务端确认')
-    await expect(time).toHaveText('00:00:00')
-    await emit(page, 12, { ...half, status: 'running', renewal: 'confirmed', reason: 'updated', deadline: '2031-01-02T22:03:05Z' })
+    await emit(page, 10, { ...half, reason: 'manual', deadline: '2031-01-03T00:00:01Z' })
+    await expect(time).toHaveText('24:00:00')
+    await page.clock.setFixedTime(new Date('2031-01-02T12:00:01Z'))
+    await emit(page, 12, { ...half, status: 'running', reason: 'automatic', deadline: '2031-01-03T12:00:01Z' })
     await emit(page, 9, half) // 晚到的旧快照不能倒退刚收到的截止时间。
     await emit(page, 42, { ...half, sessionId: 'not-active' })
-    await expect(time).toHaveText('22:03:04')
-    await expect(card).toContainText('服务端已确认续期')
+    await expect(card.locator('time')).toHaveText('2031-01-03 12:00:01 UTC')
+    await expect(time).toHaveText('24:00:00')
+    await expect(card).not.toContainText('服务端')
     await stop.click()
     expect(await page.evaluate(() => window.__e2eCalls.filter(c => c.method === 'StopPersistentReasoning').map(c => c.args))).toEqual([[sessionId, 7]])
     await page.evaluate(clock => window.__e2eEmit('agent:done', {
@@ -108,7 +111,7 @@ for (const [mode, width] of [['wails', 1440], ['web', 390]] as const) {
   })
 }
 
-test('restore active clock by run, reject stale renewal and display server expiration', async ({ page }) => {
+test('restore active budget by run and reject stale refresh', async ({ page }) => {
   const errors: string[] = []
   page.on('pageerror', e => errors.push(e.message))
   await page.setViewportSize({ width: 1320, height: 850 })
@@ -128,18 +131,54 @@ test('restore active clock by run, reject stale renewal and display server expir
   const card = page.locator('.reasoning-clock')
   await page.locator('.session-row-title').filter({ hasText: '另一段长对话' }).click()
   await expect(card.locator('time')).toHaveAttribute('datetime', half.deadline!)
-  await card.getByRole('button', { name: '续期 24 小时' }).click()
-  await expect(page.locator('.ant-message')).toContainText('申请续期失败：本轮已结束')
-  await expect(card.getByRole('button', { name: '续期 24 小时' })).toBeEnabled()
+  await expect(card.getByRole('switch')).toHaveCount(0)
+  await card.getByRole('button', { name: '刷新 24 小时' }).click()
+  await expect(page.locator('.ant-message')).toContainText('刷新预算失败：本轮已结束')
+  await expect(card.getByRole('button', { name: '刷新 24 小时' })).toBeEnabled()
   await page.locator('.session-row-title').filter({ hasText: 'E2E 会话' }).click()
   await expect(card).toHaveCount(0)
   await page.locator('.session-row-title').filter({ hasText: '另一段长对话' }).click()
   await expect(card).toContainText('等待工具')
+  await expect(card.getByRole('switch')).toHaveCount(0)
   await page.evaluate(c => window.__e2eEmit('agent:done', {
-    sessionId: c.sessionId, userSeq: 9, queueRevision: 28, content: '', persistent: { ...c, status: 'expired', renewal: 'unused' },
+    sessionId: c.sessionId, userSeq: 9, queueRevision: 28, content: '', persistent: { ...c, status: 'completed' },
   }), clock)
-  await expect(card).toContainText('已到期')
-  await expect(card).toContainText('未提交续期')
+  await expect(card).toContainText('已完成')
   await expect(card.getByRole('button')).toHaveCount(0)
   expect(errors).toEqual([])
+})
+
+test('persistent level enables local tools without a saved clock preference', async ({ page }) => {
+  await page.setViewportSize({ width: 1360, height: 880 })
+  await page.goto('/e2e/app.html?fourTurns=1&switchSessions&persistent&transport=web')
+  await expect(page.locator('.msg-assistant').first()).toBeVisible()
+  await selectPersistent(page)
+  await page.locator('.chat-turn-label').click()
+  await page.evaluate(() => {
+    window.__e2eHandlers.ListMessagePage = async () => ({ messages: [], earlierTurns: 0, hasMore: false, nextBeforeSeq: 0 })
+  })
+  await togglePanel(page, false, true)
+  const other = page.locator('.session-row-title').filter({ hasText: '另一段长对话' })
+  const first = page.locator('.session-row-title').filter({ hasText: 'E2E 会话' })
+  const card = page.getByRole('region', { name: '持续推理' })
+  const skills = page.getByRole('switch', { name: '注入技能清单' })
+  await other.click()
+  await expect(page.locator('.msg-assistant')).toHaveCount(0)
+  await selectPersistent(page)
+  await page.locator('.context-panel-title').click()
+  await expect(card).toContainText('自动启用')
+  await expect(card.getByRole('switch')).toHaveCount(0)
+  await expect(skills).toBeChecked() // 夹具中 skillsOnDemand=false，对应注入清单开启。
+  await skills.click()
+  await expect(skills).not.toBeChecked()
+  const saves = await page.evaluate(() => window.__e2eCalls.filter(c => c.method === 'SaveSessionPreferences').map(c => c.args))
+  expect(saves).toEqual([['second-session', expect.objectContaining({ skillsOnDemand: true })]])
+  expect(saves[0][1]).not.toHaveProperty('disableClockTool')
+  await first.click()
+  await expect(card).toContainText('自动启用')
+  await expect(skills).toBeChecked()
+  await other.click()
+  await expect(card).toContainText('自动启用')
+  await expect(skills).not.toBeChecked()
+  expect(await page.evaluate(() => window.__e2eCalls.some(c => c.method.startsWith('Send')))).toBe(false)
 })

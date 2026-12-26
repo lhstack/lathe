@@ -149,7 +149,7 @@ func TestSessionPolishIsIndependent(t *testing.T) {
 			t.Error("missing context, wrong model or tools registered")
 		}
 		w.Header().Set("Content-Type", "application/json")
-		io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"[\"one\",\"two\",\"three\",\"four\",\"five\"]"},"finish_reason":"stop"}]}`)
+		io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"{\"concise\":\"one\",\"structured\":\"two\",\"steps\":\"three\",\"constraints\":\"four\",\"acceptance\":\"five\"}"},"finish_reason":"stop"}]}`)
 	})
 	appendMessage(t, s.store, id, "u", "user", "polish-history")
 	if err := s.SaveDefaultPolishModel(ctx, "m1"); err != nil {
@@ -176,11 +176,6 @@ func TestSessionPolishIsIndependent(t *testing.T) {
 	history, err := s.store.ListMessagesAfter(ctx, id, 0)
 	if err != nil || len(history) != 1 {
 		t.Fatal("history polluted", err)
-	}
-	for _, raw := range []string{`[]`, `["a","b","c","d",""]`, `["a","b","c","d","a"]`} {
-		if _, err := parseSuggestions(raw); err == nil {
-			t.Error("accepted", raw)
-		}
 	}
 	req.Files[0].MimeType = "image/png"
 	if _, err := s.PolishDraft(ctx, id, req); err == nil {

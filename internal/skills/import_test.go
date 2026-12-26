@@ -140,17 +140,18 @@ func TestImportReportsInvalidName(t *testing.T) {
 
 // TestImportLeavesNoPartialDir 验证失败时不留下半成品目录。
 //
-// 半成品的危险之处：下次导入会因「目标已存在」而永远跳过，用户再也导不进来。
-// 这里用「超出体积上限」制造确定的失败，不依赖符号链接（Windows 上需要特权）。
+// 先复制普通文件，再遇到不支持的符号链接，确保失败发生在复制进行中。
 func TestImportLeavesNoPartialDir(t *testing.T) {
 	dataDir := t.TempDir()
 	workDir := t.TempDir()
 	source := t.TempDir()
 
-	writeSkill(t, source, "huge", "携带大文件", "正文", nil)
-	big := make([]byte, maxImportBytes+1024)
-	if err := os.WriteFile(filepath.Join(source, "huge", "blob.bin"), big, 0o644); err != nil {
-		t.Fatalf("write blob: %v", err)
+	writeSkill(t, source, "broken", "含不支持文件", "正文", map[string]string{"a.txt": "先复制这个文件"})
+	if err := os.Symlink(
+		filepath.Join(source, "broken", FileName),
+		filepath.Join(source, "broken", "z-link.md"),
+	); err != nil {
+		t.Skipf("当前平台不支持符号链接: %v", err)
 	}
 
 	results, err := Import(dataDir, workDir, ScopeProject, source)
@@ -160,8 +161,29 @@ func TestImportLeavesNoPartialDir(t *testing.T) {
 	if len(results) != 1 || results[0].Status != ImportFailed {
 		t.Fatalf("results = %+v", results)
 	}
-	if _, err := os.Stat(filepath.Join(workDir, ".lathe", "skills", "huge")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(workDir, ".lathe", "skills", "broken")); !os.IsNotExist(err) {
 		t.Fatal("失败后留下了半成品目录")
+	}
+}
+
+func TestImportAllowsSkillDirectoryOverEightMiB(t *testing.T) {
+	dataDir := t.TempDir()
+	workDir := t.TempDir()
+	source := t.TempDir()
+
+	writeSkill(t, source, "large", "大技能", "正文", nil)
+	big := make([]byte, (8<<20)+1024)
+	if err := os.WriteFile(filepath.Join(source, "large", "blob.bin"), big, 0o644); err != nil {
+		t.Fatalf("write blob: %v", err)
+	}
+
+	results, err := Import(dataDir, workDir, ScopeProject, source)
+	if err != nil || len(results) != 1 || results[0].Status != ImportImported {
+		t.Fatalf("results = %+v, error = %v", results, err)
+	}
+	info, err := os.Stat(filepath.Join(workDir, ".lathe", "skills", "large", "blob.bin"))
+	if err != nil || info.Size() != int64(len(big)) {
+		t.Fatalf("large file was not imported: %v, info = %v", err, info)
 	}
 }
 

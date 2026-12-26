@@ -304,7 +304,7 @@ export default function SessionConfigPanel({ session, commands, providers, onCha
           <div className="context-hint">还没有定义子代理。</div>
         ) : (
           <>
-            <div className="context-hint">勾选后助手可调用。后台任务结束后，助手会在本会话继续处理结果。</div>
+            <div className="context-hint">勾选后助手可调用，手动调试无需勾选。后台任务结束后，助手会在本会话继续处理结果。</div>
             <ul className="session-config-agents">
               {agents.map((agent) => {
                 const checked = enabled.includes(agent.id)
@@ -317,7 +317,7 @@ export default function SessionConfigPanel({ session, commands, providers, onCha
                         </span>
                       </Checkbox>
                       <button type="button" className="icon-btn" aria-label={`调试子代理 ${agent.name}`}
-                        title={checked ? '调试子代理' : '请先勾选启用子代理'} disabled={!sessionId}
+                        title="调试子代理" disabled={!sessionId}
                         onClick={() => setDebugging({ sessionId, agentId: agent.id })}><BugOutlined /></button>
                       <button type="button" className="icon-btn" aria-label={`编辑子代理 ${agent.name}`} title="编辑子代理"
                         onClick={() => setEditing(agent)}><EditOutlined /></button>
@@ -336,7 +336,7 @@ export default function SessionConfigPanel({ session, commands, providers, onCha
       </section>
 
       {debugTarget && <SubagentDebugModal key={`${sessionId}:${debugTarget.id}`} sessionId={sessionId}
-        target={debugTarget} enabled={enabled.includes(debugTarget.id)} onClose={() => setDebugging(null)} />}
+        target={debugTarget} onClose={() => setDebugging(null)} />}
       <BackgroundTasks commands={commands} />
 
       <SubAgentEditor

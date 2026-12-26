@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/cloudwego/eino/compose"
+
 	"lathe/internal/agent"
 	"lathe/internal/process"
 	"lathe/internal/shell"
@@ -22,6 +24,10 @@ func BackgroundTools(workDir, shellID string, manager *process.Manager, notify f
 }
 
 func BackgroundToolsForOrigin(workDir, shellID string, manager *process.Manager, origin string, notify func(process.Task)) []agent.Tool {
+	return BackgroundToolsWithDiagnostics(workDir, shellID, manager, origin, notify, "", 0, nil)
+}
+
+func BackgroundToolsWithDiagnostics(workDir, shellID string, manager *process.Manager, origin string, notify func(process.Task), sessionID string, turnSeq int64, report func(context.Context, CommandDiagnostic)) []agent.Tool {
 	if manager == nil {
 		return nil
 	}
@@ -55,7 +61,17 @@ func BackgroundToolsForOrigin(workDir, shellID string, manager *process.Manager,
 				if agent.FinishToolCall(ctx) {
 					return "", ctx.Err()
 				}
-				task, err := manager.StartForOrigin(ctx, workDir, shellID, in.Command, origin, notify)
+				opts := process.StartOptions{Origin: origin, Notify: notify}
+				if report != nil {
+					// 后台任务可能活得比当前对话久，不在回调中持有本轮 context 或工具参数。
+					callID := compose.GetToolCallID(ctx)
+					opts.Report = func(d process.Diagnostic) {
+						report(context.Background(), CommandDiagnostic{Background: true, RequestID: d.ID, ToolCallID: callID,
+							SessionID: sessionID, TurnSeq: turnSeq, Phase: d.Phase, Outcome: d.Outcome, Duration: d.Duration,
+							ExitCode: d.ExitCode, TreeAttached: d.TreeAttached, ErrorCode: d.ErrorCode})
+					}
+				}
+				task, err := manager.StartWithOptions(ctx, workDir, shellID, in.Command, opts)
 				if err != nil {
 					return "", err
 				}
@@ -85,6 +101,13 @@ func BackgroundToolsForOrigin(workDir, shellID string, manager *process.Manager,
 					return "", err
 				}
 				if !requested {
+					current, err := manager.Snapshot(in.ID)
+					if err != nil {
+						return "", err
+					}
+					if current.Status == process.StatusRunning {
+						return "任务正在停止或收尾，无需重复停止", nil
+					}
 					return "任务已结束，无需停止", nil
 				}
 				return fmt.Sprintf("已请求终止任务 %s", in.ID), nil

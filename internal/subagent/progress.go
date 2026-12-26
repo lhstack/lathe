@@ -185,24 +185,38 @@ func (p *Progress) Delivered(messageID string) {
 	p.mu.Unlock()
 }
 
+// 以已可见的终态为准，避免在任务写入结果但观测仍在运行时删除，也不复制正文。
+func (p *Progress) checkFinished(sessionID, agentID string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.sessionID != sessionID || p.view.AgentID != agentID || !p.visible || p.view.Removed {
+		return ErrNotFound
+	}
+	if p.view.Status == StatusRunning {
+		return ErrRunning
+	}
+	return nil
+}
+
 // Remove 只撤销观测，不改变执行和结果投递的语义。发出不带正文的删除标记，
 // 避免晚到的旧事件或重挂载查询重新显示已删除的任务。
-func (p *Progress) Remove() {
+func (p *Progress) Remove() events.Subagent {
 	p.mu.Lock()
+	v := events.Subagent{ID: p.view.ID, SessionID: p.sessionID, OriginID: p.view.OriginID, Revision: p.view.Revision + 1, Removed: true}
 	if p.view.Removed {
 		p.mu.Unlock()
-		return
+		return v
 	}
 	p.view.Removed = true
 	p.stopTimerLocked()
 	p.text, p.before = transcript{}, transcript{}
 	p.previewed, p.view.Tools = 0, nil
 	visible := p.visible
-	v := events.Subagent{ID: p.view.ID, SessionID: p.sessionID, OriginID: p.view.OriginID, Revision: p.view.Revision + 1, Removed: true}
 	p.mu.Unlock()
 	if visible {
 		p.publish(v)
 	}
+	return v
 }
 
 // changedLocked 接管并释放锁。限频只合并中间帧，最后一次变化一定有尾帧；

@@ -18,6 +18,8 @@ type PromptEntry struct {
 	Time      string          `json:"time"`
 	SessionID string          `json:"sessionId,omitempty"`
 	Purpose   string          `json:"purpose,omitempty"`
+	RequestID string          `json:"requestId,omitempty"`
+	Attempt   int             `json:"attempt,omitempty"`
 	Provider  string          `json:"provider,omitempty"`
 	Protocol  string          `json:"protocol,omitempty"`
 	Model     string          `json:"model,omitempty"`

@@ -13,7 +13,7 @@ import (
 	"lathe/internal/store"
 )
 
-// 只回传工具链需要的密文和时钟记录，不把界面展示的推理摘要当作助手正文。
+// 只回传工具链需要的密文和分段记录，不把界面展示的推理摘要当作助手正文。
 const responseReplayKey = "lathe_responses_replay"
 
 func responseInput(msg *schema.Message, persistent bool) ([]responses.ResponseMediaInputItemUnionParam, error) {
@@ -66,7 +66,7 @@ func responseInput(msg *schema.Message, persistent bool) ([]responses.ResponseMe
 }
 
 // Eino 将各段助手正文拼成一个字符串。把记录的长度应用于当前正文，按原顺序
-// 还原进度消息、时钟和密文，不把中途的 commentary 当成开启新时限的最终答复。
+// 还原进度消息和密文。旧版托管时钟项不属于客户端工具协议，不再回放。
 func responseAssistantInput(msg *schema.Message, persistent bool) []responses.ResponseMediaInputItemUnionParam {
 	var items []responses.ResponseMediaInputItemUnionParam
 	add := func(item responses.ResponseInputItemUnionParam) {
@@ -88,10 +88,6 @@ func responseAssistantInput(msg *schema.Message, persistent bool) []responses.Re
 				part.OfMessage.Phase = responses.EasyInputMessagePhase(r.Phase)
 				add(part)
 				text = text[r.TextBytes:]
-			default:
-				if persistent {
-					items = appendClockItem(items, r)
-				}
 			}
 		}
 	}
@@ -101,7 +97,11 @@ func responseAssistantInput(msg *schema.Message, persistent bool) []responses.Re
 			meta = store.ToolReplay{}
 		}
 		replay(meta.Reasoning)
-		item := responses.ResponseInputItemParamOfFunctionCall(call.Function.Arguments, call.ID, call.Function.Name)
+		name, clock := clockWireName(call.Function.Name)
+		item := responses.ResponseInputItemParamOfFunctionCall(call.Function.Arguments, call.ID, name)
+		if clock {
+			item.OfFunctionCall.Namespace = param.NewOpt("clock")
+		}
 		if meta.ResponseItemID != "" {
 			item.OfFunctionCall.ID = param.NewOpt(meta.ResponseItemID)
 		}
@@ -118,22 +118,6 @@ func responseAssistantInput(msg *schema.Message, persistent bool) []responses.Re
 		} else {
 			add(item)
 		}
-	}
-	return items
-}
-
-func appendClockItem(items []responses.ResponseMediaInputItemUnionParam, r store.ResponseReasoningItem) []responses.ResponseMediaInputItemUnionParam {
-	switch r.Type {
-	case "configuration_update":
-		return append(items, renewalItem(r.ID))
-	case "clock_call":
-		return append(items, responses.ResponseMediaInputItemParamOfClockCall(r.CallID, r.ID))
-	case "clock_call_output":
-		return append(items, responses.ResponseMediaInputItemParamOfClockCallOutput(r.CallID, r.ID, r.Time))
-	case "reasoning_deadline":
-		return append(items, responses.ResponseMediaInputItemParamOfReasoningDeadline(r.Time, r.ID, responses.ResponseReasoningDeadlineParamReason(r.Reason)))
-	case "current_time_reminder":
-		return append(items, responses.ResponseMediaInputItemUnionParam{OfCurrentTimeReminder: &responses.ResponseCurrentTimeReminderParam{ID: r.ID, CurrentTime: r.Time}})
 	}
 	return items
 }
@@ -263,23 +247,15 @@ func responseMessage(result *responses.Response, persistent bool) (*schema.Messa
 			if item.EncryptedContent != "" {
 				pending = append(pending, store.ResponseReasoningItem{ID: item.ID, Encrypted: item.EncryptedContent})
 			}
-		case "reasoning_deadline", "clock_call", "clock_call_output", "current_time_reminder":
-			// clock 由服务端执行，不能转交 ADK 执行或在本地重算截止时间。
-			r := store.ResponseReasoningItem{Type: item.Type, ID: item.ID, CallID: item.CallID}
-			switch item.Type {
-			case "reasoning_deadline":
-				r.Time, r.Reason = item.Deadline, item.Reason
-			case "clock_call_output":
-				r.Time = item.Output.OfString
-			case "current_time_reminder":
-				r.Time = item.CurrentTime
-			}
-			pending = append(pending, r)
 		case "function_call":
 			if item.CallID == "" || item.Name == "" {
 				return nil, fmt.Errorf("provider: Responses 工具调用缺少 call_id 或名称")
 			}
-			call := schema.ToolCall{ID: item.CallID, Type: "function", Function: schema.FunctionCall{Name: item.Name, Arguments: item.Arguments.OfString}}
+			name, err := localFunctionName(item.Namespace, item.Name, persistent)
+			if err != nil {
+				return nil, err
+			}
+			call := schema.ToolCall{ID: item.CallID, Type: "function", Function: schema.FunctionCall{Name: name, Arguments: item.Arguments.OfString}}
 			if item.ID != "" || len(pending) > 0 {
 				call.Extra = map[string]any{responseReplayKey: store.ToolReplay{ResponseItemID: item.ID, Reasoning: pending}}
 				pending = nil

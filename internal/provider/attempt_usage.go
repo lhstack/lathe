@@ -14,6 +14,7 @@ import (
 type ObserveAttempt func(int, []*schema.Message, []*schema.ToolInfo) func(AttemptUsage, error)
 
 type AttemptUsage struct {
+	HTTPStatus                    int // 实际 HTTP 响应码；未收到响应或非 HTTP 请求时为 0。
 	Reported                      bool
 	Prompt, Completion, Total     int
 	Reasoning, Cached, CacheWrite int
@@ -29,9 +30,17 @@ type NativeOutput struct {
 }
 
 type attemptObserver struct {
-	usage  AttemptUsage
-	done   func(AttemptUsage, error)
-	failed atomic.Pointer[AttemptUsage]
+	usage AttemptUsage
+	done  func(AttemptUsage, error)
+	meta  attemptMetadata
+}
+
+// 传输层只接触本次尝试的关联信息和数值，不持有观察回调或模型消息。
+type attemptMetadata struct {
+	requestID string
+	attempt   int
+	status    atomic.Int32
+	failed    atomic.Pointer[AttemptUsage]
 }
 
 func (m *retryableModel) observe(attempt int, input []*schema.Message, opts []model.Option) *attemptObserver {
@@ -39,29 +48,34 @@ func (m *retryableModel) observe(attempt int, input []*schema.Message, opts []mo
 		return nil
 	}
 	tools := model.GetCommonOptions(&model.Options{Tools: m.tools}, opts...).Tools
-	return &attemptObserver{done: m.policy.Observe(attempt, input, tools)}
+	return &attemptObserver{done: m.policy.Observe(attempt, input, tools), meta: attemptMetadata{requestID: m.policy.RequestID, attempt: attempt}}
 }
 
-type failedAttemptKey struct{}
+type attemptKey struct{}
+
+func metadataForAttempt(ctx context.Context) *attemptMetadata {
+	meta, _ := ctx.Value(attemptKey{}).(*attemptMetadata)
+	return meta
+}
 
 func (o *attemptObserver) withContext(ctx context.Context) context.Context {
 	if o == nil {
 		return ctx
 	}
-	return context.WithValue(ctx, failedAttemptKey{}, &o.failed)
+	return context.WithValue(ctx, attemptKey{}, &o.meta)
 }
 
 // Responses 失败终态可能仍带用量，却不会生成助手消息。只把数字交给本次诊断，
 // 不改错误、输出或计费。流生产端和取消收尾可能并发，不能共享可变的 usage。
 func observeFailedResponse(ctx context.Context, result *responses.Response) {
-	sink, _ := ctx.Value(failedAttemptKey{}).(*atomic.Pointer[AttemptUsage])
+	sink := metadataForAttempt(ctx)
 	if sink == nil || result == nil || !result.JSON.Usage.Valid() {
 		return
 	}
 	u := result.Usage
 	read, write := responseCache(u)
 	cache := promptDetails(read, write)
-	sink.Store(&AttemptUsage{
+	sink.failed.Store(&AttemptUsage{
 		Reported: true, Prompt: int(u.InputTokens), Completion: int(u.OutputTokens), Total: int(u.TotalTokens),
 		Reasoning: int(u.OutputTokensDetails.ReasoningTokens), Cached: cache.CachedTokens, CacheWrite: cache.CacheWriteTokens,
 		CachedReported: read != nil, WriteReported: write != nil,
@@ -99,9 +113,10 @@ func (o *attemptObserver) add(msg *schema.Message) {
 
 func (o *attemptObserver) finish(err error) {
 	if o != nil && o.done != nil {
-		if failed := o.failed.Load(); failed != nil {
+		if failed := o.meta.failed.Load(); failed != nil {
 			o.usage = *failed
 		}
+		o.usage.HTTPStatus = int(o.meta.status.Load())
 		o.done(o.usage, err)
 	}
 }

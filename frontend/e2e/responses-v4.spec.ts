@@ -53,6 +53,43 @@ async function mockProviderOptions(page: Page) {
   })
 }
 
+test('mobile provider forms fill the dialog and delete confirmation stays centered', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 640 })
+  await page.goto('/e2e/app.html?fourTurns=short&transport=web')
+  await expect(page.locator('.msg-assistant').first()).toBeVisible()
+  await openPage(page, '供应商')
+  const row = page.locator('.provider-row').first()
+  const dialog = page.getByRole('dialog')
+  for (const action of ['create', 'edit']) {
+    if (action === 'create') await page.getByRole('button', { name: /新建供应商/ }).first().click()
+    else await editProvider(page, row, 'web')
+    const input = dialog.getByPlaceholder(/^名称/)
+    await expect(input).toBeVisible()
+    await expect.poll(() => dialog.evaluate(el => {
+      const body = el.querySelector('.ant-modal-body')!
+      const width = body.getBoundingClientRect().width
+      const controls = el.querySelectorAll('input[placeholder^="名称"], .ant-select, input[placeholder^="Base URL"], .ant-input-password')
+      return { overflow: body.scrollWidth - body.clientWidth, found: controls.length >= 4,
+        narrow: Array.from(controls).filter(c => c.getBoundingClientRect().width < width - 2).map(c => [c.className, c.getBoundingClientRect().width, width]) }
+    })).toEqual({ overflow: 0, found: true, narrow: [] })
+    await dialog.getByRole('button', { name: /取\s*消/ }).click()
+    await expect(dialog).toBeHidden()
+  }
+  await row.getByRole('button', { name: '供应商操作' }).click()
+  await page.getByRole('menuitem', { name: '删除供应商' }).click()
+  await expect(dialog.locator('.ant-modal-confirm-title')).toContainText('删除供应商')
+  await expect.poll(() => dialog.evaluate(el => {
+    const rect = (selector: string) => el.querySelector(selector)!.getBoundingClientRect()
+    const panel = rect('.ant-modal-content'), icon = rect('.ant-modal-confirm-body > .anticon')
+    const title = rect('.ant-modal-confirm-title'), body = rect('.ant-modal-confirm-content'), buttons = rect('.ant-modal-confirm-btns')
+    return Math.abs(panel.top + panel.bottom - innerHeight) < 3 && Math.abs(panel.left + panel.right - innerWidth) < 3 &&
+      icon.right <= title.left && icon.bottom > title.top && icon.top < title.bottom && body.top >= title.bottom &&
+      Math.abs(body.left - icon.left) < 2 && Math.abs(body.right - buttons.right) < 2
+  })).toBe(true)
+  await dialog.getByRole('button', { name: /取\s*消/ }).click()
+  expect(await page.evaluate(() => window.__e2eCalls.some(c => c.method === 'DeleteProvider'))).toBe(false)
+})
+
 for (const [mode, width] of [['wails', 1440], ['web', 390]] as const) {
   test(`${mode}: cache hit rate excludes unreported input and refreshes after background usage`, async ({ page }, info) => {
     const errors: string[] = []
@@ -251,7 +288,7 @@ for (const [mode, width] of [['wails', 1440], ['web', 390]] as const) {
     await expect(modal).not.toBeVisible()
     await editModel(page, row, mode)
     await choose(0, '持久化推理')
-    await expect(modal.locator('.ant-select-selection-item')).toContainText('24 小时')
+    await expect(modal.locator('.ant-select-selection-item')).toContainText('24 小时滚动预算，满 12 小时后在下次请求前自动刷新')
     await modal.getByRole('button', { name: /保\s*存/ }).click()
     await expect.poll(() => page.evaluate(() => window.__e2eCalls.find(c => c.method === 'UpdateModel')?.args[4])).toBe('persistent')
     await openPage(page, '用量')

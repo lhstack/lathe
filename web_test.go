@@ -12,8 +12,12 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
+	"lathe/internal/chat"
 	"lathe/internal/config"
+	"lathe/internal/events"
+	"lathe/internal/provider"
 	"lathe/internal/store"
 )
 
@@ -186,6 +190,7 @@ func TestWebRPCBodyLimitAllowsBase64Attachment(t *testing.T) {
 		{"StartSubagentDebug", webAttachmentRequestBytes + 1, http.StatusRequestEntityTooLarge},
 		{"SubagentDebugRuns", 2, http.StatusBadRequest},
 		{"StopSubagentDebug", 2, http.StatusBadRequest},
+		{"DeleteSubagentDebugRuns", 2, http.StatusBadRequest},
 		{"SystemPromptPreview", 2, http.StatusBadRequest},
 		{"SendTrackedMessageWithOptions", webAttachmentRequestBytes + 1, http.StatusRequestEntityTooLarge},
 		{"SetSessionPinned", (128 << 20) + 1, http.StatusRequestEntityTooLarge},
@@ -198,6 +203,57 @@ func TestWebRPCBodyLimitAllowsBase64Attachment(t *testing.T) {
 		if response.Code != test.status {
 			t.Errorf("%s: status=%d want %d body=%q", test.method, response.Code, test.status, response.Body.String())
 		}
+	}
+}
+
+func TestWebDeleteSubagentDebugRuns(t *testing.T) {
+	app, db := newTestApp(t)
+	defer app.service.Close()
+	stream := make(subagentEvents, 8)
+	app.webEvents = stream
+	if _, err := app.CreateProvider(provider.MockProviderName, "", "", "", config.ProtocolOpenAIChat); err != nil {
+		t.Fatal(err)
+	}
+	session, err := app.CreateSession("debug", t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 未配置模型的定义会在本地失败，验证失败记录也能通过 Web 删除。
+	def, err := db.CreateSubAgent(t.Context(), store.SubAgent{ID: "test", Name: "debug"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	start, err := app.StartSubagentDebug(session.ID, chat.SubagentDebugRequest{AgentID: def.ID, Prompt: "private"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.After(5 * time.Second)
+	for start.Status == "running" {
+		select {
+		case frame := <-stream:
+			start = frame.(events.Subagent)
+		case <-deadline:
+			t.Fatal("no final debug event")
+		}
+	}
+	if start.Status != "failed" {
+		t.Fatalf("unexpected debug state: %+v", start)
+	}
+	body, err := json.Marshal([]any{session.ID, def.ID, []string{start.ID}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/call/DeleteSubagentDebugRuns", bytes.NewReader(body))
+	req.SetPathValue("method", "DeleteSubagentDebugRuns")
+	out := httptest.NewRecorder()
+	webRPC(app)(out, req)
+	var removed []events.Subagent
+	if out.Code != http.StatusOK || json.Unmarshal(out.Body.Bytes(), &removed) != nil || len(removed) != 1 ||
+		!removed[0].Removed || removed[0].ID != start.ID || removed[0].Revision <= start.Revision || removed[0].Prompt != "" {
+		t.Fatalf("deleting failed debug: %d %s", out.Code, out.Body)
+	}
+	if history, err := app.SubagentDebugRuns(session.ID); err != nil || len(history) != 0 {
+		t.Fatalf("debug history after deletion: %+v, %v", history, err)
 	}
 }
 

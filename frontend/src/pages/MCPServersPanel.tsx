@@ -20,10 +20,12 @@ import {
   EditOutlined,
   PlusOutlined,
   ReloadOutlined,
+  UndoOutlined,
   WarningOutlined,
 } from '@ant-design/icons'
 import { backend, type MCPServerView, type MCPStatus, type MCPToolView } from '../api/backend'
 import type { ExtensionMode } from '../api/backend'
+import CompactPath from '../components/CompactPath'
 import { ExtensionSelectionBar, OverrideSelect, runExtensionBatch, useExtensionControls, useExtensionSelection } from './ExtensionControls'
 import MCPToolDebugModal from './MCPToolDebugModal'
 import { actionError } from '../lib/errors'
@@ -389,19 +391,12 @@ export default function MCPServersPanel({ workDir, lockScope, showWorkDir = fals
             selected={selected.length}
             disabled={busy || loading}
             onAll={checked => selection.choose(selection.available.map(server => server.name), checked)}
-            onClear={() => selection.replace([])}
-          >
-            <Button size="small" disabled={busy || loading || !selected.length} onClick={() => void batchToggle(true)}>批量开启</Button>
-            <Button size="small" disabled={busy || loading || !selected.length} onClick={() => void batchToggle(false)}>批量关闭</Button>
-            {inherited ? (
-              <Button size="small" disabled={busy || loading || !selected.length} onClick={() => void save({
-                kind: 'server', names: selected.map(server => server.name), mode: 'inherit',
-              }).then(ok => { if (ok) selection.replace([]) })}>批量跟随全局</Button>
-            ) : (
-              <Button size="small" danger disabled={busy || loading || !selected.some(server => !server.source.endsWith('.toml'))}
-                onClick={batchDelete}>批量删除</Button>
-            )}
-          </ExtensionSelectionBar>
+            enabled={selected.filter(server => server.enabled).length}
+            onToggle={enabled => void batchToggle(enabled)}
+            onRestore={inherited ? () => void save({ kind: 'server', names: selected.map(server => server.name), mode: 'inherit' })
+              .then(ok => { if (ok) selection.replace([]) }) : undefined}
+            onDelete={!inherited && selected.some(server => !server.source.endsWith('.toml')) ? batchDelete : undefined}
+          />
         )}
 
 
@@ -436,8 +431,9 @@ export default function MCPServersPanel({ workDir, lockScope, showWorkDir = fals
                     disabled={busy || loading || (inherited && !selection.isSelectable(server))}
                     onChange={event => selection.choose([server.name], event.target.checked)}
                   />
-                    <ApiOutlined /> {server.name}
+                    <ApiOutlined /><span title={server.name}>{server.name}</span>
                   </span>
+                  <span className="extension-row-tags">
                   <Tag bordered={false} style={{ fontSize: 10.5 }}>
                     {SCOPE_LABELS[server.scope] ?? server.scope}
                   </Tag>
@@ -457,6 +453,7 @@ export default function MCPServersPanel({ workDir, lockScope, showWorkDir = fals
                       已连接
                     </Tag>
                   )}
+                  </span>
                   <span className="mcp-row-target" title={server.source}>
                     {server.transport === 'http'
                       ? server.url
@@ -501,9 +498,7 @@ export default function MCPServersPanel({ workDir, lockScope, showWorkDir = fals
                 {failure ? <div className="mcp-row-error">{failure}</div> : null}
 
                 <div className="mcp-row-meta">
-                  <span>
-                    配置来源：<code>{server.source}</code>
-                  </span>
+                  <CompactPath label="配置来源" value={server.source} />
                   {server.envKeys?.length ? (
                     <span>
                       环境变量：<code>{server.envKeys.join(', ')}</code>（值不回显）
@@ -656,13 +651,17 @@ function ToolList({ server, tools, inherited, disabled, onDebug, onChange }: {
   const visible = tools.filter(tool => [tool.name, tool.exposedName, tool.description].some(text => text?.toLowerCase().includes(keyword)))
   const names = visible.map(tool => tool.name)
   const batch = keyword ? '匹配项' : '全部'
+  const enabled = visible.filter(tool => tool.enabled).length
   return <details className="mcp-tool-list">
     <summary>工具列表 · {tools.filter(tool => tool.enabled).length}/{tools.length} 已启用</summary>
     <div className="mcp-tool-actions">
       <Input size="small" allowClear placeholder="搜索工具名称或描述" value={query} onChange={e => setQuery(e.target.value)} />
-      <Button size="small" disabled={disabled || !names.length} onClick={() => onChange(names, 'on')}>{batch}开启</Button>
-      <Button size="small" disabled={disabled || !names.length} onClick={() => onChange(names, 'off')}>{batch}关闭</Button>
-      {inherited && <Button size="small" disabled={disabled || !names.length} onClick={() => onChange(names, 'inherit')}>{batch}跟随全局</Button>}
+      <label>{enabled > 0 && enabled < names.length ? `${enabled}/${names.length}` : batch}
+        <Switch size="small" aria-label={`${batch}工具启停`} disabled={disabled || !names.length}
+          checked={enabled > 0 && enabled === names.length} onChange={value => onChange(names, value ? 'on' : 'off')} />
+      </label>
+      {inherited && <Tooltip title={`${batch}跟随全局`}><Button type="text" size="small" icon={<UndoOutlined />}
+        aria-label={`${batch}跟随全局`} disabled={disabled || !names.length} onClick={() => onChange(names, 'inherit')} /></Tooltip>}
     </div>
     <div className="mcp-tools">
       {!visible.length && <span className="mcp-tools-empty">没有匹配的工具</span>}

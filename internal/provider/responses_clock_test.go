@@ -3,7 +3,9 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/cloudwego/eino/schema"
 	"github.com/coder/websocket"
@@ -11,28 +13,27 @@ import (
 	"github.com/tidwall/gjson"
 
 	"lathe/internal/config"
+	"lathe/internal/store"
 )
 
 type testPersistentClock struct {
-	deadline, reason string
-	renew, completed bool
+	completed bool
 }
 
-func (c *testPersistentClock) Begin() bool { return c.renew }
-func (c *testPersistentClock) Observe(deadline, reason string) {
-	c.deadline, c.reason = deadline, reason
+func (c *testPersistentClock) Begin() (TurnTime, error) {
+	now := time.Date(2027, 2, 2, 4, 5, 6, 0, time.UTC)
+	return TurnTime{Current: now, Deadline: now.Add(24 * time.Hour)}, nil
 }
 func (c *testPersistentClock) Complete(bool) { c.completed = true }
 
-func TestPersistentReasoningSocketRenewal(t *testing.T) {
-	const deadline = "2027-02-03T04:05:06.123Z"
+func TestPersistentReasoningSocketBudget(t *testing.T) {
 	m := socketTestModel(t, func(ctx context.Context, conn *websocket.Conn, body []byte) {
 		input := gjson.GetBytes(body, "input").Array()
-		if len(input) != 4 || input[1].Get("type").String() != "function_call_output" || input[2].Get("role").String() != "user" || input[3].Get("type").String() != "configuration_update" || input[3].Get("reasoning.experimental.persistent.deadline").String() != "24h" || !gjson.GetBytes(body, `tools.#(type=="clock")`).Exists() {
+		if len(input) != 4 || input[1].Get("type").String() != "function_call_output" || input[2].Get("role").String() != "user" || input[3].Get("role").String() != "developer" || !strings.Contains(input[3].Get("content").String(), "2027-02-03 04:05:06 UTC") || gjson.GetBytes(body, "reasoning.effort").String() != "disabled" || gjson.GetBytes(body, "reasoning.experimental").Exists() || gjson.GetBytes(body, `tools.#(type=="clock")`).Exists() {
 			t.Errorf("unexpected input: %s", body)
 		}
 		for _, event := range []string{
-			`{"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning_deadline","id":"rd","reason":"updated","deadline":"` + deadline + `"}}`,
+			`{"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning_deadline","id":"rd","reason":"updated","deadline":"2022-01-01T00:00:00Z"}}`,
 			`{"type":"response.completed","response":{"status":"completed","output":[{"type":"message","phase":"final_answer","content":[{"type":"output_text","text":"ok"}]}]}}`,
 		} {
 			if err := conn.Write(ctx, websocket.MessageText, []byte(event)); err != nil {
@@ -42,40 +43,81 @@ func TestPersistentReasoningSocketRenewal(t *testing.T) {
 		}
 		_, _, _ = conn.Read(ctx)
 	})
-	clock := &testPersistentClock{renew: true}
+	clock := &testPersistentClock{}
 	m.effort, m.clock = config.ReasoningPersistent, clock
 	call := schema.ToolCall{ID: "c", Type: "function", Function: schema.FunctionCall{Name: "read", Arguments: `{}`}}
 	msg, err := m.Generate(t.Context(), []*schema.Message{schema.AssistantMessage("", []schema.ToolCall{call}), schema.ToolMessage("ok", "c"), schema.UserMessage("继续")})
-	if err != nil || !clock.completed || clock.deadline != deadline || clock.reason != "updated" {
+	if err != nil || !clock.completed {
 		t.Fatalf("result %+v clock %+v err %v", msg, clock, err)
 	}
 	replay, err := json.Marshal(responseAssistantInput(msg, true))
-	if err != nil || gjson.GetBytes(replay, "0.type").String() != "configuration_update" || gjson.GetBytes(replay, "1.deadline").String() != deadline || gjson.GetBytes(replay, "2.phase").String() != "final_answer" {
+	if err != nil || gjson.GetBytes(replay, "#").Int() != 1 || gjson.GetBytes(replay, "0.phase").String() != "final_answer" {
 		t.Fatalf("final answer replay: %s %v", replay, err)
 	}
 }
 
-func TestPersistentReasoningRequiresServerDeadline(t *testing.T) {
-	observer := &testPersistentClock{}
-	clock := responseClock{observer: observer, renewing: true}
-	var result responses.Response
-	if err := json.Unmarshal([]byte(`{"status":"completed","output":[
-		{"type":"configuration_update","id":"cnfu","reasoning":{"experimental":{"persistent":{"deadline":"24h"}}}},
-		{"type":"current_time_reminder","id":"now","current_time":"2027-02-03T04:05:06Z"},
-		{"type":"message","content":[{"type":"output_text","text":"ok"}]}
-	]}`), &result); err != nil {
+func TestPersistentClockCompatKeepsUserCacheBoundary(t *testing.T) {
+	m := &responsesModel{
+		name: "test", effort: config.ReasoningPersistent, clock: &testPersistentClock{},
+		options: config.ResponsesOptions{InstructionMode: config.InstructionCompat, CacheTTL: "12h"},
+	}
+	req, err := m.request([]*schema.Message{schema.UserMessage("question")}, nil)
+	if err != nil {
 		t.Fatal(err)
 	}
-	msg, err := clock.message(&result, true, false)
-	if err != nil || !observer.completed || observer.deadline != "" {
-		t.Fatalf("configuration echo is not a deadline: %+v, %v", observer, err)
+	data, err := json.Marshal(req)
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, item := range responseAssistantInput(msg, true) {
-		if in := item.OfResponseInputItemUnion; in != nil && in.OfConfigurationUpdate != nil {
-			t.Fatal("unconfirmed update was replayed")
+	input := gjson.GetBytes(data, "input")
+	if input.Get("0.content.0.text").Str != "question" || input.Get("0.content.0.prompt_cache_breakpoint.ttl").Str != "12h" {
+		t.Fatalf("real user message lost its cache boundary: %s", input)
+	}
+	reminder := input.Get("1")
+	if input.Get("#").Int() != 2 || reminder.Get("role").Str != "user" || !strings.HasPrefix(reminder.Get("content").Str, InstructionPrefix+"The task deadline is ") || strings.Contains(reminder.Raw, "prompt_cache_breakpoint") {
+		t.Fatalf("unexpected compat reminder: %s", input)
+	}
+}
+
+func TestPersistentReasoningLegacyHistoryAndNamespaceIsolation(t *testing.T) {
+	msg := schema.AssistantMessage("ok", nil)
+	msg.Extra = map[string]any{responseTailKey: []store.ResponseReasoningItem{
+		{Type: "configuration_update"}, {Type: "clock_call"}, {Type: "clock_call_output"}, {Type: "reasoning_deadline"}, {Type: "current_time_reminder"},
+		{Type: "reasoning", ID: "rs", Encrypted: "keep"}, {Type: "message", Phase: "final_answer", TextBytes: 2},
+	}}
+	replay, err := json.Marshal(responseAssistantInput(msg, true))
+	if err != nil || gjson.GetBytes(replay, "#").Int() != 2 || gjson.GetBytes(replay, "0.encrypted_content").String() != "keep" || gjson.GetBytes(replay, "1.phase").String() != "final_answer" {
+		t.Fatalf("legacy replay: %s %v", replay, err)
+	}
+	for _, tc := range []struct {
+		ns, name string
+		active   bool
+	}{
+		{"clock", "sleep", false}, {"unknown", "read", true}, {"clock", "bash", true}, {"", ClockSleepTool, true},
+	} {
+		result := &responses.Response{Output: []responses.ResponseOutputItemUnion{{Type: "function_call", CallID: "c", Namespace: tc.ns, Name: tc.name}}}
+		if _, err := responseMessage(result, tc.active); err == nil {
+			t.Fatalf("unexpected function dispatch: %+v", tc)
 		}
 	}
-	if clock.observe(responses.ResponseOutputItemUnion{Type: "reasoning_deadline", Reason: "updated", Deadline: "24h"}) || observer.deadline != "" {
-		t.Fatal("relative duration is not a UTC cutoff")
+}
+
+func TestPersistentClockStreamNamespaceOnDone(t *testing.T) {
+	item := responses.ResponseOutputItemUnion{Type: "function_call", ID: "fc", CallID: "call", Name: "curr_time", Namespace: "clock"}
+	s := responseStream{clock: &testPersistentClock{}, items: map[int64]responses.ResponseOutputItemUnion{0: item}}
+	item.Namespace = ""
+	msg, err := s.finish(responses.Response{Output: []responses.ResponseOutputItemUnion{item}})
+	if err != nil || len(msg.ToolCalls) != 1 || msg.ToolCalls[0].Function.Name != ClockTimeTool {
+		t.Fatalf("namespace lost: %+v, %v", msg, err)
+	}
+}
+
+func TestPersistentClockStreamNamespaceDoesNotCrossCalls(t *testing.T) {
+	done := responses.ResponseOutputItemUnion{Type: "function_call", CallID: "clock-call", Namespace: "clock", Name: "curr_time"}
+	s := responseStream{clock: &testPersistentClock{}, items: map[int64]responses.ResponseOutputItemUnion{0: done}}
+	other := responses.ResponseOutputItemUnion{Type: "function_call", CallID: "ordinary-call", Name: "read"}
+	msg, err := s.finish(responses.Response{Output: []responses.ResponseOutputItemUnion{other}})
+	if err != nil || len(msg.ToolCalls) != 1 || msg.ToolCalls[0].ID != other.CallID || msg.ToolCalls[0].Function.Name != other.Name {
+		t.Fatalf("different call inherited a clock namespace: %+v, %v", msg, err)
 	}
 }

@@ -17,7 +17,6 @@ import (
 	"github.com/openai/openai-go/v4/shared"
 
 	"lathe/internal/config"
-	"lathe/internal/reqlog"
 )
 
 // responsesModel 只在供应商边界转换消息。历史由宿主管理，不引用上次 response_id。
@@ -25,6 +24,7 @@ type responsesModel struct {
 	api            responses.ResponseService
 	options        config.ResponsesOptions
 	clock          PersistentClock
+	outputSchema   *OutputSchema
 	comparison     cacheComparison
 	name           string
 	effort         string
@@ -36,10 +36,7 @@ type responsesModel struct {
 	readURL        bool
 	compaction     bool
 	promptCacheKey string
-	promptLogger   *reqlog.Logger
-	promptSession  string
-	promptPurpose  string
-	promptProvider string
+	prompt         promptObserver
 }
 
 var _ model.ToolCallingChatModel = (*responsesModel)(nil)
@@ -53,18 +50,8 @@ func responseOptions(creds Credentials) []option.RequestOption {
 		}
 	}
 	// 直接构造 service，不让环境变量中的组织、项目和凭据污染自定义网关。
-	client := http.DefaultClient
-	if creds.PromptLogger != nil && creds.PromptLogger.Enabled() {
-		transport := creds.Responses.Transport
-		if transport == "" {
-			transport = config.TransportSSE
-		}
-		copyClient := *http.DefaultClient
-		copyClient.Transport = newPromptTransport(creds, transport, http.DefaultTransport)
-		client = &copyClient
-	}
 	opts := []option.RequestOption{option.WithBaseURL(base + "/"), option.WithAPIKey(creds.APIKey),
-		option.WithHTTPClient(client), option.WithMaxRetries(0)}
+		option.WithHTTPClient(http.DefaultClient), option.WithMaxRetries(0)}
 	// v4 仅为本机直连网关放行明文 HTTP，保留 SDK 的回环地址二次校验。
 	if strings.HasPrefix(strings.ToLower(base), "http://") && config.ValidateResponsesURL(base) == nil {
 		opts = append(opts, option.WithUnsafeAllowHTTP())
@@ -73,11 +60,25 @@ func responseOptions(creds Credentials) []option.RequestOption {
 }
 
 func newResponsesModel(creds Credentials) *responsesModel {
+	opts := responseOptions(creds)
+	transport := creds.Responses.Transport
+	if transport == "" {
+		transport = config.TransportSSE
+	}
+	prompt := newPromptObserver(creds, transport)
+	// SDK 对回环 HTTP 强制直连，不经过自定义 RoundTripper。仅模型请求在
+	// SDK 中间件内观察一次；不绕过安全检查，也不拦截 Files 上传。
+	if prompt.log != nil && prompt.log.Enabled() && transport != config.TransportWS {
+		opts = append(opts, option.WithMiddleware(func(req *http.Request, next option.MiddlewareNext) (*http.Response, error) {
+			return prompt.observe(req, next)
+		}))
+	}
 	return &responsesModel{
 		options:        creds.Responses,
 		clock:          creds.Clock,
+		outputSchema:   creds.OutputSchema,
 		comparison:     newCacheComparison(creds),
-		api:            responses.NewResponseService(responseOptions(creds)...),
+		api:            responses.NewResponseService(opts...),
 		deepSeek:       config.Protocol(creds.Protocol) == config.ProtocolDeepSeekResponses,
 		nativeTarget:   config.NativeToolsFor(creds.Protocol, creds.BaseURL),
 		webSearch:      creds.WebSearch,
@@ -87,31 +88,8 @@ func newResponsesModel(creds Credentials) *responsesModel {
 		maxTokens:      creds.MaxOutputTokens,
 		compaction:     creds.Compaction,
 		promptCacheKey: creds.PromptCacheKey,
-		promptLogger:   creds.PromptLogger,
-		promptSession:  creds.PromptSessionID,
-		promptPurpose:  creds.PromptPurpose,
-		promptProvider: creds.ProviderName,
+		prompt:         prompt,
 	}
-}
-
-func (m *responsesModel) logPrompt(method, transport string, body []byte) {
-	if m.promptLogger == nil || !m.promptLogger.Enabled() {
-		return
-	}
-	m.promptLogger.WritePrompt(reqlog.PromptEntry{
-		SessionID: m.promptSession,
-		Purpose:   m.promptPurpose,
-		Provider:  m.promptProvider,
-		Protocol: config.Protocol(func() string {
-			if m.deepSeek {
-				return config.ProtocolDeepSeekResponses
-			}
-			return config.ProtocolOpenAIResponses
-		}()),
-		Model:     m.name,
-		Transport: transport,
-		Method:    method,
-	}, body)
 }
 
 func (m *responsesModel) WithTools(tools []*schema.ToolInfo) (model.ToolCallingChatModel, error) {
@@ -158,7 +136,7 @@ func (m *responsesModel) generate(ctx context.Context, req responses.ResponseNew
 			m.reportFailedToolUsage(ctx, result)
 		}
 	} else {
-		msg, err = m.requestClock(req).message(result, req.Reasoning.Experimental.Persistent.Deadline != "", false)
+		msg, err = clockMessage(result, m.clock, false)
 	}
 	if err == nil {
 		m.comparison.remember(result.ID)
@@ -176,6 +154,14 @@ func (m *responsesModel) generate(ctx context.Context, req responses.ResponseNew
 func (m *responsesModel) request(messages []*schema.Message, opts []model.Option) (responses.ResponseNewParams, error) {
 	options := model.GetCommonOptions(&model.Options{Model: &m.name, MaxTokens: &m.maxTokens, Tools: m.tools}, opts...)
 	req := responses.ResponseNewParams{Model: *options.Model}
+	if format := m.outputSchema; format != nil {
+		definition, err := format.asMap()
+		if err != nil {
+			return req, fmt.Errorf("provider: Responses output schema: %w", err)
+		}
+		req.Text.Format = responses.ResponseFormatTextConfigParamOfJSONSchema(format.Name, definition)
+		req.Text.Format.OfJSONSchema.Strict = param.NewOpt(true)
+	}
 	if !m.deepSeek {
 		req.Store = param.NewOpt(false)
 		req.Include = []responses.ResponseIncludable{responses.ResponseIncludableReasoningEncryptedContent}
@@ -187,7 +173,8 @@ func (m *responsesModel) request(messages []*schema.Message, opts []model.Option
 		req.PromptCacheKey = param.NewOpt(m.promptCacheKey)
 	}
 	if m.effort == config.ReasoningPersistent {
-		req.Reasoning.Experimental.Persistent.Deadline = persistentDeadline
+		// persistent 是本地档位；仅在 Responses 出站边界映射成 Codex 的 disabled。
+		req.Reasoning.Effort = "disabled"
 		req.Reasoning.Summary = "auto"
 	} else if m.effort != "" {
 		req.Reasoning.Effort = shared.ReasoningEffort(m.effort)
@@ -204,11 +191,8 @@ func (m *responsesModel) request(messages []*schema.Message, opts []model.Option
 	if options.TopP != nil {
 		req.TopP = param.NewOpt(float64(*options.TopP))
 	}
-	if err := setResponseTools(&req, options); err != nil {
+	if err := setResponseTools(&req, options, m.clock != nil); err != nil {
 		return req, err
-	}
-	if m.effort == config.ReasoningPersistent {
-		req.Tools = append(req.Tools, responses.ToolUnionParam{OfClock: &responses.ClockToolParam{}})
 	}
 	allowSearch := (m.webSearch || m.readURL) && len(options.AllowedToolNames) == 0 &&
 		(options.ToolChoice == nil || *options.ToolChoice == schema.ToolChoiceAllowed)
@@ -246,7 +230,7 @@ func (m *responsesModel) request(messages []*schema.Message, opts []model.Option
 			req.Input.OfMediaInputItemList = append(req.Input.OfMediaInputItemList, deepSeekAssistantInput(msg)...)
 			continue
 		}
-		items, err := responseInput(msg, m.effort == config.ReasoningPersistent)
+		items, err := responseInput(msg, m.clock != nil)
 		if err != nil {
 			return req, fmt.Errorf("provider: Responses input: %w", err)
 		}
@@ -255,16 +239,19 @@ func (m *responsesModel) request(messages []*schema.Message, opts []model.Option
 	if len(instructions) > 0 {
 		req.Instructions = param.NewOpt(strings.Join(instructions, "\n\n"))
 	}
-	if m.effort == config.ReasoningPersistent && m.clock != nil && m.clock.Begin() {
-		req.Input.OfMediaInputItemList = append(req.Input.OfMediaInputItemList, renewalItem(""))
-	}
+	// 兼容模式的时间提醒也是 user 消息，不能让它取代真实输入的缓存断点。
 	if !m.deepSeek {
 		m.configureCache(&req)
+	}
+	if m.clock != nil {
+		if err := m.addTimeBudget(&req); err != nil {
+			return req, err
+		}
 	}
 	return req, nil
 }
 
-func setResponseTools(req *responses.ResponseNewParams, options *model.Options) error {
+func setResponseTools(req *responses.ResponseNewParams, options *model.Options, persistent bool) error {
 	if options.ToolChoice != nil {
 		mode := map[schema.ToolChoice]responses.ToolChoiceOptions{
 			schema.ToolChoiceAllowed: "auto", schema.ToolChoiceForced: "required", schema.ToolChoiceForbidden: "none",
@@ -274,6 +261,7 @@ func setResponseTools(req *responses.ResponseNewParams, options *model.Options) 
 		}
 		req.ToolChoice.OfToolChoiceMode = param.NewOpt(mode)
 	}
+	var clockTools []responses.NamespaceToolToolUnionParam
 	for _, tool := range options.Tools {
 		if len(options.AllowedToolNames) > 0 && !slices.Contains(options.AllowedToolNames, tool.Name) {
 			continue
@@ -292,10 +280,20 @@ func setResponseTools(req *responses.ResponseNewParams, options *model.Options) 
 				return fmt.Errorf("provider: decode tool %s: %w", tool.Name, err)
 			}
 		}
+		if name, ok := clockWireName(tool.Name); ok {
+			if !persistent {
+				return fmt.Errorf("provider: 非持续推理请求不能注册 %s", tool.Name)
+			}
+			clockTools = append(clockTools, clockFunction(name, tool.Desc, parameters))
+			continue
+		}
 		// 本地工具有可选参数，不能让 Responses 默认转成严格模式。
 		fn := responses.ToolParamOfFunction(tool.Name, parameters, false)
 		fn.OfFunction.Description = param.NewOpt(tool.Desc)
 		req.Tools = append(req.Tools, fn)
+	}
+	if len(clockTools) != 0 {
+		req.Tools = append(req.Tools, responses.ToolParamOfNamespace("Local clock and interruptible timers.", "clock", clockTools))
 	}
 	if len(options.AllowedToolNames) > 0 && len(req.Tools) == 0 {
 		return fmt.Errorf("provider: Responses 未找到指定的工具")

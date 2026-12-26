@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { Alert, App as AntApp, Button, Input, Modal, Spin, Tooltip, Tree, type TreeDataNode } from 'antd'
-import { DeleteOutlined, FileAddOutlined, FileOutlined, FolderAddOutlined, FolderOutlined, MenuFoldOutlined, MenuUnfoldOutlined, ReloadOutlined, SaveOutlined } from '@ant-design/icons'
+import { Alert, App as AntApp, Button, Input, Modal, Spin, Tooltip } from 'antd'
+import { ArrowUpOutlined, DeleteOutlined, FileAddOutlined, FileOutlined, FolderAddOutlined, FolderOutlined, ReloadOutlined, SaveOutlined } from '@ant-design/icons'
+import CompactPath from '../components/CompactPath'
 import { backend, type SkillPackageEntry, type SkillPackageText } from '../api/backend'
 import { actionError } from '../lib/errors'
 
 const ENTRY = 'SKILL.md'
+const NEW_SKILL = '---\ndescription:\n---\n\n'
 
 export function CreateSkillDialog({ workDir, scope, root, onClose, onCreated }: {
   workDir: string
@@ -13,10 +15,18 @@ export function CreateSkillDialog({ workDir, scope, root, onClose, onCreated }: 
   onClose: () => void
   onCreated: (directory: string) => void
 }) {
-  const { message } = AntApp.useApp()
+  const { message, modal } = AntApp.useApp()
   const [directory, setDirectory] = useState('')
-  const [content, setContent] = useState('---\ndescription:\n---\n\n')
+  const [content, setContent] = useState(NEW_SKILL)
   const [busy, setBusy] = useState(false)
+  const dirty = !!directory || content !== NEW_SKILL
+  useUnsavedWarning(dirty)
+  const close = () => {
+    if (busy) return
+    if (!dirty) return onClose()
+    modal.confirm({ title: '放弃新建技能？', content: '尚未创建技能，关闭后将丢失已输入的内容。',
+      okText: '放弃修改', cancelText: '继续编辑', okButtonProps: { danger: true }, onOk: onClose })
+  }
 
   const create = async () => {
     const name = directory.trim()
@@ -34,9 +44,9 @@ export function CreateSkillDialog({ workDir, scope, root, onClose, onCreated }: 
   }
 
   return (
-    <Modal open title="新建技能" width={700} okText="创建并编辑" cancelText="取消"
+    <Modal open centered maskClosable={false} title="新建技能" width={700} okText="创建并编辑" cancelText="取消"
       okButtonProps={{ disabled: !directory.trim() }} confirmLoading={busy} cancelButtonProps={{ disabled: busy }}
-      onOk={() => void create()} onCancel={busy ? undefined : onClose}>
+      onOk={() => void create()} onCancel={close}>
       <div className="skill-create-fields">
         <label>
           技能目录名称
@@ -68,19 +78,20 @@ export default function SkillPackageEditor({ workDir, scope, directory, onClose,
 }) {
   const { message, modal } = AntApp.useApp()
   const [entries, setEntries] = useState<SkillPackageEntry[]>([])
-  const [selected, setSelected] = useState(ENTRY)
-  const [expanded, setExpanded] = useState<string[]>([])
+  const [parent, setParent] = useState('')
+  const [selected, setSelected] = useState('')
   const [drafts, setDrafts] = useState<Map<string, Draft>>(new Map())
-  const [showTree, setShowTree] = useState(true)
   const [treeLoading, setTreeLoading] = useState(true)
   const [treeError, setTreeError] = useState('')
-  const [reading, setReading] = useState(true)
+  const [reading, setReading] = useState(false)
   const [readError, setReadError] = useState('')
   const [busy, setBusy] = useState(false)
   const request = useRef(0)
   const draft = drafts.get(selected)
-  const entry = entries.find(item => item.path === selected)
+  const children = entries.filter(item => parentPath(item.path) === parent)
+    .sort((a, b) => Number(b.kind === 'directory') - Number(a.kind === 'directory') || a.path.localeCompare(b.path))
   const dirtyCount = [...drafts.values()].filter(isDirty).length
+  useUnsavedWarning(dirtyCount > 0)
 
   const refreshTree = useCallback(async () => {
     setTreeLoading(true)
@@ -112,17 +123,22 @@ export default function SkillPackageEditor({ workDir, scope, directory, onClose,
 
   useEffect(() => {
     void refreshTree()
-    void read(ENTRY)
     return () => { request.current++ }
-  }, [refreshTree, read])
+  }, [refreshTree])
 
   const select = (item: SkillPackageEntry) => {
+    if (item.kind === 'directory') return setParent(item.path)
     request.current++
     setSelected(item.path)
     setReadError('')
     setReading(false)
-    if (item.kind !== 'directory' && window.matchMedia('(max-width: 600px)').matches) setShowTree(false)
     if (item.kind === 'text' && !drafts.has(item.path)) void read(item.path)
+  }
+
+  const closeFile = () => {
+    if (busy) return
+    request.current++
+    setSelected('')
   }
 
   const close = () => {
@@ -156,13 +172,12 @@ export default function SkillPackageEditor({ workDir, scope, directory, onClose,
   }
 
   const createEntry = (folder: boolean) => {
-    const parent = entry?.kind === 'directory' ? entry.path : selected.split('/').slice(0, -1).join('/')
     const label = folder ? '文件夹' : '文件'
     let name = ''
     modal.confirm({
       title: `新建${label}`,
       content: <div className="skill-create-fields">
-        <code>位置：{parent || directory}</code>
+        <CompactPath label="位置" value={parent ? `${directory}/${parent}` : directory} />
         <Input aria-label={`${label}名称`} placeholder={folder ? '例如 scripts' : '例如 guide.md'}
           onChange={event => { name = event.target.value.trim() }} />
       </div>,
@@ -176,7 +191,6 @@ export default function SkillPackageEditor({ workDir, scope, directory, onClose,
         setBusy(true)
         try {
           await backend.createSkillEntry(workDir, scope, directory, path, folder)
-          if (parent) setExpanded(previous => [...new Set([...previous, parent])])
           select({ path, kind: folder ? 'directory' : 'text' })
           await refreshTree()
         } catch (err) {
@@ -189,17 +203,17 @@ export default function SkillPackageEditor({ workDir, scope, directory, onClose,
     })
   }
 
-  const remove = () => {
+  const remove = (entry: SkillPackageEntry) => {
+    const { path } = entry
     modal.confirm({
-      title: `删除「${selected}」？`,
-      content: entry?.kind === 'directory' ? '只能删除空文件夹。' : '文件将被删除，此文件的未保存修改也会丢失。',
+      title: `删除「${path}」？`,
+      content: entry.kind === 'directory' ? '只能删除空文件夹。' : '文件将被删除，此文件的未保存修改也会丢失。',
       okText: '删除', cancelText: '取消', okButtonProps: { danger: true },
       onOk: async () => {
         setBusy(true)
         try {
-          await backend.deleteSkillEntry(workDir, scope, directory, selected)
-          setDrafts(previous => { const next = new Map(previous); next.delete(selected); return next })
-          select({ path: ENTRY, kind: 'text' })
+          await backend.deleteSkillEntry(workDir, scope, directory, path)
+          setDrafts(previous => { const next = new Map(previous); next.delete(path); return next })
           await refreshTree()
         } catch (err) {
           message.error(actionError('删除技能文件失败', err))
@@ -211,40 +225,39 @@ export default function SkillPackageEditor({ workDir, scope, directory, onClose,
     })
   }
 
-  return (
-    <Modal open centered width={980} className="skill-editor-modal"
-      title={
-        <div className="skill-editor-modal-title">
-          <span className="skill-editor-modal-title-text">编辑技能目录「{directory}」</span>
-          <div className="skill-editor-modal-title-actions">
-            <Tooltip title={showTree ? '收起文件列表' : '选择文件'}>
-              <Button
-                type="text"
-                size="small"
-                className="skill-editor-tree-toggle"
-                icon={showTree ? <MenuFoldOutlined /> : <MenuUnfoldOutlined />}
-                aria-expanded={showTree}
-                aria-controls="skill-editor-tree"
-                aria-label={showTree ? '收起文件列表' : '选择文件'}
-                onClick={() => setShowTree(!showTree)}
-              />
-            </Tooltip>
-            <Tooltip title="保存文件">
-              <Button
-                type="primary"
-                size="small"
-                className="skill-editor-save"
-                icon={<SaveOutlined />}
-                aria-label="保存文件"
-                disabled={!draft || !isDirty(draft) || reading || !!readError}
-                loading={busy}
-                onClick={() => void save()}
-              />
-            </Tooltip>
-          </div>
+  return <>
+    <Modal open centered width={700} className="skill-editor-modal" maskClosable={false} onCancel={close}
+      title={<div className="skill-editor-modal-title-text" title={directory}>编辑技能目录「{directory}」</div>} footer={null}>
+      <section aria-label="技能文件列表" className="skill-editor">
+        <div className="skill-editor-toolbar">
+          <Button aria-label="返回上级目录" title="返回上级目录" icon={<ArrowUpOutlined />} disabled={!parent || busy || treeLoading}
+            onClick={() => setParent(parentPath(parent))} />
+          <CompactPath value={parent ? `${directory}/${parent}` : directory} />
+          <Button aria-label="新建文件" title="新建文件" icon={<FileAddOutlined />} disabled={busy || treeLoading || !!treeError} onClick={() => createEntry(false)} />
+          <Button aria-label="新建文件夹" title="新建文件夹" icon={<FolderAddOutlined />} disabled={busy || treeLoading || !!treeError} onClick={() => createEntry(true)} />
         </div>
-      }
-      footer={null} maskClosable={false} onCancel={close}>
+        <div className="skill-folder-list" key={parent}>
+          {treeError ? <Alert type="error" message={treeError} action={<Button onClick={() => void refreshTree()}>重试</Button>} />
+            : treeLoading ? <Spin /> : children.length === 0 ? <div className="skill-editor-note">空文件夹</div>
+            : children.map(item => {
+              const file = drafts.get(item.path)
+              const name = item.path.slice(parent ? parent.length + 1 : 0)
+              return <div key={item.path} className="skill-folder-row">
+                <button type="button" title={name} disabled={busy} onClick={() => select(item)}>
+                  {item.kind === 'directory' ? <FolderOutlined /> : <FileOutlined />}
+                  <span>{name}</span>{file && isDirty(file) && <small>未保存</small>}
+                </button>
+                {item.path !== ENTRY && item.kind !== 'unsupported' && <Button danger type="text" aria-label={`删除条目 ${name}`}
+                  icon={<DeleteOutlined />} disabled={busy} onClick={() => remove(item)} />}
+              </div>
+            })}
+        </div>
+        <span role="status">{dirtyCount ? `${dirtyCount} 个未保存` : `${children.length} 个条目`}</span>
+      </section>
+    </Modal>
+    {selected && <Modal open centered width={920} className="skill-editor-modal skill-file-modal" maskClosable={false}
+      title={<div className="skill-editor-modal-title-text" title={selected}>编辑文件「{selected.split('/').pop()}」</div>}
+      footer={null} onCancel={closeFile}>
       <div className="skill-editor" onKeyDown={event => {
         if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') {
           event.preventDefault()
@@ -252,56 +265,45 @@ export default function SkillPackageEditor({ workDir, scope, directory, onClose,
         }
       }}>
         <div className="skill-editor-toolbar">
+          <Button aria-label="返回文件列表" onClick={closeFile} disabled={busy}>返回</Button>
           <div className="skill-editor-selection">
-            <code title={selected}>{selected}</code>
+            <CompactPath value={selected} />
             <span role="status">{dirtyCount ? `${dirtyCount} 个未保存` : ''}</span>
           </div>
+          <Button type="primary" className="skill-editor-save" icon={<SaveOutlined />} aria-label="保存文件"
+            disabled={!draft || !isDirty(draft) || reading || !!readError} loading={busy} onClick={() => void save()}>保存</Button>
         </div>
-        <div className={`skill-editor-layout${showTree ? '' : ' tree-hidden'}`}>
-          <aside id="skill-editor-tree" className={`skill-editor-sidebar${showTree ? ' visible' : ''}`} aria-label="技能文件列表">
-            <div className="skill-editor-tree-actions">
-              <Tooltip title="新建文件">
-                <Button size="small" type="text" icon={<FileAddOutlined />} aria-label="新建文件" disabled={busy || treeLoading || !!treeError} onClick={() => createEntry(false)} />
-              </Tooltip>
-              <Tooltip title="新建文件夹">
-                <Button size="small" type="text" icon={<FolderAddOutlined />} aria-label="新建文件夹" disabled={busy || treeLoading || !!treeError} onClick={() => createEntry(true)} />
-              </Tooltip>
-            </div>
-            {treeError ? <Alert type="error" message={treeError} action={<Button onClick={() => void refreshTree()}>重试</Button>} /> :
-              <Spin spinning={treeLoading}>
-                <Tree blockNode showIcon virtual={false} disabled={busy} treeData={makeTree(entries, drafts)}
-                  expandedKeys={expanded} selectedKeys={[selected]}
-                  onExpand={keys => setExpanded(keys.map(String))}
-                  onSelect={(_, { node }) => {
-                    const item = entries.find(item => item.path === node.key)
-                    if (item) select(item)
-                  }} />
-              </Spin>}
-          </aside>
+        <div className="skill-editor-layout">
           <section className="skill-editor-content" aria-label="文件编辑区">
             {reading ? <Spin /> : readError ? <Alert type="warning" message={readError} /> : draft ? (
               <Input.TextArea aria-label="文件内容" spellCheck={false} value={draft.value} disabled={busy}
                 onChange={event => setDrafts(new Map(drafts).set(selected, { ...draft, value: event.target.value }))} />
-            ) : <div className="skill-editor-note">{entry?.kind === 'directory'
-              ? '已选中文件夹，可在其中新建文件或文件夹。'
-              : '此条目不支持文本编辑。仅可编辑不超过 200 KiB 的 UTF-8 普通文件；不跟随符号链接。'}</div>}
+            ) : <div className="skill-editor-note">仅可编辑不超过 200 KiB 的 UTF-8 普通文件；不跟随符号链接。</div>}
             <div className="skill-editor-footer">
-              {entry?.kind === 'text' && (
+              {draft && <span>{isDirty(draft) ? '当前文件未保存' : '当前文件无修改'}</span>}
+              {entries.some(item => item.path === selected && item.kind === 'text') && (
                 <Tooltip title="重新载入">
                   <Button type="text" aria-label="重新载入" icon={<ReloadOutlined />} disabled={busy || reading} onClick={reload} />
-                </Tooltip>
-              )}
-              {entry && selected !== ENTRY && entry.kind !== 'unsupported' && (
-                <Tooltip title="删除条目">
-                  <Button type="text" danger aria-label="删除条目" icon={<DeleteOutlined />} disabled={busy || reading} onClick={remove} />
                 </Tooltip>
               )}
             </div>
           </section>
         </div>
       </div>
-    </Modal>
-  )
+    </Modal>}
+  </>
+}
+
+function useUnsavedWarning(dirty: boolean) {
+  useEffect(() => {
+    if (!dirty) return
+    const warn = (event: BeforeUnloadEvent) => {
+      event.preventDefault()
+      event.returnValue = true
+    }
+    window.addEventListener('beforeunload', warn)
+    return () => window.removeEventListener('beforeunload', warn)
+  }, [dirty])
 }
 
 function editorValue(content: string) {
@@ -312,24 +314,7 @@ function isDirty(draft: Draft) {
   return draft.value !== editorValue(draft.content)
 }
 
-function makeTree(entries: SkillPackageEntry[], drafts: Map<string, Draft>): TreeDataNode[] {
-  const nodes = new Map<string, TreeDataNode>()
-  const roots: TreeDataNode[] = []
-  for (const entry of entries) {
-    const parts = entry.path.split('/')
-    const name = parts.pop()
-    const draft = drafts.get(entry.path)
-    const node: TreeDataNode = {
-      key: entry.path,
-      title: <span title={entry.path}>{name}{draft && isDirty(draft) ? ' •' : ''}</span>,
-      icon: entry.kind === 'directory' ? <FolderOutlined /> : <FileOutlined />,
-      isLeaf: entry.kind !== 'directory',
-      children: [],
-    }
-    nodes.set(entry.path, node)
-    const parent = nodes.get(parts.join('/'))
-    if (parent) parent.children!.push(node)
-    else roots.push(node)
-  }
-  return roots
+function parentPath(path: string) {
+  const lastSlash = path.lastIndexOf('/')
+  return lastSlash < 0 ? '' : path.slice(0, lastSlash)
 }

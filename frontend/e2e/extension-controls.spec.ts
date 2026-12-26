@@ -9,6 +9,38 @@ async function open(page: Page, transport: 'web' | 'wails') {
   await expect(page.locator('.msg-assistant[data-turn="4"]')).toBeVisible()
 }
 
+test('ask_user: full-width multiline answer above right-aligned actions', async ({ page }) => {
+  await open(page, 'web')
+  await page.evaluate(() => window.__e2eEmit('agent:ask', {
+    sessionId: 'e2e-session', requestId: 'layout', question: '请补充你的回答',
+  }))
+  const card = page.locator('.ask-inline')
+  const input = card.getByRole('textbox')
+  await expect(card.locator('.ask-actions button')).toHaveText(['跳过', '回答'])
+  await expect(input).toBeVisible()
+  const singleLine = await input.evaluate(el => el.clientHeight)
+  await input.fill('甲\n乙\n丙\n丁')
+  await input.dispatchEvent('keydown', { key: 'Enter', code: 'Enter', isComposing: true })
+  for (const width of [1440, 390, 320]) {
+    await page.setViewportSize({ width, height: 844 })
+    await expect.poll(() => card.evaluate(el => {
+      const box = (selector: string) => el.querySelector(selector)!.getBoundingClientRect()
+      const area = box('textarea'), row = box('.ask-actions')
+      const skip = box('.ask-actions button:first-child'), send = box('.ask-actions button:last-child')
+      return area.height > 80 && area.bottom < skip.top && skip.right < send.left &&
+        Math.abs(skip.top - send.top) <= 1 && Math.abs(row.right - send.right) <= 1 &&
+        Math.abs(area.width - row.width) <= 1 && el.scrollWidth <= el.clientWidth + 1 &&
+        el.getBoundingClientRect().right <= innerWidth + 1
+    })).toBe(true)
+  }
+  const fourLines = await input.evaluate(el => el.clientHeight)
+  expect(fourLines).toBeGreaterThan(singleLine)
+  await input.fill('甲\n乙\n丙\n丁\n戊\n己')
+  await expect.poll(() => input.evaluate((el, limit) =>
+    Math.abs(el.clientHeight - limit) <= 1 && el.scrollHeight > el.clientHeight, fourLines)).toBe(true)
+  expect(await page.evaluate(() => window.__e2eCalls.some(c => c.method === 'ResolveAsk'))).toBe(false)
+})
+
 for (const transport of ['web', 'wails'] as const) {
   test(`ask_user ${transport}: skip, choice, custom answer, failed retry`, async ({ page }) => {
     await open(page, transport)
@@ -45,6 +77,42 @@ for (const transport of ['web', 'wails'] as const) {
     await expect(page.locator('.ask-drawer')).toHaveCount(0)
     expect(await page.evaluate(() => window.__e2eCalls.filter(c => c.method === 'ResolveAsk').map(c => c.args)))
       .toEqual([['skip', '用户跳过此回答'], ['choice', 'B'], ['custom', '自己的答案\ncustom'], ['custom', '自己的答案\ncustom']])
+  })
+
+  test(`ask_user ${transport}: restore multiple, retry in option order and keep skip independent`, async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 780 })
+    await page.goto(`/e2e/app.html?switchSessions&transport=${transport}`)
+    await expect(page.locator('.composer textarea')).toBeVisible()
+    await page.evaluate(() => {
+      const ask = { sessionId: 'e2e-session', requestId: 'multi', question: '选择方向', options: ['A', 'B', 'C'], multiple: true }
+      window.__e2eHandlers.PendingInteractions = async sessionId => ({ sessionId, asks: sessionId === ask.sessionId ? [ask] : [] })
+      let fail = true
+      window.__e2eHandlers.ResolveAsk = async id => {
+        if (id === 'multi' && fail) { fail = false; throw new Error('请重试') }
+      }
+      window.__e2eEmit('agent:ask', ask)
+    })
+    const card = page.locator('.ask-inline').filter({ hasText: '选择方向' })
+    await expect(card).toContainText('可多选')
+    await page.locator('.session-row-title').filter({ hasText: '另一段长对话' }).click()
+    await expect(card).toHaveCount(0)
+    await page.locator('.session-row-title').filter({ hasText: 'E2E 会话' }).click()
+    await expect(card).toContainText('可多选')
+    await page.setViewportSize({ width: 390, height: 844 })
+    const send = card.getByRole('button', { name: /回\s*答/ })
+    await expect(send).toBeDisabled()
+    for (const name of ['C','B','B','A']) await card.getByRole('button', { name, exact: true }).click()
+    await card.getByRole('textbox').fill(' 其他,内容 ')
+    await page.evaluate(() => window.__e2eEmit('agent:ask', { sessionId: 'e2e-session', requestId: 'other', question: '其他问题', multiple: true }))
+    await page.locator('.ask-inline').filter({ hasText: '其他问题' }).getByRole('button', { name: /跳\s*过/ }).click()
+    await send.click()
+    await expect(page.getByText(/提交回答失败/)).toBeVisible()
+    await expect(card.locator('[aria-pressed=true]')).toHaveCount(2)
+    await card.getByRole('textbox').press('Enter')
+    await expect(card).toHaveCount(0)
+    const answer = ['multi', JSON.stringify(['A','C','其他,内容'])]
+    expect(await page.evaluate(() => window.__e2eCalls.filter(c => c.method === 'ResolveAsk').map(c => c.args)))
+      .toEqual([['other', '用户跳过此回答'], answer, answer])
   })
 
   test(`MCP and skills ${transport}: tool switches and independent project overrides`, async ({ page }) => {
@@ -96,7 +164,7 @@ for (const transport of ['web', 'wails'] as const) {
     await expect(summary).toContainText('2/2')
     await summary.click()
     await row.getByPlaceholder('搜索工具名称或描述').fill('read_doc')
-    await row.getByText('匹配项关闭').click()
+    await row.getByRole('switch', { name: '匹配项工具启停' }).click()
     await expect(summary).toContainText('1/2')
     await expect(row.getByRole('switch', { name: /read_doc/ })).not.toBeChecked()
     await nav('对话')
@@ -194,9 +262,9 @@ for (const transport of ['web', 'wails'] as const) {
     await page.getByRole('button', { name: 'MCP（全局）', exact: true }).click()
     const mcpBody = page.locator('.mcp-body')
     await expect(mcpBody.locator('.mcp-row')).toHaveCount(3)
-    await mcpBody.getByRole('checkbox', { name: '全选' }).check()
+    await mcpBody.getByRole('switch', { name: '全选' }).click()
     await expect(mcpBody.locator('.extension-selection-count')).toHaveText('已选 3 个')
-    await mcpBody.getByRole('button', { name: '批量关闭', exact: true }).click()
+    await mcpBody.getByRole('switch', { name: '批量启停' }).click()
     await expect.poll(() => page.evaluate(() => window.__e2eCalls.filter(call => call.method === 'SetMCPServerEnabled').map(call => call.args))).toEqual([
       ['', 'global', 'batch-json-a', false],
       ['', 'global', 'batch-json-b', false],
@@ -204,7 +272,7 @@ for (const transport of ['web', 'wails'] as const) {
     ])
     await expect(mcpBody.locator('.extension-selection-count')).toHaveText('已选 1 个')
 
-    await mcpBody.getByRole('checkbox', { name: '全选' }).check()
+    await mcpBody.getByRole('switch', { name: '全选' }).click()
     await mcpBody.getByRole('button', { name: '批量删除', exact: true }).click()
     const mcpConfirm = page.getByRole('dialog').filter({ hasText: '删除全局中选中的 2 台 MCP 服务器？' })
     await mcpConfirm.getByRole('button', { name: /删\s*除/ }).click()
@@ -220,14 +288,14 @@ for (const transport of ['web', 'wails'] as const) {
     await page.getByRole('button', { name: '技能（全局）', exact: true }).click()
     const skillsBody = page.locator('.skills-body')
     await expect(skillsBody.locator('.skill-row')).toHaveCount(2)
-    await skillsBody.getByRole('checkbox', { name: '全选' }).check()
-    await skillsBody.getByRole('button', { name: '批量关闭', exact: true }).click()
+    await skillsBody.getByRole('switch', { name: '全选' }).click()
+    await skillsBody.getByRole('switch', { name: '批量启停' }).click()
     await expect.poll(() => page.evaluate(() => window.__e2eCalls.filter(call => call.method === 'SetSkillEnabled').map(call => call.args))).toEqual([
       ['', 'global', 'batch-skill-a', false],
       ['', 'global', 'batch-skill-b', false],
     ])
     await expect(skillsBody.locator('.extension-selection-count')).toHaveText('已选 0 个')
-    await skillsBody.getByRole('checkbox', { name: '全选' }).check()
+    await skillsBody.getByRole('switch', { name: '全选' }).click()
     await skillsBody.getByRole('button', { name: '批量删除', exact: true }).click()
     const skillConfirm = page.getByRole('dialog').filter({ hasText: '删除全局中选中的 2 个技能？' })
     await skillConfirm.getByRole('button', { name: /删\s*除/ }).click()
@@ -238,3 +306,59 @@ for (const transport of ['web', 'wails'] as const) {
     ])
   })
 }
+
+test.describe('窄屏扩展管理', () => {
+  test.use({ hasTouch: true })
+  for (const kind of ['skills', 'mcp'] as const) {
+    test(`${kind} 长路径、混合启用和批量栏对齐`, async ({ page }) => {
+      await open(page, 'web')
+      const longDir = `/tmp/${'long-path-'.repeat(18)}`
+      await page.evaluate(dir => {
+        const api = window.__e2eHandlers
+        const mcp = api.MCPStatus, skills = api.SkillStatus
+        const active = new Map<string, boolean>()
+        api.MCPStatus = async work => {
+          const data = await mcp(work) as MCPStatus
+          data.servers = ['first', 'second'].map((name, i) => ({ ...data.servers![0], name, source: `${dir}/config.json`, enabled: active.get(name) ?? i === 0 }))
+          return data
+        }
+        api.SkillStatus = async work => {
+          const data = await skills(work) as SkillStatus
+          data.globalDir = dir
+          data.skills = ['first', 'second'].map((name, i) => ({ ...data.skills![0], name, directory: name, path: `${dir}/${name}/SKILL.md`, enabled: active.get(name) ?? i === 0 }))
+          return data
+        }
+        api.SetSkillEnabled = api.SetMCPServerEnabled = async (_, _scope, name, enabled) => { active.set(String(name), Boolean(enabled)) }
+      }, longDir)
+      await page.getByRole('button', { name: kind === 'mcp' ? 'MCP（全局）' : '技能（全局）', exact: true }).tap()
+      const body = page.locator(`.${kind}-body`)
+      const bar = body.locator('.extension-selection-bar')
+      await bar.getByRole('switch', { name: '全选' }).tap()
+      await expect(bar).toContainText('启用 1/2')
+      const toggle = bar.getByRole('switch', { name: '批量启停' })
+      await expect(toggle).not.toBeChecked()
+      for (const width of [320, 390]) {
+        await page.setViewportSize({ width, height: 760 })
+        await expect.poll(() => body.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
+        const bounds = await bar.evaluate(el => {
+          const centers = Array.from(el.querySelectorAll('button,.extension-selection-count'), item => {
+            const rect = item.getBoundingClientRect()
+            return rect.top + rect.height / 2
+          })
+          return { spread: Math.max(...centers) - Math.min(...centers), extra: el.scrollWidth - el.clientWidth }
+        })
+        expect(bounds.spread).toBeLessThanOrEqual(1)
+        expect(bounds.extra).toBeLessThanOrEqual(1)
+      }
+      const path = body.locator(kind === 'mcp' ? '.mcp-row-meta .compact-path' : '.skill-row-meta .compact-path').first()
+      expect(await path.locator('code').evaluate(el => el.scrollWidth > el.clientWidth && el.scrollHeight <= el.clientHeight + 1)).toBe(true)
+      await path.getByRole('button').tap()
+      await expect(page.locator('.compact-path-detail')).toContainText(longDir)
+      await path.getByRole('button').tap()
+      await toggle.tap()
+      await expect(bar).toContainText('已选 0 个')
+      const method = kind === 'mcp' ? 'SetMCPServerEnabled' : 'SetSkillEnabled'
+      expect(await page.evaluate(name => window.__e2eCalls.filter(c => c.method === name).map(c => c.args[3]), method)).toEqual([true, true])
+    })
+  }
+})

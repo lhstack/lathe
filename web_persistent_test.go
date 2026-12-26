@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tidwall/gjson"
+
 	"lathe/internal/config"
 	"lathe/internal/events"
 )
@@ -22,13 +24,24 @@ func TestWebPersistentReasoningControls(t *testing.T) {
 	stream := make(subagentEvents, 128)
 	app.webEvents = stream
 	var calls atomic.Int32
-	const deadline = "2026-01-02T03:04:05Z"
+	started := make(chan struct{})
+	const legacyDeadline = "2026-01-02T03:04:05Z"
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.Copy(io.Discard, r.Body)
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		req := gjson.ParseBytes(body)
+		if req.Get("reasoning.effort").Str != "disabled" || req.Get("reasoning.experimental").Exists() || req.Get(`tools.#(name=="clock").type`).Str != "namespace" {
+			t.Error("unexpected persistent reasoning request")
+		}
 		w.Header().Set("Content-Type", "text/event-stream")
-		io.WriteString(w, `data: {"type":"response.output_item.done","output_index":0,"item":{"id":"private","type":"reasoning_deadline","reason":"activated","deadline":"`+deadline+`"}}`+"\n\n")
+		// 旧网关即使发来托管时钟项，也不得取代本地预算或暴露回放标识。
+		io.WriteString(w, `data: {"type":"response.output_item.done","output_index":0,"item":{"id":"private","type":"reasoning_deadline","reason":"activated","deadline":"`+legacyDeadline+`"}}`+"\n\n")
 		if calls.Add(1) == 1 {
 			w.(http.Flusher).Flush()
+			close(started)
 			select {
 			case <-r.Context().Done():
 			case <-time.After(5 * time.Second):
@@ -75,6 +88,7 @@ func TestWebPersistentReasoningControls(t *testing.T) {
 		}
 		timeout := time.After(4 * time.Second)
 		var done events.Done
+		var refreshed string
 		for done.SessionID == "" {
 			select {
 			case <-timeout:
@@ -83,15 +97,31 @@ func TestWebPersistentReasoningControls(t *testing.T) {
 				switch event := payload.(type) {
 				case events.Queued:
 					c := event.Persistent
-					if event.SessionID != id || status != "stopped" || c == nil || c.Deadline != deadline || c.Renewal != "" {
+					if event.SessionID != id || status != "stopped" || c == nil || c.Reason != "turn_start" || refreshed != "" {
 						continue
 					}
+					select {
+					case <-started:
+					case <-timeout:
+						t.Fatal("SSE request did not start")
+					}
+					if c.Deadline == "" || c.Deadline == legacyDeadline {
+						t.Fatalf("missing local turn budget: %+v", c)
+					}
 					call(400, "StopPersistentReasoning", id, c.RunID+1)
-					call(200, "RenewPersistentReasoning", id, c.RunID, deadline)
+					before := time.Now()
+					call(200, "RenewPersistentReasoning", id, c.RunID, c.Deadline)
+					call(400, "RenewPersistentReasoning", id, c.RunID, c.Deadline)
 					var snapshot SessionRunState
-					err := json.Unmarshal(call(200, "SessionRunState", id), &snapshot)
-					if err != nil || snapshot.Persistent == nil || snapshot.Persistent.Renewal != "queued" || snapshot.Persistent.Deadline != deadline {
+					state := call(200, "SessionRunState", id)
+					err := json.Unmarshal(state, &snapshot)
+					if err != nil || snapshot.Persistent == nil || snapshot.Persistent.Reason != "manual" || snapshot.Persistent.RunID != c.RunID || gjson.GetBytes(state, "persistent.renewal").Exists() {
 						t.Fatalf("snapshot %+v: %v", snapshot, err)
+					}
+					refreshed = snapshot.Persistent.Deadline
+					deadline, err := time.Parse(time.RFC3339Nano, refreshed)
+					if err != nil || deadline.Before(before.Add(24*time.Hour)) || deadline.After(time.Now().Add(24*time.Hour)) || calls.Load() != 1 {
+						t.Fatalf("manual budget: %s, calls=%d", refreshed, calls.Load())
 					}
 					call(200, "StopPersistentReasoning", id, c.RunID)
 				case events.Done:
@@ -101,8 +131,13 @@ func TestWebPersistentReasoningControls(t *testing.T) {
 				}
 			}
 		}
-		if c := done.Persistent; c == nil || c.Status != status || (status == "stopped" && (!done.Stopped || c.Renewal != "unused")) || (status == "expired" && (done.Error == "" || done.Stopped)) {
+		if c := done.Persistent; c == nil || c.Status != status || c.Deadline == "" || c.Deadline == legacyDeadline ||
+			(status == "stopped" && (!done.Stopped || done.Error != "" || c.Reason != "manual" || c.Deadline != refreshed)) ||
+			(status == "expired" && (done.Error == "" || done.Stopped || c.Reason != "turn_start")) {
 			t.Fatalf("terminal %s: %+v %+v", status, c, done)
 		}
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("expected one upstream call per turn, got %d", calls.Load())
 	}
 }

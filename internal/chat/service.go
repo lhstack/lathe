@@ -133,7 +133,8 @@ type runningSession struct {
 	cancels *agent.ToolCancels
 	// stopped 标记本轮是被用户主动停止的（而不是自然结束或报错），
 	// 收尾时据此决定发出去的 done 事件是否带 Stopped。
-	stopped bool
+	stopped    bool
+	finalizing bool // 已固定回合结局，仍在落库，不能再接受停止。
 	// 已通知界面结束，后台还在收尾，执行槽尚未释放。
 	ended       bool
 	continueSeq int64
@@ -224,6 +225,9 @@ func (s *Service) Close() {
 	s.mu.Unlock()
 	for _, manager := range managers {
 		manager.StopAll()
+	}
+	for _, manager := range managers {
+		manager.WaitForCleanup(timeout)
 	}
 	s.mcpMu.Lock()
 	var idle []*mcpConnection
@@ -876,6 +880,7 @@ func (s *Service) Compact(ctx context.Context, sessionID string) (CompactResult,
 		return CompactResult{}, err
 	}
 	defer func() {
+		s.takeStopped(sessionID)
 		if runCtx.Err() != nil {
 			s.clearRetries(sessionID)
 		}
@@ -1232,6 +1237,9 @@ func (s *Service) enqueueOrClaim(ctx context.Context, sessionID string, message 
 		}
 	} else {
 		s.queue[sessionID] = append(s.queue[sessionID], message)
+		if message.task != nil && len(s.queue[sessionID]) == 1 {
+			s.wakeClockLocked(sessionID)
+		}
 	}
 	s.queueRevision++
 	s.mu.Unlock()
@@ -1262,7 +1270,7 @@ func (s *Service) queueSnapshotLocked(sessionID string) events.Queued {
 	var target *events.SteeringTarget
 	if run != nil && !run.ended {
 		seq = run.activeUserSeq
-		if run.target.RunID != 0 && !run.stopped && !run.sealed {
+		if run.target.RunID != 0 && !run.stopped && !run.sealed && !run.finalizing {
 			target = new(run.target)
 		}
 	}
@@ -1657,6 +1665,10 @@ func (s *Service) CancelQueued(ctx context.Context, sessionID, localID string) e
 	rest = append(rest, queue[index+1:]...)
 	s.queueRevision++
 	s.queue[sessionID] = rest
+	// 撤掉普通队首后，原先被它挡住的后台结果现在才能交给本轮。
+	if index == 0 && len(rest) > 0 && rest[0].task != nil {
+		s.wakeClockLocked(sessionID)
+	}
 	s.mu.Unlock()
 
 	s.emitQueue(sessionID, false)
@@ -1824,20 +1836,10 @@ func (s *Service) IsRunning(sessionID string) bool {
 	return busy
 }
 
-// interrupt 标记当前回合为用户主动停止，并取消它。
-func (s *Service) interrupt(sessionID string) {
-	s.mu.Lock()
-	cancel := s.markStoppedLocked(sessionID)
-	s.mu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
-}
-
 // 调用者持有 s.mu，解锁后只取消当时的回合。
 func (s *Service) markStoppedLocked(sessionID string) context.CancelFunc {
 	run := s.sessions[sessionID]
-	if run == nil || run.ended {
+	if run == nil || run.ended || run.finalizing || run.stopped || run.cancel == nil {
 		return nil
 	}
 	run.stopped = true
@@ -2007,8 +2009,15 @@ func deriveTitle(content string) string {
 }
 
 // Stop 取消会话中正在执行的回合，并让它记成「用户主动停止」。
-func (s *Service) Stop(sessionID string) {
-	s.interrupt(sessionID)
+func (s *Service) Stop(sessionID string) error {
+	s.mu.Lock()
+	cancel := s.markStoppedLocked(sessionID)
+	s.mu.Unlock()
+	if cancel == nil {
+		return errors.New("当前回合已结束或正在停止，请刷新会话状态")
+	}
+	cancel()
+	return nil
 }
 
 // CancelTool 单独取消本次回合里的一次工具调用，回合本身继续。
@@ -2022,11 +2031,10 @@ func (s *Service) CancelTool(sessionID, callID string) error {
 	}
 
 	s.mu.Lock()
-	entry, ok := s.sessions[sessionID]
-	s.mu.Unlock()
-	if !ok {
-		// 回合已结束：界面上的按钮属于呈旧状态，不能假装取消成功。
-		return errors.New("本轮对话已经结束，这次工具调用不需要再取消")
+	defer s.mu.Unlock()
+	entry := s.sessions[sessionID]
+	if entry == nil || entry.ended || entry.finalizing || entry.stopped {
+		return errors.New("本轮对话已经结束或正在停止，这次工具调用不需要再取消")
 	}
 	if entry.cancels == nil || !entry.cancels.Cancel(callID) {
 		return errors.New("这次工具调用已经结束，无法取消")
@@ -2060,6 +2068,7 @@ func (s *Service) run(
 ) {
 	sessionID := session.ID
 	userSeq := input.Seq
+	runID := "run-" + uuid.NewString()
 	var (
 		before        store.SessionSummary
 		summaryLoaded bool
@@ -2073,6 +2082,8 @@ func (s *Service) run(
 		stopped       bool
 	)
 	steering := &steeringDelivery{service: s, id: sessionID, turn: &turn}
+	runEntry := reqlog.Entry{Kind: reqlog.KindRun, SessionID: sessionID, RequestID: runID, Seq: userSeq}
+	s.logRequestDiagnostic(runEntry, "run", "start", "started", nil, 0)
 	defer func() {
 		finalizeCtx := context.WithoutCancel(ctx)
 		stopped = s.takeStopped(sessionID)
@@ -2163,7 +2174,7 @@ func (s *Service) run(
 		})
 		var finish requestTrace
 		finish.Entry = reqlog.Entry{
-			Kind: reqlog.KindRun, SessionID: sessionID, Phase: "finish", Seq: last.Seq,
+			Kind: reqlog.KindRun, SessionID: sessionID, RequestID: runID, Phase: "finish", Seq: last.Seq,
 			Detail: fmt.Sprintf("stopped=%t promptTokens=%d completionTokens=%d contextUsed=%d durationMs=%d",
 				stopped, usage.prompt, usage.completion, usage.context, time.Since(startedAt).Milliseconds()),
 		}
@@ -2172,6 +2183,11 @@ func (s *Service) run(
 			finish.configure(session.ProviderID, prepared.creds)
 		}
 		s.recorder.Write(finish.withError(runErr))
+		outcome := ""
+		if stopped && runErr == nil {
+			outcome = "stopped"
+		}
+		s.logRequestDiagnostic(runEntry, "run", "finish", outcome, runErr, time.Since(startedAt))
 		if summaryLoaded {
 			s.emitSummaryIfChanged(finalizeCtx, sessionID, before)
 		}
@@ -2186,10 +2202,8 @@ func (s *Service) run(
 
 	// 回合级日志：把本轮内所有 estimate / usage 条目归到一起。
 	s.recorder.Write(reqlog.Entry{
-		Kind:      reqlog.KindRun,
-		SessionID: sessionID,
-		Phase:     "start",
-		Detail:    fmt.Sprintf("history=%d summarizedUntil=%d", len(history), before.SummarizedUntil),
+		Kind: reqlog.KindRun, SessionID: sessionID, RequestID: runID, Phase: "start",
+		Detail: fmt.Sprintf("history=%d summarizedUntil=%d", len(history), before.SummarizedUntil),
 	})
 	// transcript 先落盘：摘要文本会引用该路径供模型回读原始历史。
 	if err := s.WriteTranscript(ctx, sessionID); err != nil {
@@ -2429,6 +2443,7 @@ func (s *Service) takeStopped(sessionID string) bool {
 	if !ok {
 		return false
 	}
+	entry.finalizing = true
 	if clock := s.clocks[sessionID]; clock != nil {
 		clock.closed = true
 	}
@@ -3070,7 +3085,7 @@ func (s *Service) buildAgent(ctx context.Context, session store.Session, reasoni
 	if err != nil {
 		return nil, err
 	}
-	trace := requestTrace{Entry: reqlog.Entry{Kind: reqlog.KindRun, SessionID: session.ID, Detail: "chat"}}
+	trace := requestTrace{Entry: reqlog.Entry{Kind: reqlog.KindRun, SessionID: session.ID, Seq: userSeq, Detail: "chat"}}
 	retryPolicy := s.modelRetryPolicy(session.ID, settings)
 	s.trackRequests(&retryPolicy, &trace, session.ProviderID, creds)
 	onRetry := retryPolicy.OnRetry
@@ -3093,12 +3108,14 @@ func (s *Service) buildAgent(ctx context.Context, session store.Session, reasoni
 	// 「读完之后设置被改」的窗口里拿到不同的值，而模型只看见一份描述。
 	shellID := s.commandShell(ctx)
 	agentTools := tools.Builtin(tools.BuiltinOptions{
-		WorkDir:        workDir,
-		ShellID:        shellID,
-		Todos:          s.todoListFor(session.ID),
-		Snapshots:      s.snapshots,
-		SessionID:      session.ID,
-		OnTodosChanged: func(items []tools.TodoItem) { s.emitTodos(session.ID, items) },
+		WorkDir:             workDir,
+		ShellID:             shellID,
+		Todos:               s.todoListFor(session.ID),
+		Snapshots:           s.snapshots,
+		SessionID:           session.ID,
+		OnTodosChanged:      func(items []tools.TodoItem) { s.emitTodos(session.ID, items) },
+		TurnSeq:             userSeq,
+		OnCommandDiagnostic: s.logCommandDiagnostic,
 	})
 	prefs, err := s.sessionPreferences(ctx, session.ID)
 	if err != nil {
@@ -3123,6 +3140,9 @@ func (s *Service) buildAgent(ctx context.Context, session store.Session, reasoni
 	retryPolicy.Observe = s.trackBreakdown(ctx, session.ID, prepared, sections, instruction, retryPolicy.Observe)
 
 	chatModel, extraPromptTokens := conversationModel(prepared.client, creds, retryPolicy, instruction)
+	if prepared.clock != nil {
+		extraPromptTokens += agent.EstimateMessageTokens(schema.UserMessage(creds.UserInstructionPrefix() + provider.TimeReminderSample()))
+	}
 	steering.extraPromptTokens = extraPromptTokens
 	// 管理端工具：让模型自己增删改 MCP 配置与技能包（含整块导入）。
 	// 它们改的是用户环境里的配置，因此全部按 PolicyWrite 走审批。
@@ -3130,10 +3150,13 @@ func (s *Service) buildAgent(ctx context.Context, session store.Session, reasoni
 
 	// 后台命令：与 bash 共用审批档位与同一个 shell，但不阻塞本轮对话。
 	target := s.taskTargetFor(session.ID, input.ID)
-	agentTools = append(agentTools, tools.BackgroundToolsForOrigin(workDir, shellID, s.processManagerFor(session.ID), target.originID, target.command)...)
+	agentTools = append(agentTools, tools.BackgroundToolsWithDiagnostics(workDir, shellID, s.processManagerFor(session.ID), target.originID, target.command, session.ID, userSeq, s.logCommandDiagnostic)...)
 
 	// 问答选项与子代理：都是让模型能主动向「外部」请求信息或扩展算力。
 	agentTools = append(agentTools, askTool(s.asker, session.ID))
+	if prepared.clock != nil {
+		agentTools = append(agentTools, prepared.clock.tools()...)
+	}
 	agentTools = append(agentTools, s.subAgentTools(ctx, target, workDir, shellID, settings)...)
 
 	// 媒体工具只根据模型声明的能力注册：不支持的模态连工具名都不会出现。
@@ -3186,7 +3209,7 @@ func (s *Service) buildAgent(ctx context.Context, session store.Session, reasoni
 		},
 		// 在发起压缩的 goroutine 内成对写日志，避免异步消费 Before 事件时请求已经结束。
 		OnSummaryStarted: func(messages int) {
-			summaryTrace = requestTrace{Entry: reqlog.Entry{Kind: reqlog.KindSummarize, SessionID: session.ID, Phase: "before", Detail: "auto", Messages: messages}}
+			summaryTrace = requestTrace{Entry: reqlog.Entry{Kind: reqlog.KindSummarize, SessionID: session.ID, Seq: userSeq, Phase: "before", Detail: "auto", Messages: messages}}
 			s.recorder.Write(summaryTrace.Entry)
 		},
 		OnSummarized: commitAutoSummary,
@@ -3912,6 +3935,31 @@ func (s *Service) emitError(sessionID string, err error) {
 	s.emitter.Emit(events.NameAgentError, events.Error{
 		SessionID: sessionID,
 		Message:   err.Error(),
+	})
+
+}
+
+// logCommandDiagnostic 只记录命令的阶段、状态和关联标识，不接收命令正文、
+// 工具参数或命令输出，保证诊断日志不能变成工作区内容的副本。
+func (s *Service) logCommandDiagnostic(_ context.Context, event tools.CommandDiagnostic) {
+	var code *int
+	if event.Phase == "exit" {
+		code = &event.ExitCode
+	}
+	s.recorder.WriteDiagnostic(reqlog.DiagnosticEntry{
+		Kind:         "command",
+		Background:   event.Background,
+		Phase:        event.Phase,
+		SessionID:    event.SessionID,
+		TurnSeq:      event.TurnSeq,
+		ToolCallID:   event.ToolCallID,
+		RequestID:    event.RequestID,
+		Outcome:      event.Outcome,
+		DurationMs:   event.Duration.Milliseconds(),
+		ExitCode:     code,
+		TimeoutMs:    event.Timeout.Milliseconds(),
+		TreeAttached: &event.TreeAttached,
+		ErrorCode:    event.ErrorCode,
 	})
 }
 

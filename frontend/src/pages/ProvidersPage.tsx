@@ -82,6 +82,9 @@ const protocolURLs: Record<string, string> = {
 
 const defaultResponses: ResponsesOptions = { instructionMode: 'native', transport: 'sse', cacheTTL: '', diagnostics: false }
 
+// 表单不是警告确认，标题和输入区使用完整宽度。
+const providerFormDialog = { className: 'provider-form-dialog', icon: null, centered: true }
+
 // 静态 confirm 弹窗不会随外层变量变化重绘，协议说明和地址提示由表单自己维护。
 function ProtocolFields({ initial, url, onProtocol, onURL, responses, onResponses }: {
   responses: ResponsesOptions
@@ -246,6 +249,7 @@ export default function ProvidersPage({ onChanged }: Props) {
     let protocol = 'openai-chat'
     let responses = defaultResponses
     modal.confirm({
+      ...providerFormDialog,
       title: '新建供应商',
       width: 540,
       content: (
@@ -328,6 +332,7 @@ export default function ProvidersPage({ onChanged }: Props) {
     let protocol = provider.protocol || 'openai-chat'
     let responses = provider.responses ?? defaultResponses
     modal.confirm({
+      ...providerFormDialog,
       title: `编辑供应商「${provider.name}」`,
       width: 540,
       content: (
@@ -391,6 +396,7 @@ export default function ProvidersPage({ onChanged }: Props) {
   const handleReplaceKey = (provider: ProviderView) => {
     let apiKey = ''
     modal.confirm({
+      ...providerFormDialog,
       title: `更换「${provider.name}」的 API 密钥`,
       width: 520,
       content: (
@@ -537,6 +543,7 @@ export default function ProvidersPage({ onChanged }: Props) {
     // 只支持文本：新建模型默认不声明图片能力，避免把图发给不支持的端点。
     let capabilities: string[] = ['text']
     modal.confirm({
+      ...providerFormDialog,
       title: `为「${provider.name}」添加模型`,
       width: 540,
       content: (
@@ -609,6 +616,7 @@ export default function ProvidersPage({ onChanged }: Props) {
     const levels = model.reasoningLevels
     const invalidReasoning = !!reasoning && !levels.includes(reasoning)
     modal.confirm({
+      ...providerFormDialog,
       title: `编辑模型 ${model.name}`,
       width: 540,
       content: (

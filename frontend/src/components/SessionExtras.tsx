@@ -5,6 +5,7 @@ import { backend, type ContextBreakdown, type ProviderView, type RuleFile, type 
 import { EVENT_USAGE, EVENT_DONE, onEvent } from '../api/events'
 import { actionError } from '../lib/errors'
 import { toolLabel } from '../types/chat'
+import CompactPath from './CompactPath'
 import DirectoryPicker from './DirectoryPicker'
 import SystemPromptPreview from './SystemPromptPreview'
 import './SessionExtras.css'
@@ -26,21 +27,36 @@ export function PolishModelPicker({ providers, value, global = false, disabled =
     }} />
 }
 
-type ExtrasProps = { id: string; providers: ProviderView[]; info: RuntimeInfo; onChanged: () => void }
-export function SessionExtras({ id, providers, info, onChanged }: ExtrasProps) {
+// 时间卡片和扩展设置保存的是同一份偏好。刷新返回前沿用成功写入的版本，不跨会话复用。
+export function useSessionPreferences(id: string | undefined, initial: SessionPreferences | undefined, onChanged: () => void) {
   const { message } = App.useApp()
-  const [prefs, setPrefs] = useState(info.preferences!)
-  const [panel, setPanel] = useState<'rules' | 'tools' | null>(null)
+  const [saved, setSaved] = useState<{ id: string; source: SessionPreferences; value: SessionPreferences }>()
+  const prefs = saved && saved.id === id && saved.source === initial ? saved.value : initial
   const [pending, setPending] = useState(false)
-  useEffect(() => { if (!pending && !panel) setPrefs(info.preferences!) }, [info.preferences])
   async function save(change: Partial<SessionPreferences>) {
+    if (!id || !initial || !prefs || pending) return false
     const next = { ...prefs, ...change }
     setPending(true)
     try {
       await backend.saveSessionPreferences(id, next)
-      setPrefs(next); setPanel(null); onChanged()
-    } catch (err) { message.error(actionError('保存会话配置失败', err)) }
-    finally { setPending(false) }
+      setSaved({ id, source: initial, value: next })
+      onChanged()
+      return true
+    } catch (err) {
+      message.error(actionError('保存会话配置失败', err))
+      return false
+    } finally { setPending(false) }
+  }
+  return { prefs, pending, save }
+}
+
+type ExtrasProps = { id: string; providers: ProviderView[]; info: RuntimeInfo; preferences: ReturnType<typeof useSessionPreferences> }
+export function SessionExtras({ id, providers, info, preferences }: ExtrasProps) {
+  const [panel, setPanel] = useState<'rules' | 'tools' | null>(null)
+  const { prefs, pending } = preferences
+  if (!prefs) return null
+  async function save(change: Partial<SessionPreferences>) {
+    if (await preferences.save(change)) setPanel(null)
   }
   const names = info.systemTools ?? []
   const disabled = prefs.disabledTools ?? []
@@ -54,7 +70,7 @@ export function SessionExtras({ id, providers, info, onChanged }: ExtrasProps) {
     <div className="context-kv"><Tooltip title="关闭后模型只收到一条按需查找技能的指令。"><span>注入技能清单</span></Tooltip>
       <Switch aria-label="注入技能清单" size="small" checked={!prefs.skillsOnDemand} disabled={pending} onChange={v => void save({ skillsOnDemand: !v })} />
     </div>
-    <div className="context-kv"><span>系统工具</span><Button type="link" size="small" onClick={() => setPanel('tools')}>工具管理 · {names.length - disabled.length}/{names.length}</Button></div>
+    <div className="context-kv"><span>系统工具</span><Button type="link" size="small" onClick={() => setPanel('tools')}>工具管理 · {names.filter(name => !disabled.includes(name)).length}/{names.length}</Button></div>
     {panel === 'rules' && <RulesDialog id={id} info={info} initial={prefs.rules} busy={pending} cancel={() => setPanel(null)} save={rules => save({ rules })} />}
     {panel === 'tools' && <ToolsDialog names={names} initial={disabled} busy={pending} cancel={() => setPanel(null)} save={disabledTools => save({ disabledTools })} />}
   </fieldset>
@@ -88,12 +104,16 @@ function RulesDialog({ id, info, initial, busy, cancel, save }: DialogProps<Rule
       const current = status?.find(r => r.kind === rule.kind && r.path === rule.path)
       const label = rule.kind === 'global' ? '全局' : rule.kind === 'project' ? '项目' : '自选'
       return <div key={`${rule.kind}:${rule.path}`} className="rule-row">
-        <div className="rule-path" title={rule.path}><small>{label}</small>{rule.path || '未设置目录'}</div>
-        {!current ? <Tag>待校验</Tag> : <Tag title={current.error} color={current.error || !current.exists ? 'red' : 'green'}>{current.error ? '异常' : current.exists ? '存在' : '不存在'}</Tag>}
+          <div className="rule-meta"><strong>{i + 1}. {label}</strong>
+            {!current ? <Tag>待校验</Tag> : <Tag title={current.error} color={current.error || !current.exists ? 'red' : 'green'}>{current.error ? '异常' : current.exists ? '存在' : '不存在'}</Tag>}
+          </div>
+        <div className="rule-actions">
         <Switch size="small" aria-label={`启用${label} ${rule.path}`} checked={rule.enabled} onChange={enabled => setRules(rules.map((r, n) => n === i ? { ...r, enabled } : r))} />
         <Button type="text" aria-label="上移" icon={<UpOutlined />} disabled={!i} onClick={() => move(i, -1)} />
         <Button type="text" aria-label="下移" icon={<DownOutlined />} disabled={i === rules.length - 1} onClick={() => move(i, 1)} />
         {rule.kind === 'custom' && <Button danger type="text" aria-label="移除文件" icon={<DeleteOutlined />} onClick={() => setRules(rules.filter((_, n) => n !== i))} />}
+        </div>
+        <div className="rule-path"><CompactPath value={rule.path || '未设置目录'} /></div>
         {current?.error && <div className="msg-error">{current.error}</div>}
       </div>
     })}</div>
@@ -107,8 +127,12 @@ function RulesDialog({ id, info, initial, busy, cancel, save }: DialogProps<Rule
 function ToolsDialog({ names, initial, busy, cancel, save }: DialogProps<string> & { names: string[] }) {
   const [blocked, setBlocked] = useState(new Set(initial))
   const [query, setQuery] = useState('')
+  const [batch, setBatch] = useState(false)
+  const enabledCount = names.filter(name => !blocked.has(name)).length
   const shown = names.filter(n => `${n} ${toolLabel(n)}`.toLowerCase().includes(query.trim().toLowerCase()))
-  function toggle(keys: string[], enabled: boolean) {
+  const shownEnabled = shown.filter(name => !blocked.has(name)).length
+  function toggle(keys: string[], enabled: boolean, bulk = false) {
+    setBatch(bulk)
     const next = new Set(blocked)
     for (const k of keys) { if (enabled) next.delete(k); else next.add(k) }
     setBlocked(next)
@@ -117,11 +141,13 @@ function ToolsDialog({ names, initial, busy, cancel, save }: DialogProps<string>
     <fieldset className="session-extras" disabled={busy}>
     <p className="feature-hint">下一轮起关闭的工具不再注册。启用仍受模型能力、附件、子代理和审批条件限制；MCP 服务工具和联网另行配置。</p>
     <Input.Search placeholder="搜索名称或工具 ID" value={query} onChange={e => setQuery(e.target.value)} allowClear />
-    <div className="tool-batch"><span>已开启 {names.length - blocked.size}/{names.length}</span>
-      <Button size="small" onClick={() => toggle(shown, true)}>{query ? '开启匹配项' : '全部开启'}</Button>
-      <Button size="small" onClick={() => toggle(shown, false)}>{query ? '关闭匹配项' : '全部关闭'}</Button>
+    <div className="tool-batch"><span>已开启 {enabledCount}/{names.length}</span>
+      <label>{query.trim() ? `匹配 ${shownEnabled}/${shown.length}` : '全部'}
+        <Switch size="small" aria-label={query.trim() ? '匹配项工具启停' : '全部工具启停'} disabled={busy || !shown.length}
+          checked={shownEnabled > 0 && shownEnabled === shown.length} onChange={value => toggle(shown, value, true)} />
+      </label>
     </div>
-    <div className="feature-scroll">{shown.map(n => <div className="system-tool-row" key={n}>
+    <div className={`feature-scroll system-tool-list${batch ? ' bulk-update' : ''}`}>{shown.map(n => <div className="system-tool-row" key={n}>
       <div>{toolLabel(n)}<small>{n}</small></div><Switch aria-label={n} checked={!blocked.has(n)} onChange={enabled => toggle([n], enabled)} size="small" />
     </div>)}{!shown.length && '没有匹配的工具'}</div>
     </fieldset>

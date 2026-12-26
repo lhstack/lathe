@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"lathe/internal/shell"
 )
@@ -251,4 +252,107 @@ func itoa(value int) string {
 		return "-" + string(digits)
 	}
 	return string(digits)
+}
+
+func TestBashBoundsOutputDuringExecution(t *testing.T) {
+	dir := t.TempDir()
+	command := "yes x | head -c 200000"
+	if runtime.GOOS == "windows" {
+		command = "[Console]::Out.Write(('x' * 200000))"
+	}
+	out, err := runTool(t, dir, "bash", `{"command":"`+command+`"}`)
+	if err != nil {
+		t.Fatalf("large output command: %v", err)
+	}
+	if !strings.Contains(out, "已截断") {
+		t.Fatalf("large output should be marked truncated: %q", out)
+	}
+	if len(out) > maxCommandBytes+256 {
+		t.Fatalf("returned output grew beyond bounded result: %d", len(out))
+	}
+}
+
+func TestBashDoesNotWaitForInheritedOutputPipe(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix shell test; Windows Job Object coverage is in TestBashKillsProcessTreeOnTimeout")
+	}
+	dir := t.TempDir()
+	start := time.Now()
+	out, err := runTool(t, dir, "bash", `{"command":"sleep 20 & exit 0"}`)
+	if err != nil {
+		t.Fatalf("inherited pipe command: %v", err)
+	}
+	if strings.TrimSpace(out) != "（命令执行成功，没有输出）" {
+		t.Fatalf("out = %q, want successful empty output", out)
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("command waited for inherited pipe too long: %v", elapsed)
+	}
+}
+
+func TestBashDiagnosticsUseStableSafeCorrelation(t *testing.T) {
+	dir := t.TempDir()
+	var events []CommandDiagnostic
+	tools := Builtin(BuiltinOptions{
+		WorkDir:   dir,
+		SessionID: "session-1",
+		TurnSeq:   9,
+		OnCommandDiagnostic: func(_ context.Context, event CommandDiagnostic) {
+			events = append(events, event)
+		},
+	})
+	var bash agentTool
+	for _, item := range tools {
+		if item.Name == "bash" {
+			bash = agentTool{run: item.Run}
+			break
+		}
+	}
+	if bash.run == nil {
+		t.Fatal("bash tool not found")
+	}
+	if _, err := bash.run(context.Background(), `{"command":"echo diagnostic-ok"}`); err != nil {
+		t.Fatalf("bash: %v", err)
+	}
+	if len(events) < 4 {
+		t.Fatalf("diagnostic events = %+v, want start/tree_bind/wait/exit", events)
+	}
+	requestID := events[0].RequestID
+	if requestID == "" {
+		t.Fatal("diagnostic request id is empty")
+	}
+	phases := make(map[string]bool)
+	for _, event := range events {
+		if event.RequestID != requestID || event.SessionID != "session-1" || event.TurnSeq != 9 {
+			t.Fatalf("diagnostic correlation mismatch: %+v", event)
+		}
+		phases[event.Phase] = true
+		if event.ErrorCode != "" && strings.Contains(event.ErrorCode, "diagnostic-ok") {
+			t.Fatalf("diagnostic error code contains command output: %+v", event)
+		}
+	}
+	for _, phase := range []string{"start", "tree_bind", "wait", "exit"} {
+		if !phases[phase] {
+			t.Fatalf("missing diagnostic phase %q: %+v", phase, events)
+		}
+	}
+}
+
+func TestBashTruncationPreservesCompleteRunes(t *testing.T) {
+	var out limitedCommandOutput
+	prefix := strings.Repeat("a", maxCommandBytes-2)
+	_, _ = out.Write([]byte(prefix + "\xe4"))
+	_, _ = out.Write([]byte("\xb8\xad后续"))
+	got, truncated := out.snapshot()
+	if !truncated || !utf8.Valid(got) || string(got) != prefix {
+		t.Fatalf("invalid prefix: %d bytes, truncated=%v", len(got), truncated)
+	}
+}
+
+func TestShellTimeoutWithCleanupErrorIsNotSuccess(t *testing.T) {
+	cleanup := errors.New("tree termination failed")
+	result, err := shellOutput(t.Context(), nil, false, errors.Join(context.DeadlineExceeded, cleanup), time.Second)
+	if !errors.Is(err, cleanup) || !errors.Is(err, context.DeadlineExceeded) || result != "" {
+		t.Fatalf("timeout with failed cleanup: %q, %v", result, err)
+	}
 }

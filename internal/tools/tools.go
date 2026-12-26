@@ -9,7 +9,6 @@
 package tools
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -18,9 +17,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
+	"unicode/utf8"
 
+	"github.com/cloudwego/eino/compose"
 	"github.com/eino-contrib/jsonschema"
+	"github.com/google/uuid"
 
 	"lathe/internal/agent"
 	"lathe/internal/fileops"
@@ -32,7 +35,7 @@ import (
 // 输出上限，防止单次工具结果压垮上下文。
 const (
 	maxReadBytes     = 60 * 1024
-	maxCommandRunes  = 60 * 1024
+	maxCommandBytes  = 60 * 1024
 	maxListEntries   = 500
 	defaultCmdTime   = shell.DefaultTimeoutSeconds * time.Second
 	maxPatchFileSize = 4 * 1024 * 1024
@@ -58,9 +61,30 @@ type BuiltinOptions struct {
 	SessionID string
 	// OnTodosChanged 在待办清单变化后被调用，用于把最新状态推给前端。
 	OnTodosChanged func(items []TodoItem)
+	// TurnSeq 是发起本轮的用户消息序号，用于诊断关联。
+	TurnSeq int64
+	// OnCommandDiagnostic 接收不含命令正文和输出的执行阶段记录。
+	OnCommandDiagnostic func(context.Context, CommandDiagnostic)
 }
 
-// Builtin 返回全部内置工具。
+// CommandDiagnostic 是 bash 执行阶段的安全诊断快照。
+//
+// ErrorCode 只允许短的内部分类；不要在这里放命令、输出、参数或附件。
+type CommandDiagnostic struct {
+	RequestID    string
+	SessionID    string
+	TurnSeq      int64
+	ToolCallID   string
+	Phase        string
+	Outcome      string
+	Duration     time.Duration
+	ExitCode     int
+	Timeout      time.Duration
+	TreeAttached bool
+	ErrorCode    string
+	Background   bool
+}
+
 func Builtin(opts BuiltinOptions) []agent.Tool {
 	workDir := opts.WorkDir
 	if workDir == "" {
@@ -80,7 +104,7 @@ func Builtin(opts BuiltinOptions) []agent.Tool {
 		editTool(root, opts.Snapshots, opts.SessionID),
 		globTool(root),
 		grepTool(root, opts.Snapshots, opts.SessionID),
-		bashTool(root, timeout, opts.ShellID),
+		bashToolWithDiagnostics(root, timeout, opts.ShellID, opts.SessionID, opts.TurnSeq, opts.OnCommandDiagnostic),
 	}
 	if opts.Todos != nil {
 		builtin = append(builtin, TodoTool(opts.Todos, opts.OnTodosChanged))
@@ -702,6 +726,10 @@ func writeOpsAndWarnings(builder *strings.Builder, result hashline.EditResult) {
 // 只 kill 直接子进程时，npx / go test 派生的子孙仍在跑，
 // 继续占着端口与文件锁，下一次执行就会莫名其妙失败。
 func bashTool(w *workspace, defaultTimeout time.Duration, shellID string) agent.Tool {
+	return bashToolWithDiagnostics(w, defaultTimeout, shellID, "", 0, nil)
+}
+
+func bashToolWithDiagnostics(w *workspace, defaultTimeout time.Duration, shellID, sessionID string, turnSeq int64, onDiagnostic func(context.Context, CommandDiagnostic)) agent.Tool {
 	return agent.Tool{
 		Name: "bash",
 		Description: "在系统 shell 中执行命令并返回合并后的输出。命令以当前用户身份运行，" +
@@ -742,7 +770,7 @@ func bashTool(w *workspace, defaultTimeout time.Duration, shellID string) agent.
 			if err != nil {
 				return "", err
 			}
-			return runShell(ctx, w.root, invocation, timeout)
+			return runShell(ctx, w.root, invocation, timeout, sessionID, turnSeq, onDiagnostic)
 		},
 	}
 }
@@ -788,62 +816,169 @@ func runShell(
 	workDir string,
 	invocation shell.Invocation,
 	timeout time.Duration,
+	sessionID string,
+	turnSeq int64,
+	onDiagnostic func(context.Context, CommandDiagnostic),
 ) (string, error) {
 	cmdCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(cmdCtx, invocation.Program, invocation.Args...)
+	cmd := exec.Command(invocation.Program, invocation.Args...)
 	if workDir != "" {
 		cmd.Dir = workDir
 	}
-	winproc.Hide(cmd)
-	// 必须在 Start 之前设好进程组：启动后再改会漏掉已派生的孙进程。
-	winproc.SetProcessGroup(cmd)
 
-	output, err := runWithTreeKill(cmdCtx, cmd, invocation, timeout)
-	return shellOutput(ctx, cmdCtx, output, err, timeout)
+	base := CommandDiagnostic{
+		RequestID:  uuid.NewString(),
+		SessionID:  sessionID,
+		TurnSeq:    turnSeq,
+		ToolCallID: compose.GetToolCallID(ctx),
+		Timeout:    timeout,
+	}
+	notify := func(event CommandDiagnostic) {
+		if onDiagnostic != nil {
+			onDiagnostic(ctx, event)
+		}
+	}
+	output, truncated, err := runWithTreeKill(cmdCtx, cmd, base, notify)
+	return shellOutput(ctx, output, truncated, err, timeout)
 }
 
 // runWithTreeKill 启动子进程并收集输出，保证退出时整棵树都被终止。
 //
-// 不用 cmd.CombinedOutput：它在 context 取消时只 kill 直接子进程，
-// 而且要等 stdout/stderr 都 EOF 才返回——被留下的孙进程仍持着管道，
-// 输出读取会一直卡到它们自己退出，表现为「点了停止也不动」。
+// stdout/stderr 使用显式管道而不是让 os/exec 管理复制协程：Wait 只等待
+// 进程本身，取消时可以先树杀，再对继承管道的孙进程进行有限排空，避免
+// PowerShell、Gradle 等子进程持有写端导致前台工具无限卡在 Wait。
 func runWithTreeKill(
 	cmdCtx context.Context,
 	cmd *exec.Cmd,
-	invocation shell.Invocation,
-	timeout time.Duration,
-) ([]byte, error) {
-	var buffer bytes.Buffer
-	cmd.Stdout = &buffer
-	cmd.Stderr = &buffer
-
-	if err := cmd.Start(); err != nil {
-		return nil, fmt.Errorf("启动 %s 失败：%w", invocation.Program, err)
+	base CommandDiagnostic,
+	notify func(CommandDiagnostic),
+) ([]byte, bool, error) {
+	started := time.Now()
+	emit := func(phase, outcome, code string, exit int, attached bool) {
+		event := base
+		event.Phase, event.Outcome, event.ErrorCode = phase, outcome, code
+		event.ExitCode, event.TreeAttached = exit, attached
+		event.Duration = time.Since(started)
+		notify(event)
+	}
+	emit("start", "starting", "", 0, false)
+	if err := cmdCtx.Err(); err != nil {
+		emit("exit", "cancelled", commandErrorCode(err), -1, false)
+		return nil, false, err
 	}
 
-	tree, treeErr := winproc.AttachTree(cmd)
-	if treeErr == nil {
-		defer tree.Close()
-	}
-
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
-
-	select {
-	case err := <-done:
-		return buffer.Bytes(), err
-	case <-cmdCtx.Done():
-		// 树杀是这里唯一正确的收尾方式：只 kill 直接子进程会留下子孙。
-		if treeErr == nil {
-			_ = tree.Kill()
-		} else {
-			_ = cmd.Process.Kill()
+	output := &limitedCommandOutput{}
+	command, err := winproc.StartCommand(cmd, output)
+	if err != nil {
+		code := "process_start_failed"
+		if errors.Is(err, winproc.ErrTreeBind) {
+			code = "process_tree_bind_failed"
+			emit("tree_bind", "failed", code, -1, false)
 		}
-		<-done
-		return buffer.Bytes(), cmdCtx.Err()
+		emit("exit", "failed", code, -1, false)
+		return nil, false, err
 	}
+	emit("tree_bind", "ok", "", 0, true)
+	emit("wait", "waiting", "", 0, true)
+	var exit winproc.Exit
+	var cause, cleanup error
+	select {
+	case exit = <-command.Done():
+		// 即使组长成功退出也不能留下仍持有输出管道的子孙进程。
+		cleanup = command.Kill()
+	case <-cmdCtx.Done():
+		cause = cmdCtx.Err()
+		emit("cancel", "requested", commandErrorCode(cause), 0, true)
+		cleanup = command.Kill()
+		exit = command.WaitKilled()
+		if errors.Is(exit.Err, winproc.ErrWaitTimeout) {
+			cleanup = errors.Join(cleanup, exit.Err)
+		}
+	}
+	cleanup = errors.Join(cleanup, command.Close())
+	data, truncated := output.snapshot()
+	if cleanup != nil {
+		code := "process_cleanup_failed"
+		if errors.Is(cleanup, winproc.ErrWaitTimeout) {
+			code = "wait_timeout"
+		}
+		emit("tree_cleanup", "failed", code, exit.Code, true)
+		emit("exit", "failed", code, exit.Code, true)
+		return data, truncated, errors.Join(cause, fmt.Errorf("命令清理失败：%w", cleanup))
+	}
+	emit("tree_cleanup", "ok", "", exit.Code, true)
+	if cause != nil {
+		outcome := "cancelled"
+		if errors.Is(cause, context.DeadlineExceeded) {
+			outcome = "timeout"
+		}
+		emit("exit", outcome, commandErrorCode(cause), exit.Code, true)
+		return data, truncated, cause
+	}
+	if exit.Err != nil {
+		emit("exit", "failed", commandErrorCode(exit.Err), exit.Code, true)
+		return data, truncated, exit.Err
+	}
+	emit("exit", "success", "", exit.Code, true)
+	return data, truncated, nil
+}
+
+// limitedCommandOutput 在执行过程中限制内存，而不是等命令结束后才截断。
+// 强制关闭管道超时时，复制协程可能尚未退出，快照与写入必须互斥。
+type limitedCommandOutput struct {
+	mu        sync.Mutex
+	data      []byte
+	truncated bool
+}
+
+func (o *limitedCommandOutput) Write(chunk []byte) (int, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	remaining := maxCommandBytes - len(o.data)
+	if remaining > 0 {
+		keep := min(remaining, len(chunk))
+		o.data = append(o.data, chunk[:keep]...)
+		if keep < len(chunk) {
+			o.truncated = true
+		}
+	} else if len(chunk) > 0 {
+		o.truncated = true
+	}
+	return len(chunk), nil
+}
+
+func (o *limitedCommandOutput) snapshot() ([]byte, bool) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	data := o.data
+	if o.truncated && len(data) > 0 {
+		last := len(data) - 1
+		for last > 0 && !utf8.RuneStart(data[last]) {
+			last--
+		}
+		if !utf8.FullRune(data[last:]) {
+			data = data[:last]
+		}
+	}
+	return append([]byte(nil), data...), o.truncated
+}
+
+func commandErrorCode(err error) string {
+	switch {
+	case err == nil:
+		return ""
+	case errors.Is(err, context.Canceled):
+		return "context_canceled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "deadline_exceeded"
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return "exit_status"
+	}
+	return "process_error"
 }
 
 // shellOutput 把执行结果整理成模型可读的文本。
@@ -853,29 +988,39 @@ func runWithTreeKill(
 // （同一轮里被落库成正常结果）。
 func shellOutput(
 	parentCtx context.Context,
-	cmdCtx context.Context,
 	output []byte,
+	outputTruncated bool,
 	runErr error,
 	timeout time.Duration,
 ) (string, error) {
-	truncated := truncate(string(output), maxCommandRunes)
+	rendered := string(output)
+	if outputTruncated {
+		rendered += fmt.Sprintf("\n[已截断：超过 %d 字节，仅返回前 %d 字节]", maxCommandBytes, len(output))
+	}
 
 	if parentCtx.Err() != nil {
 		// 整轮停止或单次取消：由 agent 层区分，工具不猜。
+		if runErr != nil {
+			return "", runErr
+		}
 		return "", parentCtx.Err()
 	}
-	if errors.Is(cmdCtx.Err(), context.DeadlineExceeded) {
+	if runErr == context.DeadlineExceeded {
 		// 超时是模型需要知道的真实信息：可以调大 timeout_seconds 重试。
-		return fmt.Sprintf("%s\n[命令超时：超过 %s 未结束，已终止整棵进程树]", truncated, timeout), nil
+		return fmt.Sprintf("%s\n[命令超时：超过 %s 未结束，已终止整棵进程树]", rendered, timeout), nil
 	}
 	if runErr != nil {
+		var exit *exec.ExitError
+		if !errors.As(runErr, &exit) {
+			return "", runErr
+		}
 		// 命令失败本身是模型需要知道的信息，而不是宿主错误。
-		return fmt.Sprintf("%s\n[命令失败：%v]", truncated, runErr), nil
+		return fmt.Sprintf("%s\n[命令失败：%v]", rendered, runErr), nil
 	}
-	if strings.TrimSpace(truncated) == "" {
+	if strings.TrimSpace(rendered) == "" {
 		return "（命令执行成功，没有输出）", nil
 	}
-	return truncated, nil
+	return rendered, nil
 }
 
 // decodeArgs 解析工具参数 JSON。

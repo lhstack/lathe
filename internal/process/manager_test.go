@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"lathe/internal/shell"
 )
@@ -203,5 +204,94 @@ func TestBackgroundConcurrentStopAndCleanup(t *testing.T) {
 	defer item.mu.Unlock()
 	if item.tree != nil {
 		t.Fatal("已退出的任务仍持有进程树句柄")
+	}
+}
+
+func TestBackgroundOutputKeepsCompleteTail(t *testing.T) {
+	item := &task{status: StatusRunning}
+	tail := strings.Repeat("x", maxOutputBytes-2)
+	_, _ = item.Write([]byte("ab中" + tail))
+	got := item.snapshot().Output
+	if !utf8.ValidString(got) || got != tail {
+		t.Fatalf("unexpected output tail: %d bytes", len(got))
+	}
+}
+
+func TestBackgroundExitWithInheritedPipe(t *testing.T) {
+	if shell.CurrentPlatform() != shell.PlatformUnix {
+		t.Skip("requires POSIX background jobs")
+	}
+	m := NewManager()
+	t.Cleanup(m.StopAll)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var events []Diagnostic
+	started, err := m.StartWithOptions(ctx, t.TempDir(), "", "sleep 15 & echo ready; exit 0", StartOptions{
+		Report: func(d Diagnostic) { events = append(events, d) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	finished, err := m.Wait(t.Context(), started.ID, 4*time.Second)
+	if err != nil || finished.Status != StatusOK || strings.TrimSpace(finished.Output) != "ready" {
+		t.Fatalf("command did not finish independently: %+v %v", finished, err)
+	}
+	if len(events) != 5 || events[3].Phase != "tree_cleanup" || events[4].Phase != "exit" || events[4].Outcome != StatusOK {
+		t.Fatalf("unexpected lifecycle: %+v", events)
+	}
+}
+
+func TestBackgroundStopKeepsFirstSource(t *testing.T) {
+	if shell.CurrentPlatform() != shell.PlatformUnix {
+		t.Skip("requires POSIX sleep")
+	}
+	m := NewManager()
+	t.Cleanup(m.StopAll)
+	var events []Diagnostic
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	started, err := m.StartWithOptions(ctx, t.TempDir(), "", "sleep 15", StartOptions{
+		Report: func(d Diagnostic) { events = append(events, d) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	type attempt struct {
+		accepted, manual bool
+		err              error
+	}
+	results := make(chan attempt, 12)
+	for i := range cap(results) {
+		go func() {
+			stop := m.RequestStop
+			if i%2 == 0 {
+				stop = m.StopByUser
+			}
+			accepted, err := stop(started.ID)
+			results <- attempt{accepted, i%2 == 0, err}
+		}()
+	}
+	var winner attempt
+	for range cap(results) {
+		result := <-results
+		if result.err != nil || (result.accepted && winner.accepted) {
+			t.Fatalf("unexpected stop: %+v", result)
+		}
+		if result.accepted {
+			winner = result
+		}
+	}
+	finished, err := m.Wait(t.Context(), started.ID, 5*time.Second)
+	if err != nil || !winner.accepted || finished.Status != StatusStopped || finished.ManualStop != winner.manual {
+		t.Fatalf("winner=%+v snapshot=%+v err=%v", winner, finished, err)
+	}
+	var phases []string
+	for _, e := range events {
+		phases = append(phases, e.Phase)
+	}
+	if strings.Join(phases, ",") != "start,tree_bind,wait,cancel,tree_cleanup,exit" || events[len(events)-1].Outcome != StatusStopped {
+		t.Fatalf("unexpected lifecycle: %+v", events)
 	}
 }

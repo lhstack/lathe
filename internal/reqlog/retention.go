@@ -12,10 +12,11 @@ import (
 )
 
 const (
-	retentionDays = 3
-	requestLog    = "requests"
-	promptLog     = "prompts"
-	contextLog    = "context"
+	retentionDays  = 3
+	requestLog     = "requests"
+	promptLog      = "prompts"
+	contextLog     = "context"
+	diagnosticsLog = "diagnostics"
 )
 
 // 启动时立即清理；即使整天没有新请求，也在下一个本地零点清理。
@@ -75,7 +76,7 @@ func pruneLogs(dir string, now time.Time) error {
 
 func expiredLog(name, oldest string) bool {
 	prefix, rest, ok := strings.Cut(name, "-")
-	if !ok || (prefix != promptLog && prefix != requestLog && prefix != contextLog) {
+	if !ok || (prefix != promptLog && prefix != requestLog && prefix != contextLog && prefix != diagnosticsLog) {
 		return false
 	}
 	date, ok := strings.CutSuffix(rest, ".log")

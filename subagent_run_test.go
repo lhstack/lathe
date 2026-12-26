@@ -20,7 +20,7 @@ type subagentEvents chan any
 
 func (ch subagentEvents) Emit(name string, payload any) {
 	switch name {
-	case events.NameAgentSubagent, events.NameAgentTask, events.NameAgentDone, events.NameAgentError,
+	case events.NameAgentSubagent, events.NameSubagentDebug, events.NameAgentTask, events.NameAgentDone, events.NameAgentError,
 		events.NameAgentDelta, events.NameAgentTool, events.NameAgentQueued, events.NameAgentRetry:
 		ch <- payload
 	}

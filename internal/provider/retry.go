@@ -19,6 +19,8 @@ import (
 type RetryPolicy struct {
 	Max   int
 	Delay time.Duration
+	// RequestID 仅关联本地请求与诊断日志；同一请求的重试由 Attempt 区分，不发往上游。
+	RequestID string
 	// OnAttempt 在实际调用模型前触发，含首次请求，序号从 1 开始。
 	OnAttempt func(attempt int)
 	Observe   ObserveAttempt

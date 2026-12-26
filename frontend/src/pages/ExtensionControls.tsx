@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
-import { App, Button, Checkbox, Popconfirm, Segmented, Select } from 'antd'
+import { useCallback, useEffect, useMemo, useState } from 'react'
+import { App, Button, Popconfirm, Segmented, Select, Switch, Tooltip } from 'antd'
+import { DeleteOutlined, UndoOutlined } from '@ant-design/icons'
 import { backend, type ExtensionChange, type ExtensionMode, type ExtensionState } from '../api/backend'
 import { actionError } from '../lib/errors'
 
@@ -124,24 +125,31 @@ export function useExtensionSelection<T extends ExtensionSelectionItem>(
   return { selected, checked, choose, replace, available, total: available.length, isSelectable: (item: T) => availableNames.has(item.name) }
 }
 
-export function ExtensionSelectionBar({ total, selected, disabled, onAll, onClear, children }: {
+export function ExtensionSelectionBar({ total, selected, enabled, disabled, onAll, onToggle, onDelete, onRestore }: {
   total: number
   selected: number
   disabled: boolean
   onAll: (checked: boolean) => void
-  onClear: () => void
-  children?: ReactNode
+  enabled: number
+  onToggle: (enabled: boolean) => void
+  onDelete?: () => void
+  onRestore?: () => void
 }) {
   if (!total) return null
+  const action = onRestore ? '批量跟随全局' : '批量删除'
+  const mixed = enabled > 0 && enabled < selected
   return (
     <div className="extension-selection-bar">
-      <Checkbox checked={selected > 0 && selected === total} indeterminate={selected > 0 && selected < total}
-        disabled={disabled} onChange={event => onAll(event.target.checked)}>
-        全选
-      </Checkbox>
-      <Button type="text" size="small" disabled={disabled || selected === 0} onClick={onClear}>全不选</Button>
+      <label>全选<Switch size="small" aria-label="全选" checked={selected === total} disabled={disabled} onChange={onAll} /></label>
       <span className="extension-selection-count" aria-live="polite">已选 {selected} 个</span>
-      {children ? <div className="extension-selection-actions">{children}</div> : null}
+      <label>{mixed ? `启用 ${enabled}/${selected}` : '启用'}
+        <Switch size="small" aria-label="批量启停" disabled={disabled || !selected}
+          checked={selected > 0 && selected === enabled} onChange={onToggle} />
+      </label>
+      <Tooltip title={action}>
+        <Button size="small" type="text" aria-label={action} danger={!onRestore} icon={onRestore ? <UndoOutlined /> : <DeleteOutlined />}
+          disabled={disabled || !selected || !(onRestore || onDelete)} onClick={onRestore ?? onDelete} />
+      </Tooltip>
     </div>
   )
 }

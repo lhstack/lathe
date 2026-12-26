@@ -6,6 +6,7 @@
 package skills
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -83,9 +84,9 @@ func Save(dataDir, workDir, scope, name, description, body string) error {
 
 	var b strings.Builder
 	b.WriteString("---\n")
-	b.WriteString("name: " + name + "\n")
-	if desc := strings.TrimSpace(description); desc != "" {
-		b.WriteString("description: " + desc + "\n")
+	b.WriteString("name: " + yamlString(name) + "\n")
+	if desc := strings.TrimSpace(strings.ReplaceAll(description, "\r\n", "\n")); desc != "" {
+		writeDescription(&b, desc)
 	}
 	b.WriteString("---\n\n")
 	b.WriteString(strings.TrimSpace(body))
@@ -96,6 +97,25 @@ func Save(dataDir, workDir, scope, name, description, body string) error {
 		return fmt.Errorf("写入技能 %s 失败：%w", path, err)
 	}
 	return nil
+}
+
+// JSON 双引号字符串也是 YAML 标量。避免注释、null 和引号改变原始单行值。
+func yamlString(s string) string {
+	quoted, _ := json.Marshal(s)
+	return string(quoted)
+}
+
+func writeDescription(b *strings.Builder, description string) {
+	if !strings.Contains(description, "\n") {
+		b.WriteString("description: " + yamlString(description) + "\n")
+		return
+	}
+	b.WriteString("description: |-\n")
+	for _, line := range strings.Split(description, "\n") {
+		b.WriteString("  ")
+		b.WriteString(line)
+		b.WriteByte('\n')
+	}
 }
 
 // Delete 删除一个技能包目录。

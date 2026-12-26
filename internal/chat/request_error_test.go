@@ -7,27 +7,35 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/openai/openai-go/v4/responses"
 	"github.com/tidwall/gjson"
 
 	"lathe/internal/config"
+	"lathe/internal/process"
 	"lathe/internal/provider"
+	"lathe/internal/reqlog"
 	"lathe/internal/store"
+	"lathe/internal/tools"
 )
 
 // 走真实 SDK、重试装饰器和 ADK，而非只测试错误格式化函数。即使最终失败
 // 被框架多次包装，日志也应保留第一次重试及最后一次尝试各自的服务端诊断。
 func TestResponsesRequestErrorLog(t *testing.T) {
-	const param = "reasoning.experimental.persistent.deadline"
+	const param = "reasoning.effort"
 	for _, mode := range []string{"http", "ws", "sse-error", "sse-failed"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := t.Context()
 			s, db, _, modelID := newTestService(t)
+			s.emitter = newEventBus() // 重试通知与用量事件可以并发到达。
 			transport, retries := config.TransportSSE, 0
 			if mode == "ws" {
 				transport = config.TransportWS
@@ -65,7 +73,7 @@ func TestResponsesRequestErrorLog(t *testing.T) {
 					return
 				}
 				body, _ := io.ReadAll(r.Body)
-				if gjson.GetBytes(body, param).String() != "24h" || gjson.GetBytes(body, "prompt_cache_options.ttl").String() != "12h" {
+				if gjson.GetBytes(body, param).String() != "disabled" || gjson.GetBytes(body, "prompt_cache_options.ttl").String() != "12h" {
 					t.Error("request did not use persistent reasoning and cache options")
 				}
 				w.Header().Set("Content-Type", "text/event-stream")
@@ -169,5 +177,169 @@ func TestRequestRetryAlreadyLoggedBeforeWait(t *testing.T) {
 	policy.OnRetry(1, 3, errors.New("connection reset by peer"), time.Second)
 	if !notified {
 		t.Fatal("retry callback was not invoked")
+	}
+}
+
+func TestModelAttemptDiagnostics(t *testing.T) {
+	var calls atomic.Int32
+	s, id, _ := contextGateway(t, config.ProtocolOpenAIChat, 100000, func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(400)
+			fmt.Fprint(w, `{"error":{"message":"PRIVATE-error echoed from request", "type":"invalid_request_error"}}`)
+			return
+		}
+		writeContextAnswer(w, config.ProtocolOpenAIChat, "PRIVATE-answer", 42)
+	})
+	settings, err := s.Settings(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings.RetryMax, settings.RetryDelayMs = 1, 1
+	if err := s.SaveSettings(t.Context(), settings); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Send(t.Context(), id, "PRIVATE-question", "", nil); err != nil {
+		t.Fatal(err)
+	}
+	waitIdleSession(t, s, id)
+	entries := readDiagnostics(t, s)
+	var attempts, results []reqlog.DiagnosticEntry
+	for _, e := range entries {
+		if e.SessionID != id || e.RequestID == "" || e.TurnSeq <= 0 {
+			t.Fatalf("missing correlation: %+v", e)
+		}
+		switch e.Phase {
+		case "request":
+			attempts = append(attempts, e)
+		case "result":
+			results = append(results, e)
+		}
+	}
+	if len(attempts) != 2 || len(results) != 2 || attempts[0].RequestID == attempts[1].RequestID || results[0].ErrorCode == "" {
+		t.Fatal(entries)
+	}
+	for i, outcome := range []string{"failed", "success"} {
+		if results[i].Outcome != outcome || results[i].RequestID != attempts[i].RequestID || results[i].Attempt != i+1 {
+			t.Fatal(entries)
+		}
+	}
+	if entries[0].Phase != "start" || entries[len(entries)-1].Phase != "finish" || entries[0].RequestID != entries[len(entries)-1].RequestID {
+		t.Fatal(entries)
+	}
+}
+
+func TestBackgroundDiagnostics(t *testing.T) {
+	s, _, _, _ := newTestService(t)
+	t.Cleanup(s.Close)
+	m := s.processManagerFor("session")
+	completed := make(chan process.Task, 1)
+	background := tools.BackgroundToolsWithDiagnostics(t.TempDir(), "", m, "origin", func(task process.Task) {
+		completed <- task
+	}, "session", 11, s.logCommandDiagnostic)
+	if _, err := background[0].Run(t.Context(), `{"command":"echo PRIVATE-command-output"}`); err != nil {
+		t.Fatal(err)
+	}
+	var result process.Task
+	select {
+	case result = <-completed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("missing notification")
+	}
+	if result.Status != process.StatusOK || !strings.Contains(result.Output, "PRIVATE-command-output") {
+		t.Fatal(result)
+	}
+	entries := readDiagnostics(t, s)
+	var phases []string
+	for _, e := range entries {
+		if e.Kind != "command" || !e.Background || e.SessionID != "session" || e.TurnSeq != 11 || e.RequestID != result.ID {
+			t.Fatalf("missing command correlation: %+v", e)
+		}
+		phases = append(phases, e.Phase)
+	}
+	if strings.Join(phases, ",") != "start,tree_bind,wait,tree_cleanup,exit" {
+		t.Fatal(phases)
+	}
+	exit := entries[len(entries)-1]
+	if exit.ExitCode == nil || *exit.ExitCode != 0 || exit.TreeAttached == nil || !*exit.TreeAttached || exit.Outcome != process.StatusOK {
+		t.Fatal(exit)
+	}
+}
+
+func readDiagnostics(t *testing.T, s *Service) []reqlog.DiagnosticEntry {
+	t.Helper()
+	paths, err := filepath.Glob(filepath.Join(s.cfg.DataDir, "logs", "diagnostics-*.log"))
+	if err != nil || len(paths) == 0 {
+		t.Fatalf("missing diagnostics: %v", err)
+	}
+	var entries []reqlog.DiagnosticEntry
+	for _, path := range paths {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, forbidden := range []string{"PRIVATE-", "test-key", "gateway-private-key", "errorDetail", "http://", "attachments", "arguments"} {
+			if strings.Contains(string(raw), forbidden) {
+				t.Fatalf("diagnostics leaked %q", forbidden)
+			}
+		}
+		for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+			var e reqlog.DiagnosticEntry
+			if err := json.Unmarshal([]byte(line), &e); err != nil {
+				t.Fatal(err)
+			}
+			entries = append(entries, e)
+		}
+	}
+	return entries
+}
+
+func TestShutdownReapsBackgroundBeforeClosingLogs(t *testing.T) {
+	s, _, _, _ := newTestService(t)
+	t.Cleanup(s.Close)
+	m := s.processManagerFor("session")
+	command := "sleep 15"
+	if runtime.GOOS == "windows" {
+		command = "Start-Sleep -Seconds 15"
+	}
+	background := tools.BackgroundToolsWithDiagnostics(t.TempDir(), "", m, "origin", nil, "session", 9, s.logCommandDiagnostic)
+	if _, err := background[0].Run(t.Context(), `{"command":"`+command+`"}`); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	snapshots := m.List()
+	if len(snapshots) != 1 || snapshots[0].Status != process.StatusStopped || snapshots[0].ManualStop {
+		t.Fatal(snapshots)
+	}
+	entries := readDiagnostics(t, s)
+	last := entries[len(entries)-1]
+	if last.Phase != "exit" || last.Outcome != process.StatusStopped || last.RequestID != snapshots[0].ID {
+		t.Fatal(entries)
+	}
+}
+
+func TestResponsesRejectionDiagnostics(t *testing.T) {
+	for _, tc := range []struct {
+		err        error
+		code, hint string
+	}{
+		{&responses.Error{StatusCode: 502, Message: "upstream 400 Unsupported tool type: clock PRIVATE"}, "unsupported_clock_tool", "命名空间"},
+		{&provider.ResponsesEventError{Event: "response.failed", Code: "upstream_error", Message: `Unsupported tool type: "clock"`}, "unsupported_clock_tool", "命名空间"},
+		{&responses.Error{StatusCode: 400, Param: "reasoning.effort", Message: "Unsupported value: 'disabled'"}, "unsupported_disabled_effort", "disabled"},
+		{&provider.ResponsesEventError{Event: "error", Message: "Unsupported tool type: namespace"}, "unsupported_tool_namespace", "namespace"},
+		{&responses.Error{StatusCode: 400, Param: "tools[4].type", Message: "Invalid value: 'namespace'. Supported values: 'function'"}, "unsupported_tool_namespace", "namespace"},
+		{&responses.Error{StatusCode: 400, Param: "tools[4].type", Message: "Invalid value: 'other'. Supported values: 'namespace'"}, "http_400", ""},
+		{&responses.Error{StatusCode: 400, Param: "reasoning.effort", Message: "Invalid value: 'low'. Supported: 'disabled'"}, "http_400", ""},
+		{&provider.ResponsesEventError{Event: "response.failed", Code: "upstream_error", Type: "invalid_request_error", Message: "PRIVATE"}, "upstream_error", ""},
+		{&provider.ResponsesEventError{Event: "error", Code: "PRIVATE", Message: "clock timeout"}, "responses_event_error", ""},
+		{&responses.Error{StatusCode: 400, Message: "Unsupported tool type: clockwork"}, "http_400", ""},
+		{&responses.Error{StatusCode: 400, Code: "unsupported_parameter", Param: "reasoning.experimental.persistent"}, "unsupported_persistent_reasoning", "persistent"},
+	} {
+		if code := diagnosticErrorCode(tc.err); code != tc.code {
+			t.Errorf("got code %q, want %q", code, tc.code)
+		}
+		if hint := modelErrorHint(tc.err); (tc.hint == "") != (hint == "") || !strings.Contains(hint, tc.hint) || strings.Contains(hint, "PRIVATE") {
+			t.Errorf("wrong hint %q for %s", hint, tc.code)
+		}
 	}
 }

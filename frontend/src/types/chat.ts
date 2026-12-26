@@ -267,6 +267,8 @@ const TOOL_LABELS: Record<string, string> = {
   skill_list: '列出技能', skill_save: '保存技能', skill_import: '导入技能', skill_delete: '删除技能',
   mcp_list: '列出 MCP', mcp_save: '保存 MCP', mcp_import: '导入 MCP', mcp_delete: '删除 MCP',
   ask_user: '询问用户',
+  clock_curr_time: '读取当前时间',
+  clock_sleep: '等待指定时长',
   read_img: '读取图片',
   read_video: '读取视频',
   read_audio: '读取音频',

@@ -3,35 +3,43 @@ package chat
 import (
 	"context"
 	"errors"
+	"time"
 
 	"lathe/internal/agent"
 	"lathe/internal/events"
 	"lathe/internal/provider"
 )
 
-// reasoningClock 只由主模型持有，所有状态与执行槽共用 Service.mu。重做会复用
-// userSeq，所以界面指令和流回调都用 RunID 核对目标。没有本地截止或续期定时器。
+const (
+	turnBudget            = 24 * time.Hour
+	budgetRefreshInterval = 12 * time.Hour
+)
+
+// 每个主回合一个实例。重做可能复用 userSeq，时钟、工具和卡片都核对 RunID。
+// 状态与会话执行槽共用 Service.mu。时间预算只提示模型，不是宿主超时。
 type reasoningClock struct {
-	service *Service
-	state   events.PersistentReasoning
-	before  *events.PersistentReasoning // 当前尝试之前，已被成功的工具链确认的状态
-	closed  bool
+	service  *Service
+	state    events.PersistentReasoning
+	now      func() time.Time
+	anchor   time.Time
+	activity chan struct{}
+	closed   bool
 }
 
 var errClockChanged = errors.New("本轮持久化推理已结束或发生变化，请查看当前会话状态")
 
-// RenewPersistentReasoning 只登记意向。传入界面看到的截止点也能拦住另一窗口
-// 在上一次续期已经生效之后才到达的重复操作。到点后仍允许随工具结果续期。
+func newReasoningClock(s *Service, id string) *reasoningClock {
+	return &reasoningClock{service: s, state: events.PersistentReasoning{SessionID: id}, now: time.Now, activity: make(chan struct{})}
+}
+
+// 刷新只改变本轮预算，下一次请求携带新截止点，不额外发起模型调用。
 func (s *Service) RenewPersistentReasoning(id string, runID uint64, deadline string) error {
 	return s.changeClock(id, runID, func(c *reasoningClock) error {
 		state := &c.state
 		if state.Deadline == "" || state.Deadline != deadline || state.Status == "finishing" {
 			return errClockChanged
 		}
-		if state.Renewal == "queued" || state.Renewal == "submitted" {
-			return errors.New("已申请续期，请等待工具返回和服务端确认")
-		}
-		state.Renewal = "queued"
+		c.refreshLocked(c.now(), "manual")
 		return nil
 	})
 }
@@ -80,66 +88,44 @@ func (c *reasoningClock) start() {
 	}
 	c.state.RunID = run.target.RunID
 	c.state.Status = "running"
+	c.refreshLocked(c.now(), "turn_start")
 	s.clocks[id] = c
 	s.queueRevision++
 	s.mu.Unlock()
 	s.emitQueue(id, false)
 }
 
-// 已取消或已交接的执行不再接收供应商事件。
-func (c *reasoningClock) update(change func(*events.PersistentReasoning)) {
-	_ = c.service.changeClock(c.state.SessionID, c.state.RunID, func(clock *reasoningClock) error {
-		change(&clock.state)
+func (c *reasoningClock) refreshLocked(now time.Time, reason string) {
+	c.anchor = now.UTC()
+	c.state.Deadline = now.Add(turnBudget).UTC().Format(time.RFC3339Nano)
+	c.state.Reason = reason
+}
+
+// 每次主请求（包括重试）检查实际经过的时间，不从压缩后输入或服务端输出推断。
+func (c *reasoningClock) Begin() (provider.TurnTime, error) {
+	var budget provider.TurnTime
+	err := c.service.changeClock(c.state.SessionID, c.state.RunID, func(clock *reasoningClock) error {
+		now := clock.now().UTC()
+		if now.Sub(clock.anchor) >= budgetRefreshInterval {
+			clock.refreshLocked(now, "automatic")
+		}
+		clock.state.Status = "running"
+		// 无状态请求每次只带一条最新的秒级时间提醒，不累积旧时间，也不启动轮询。
+		budget = provider.TurnTime{Current: now.Truncate(time.Second), Deadline: clock.anchor.Add(turnBudget)}
 		return nil
 	})
-}
-
-func (c *reasoningClock) Begin() (renew bool) {
-	c.update(func(state *events.PersistentReasoning) {
-		// 同一请求断流重试：丢弃失败尝试的时钟预览，按相同输入重发一次变更。
-		// 若此前尚未提交，保留用户在流式等待期间刚登记的意向。
-		if c.before != nil {
-			state.Deadline, state.Reason = c.before.Deadline, c.before.Reason
-			state.Status = c.before.Status
-			if state.Renewal != "queued" {
-				state.Renewal = c.before.Renewal
-			}
-		} else if state.Status == "finishing" {
-			// 最终回答后追加的用户输入由服务端另开时钟，不沿用旧期限。
-			state.Deadline, state.Reason, state.Renewal = "", "", ""
-			state.Status = "running"
-		}
-		c.before = new(*state)
-		// 只有本轮主模型的 Complete(true) 会进入 tools；下一次主请求就是
-		// 该批次的续跑，即便工具结果已被交接摘要替换或末尾追加了引导。
-		renew = state.Status == "tools" && state.Renewal == "queued"
-		if renew {
-			state.Renewal = "submitted"
-		}
-		state.Status = "running"
-	})
-	return renew
-}
-
-func (c *reasoningClock) Observe(deadline, reason string) {
-	c.update(func(state *events.PersistentReasoning) {
-		state.Deadline, state.Reason = deadline, reason
-		if reason == "updated" && state.Renewal == "submitted" {
-			state.Renewal = "confirmed"
-		}
-	})
+	return budget, err
 }
 
 func (c *reasoningClock) Complete(hasTools bool) {
-	c.update(func(state *events.PersistentReasoning) {
-		c.before = nil
-		if state.Renewal == "submitted" {
-			state.Renewal = "unconfirmed"
-		}
+	// 取消或交接后的迟到回调不再有权更新界面。
+	_ = c.service.changeClock(c.state.SessionID, c.state.RunID, func(clock *reasoningClock) error {
+		state := &clock.state
 		state.Status = "finishing"
 		if hasTools {
 			state.Status = "tools"
 		}
+		return nil
 	})
 }
 
@@ -155,13 +141,7 @@ func (s *Service) finishClockLocked(id string, stopped bool, err error) *events.
 	if c == nil {
 		return nil
 	}
-	c.closed, c.before = true, nil
-	switch c.state.Renewal {
-	case "queued":
-		c.state.Renewal = "unused"
-	case "submitted":
-		c.state.Renewal = "unconfirmed"
-	}
+	c.closed = true
 	switch {
 	case stopped:
 		c.state.Status = "stopped"

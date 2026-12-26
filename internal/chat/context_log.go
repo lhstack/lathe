@@ -3,9 +3,9 @@ package chat
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/cloudwego/eino/schema"
-	"github.com/google/uuid"
 
 	"lathe/internal/agent"
 	"lathe/internal/config"
@@ -21,17 +21,20 @@ func (s *Service) logContextRange(id, phase, purpose string, state store.Session
 	})
 }
 
-func (s *Service) observeContext(id, protocol, purpose string, stream bool) provider.ObserveAttempt {
+func (s *Service) observeContext(trace *requestTrace, stream bool) provider.ObserveAttempt {
 	if !s.recorder.Enabled() {
 		return nil
 	}
+	id, protocol, purpose := trace.SessionID, trace.Protocol, trace.Detail
 	if !config.IsValidProtocol(protocol) {
 		protocol = "unknown"
 	}
 	return func(attempt int, messages []*schema.Message, tools []*schema.ToolInfo) func(provider.AttemptUsage, error) {
-		// 每次尝试有独立关联号；流式工具调用可能已越过重试窗口才收到 usage。
+		// 交给工具流后，回调可能迟于下一次尝试。只保留这次请求的元数据。
+		request := trace.Entry
+		started := time.Now()
 		entry := reqlog.ContextEntry{SessionID: id, Phase: "request", Purpose: purpose, Protocol: config.Protocol(protocol),
-			RequestID: uuid.NewString(), Attempt: attempt, Stream: &stream}
+			RequestID: request.RequestID, Attempt: attempt, Stream: &stream}
 		estimated, base, toolBytes := agent.EstimateRequest(messages, tools, purpose != "chat")
 		entry.Estimate = &reqlog.ContextEstimate{BaseTokens: base, Estimated: estimated, Messages: len(messages)}
 		entry.Input = contextInput(messages, tools)
@@ -39,6 +42,7 @@ func (s *Service) observeContext(id, protocol, purpose string, stream bool) prov
 		s.recorder.WriteContext(entry)
 		entry.Input, entry.Estimate = nil, nil
 		return func(u provider.AttemptUsage, err error) {
+			s.logRequestDiagnostic(request, "model", "result", "", err, time.Since(started))
 			entry.Phase, entry.Outcome = "result", "ok"
 			if errors.Is(err, context.Canceled) {
 				entry.Outcome = "canceled"

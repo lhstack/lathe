@@ -37,12 +37,15 @@ export default function PolishButton({ sessionId, modelId, modelLabel, text, fil
     if (reading() || readingAttachments() || loading) return
     const version = ++request.current
     original.current = { text, files }
-    setLoading(true); setError(''); setOpen(true)
+    setLoading(true); setError(''); setItems([]); setOpen(true)
     try {
       const candidates = await backend.polishDraft(sessionId, {
         modelId, text, extra, files: [...files, ...added].map(f => ({ name: f.name, mimeType: f.mimeType, base64Data: f.dataUrl })),
       })
       if (request.current !== version) return
+      if (!Array.isArray(candidates) || candidates.length !== 5 || candidates.some(v => typeof v !== 'string' || !v.trim()) || new Set(candidates.map(v => v.trim())).size !== 5) {
+        throw new Error('润色模型未按要求返回五个不同的非空版本，请重新生成或更换模型')
+      }
       setItems(candidates); setTab('0')
     } catch (err) {
       if (request.current === version) setError(actionError('生成润色建议失败', err))

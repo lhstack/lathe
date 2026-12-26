@@ -1,9 +1,28 @@
 package store
 
 import (
+	"encoding/json"
 	"errors"
 	"testing"
 )
+
+func TestSessionExtrasIgnoreLegacyClockPreference(t *testing.T) {
+	var prefs SessionPreferences
+	if err := json.Unmarshal([]byte(`{"disableClockTool":true,"skillsOnDemand":true,"disabledTools":["edit"]}`), &prefs); err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(prefs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := fields["disableClockTool"]; ok || !prefs.SkillsOnDemand || len(prefs.DisabledTools) != 1 || prefs.DisabledTools[0] != "edit" {
+		t.Fatalf("legacy preference was retained or affected other settings: %s", data)
+	}
+}
 
 func TestSessionExtrasUpgradeRestartAndBranch(t *testing.T) {
 	ctx := t.Context()

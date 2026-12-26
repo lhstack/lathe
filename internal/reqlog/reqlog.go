@@ -62,6 +62,8 @@ type Entry struct {
 	Kind Kind   `json:"kind"`
 	// SessionID 让多会话并发时的记录不串。
 	SessionID string `json:"sessionId,omitempty"`
+	// RequestID 是本地生成的请求关联号，不是原始请求或响应内容。
+	RequestID string `json:"requestId,omitempty"`
 	// Seq 是落库序号，用于与 messages 表对齐。
 	Seq int64 `json:"seq,omitempty"`
 

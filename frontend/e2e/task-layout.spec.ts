@@ -547,6 +547,11 @@ for (const transport of ['wails', 'web']) {
     await expect(agents).toHaveCount(2)
     await page.evaluate(() => document.fonts.ready.then(() => true))
     for (const agent of await agents.all()) {
+      const name = await agent.locator('.session-config-agent-name').getAttribute('title')
+      await expect(agent.locator('.session-config-agent-head button')).toHaveCount(3)
+      for (const action of ['调试', '编辑', '删除']) {
+        await expect(agent.getByRole('button', { name: `${action}子代理 ${name}`, exact: true })).toBeVisible()
+      }
       const geometry = await agent.evaluate((card) => {
         const header = card.querySelector('.session-config-agent-head')!
         const controls = Array.from(header.querySelectorAll('.ant-checkbox, .session-config-agent-name, button'))
@@ -560,7 +565,7 @@ for (const transport of ['wails', 'web']) {
         return { count: centers.length, delta: Math.max(...centers) - Math.min(...centers),
           indent: Math.abs(description.getBoundingClientRect().left - name.left), overflow: header.scrollWidth - header.clientWidth }
       })
-      expect(geometry.count).toBe(4)
+      expect(geometry.count).toBe(5) // 勾选框、名称、调试、编辑、删除
       expect(geometry.delta).toBeLessThanOrEqual(1)
       expect(geometry.indent).toBeLessThanOrEqual(1)
       expect(geometry.overflow).toBeLessThanOrEqual(1)

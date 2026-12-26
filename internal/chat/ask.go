@@ -27,6 +27,7 @@ type askRequest struct {
 	callID    string
 	question  string
 	options   []string
+	multiple  bool
 	reply     chan string
 	// seq 是创建顺序，用于跨切换稳定地列出多个挂起提问。
 	seq int64
@@ -73,6 +74,10 @@ func (a *asker) forgetSession(sessionID string) {
 
 // ask 发起一次提问并阻塞等待回答。
 func (a *asker) ask(ctx context.Context, sessionID, question string, options []string) (string, error) {
+	return a.askWithMode(ctx, sessionID, question, options, false)
+}
+
+func (a *asker) askWithMode(ctx context.Context, sessionID, question string, options []string, multiple bool) (string, error) {
 	callID := compose.GetToolCallID(ctx)
 	requestID := "ask-" + uuid.NewString()
 	reply := make(chan string, 1)
@@ -83,6 +88,7 @@ func (a *asker) ask(ctx context.Context, sessionID, question string, options []s
 		callID:    callID,
 		question:  question,
 		options:   options,
+		multiple:  multiple,
 		reply:     reply,
 		seq:       a.nextSeq,
 	}
@@ -100,6 +106,7 @@ func (a *asker) ask(ctx context.Context, sessionID, question string, options []s
 		CallID:    callID,
 		Question:  question,
 		Options:   options,
+		Multiple:  multiple,
 	})
 
 	select {
@@ -137,6 +144,7 @@ func (a *asker) list(sessionID string) []events.Ask {
 			CallID:    pending.callID,
 			Question:  pending.question,
 			Options:   pending.options,
+			Multiple:  pending.multiple,
 		}})
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].seq < entries[j].seq })
@@ -176,6 +184,7 @@ func askTool(asker *asker, sessionID string) agent.Tool {
 			"type": "object",
 			"properties": {
 				"question": {"type": "string", "description": "要问用户的问题"},
+				"multiple": {"type":"boolean", "description":"默认单选。设为 true 允许多选，回答为按选项顺序排列的 JSON 数组，自填内容附在末尾，跳过仍返回跳过提示。"},
 				"options": {
 					"type": "array",
 					"description": "建议选项，最多 6 个；界面始终提供自定义输入和跳过，不必重复列出",
@@ -188,6 +197,7 @@ func askTool(asker *asker, sessionID string) agent.Tool {
 			var in struct {
 				Question string   `json:"question"`
 				Options  []string `json:"options"`
+				Multiple bool     `json:"multiple"`
 			}
 			if err := decodeToolArgs(arguments, &in); err != nil {
 				return "", err
@@ -197,7 +207,7 @@ func askTool(asker *asker, sessionID string) agent.Tool {
 				return "", errors.New("question is required")
 			}
 			options := normalizeOptions(in.Options)
-			answer, err := asker.ask(ctx, sessionID, question, options)
+			answer, err := asker.askWithMode(ctx, sessionID, question, options, in.Multiple)
 			if err != nil {
 				return "", err
 			}

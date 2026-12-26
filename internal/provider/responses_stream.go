@@ -30,13 +30,12 @@ func (m *responsesModel) streamRequest(ctx context.Context, req responses.Respon
 		defer writer.Close()
 		defer stream.close()
 		state := responseStream{
-			persistent: req.Reasoning.Experimental.Persistent.Deadline != "",
-			clock:      m.requestClock(req),
-			deepSeek:   m.deepSeek,
-			webSearch:  m.webSearch || m.readURL,
-			refs:       newResponseSources(ctx, m.deepSeek),
-			items:      make(map[int64]responses.ResponseOutputItemUnion),
-			arguments:  make(map[int64]*strings.Builder),
+			clock:     m.clock,
+			deepSeek:  m.deepSeek,
+			webSearch: m.webSearch || m.readURL,
+			refs:      newResponseSources(ctx, m.deepSeek),
+			items:     make(map[int64]responses.ResponseOutputItemUnion),
+			arguments: make(map[int64]*strings.Builder),
 		}
 		if m.deepSeek {
 			state.reasoning.separator = "\n"
@@ -85,9 +84,8 @@ type responseStream struct {
 	reasoningDeltas map[int64]string
 	text, reasoning responseText
 	completedItems  map[int64]bool
-	persistent      bool
 	deepSeek        bool
-	clock           responseClock
+	clock           PersistentClock
 	webSearch       bool
 	refs            webSources
 	citationParts   map[[2]int64]*citationText // output_index, content_index
@@ -141,11 +139,15 @@ func (s *responseStream) consume(ev responses.ResponseStreamEventUnion) (*schema
 			// 首个事件里的密文可能尚未完整，不能当作 done 的回放材料。
 			item.EncryptedContent = ""
 		}
+		if item.Type == "function_call" && item.Namespace == "" {
+			if added, ok := s.items[ev.OutputIndex]; ok && added.ID == item.ID && added.CallID == item.CallID {
+				item.Namespace = added.Namespace
+			}
+		}
 		if item.Type == "function_call" && item.Arguments.OfString != "" {
 			delete(s.arguments, ev.OutputIndex)
 		}
 		s.items[ev.OutputIndex] = item
-		s.clock.observe(item)
 		if s.webSearch && (ev.Type == "response.output_item.done" || item.Type == "web_search_call") {
 			s.refs.responseItem(ev.OutputIndex, item)
 			s.refs.publish("running")
@@ -173,9 +175,6 @@ func (s *responseStream) consume(ev responses.ResponseStreamEventUnion) (*schema
 		msg, err := s.finish(ev.Response)
 		return msg, true, err
 	case "response.incomplete":
-		for _, item := range ev.Response.Output {
-			s.clock.observe(item)
-		}
 		return nil, true, responseIncomplete(ev.Response.IncompleteDetails.Reason)
 	case "response.failed", "response.cancelled", "error":
 		detail := strings.TrimSpace(fmt.Sprintf("%s %s %s %s %s", ev.Code, ev.Message,
@@ -215,23 +214,6 @@ func (s *responseStream) finish(result responses.Response) (*schema.Message, err
 		}
 	} else if s.deepSeek {
 		result.Output = s.restoreDeepSeekItems(result.Output)
-	} else if s.persistent {
-		// 有些网关只流式发出截止项，completed 省略它。按 output_index 补回，
-		// 否则下一次无状态续调丢失截止点，还会错位后面的密文和消息阶段。
-		for _, index := range slices.Sorted(maps.Keys(s.items)) {
-			done := s.items[index]
-			if done.Type != "reasoning_deadline" || done.Deadline == "" || index < 0 {
-				continue
-			}
-			i := slices.IndexFunc(result.Output, func(item responses.ResponseOutputItemUnion) bool {
-				return item.Type == done.Type && item.ID == done.ID
-			})
-			if i < 0 {
-				result.Output = slices.Insert(result.Output, int(min(index, int64(len(result.Output)))), done)
-			} else if result.Output[i].Deadline == "" {
-				result.Output[i] = done
-			}
-		}
 	}
 	// 完整的密文以 output_item.done 为准，部分网关的 completed 快照会省略阶段。
 	for i := range result.Output {
@@ -239,6 +221,10 @@ func (s *responseStream) finish(result responses.Response) (*schema.Message, err
 		if done, ok := s.items[int64(i)]; ok && done.ID == item.ID && done.Type == item.Type {
 			if s.deepSeek && deepSeekPreferDone(*item, done) {
 				*item = done
+			}
+			// 条目 ID 可能缺省，不能仅凭相同的输出位置给另一次调用补命名空间。
+			if item.Type == "function_call" && item.Namespace == "" && item.CallID == done.CallID {
+				item.Namespace = done.Namespace
 			}
 			if item.Type == "reasoning" && done.EncryptedContent != "" {
 				item.EncryptedContent = done.EncryptedContent
@@ -253,7 +239,7 @@ func (s *responseStream) finish(result responses.Response) (*schema.Message, err
 	if s.deepSeek {
 		msg, err = deepSeekResponseMessage(&result)
 	} else {
-		msg, err = s.clock.message(&result, s.persistent, s.text.sent.Len() != 0 || s.reasoning.sent.Len() != 0)
+		msg, err = clockMessage(&result, s.clock, s.text.sent.Len() != 0 || s.reasoning.sent.Len() != 0)
 	}
 	if err != nil {
 		return nil, err

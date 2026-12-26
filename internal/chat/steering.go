@@ -44,6 +44,7 @@ func (s *Service) queueSteeringLocked(id string, msg QueuedMessage, index int) e
 	}
 	msg.Steer = true
 	s.queue[id] = slices.Insert(q, steeringCount(q), msg)
+	s.wakeClockLocked(id)
 	return nil
 }
 

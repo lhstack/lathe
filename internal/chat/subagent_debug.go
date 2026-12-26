@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 
 	"lathe/internal/events"
@@ -62,27 +61,17 @@ func (s *Service) StartSubagentDebug(ctx context.Context, sessionID string, req 
 	return view, nil
 }
 
+// 手动调试按定义 ID 选目标。会话勾选和 run_subagent 开关只限制主助手调用，
+// 调试自身的工具和审批仍由 runSubAgentInput 按原会话与定义装配。
 func (s *Service) debugDefinition(ctx context.Context, sessionID, agentID string) (store.SubAgent, error) {
 	if _, err := s.store.GetSession(ctx, sessionID); err != nil {
 		return store.SubAgent{}, fmt.Errorf("请先选择有效会话：%w", err)
 	}
-	prefs, err := s.sessionPreferences(ctx, sessionID)
+	def, err := s.store.GetSubAgent(ctx, agentID)
 	if err != nil {
-		return store.SubAgent{}, err
+		return store.SubAgent{}, fmt.Errorf("读取调试目标失败，请刷新子代理列表：%w", err)
 	}
-	if slices.Contains(prefs.DisabledTools, "run_subagent") {
-		return store.SubAgent{}, errors.New("本会话已停用 run_subagent，请先启用后再调试")
-	}
-	defs, err := s.enabledSubAgents(ctx, sessionID)
-	if err != nil {
-		return store.SubAgent{}, err
-	}
-	for _, def := range defs {
-		if def.ID == agentID {
-			return def, nil
-		}
-	}
-	return store.SubAgent{}, errors.New("请选择本会话已启用的子代理")
+	return def, nil
 }
 
 func (s *Service) runSubagentDebug(ctx context.Context, progress *subagent.Progress, def store.SubAgent, req SubagentDebugRequest) (err error) {
@@ -138,4 +127,22 @@ func (s *Service) StopSubagentDebug(ctx context.Context, sessionID, id string) e
 		return errors.New("调试已结束或正在取消，请刷新调试窗口")
 	}
 	return nil
+}
+
+// DeleteSubagentDebugRuns 单条删除与清空都只接受用户确认时选定的记录 ID。
+func (s *Service) DeleteSubagentDebugRuns(ctx context.Context, sessionID, agentID string, ids []string) ([]events.Subagent, error) {
+	if _, err := s.store.GetSession(ctx, sessionID); err != nil {
+		return nil, fmt.Errorf("请先选择有效会话：%w", err)
+	}
+	if agentID == "" || len(ids) == 0 {
+		return nil, errors.New("请选择要删除的子代理调试记录")
+	}
+	removed, err := s.debugSubagents.DeleteFinishedRuns(sessionID, agentID, ids)
+	if errors.Is(err, subagent.ErrRunning) {
+		return nil, fmt.Errorf("调试仍在运行，请先取消或等待结束：%w", err)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("找不到该子代理的调试记录，请重新打开调试窗口：%w", err)
+	}
+	return removed, nil
 }

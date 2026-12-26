@@ -4,7 +4,7 @@ import { isWeb, webApp } from './web'
 //
 // 字段名与 Go 侧 json tag 一一对应。
 
-import type { ApprovalPayload, AskPayload, CompactingPayload, PersistentReasoning, QueuedItem, RetryPayload, SearchPayload, SearchRecord, SteeringTarget, SubagentRun, TaskNotice } from './events'
+import type { ApprovalPayload, AskPayload, CompactingPayload, PersistentReasoning, QueuedItem, RetryPayload, SearchPayload, SearchRecord, SteeringTarget, SubagentPayload, SubagentRun, TaskNotice } from './events'
 
 export interface FileSystemEntry {
   name: string
@@ -898,6 +898,7 @@ declare global {
           StartSubagentDebug(sessionId: string, req: SubagentDebugRequest): Promise<SubagentRun>
           SubagentDebugRuns(sessionId: string): Promise<SubagentRun[] | null>
           StopSubagentDebug(sessionId: string, id: string): Promise<void>
+          DeleteSubagentDebugRuns(sessionId: string, agentId: string, ids: string[]): Promise<SubagentPayload[]>
 
           // 后台命令
           BackgroundTasks(sessionId: string): Promise<BackgroundTaskView[] | null>
@@ -1251,6 +1252,7 @@ export const backend = {
   startSubagentDebug: (sessionId: string, req: SubagentDebugRequest) => app().StartSubagentDebug(sessionId, req),
   subagentDebugRuns: async (sessionId: string) => (await app().SubagentDebugRuns(sessionId)) ?? [],
   stopSubagentDebug: (sessionId: string, id: string) => app().StopSubagentDebug(sessionId, id),
+  deleteSubagentDebugRuns: (sessionId: string, agentId: string, ids: string[]) => app().DeleteSubagentDebugRuns(sessionId, agentId, ids),
 
   backgroundTasks: async (sessionId: string) =>
     (await app().BackgroundTasks(sessionId)) ?? [],

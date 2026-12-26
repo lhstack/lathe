@@ -4,7 +4,9 @@ package winproc
 
 import (
 	"errors"
+	"fmt"
 	"os/exec"
+	"syscall"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -62,6 +64,12 @@ func attachTree(cmd *exec.Cmd) (treeHandle, error) {
 		windows.CloseHandle(job)
 		return treeHandle{}, err
 	}
+	if cmd.SysProcAttr != nil && cmd.SysProcAttr.CreationFlags&windows.CREATE_SUSPENDED != 0 {
+		if err := resumeCommand(uint32(cmd.Process.Pid)); err != nil {
+			windows.CloseHandle(job)
+			return treeHandle{}, fmt.Errorf("恢复命令主线程失败：%w", err)
+		}
+	}
 	return treeHandle{job: job}, nil
 }
 
@@ -74,14 +82,57 @@ func (h treeHandle) kill() error {
 }
 
 // close 释放作业句柄；KILL_ON_JOB_CLOSE 会让最后一个句柄关闭时清理剩余进程。
-func (h treeHandle) close() {
-	if h.job != 0 {
-		windows.CloseHandle(h.job)
-	}
+func (h treeHandle) close() error {
+	return windows.CloseHandle(h.job)
 }
 
-// SetProcessGroup 在 Windows 上不需要额外设置。
-//
-// 整树终止靠 Job Object（见 attachTree），与 Unix 的进程组是两套机制。
-// 保留同名函数是为了让调用点不写平台分支——漏掉一处就等于树杀失效。
-func SetProcessGroup(_ *exec.Cmd) {}
+// os/exec 不保留主线程句柄。先挂起，确保绑定 Job 前 shell 不会派生子进程。
+func SetProcessGroup(cmd *exec.Cmd) {
+	if cmd == nil {
+		return
+	}
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{}
+	}
+	cmd.SysProcAttr.CreationFlags |= windows.CREATE_SUSPENDED
+}
+
+// 仅恢复刚创建的命令的唯一线程，无法确认主线程时不执行命令。
+func resumeCommand(pid uint32) error {
+	snapshot, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPTHREAD, 0)
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(snapshot)
+	var entry windows.ThreadEntry32
+	entry.Size = uint32(unsafe.Sizeof(entry))
+	var tid uint32
+	for err = windows.Thread32First(snapshot, &entry); err == nil; err = windows.Thread32Next(snapshot, &entry) {
+		if entry.OwnerProcessID != pid {
+			continue
+		}
+		if tid != 0 {
+			return errors.New("挂起的命令存在多个线程")
+		}
+		tid = entry.ThreadID
+	}
+	if !errors.Is(err, windows.ERROR_NO_MORE_FILES) {
+		return err
+	}
+	if tid == 0 {
+		return errors.New("未找到挂起的命令主线程")
+	}
+	thread, err := windows.OpenThread(windows.THREAD_SUSPEND_RESUME, false, tid)
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(thread)
+	previous, err := windows.ResumeThread(thread)
+	if err != nil {
+		return err
+	}
+	if previous != 1 {
+		return fmt.Errorf("命令主线程的挂起计数异常：%d", previous)
+	}
+	return nil
+}
