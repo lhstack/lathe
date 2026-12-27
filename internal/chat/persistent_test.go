@@ -40,8 +40,17 @@ func TestPersistentReasoningRenewalAndReplay(t *testing.T) {
 		}
 		if n < 6 && (req.Get("reasoning.effort").Str != "disabled" || req.Get("store").Raw != "false" || clock.Get("type").Str != "namespace" || clock.Get("tools.#").Int() != 2 ||
 			clock.Get(`tools.#(name=="curr_time").type`).Str != "function" || clock.Get(`tools.#(name=="sleep").parameters.required.0`).Str != "duration_ms" ||
+			clock.Get(`tools.#(name=="curr_time").output_schema.properties.current_time.type`).Str != "string" ||
 			last.Get("role").Str != "developer" || !strings.Contains(last.Get("content").Str, "<current_time_reminder>") || strings.Count(req.Get("input").Raw, "The task deadline is ") != 1) {
 			t.Errorf("request %d: missing persistent contract: %s %s %s", n, req.Get("reasoning"), clock, last)
+		}
+		if n >= 2 {
+			// 同轮续跑、重试和从 SQLite 回放都应发送 JSON 字符串，而不是英文时间或内容数组。
+			output := req.Get(`input.#(type=="function_call_output")#`).Get(`#(call_id=="c1").output`)
+			_, err := time.Parse(provider.UTCClockFormat, gjson.Get(output.Str, "current_time").Str)
+			if output.Type != gjson.String || !gjson.Valid(output.Str) || err != nil {
+				t.Errorf("request %d: invalid clock output %s", n, output.Raw)
+			}
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		finish := func(output string) {
@@ -62,7 +71,7 @@ func TestPersistentReasoningRenewalAndReplay(t *testing.T) {
 			finish(`{"type":"function_call","id":"fc1","call_id":"c1","namespace":"clock","name":"curr_time","arguments":"{}"}`)
 		case 2, 3:
 			call, out := inputs[len(inputs)-3], inputs[len(inputs)-2]
-			if call.Get("namespace").Str != "clock" || call.Get("name").Str != "curr_time" || call.Get("call_id").Str != "c1" || out.Get("call_id").Str != "c1" || !strings.HasSuffix(out.Get("output").Str, " UTC.") {
+			if call.Get("namespace").Str != "clock" || call.Get("name").Str != "curr_time" || call.Get("call_id").Str != "c1" || out.Get("call_id").Str != "c1" {
 				t.Errorf("request %d: bad continuation %s %s", n, call, out)
 			}
 			if n == 2 {

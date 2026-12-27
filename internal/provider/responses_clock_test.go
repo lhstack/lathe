@@ -79,6 +79,43 @@ func TestPersistentClockCompatKeepsUserCacheBoundary(t *testing.T) {
 	}
 }
 
+func TestClockTimeOutputStaysJSONStringWithCache(t *testing.T) {
+	const result = `{"current_time":"2031-01-02 11:30:00 UTC"}`
+	messages := []*schema.Message{
+		schema.UserMessage("question"),
+		schema.AssistantMessage("", []schema.ToolCall{
+			{ID: "time", Function: schema.FunctionCall{Name: ClockTimeTool, Arguments: `{}`}},
+			{ID: "other", Function: schema.FunctionCall{Name: "curr_time", Arguments: `{}`}},
+			{ID: "sleep", Function: schema.FunctionCall{Name: ClockSleepTool, Arguments: `{"duration_ms":1}`}},
+		}),
+		schema.ToolMessage(result, "other"),
+		schema.ToolMessage("Sleep completed.", "sleep"),
+		schema.ToolMessage(result, "time"),
+	}
+	for _, ttl := range []string{"30m", "12h"} {
+		m := &responsesModel{
+			name: "test", effort: config.ReasoningPersistent, clock: &testPersistentClock{},
+			tools:   []*schema.ToolInfo{{Name: ClockTimeTool}, {Name: ClockSleepTool}, {Name: "curr_time"}},
+			options: config.ResponsesOptions{CacheTTL: ttl},
+		}
+		req, err := m.request(messages, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := json.Marshal(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		input := gjson.GetBytes(data, "input")
+		outputs := input.Get(`#(type=="function_call_output")#`)
+		clock := outputs.Get(`#(call_id=="time").output`)
+		if clock.Type != gjson.String || clock.Str != result || outputs.Get(`#(call_id=="other").output.0.text`).Str != result ||
+			outputs.Get(`#(call_id=="sleep").output.0.prompt_cache_breakpoint.ttl`).Str != ttl || input.Get("0.content.0.prompt_cache_breakpoint.ttl").Str != ttl {
+			t.Fatalf("ttl %s: unexpected cached outputs or breakpoints: %s", ttl, input)
+		}
+	}
+}
+
 func TestPersistentReasoningLegacyHistoryAndNamespaceIsolation(t *testing.T) {
 	msg := schema.AssistantMessage("ok", nil)
 	msg.Extra = map[string]any{responseTailKey: []store.ResponseReasoningItem{

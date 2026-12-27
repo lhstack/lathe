@@ -73,6 +73,7 @@ func (m *responsesModel) configureCache(req *responses.ResponseNewParams) {
 	// instructions 是顶层字符串，不重复塞回 input。只给最新用户输入和工具结果标显式断点。
 	var user *responses.EasyInputMessageParam
 	var tool *responses.ResponseInputItemFunctionCallOutputParam
+	clockTimeCalls := make(map[string]bool)
 	for _, entry := range req.Input.OfMediaInputItemList {
 		item := entry.OfResponseInputItemUnion
 		if item == nil {
@@ -84,7 +85,15 @@ func (m *responsesModel) configureCache(req *responses.ResponseNewParams) {
 			}
 			user = msg
 		}
+		// clock.curr_time 声明了 output_schema，结果必须是 JSON 字符串，不能为了标断点改成内容数组。
+		if call := item.OfFunctionCall; call != nil && call.Namespace.Value == "clock" && call.Name == "curr_time" && call.CallID != "" {
+			clockTimeCalls[call.CallID] = true
+		}
 		if out := item.OfFunctionCallOutput; out != nil {
+			if clockTimeCalls[out.CallID.Value] {
+				delete(clockTimeCalls, out.CallID.Value)
+				continue
+			}
 			if out.Output.OfString.Valid() {
 				out.Output = responses.ResponseInputItemFunctionCallOutputOutputUnionParam{OfResponseFunctionCallOutputItemArray: responses.ResponseFunctionCallOutputItemListParam{
 					{OfInputText: &responses.ResponseInputTextContentParam{Text: out.Output.OfString.Value}},

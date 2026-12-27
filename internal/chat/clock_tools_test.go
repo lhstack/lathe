@@ -31,7 +31,7 @@ func TestClockToolParametersAndInputBoundary(t *testing.T) {
 	clock.start()
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
-	if result, err := clock.currentTime(ctx, `{}`); err != nil || result != "It is 2031-01-02 11:30:00 UTC." {
+	if result, err := clock.currentTime(ctx, `{}`); err != nil || result != `{"current_time":"2031-01-02 11:30:00 UTC"}` {
 		t.Fatalf("UTC: %q %v", result, err)
 	}
 	if _, err := clock.currentTime(ctx, `{"timezone":123}`); err == nil {
@@ -71,6 +71,9 @@ func TestClockToolParametersAndInputBoundary(t *testing.T) {
 		t.Fatalf("sleep consumed queue: %+v", batch)
 	}
 	cancel()
+	if result, err := clock.currentTime(ctx, `{}`); !errors.Is(err, context.Canceled) || result != "" {
+		t.Fatalf("curr_time ignored cancellation: %q %v", result, err)
+	}
 	if _, err := clock.sleep(ctx, `{"duration_ms":43200000}`); !errors.Is(err, context.Canceled) {
 		t.Fatalf("sleep ignored cancellation: %v", err)
 	}

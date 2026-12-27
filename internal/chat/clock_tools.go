@@ -40,7 +40,11 @@ func (c *reasoningClock) currentTime(ctx context.Context, arguments string) (str
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	return "It is " + c.now().UTC().Format(provider.UTCClockFormat) + ".", nil
+	result, err := json.Marshal(map[string]string{"current_time": c.now().UTC().Format(provider.UTCClockFormat)})
+	if err != nil {
+		return "", fmt.Errorf("编码当前时间失败: %w", err)
+	}
+	return string(result), nil
 }
 
 func (c *reasoningClock) sleep(ctx context.Context, arguments string) (string, error) {
