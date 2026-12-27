@@ -1,6 +1,7 @@
 package chat
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -20,7 +21,13 @@ const validPolish = `{"steps":"三","acceptance":"五","concise":" 一 ","struct
 func TestPolishOutputValidation(t *testing.T) {
 	valid := schema.ToolCall{Type: "function", Function: schema.FunctionCall{Name: polishFunction, Arguments: validPolish}}
 	for _, text := range []string{
-		"", "普通正文", "```json\n" + validPolish + "\n```", validPolish + "{}", `[]`, `["1","2","3","4","5"]`,
+		"", "普通正文", validPolish + "{}", `[]`, `["1","2","3","4","5"]`,
+		"[" + validPolish + "]", `{"result":` + validPolish + `}`, "结果：[" + validPolish + "]。",
+		"结果：" + validPolish + "\n或者\n" + validPolish, "```json\n" + validPolish, validPolish + "\n```",
+		"```js\n" + validPolish + "\n```", "```json\n" + validPolish + "\n```\n```json\n{}\n```",
+		"说明\n" + strings.TrimSuffix(validPolish, "}"), validPolish + ` {`, validPolish + ` null`,
+		"true " + validPolish, "\xff" + validPolish, strings.Repeat("字", 257) + validPolish,
+		"false null " + validPolish, validPolish + "\ntrue\n结束", "~~~json\n" + validPolish + "\n```",
 		`{"steps":"一"}`, `{"steps":"一","concise":"二","structured":"三"}`,
 		strings.Replace(validPolish, `"三"`, `" 一"`, 1), strings.Replace(validPolish, `"三"`, `"\n "`, 1),
 		strings.Replace(validPolish, `"三"`, `null`, 1), strings.Replace(validPolish, `"三"`, `3`, 1),
@@ -48,6 +55,47 @@ func TestPolishOutputValidation(t *testing.T) {
 	for _, msg := range []*schema.Message{nil, schema.AssistantMessage("explanation", []schema.ToolCall{valid}), schema.AssistantMessage("", []schema.ToolCall{wrong}), schema.AssistantMessage("", []schema.ToolCall{valid, valid})} {
 		if _, err := polishResult(msg, true); err == nil {
 			t.Fatal("accepted invalid function response")
+		}
+	}
+}
+
+func TestPolishNativeWrappersOnly(t *testing.T) {
+	const special = `三：} { "带引号" \ 路径` + "\n```json"
+	object := strings.Replace(validPolish, `"三"`, fmt.Sprintf("%q", special), 1)
+	for _, text := range []string{
+		"```json\n" + object + "\n```", "```\n" + object + "\n```",
+		"~~~json\n" + object + "\n~~~",
+		"以下是修改建议：\r\n```JSON\r\n" + object + "\r\n```\r\n请按需选择。",
+		"结果：" + object, object + "\n以上是五种表达。", "Here are the suggestions:\n" + object + "\nDone.",
+	} {
+		got, err := polishResult(schema.AssistantMessage(text, nil), false)
+		if err != nil || !slices.Equal(got, []string{"一", "二", special, "四", "五"}) {
+			t.Fatalf("altered or rejected valid object: %v, %v", got, err)
+		}
+		call := schema.ToolCall{Type: "function", Function: schema.FunctionCall{Name: polishFunction, Arguments: text}}
+		if _, err := polishResult(schema.AssistantMessage("", []schema.ToolCall{call}), true); !errors.Is(err, errPolishOutput) {
+			t.Fatalf("accepted wrapped function arguments: %v", err)
+		}
+	}
+}
+
+func TestPolishInvalidReasons(t *testing.T) {
+	for _, tc := range []struct{ text, code, hint string }{
+		{" \n", "empty_result", "空响应"},
+		{`{"steps":"PRIVATE-data"`, "invalid_json", "JSON"},
+		{`[]`, "not_object", "JSON 对象"},
+		{`{"steps":"三"}`, "missing_field", "缺少"},
+		{strings.TrimSuffix(validPolish, "}") + `,"\u0073teps":"六"}`, "duplicate_field", "重复字段"},
+		{strings.TrimSuffix(validPolish, "}") + `,"PRIVATE-extra":"六"}`, "unexpected_field", "未约定"},
+		{strings.Replace(validPolish, `"三"`, `null`, 1), "invalid_field_type", "字符串"},
+		{strings.Replace(validPolish, `"三"`, `{}`, 1), "invalid_field_type", "字符串"},
+		{strings.Replace(validPolish, `"三"`, `"\t"`, 1), "empty_version", "内容为空"},
+		{strings.Replace(validPolish, `"三"`, `"一"`, 1), "duplicate_version", "重复版本"},
+	} {
+		var invalid invalidPolish
+		got, err := parseSuggestions(tc.text)
+		if got != nil || !errors.Is(err, errPolishOutput) || !errors.As(err, &invalid) || invalid.code != tc.code || !strings.Contains(err.Error(), tc.hint) || strings.Contains(err.Error(), "PRIVATE-") {
+			t.Errorf("expected %s (%s), got %v, %v", tc.code, tc.hint, got, err)
 		}
 	}
 }
@@ -230,7 +278,8 @@ func TestPolishFailureDoesNotResubmitDraft(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got, err := s.PolishDraft(ctx, id, PolishRequest{ModelID: "m1", Text: "原稿"}); err == nil || got != nil || requests.Load() != 1 {
+			got, err := s.PolishDraft(ctx, id, PolishRequest{ModelID: "m1", Text: "原稿"})
+			if err == nil || got != nil || requests.Load() != 1 || strings.HasPrefix(err.Error(), "[POLISH_SCHEMA_INVALID] ") != (tc.status == 200) {
 				t.Fatalf("requests=%d, suggestions=%v, error=%v", requests.Load(), got, err)
 			}
 			if draft, err := s.ComposerDraft(ctx, id); err != nil || draft.Text != "原稿" || draft.Revision != rev {

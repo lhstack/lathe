@@ -50,10 +50,15 @@ func (t *polishTrace) observe(policy *provider.RetryPolicy) {
 	policy.RequestID = t.entry.RequestID
 	policy.Observe = func(attempt int, _ []*schema.Message, _ []*schema.ToolInfo) func(provider.AttemptUsage, error) {
 		t.entry.Attempt, t.entry.HTTPStatus = attempt, 0
+		t.entry.ResponseBytes, t.entry.FinishReason = nil, ""
 		t.record("request", "started", nil, 0)
 		start := time.Now()
 		return func(usage provider.AttemptUsage, err error) {
 			t.entry.HTTPStatus = usage.HTTPStatus
+			t.entry.ResponseBytes, t.entry.FinishReason = usage.ResponseBytes, usage.FinishReason
+			if errors.Is(err, provider.ErrResponsesOutputLimit) {
+				t.entry.FinishReason = "max_output_tokens"
+			}
 			t.record("result", "", err, time.Since(start))
 		}
 	}
@@ -66,6 +71,10 @@ func (t *polishTrace) validate(out *schema.Message, function bool) ([]string, er
 	t.entry.Stage = "validation"
 	start := time.Now()
 	result, err := polishResult(out, function)
+	var invalid invalidPolish
+	if errors.As(err, &invalid) {
+		t.entry.JSONErrorOffset = invalid.offset
+	}
 	t.record("validate", "", err, time.Since(start))
 	return result, err
 }
@@ -92,12 +101,7 @@ func (t *polishTrace) record(phase, outcome string, err error, elapsed time.Dura
 	t.log.WriteDiagnostic(e)
 }
 
-// 分类只取代码中的常量或实际状态码，错误字符串仍保持原来的中文提示。
-type invalidPolish string
-
-func (invalidPolish) Error() string { return errPolishOutput.Error() }
-func (invalidPolish) Unwrap() error { return errPolishOutput }
-
+// 分类只取代码中的常量或实际状态码，不写入上游错误文本。
 func polishErrorCode(e reqlog.DiagnosticEntry, err error) string {
 	var invalid invalidPolish
 	switch {
@@ -110,7 +114,11 @@ func polishErrorCode(e reqlog.DiagnosticEntry, err error) string {
 	case errors.Is(err, errPolishWindow):
 		return "context_window_exceeded"
 	case errors.As(err, &invalid):
-		return string(invalid)
+		return invalid.code
+	case errors.Is(err, provider.ErrOutputLimit):
+		return "output_limit"
+	case errors.Is(err, errPolishRefused):
+		return "output_refused"
 	case e.Stage != "generate":
 		return e.Stage + "_failed"
 	case provider.OutputSchemaUnsupported(err):

@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"strings"
 	"sync/atomic"
 
 	"github.com/cloudwego/eino/components/model"
@@ -20,6 +21,9 @@ type AttemptUsage struct {
 	Reasoning, Cached, CacheWrite int
 	CachedReported, WriteReported bool
 	NativeOutput                  *NativeOutput
+	// 同步生成在检查截断前采集；只传正文及函数参数的总字节数和固定结束原因。
+	ResponseBytes *int
+	FinishReason  string
 }
 
 // 只观察输出结构，不记录正文、调用 ID 或网页。不是计费用量。
@@ -80,6 +84,28 @@ func observeFailedResponse(ctx context.Context, result *responses.Response) {
 		Reasoning: int(u.OutputTokensDetails.ReasoningTokens), Cached: cache.CachedTokens, CacheWrite: cache.CacheWriteTokens,
 		CachedReported: read != nil, WriteReported: write != nil,
 	})
+}
+
+func (o *attemptObserver) addResponse(msg *schema.Message) {
+	if o == nil || msg == nil {
+		return
+	}
+	o.add(msg)
+	size := len(msg.Content)
+	for _, call := range msg.ToolCalls {
+		size += len(call.Function.Arguments)
+	}
+	o.usage.ResponseBytes = &size
+	if meta := msg.ResponseMeta; meta != nil {
+		// 上游字段不可信，不能将任意字符串交给诊断回调。
+		switch reason := strings.ToLower(meta.FinishReason); reason {
+		case "", "stop", "end_turn", "stop_sequence", "completed", "tool_calls", "tool_use", "function_call",
+			"length", "max_tokens", "max_output_tokens", "content_filter", "safety", "refusal":
+			o.usage.FinishReason = reason
+		default:
+			o.usage.FinishReason = "other"
+		}
+	}
 }
 
 // 用量可能分片、重复或直到工具参数流的末尾才到达，按字段取最大值，不能相加。

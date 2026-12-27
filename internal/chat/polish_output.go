@@ -2,12 +2,9 @@ package chat
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
-	"strings"
-	"unicode/utf8"
 
 	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/schema"
@@ -21,29 +18,38 @@ const polishFunction = "submit_polish"
 
 // 所有协议共用五个必填字段；返回 RPC 时按这里的顺序排列，不依赖 JSON 键顺序。
 var polishFields = [...]string{"concise", "structured", "steps", "constraints", "acceptance"}
-var errPolishOutput = errors.New("润色模型未按要求返回五个不同的非空版本，请重新生成或更换模型")
 var errPolishWindow = errors.New("当前上下文超过润色模型窗口，请先压缩会话或改用更大窗口的模型")
 
-func (s *Service) generatePolish(ctx context.Context, trace *polishTrace, creds provider.Credentials, policy provider.RetryPolicy, draft *schema.Message) ([]string, error) {
+func (s *Service) generatePolish(ctx context.Context, trace *polishTrace, creds provider.Credentials, policy provider.RetryPolicy, draft *schema.Message, useFunction bool) ([]string, error) {
 	format := polishSchema()
-	creds.OutputSchema = &provider.OutputSchema{Name: "polish", Schema: format}
-	out, err := s.requestPolish(ctx, trace, creds, policy, draft, nil)
-	if err == nil {
-		return trace.validate(out, false)
-	}
-	if !provider.OutputSchemaUnsupported(err) {
-		return nil, fmt.Errorf("润色请求失败：%w", err)
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
+	if !useFunction {
+		creds.OutputSchema = &provider.OutputSchema{Name: "polish", Schema: format}
+		out, err := s.requestPolish(ctx, trace, creds, policy, draft, nil)
+		if err == nil {
+			result, err := trace.validate(out, false)
+			if errors.Is(err, errPolishOutput) {
+				// Web 和 Wails 均以文本传递错误。此标记仅供 UI 提示手动重试，绝不自动重发。
+				return nil, fmt.Errorf("[POLISH_SCHEMA_INVALID] %w", err)
+			}
+			return result, err
+		}
+		if !provider.OutputSchemaUnsupported(err) {
+			return nil, fmt.Errorf("润色请求失败：%w", err)
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		trace.record("fallback", "scheduled", err, 0)
 	}
 
-	// 只传一个函数声明，不装配 Agent 或可执行工具。第二次请求不再带原生格式。
-	trace.record("fallback", "scheduled", err, 0)
+	// 主动重试和接口明确拒绝原生格式时共用此路径，不装配 Agent 或可执行工具。
 	creds.OutputSchema = nil
 	tool := &schema.ToolInfo{Name: polishFunction, Desc: "提交五版完整改写", ParamsOneOf: schema.NewParamsOneOfByJSONSchema(format)}
-	out, err = s.requestPolish(ctx, trace, creds, policy, draft, tool)
+	out, err := s.requestPolish(ctx, trace, creds, policy, draft, tool)
 	if err != nil {
+		if useFunction {
+			return nil, fmt.Errorf("润色函数提交失败：%w", err)
+		}
 		return nil, fmt.Errorf("润色接口不支持原生结构化输出，改用函数提交也失败：%w", err)
 	}
 	return trace.validate(out, true)
@@ -78,64 +84,17 @@ func (s *Service) requestPolish(ctx context.Context, trace *polishTrace, creds p
 	}
 	trace.observe(&policy)
 	cm, _ = conversationModel(cm, creds, policy, instruction)
-	return cm.Generate(ctx, input, options...)
+	out, err := cm.Generate(ctx, input, options...)
+	if errors.Is(err, provider.ErrOutputLimit) || errors.Is(err, provider.ErrResponsesOutputLimit) {
+		return nil, polishTruncated{cause: err}
+	}
+	return out, err
 }
 
-func polishResult(out *schema.Message, function bool) ([]string, error) {
-	if out == nil {
-		return nil, invalidPolish("empty_result")
-	}
-	if !function {
-		if len(out.ToolCalls) != 0 {
-			return nil, invalidPolish("unexpected_tool")
-		}
-		return parseSuggestions(out.Content)
-	}
-	if len(out.ToolCalls) != 1 || strings.TrimSpace(out.Content) != "" || len(out.AssistantGenMultiContent) != 0 || len(out.MultiContent) != 0 {
-		return nil, invalidPolish("invalid_tool_output")
-	}
-	call := out.ToolCalls[0]
-	if call.Function.Name != polishFunction || (call.Type != "" && call.Type != "function") {
-		return nil, invalidPolish("wrong_function")
-	}
-	return parseSuggestions(call.Function.Arguments)
+type polishTruncated struct{ cause error }
+
+func (polishTruncated) Error() string {
+	return "润色结果达到输出上限，内容已截断，请调高模型的最大输出或降低推理级别"
 }
 
-func parseSuggestions(text string) ([]string, error) {
-	// 逐键读取以拒绝重复键、大小写变体和额外字段，避免 Unmarshal 静默覆盖。
-	if !utf8.ValidString(text) || !json.Valid([]byte(text)) {
-		return nil, invalidPolish("invalid_json")
-	}
-	dec := json.NewDecoder(strings.NewReader(text))
-	if start, err := dec.Token(); err != nil || start != json.Delim('{') {
-		return nil, invalidPolish("not_object")
-	}
-	result := make([]string, len(polishFields))
-	for range polishFields {
-		key, err := dec.Token()
-		name, ok := key.(string)
-		if err != nil || !ok {
-			return nil, invalidPolish("missing_field")
-		}
-		i := slices.Index(polishFields[:], name)
-		var value string
-		if i < 0 || result[i] != "" {
-			return nil, invalidPolish("unexpected_field")
-		}
-		if dec.Decode(&value) != nil {
-			return nil, invalidPolish("invalid_field_type")
-		}
-		value = strings.TrimSpace(value)
-		if value == "" {
-			return nil, invalidPolish("empty_version")
-		}
-		if slices.Contains(result, value) {
-			return nil, invalidPolish("duplicate_version")
-		}
-		result[i] = value
-	}
-	if dec.More() {
-		return nil, invalidPolish("unexpected_field")
-	}
-	return result, nil
-}
+func (e polishTruncated) Unwrap() error { return e.cause }

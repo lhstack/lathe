@@ -106,26 +106,121 @@ for (const transport of ['web', 'wails']) {
     expect(calls.map(c => c.method)).toEqual(['PolishDraft', 'PolishDraft', 'PolishDraft'])
     expect(calls[1].args[1]).toMatchObject({ modelId: 'model-1', files: [{ name: 'notes.txt' }, { name: 'extra.txt' }] })
   })
+
+  test(`${transport} polish retries in function mode only on request, preserving draft and both sets of files`, async ({ page }) => {
+    await open(page, `polish&transport=${transport}`, transport === 'web' ? 360 : 1360)
+    await page.evaluate(transport => {
+      window.__e2eHandlers.PolishDraft = async (_, request) => {
+        if ((request as { useFunction?: boolean }).useFunction) return ['甲', '乙', '丙', '丁', '戊']
+        const reason = '[POLISH_SCHEMA_INVALID] 润色结果不是完整、合法的 JSON，请重新生成或更换模型'
+        if (transport === 'web') return new Response(reason + '\n', { status: 400 })
+        throw `Error: ${reason}`
+      }
+    }, transport)
+    const input = page.locator('.composer textarea')
+    await input.fill('保留我的草稿')
+    await page.locator('.composer input[type=file]').setInputFiles(attachment)
+    const original = page.locator('.composer').getByRole('button', { name: '预览 notes.txt' })
+    await expect(original).toBeVisible()
+    await page.getByRole('button', { name: '润色', exact: true }).click()
+    const dialog = page.locator('.polish-modal')
+    const alert = dialog.getByRole('alert')
+    const retry = alert.getByRole('button', { name: '用函数模式重试' })
+    await expect(alert).toContainText('生成润色建议失败：润色结果不是完整、合法的 JSON')
+    await expect(alert).not.toContainText('POLISH_SCHEMA_INVALID')
+    await expect(alert).toContainText('会话上下文、草稿、补充要求和全部附件重新发送')
+    await expect(retry).toBeVisible()
+    expect(await alert.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
+    await expect(dialog.getByRole('button', { name: '使用此版本' })).toBeDisabled()
+    const calls = () => page.evaluate(() => window.__e2eCalls.filter(c => c.method === 'PolishDraft' || c.method.startsWith('Send')))
+    expect(await calls()).toHaveLength(1)
+    await dialog.getByRole('textbox').fill('补充说明')
+    await dialog.locator('input[type=file]').setInputFiles({ ...attachment, name: 'extra.txt' })
+    const reference = dialog.getByRole('button', { name: '预览 extra.txt' })
+    await expect(reference).toBeVisible()
+    await dialog.getByRole('button', { name: '重新生成' }).click()
+    await expect(retry).toBeVisible()
+    await expect(dialog.getByRole('textbox')).toHaveValue('补充说明')
+    await expect(reference).toBeVisible()
+    await expect(input).toHaveValue('保留我的草稿')
+    const before = await calls()
+    expect(before.map(c => c.method)).toEqual(['PolishDraft', 'PolishDraft'])
+    expect(before[1].args[1]).not.toHaveProperty('useFunction')
+    await retry.click()
+    await expect(dialog.getByRole('tab')).toHaveCount(5)
+    await expect(retry).toHaveCount(0)
+    await expect(input).toHaveValue('保留我的草稿')
+    await expect(reference).toBeVisible()
+    const all = await calls()
+    expect(all.map(c => c.method)).toEqual(['PolishDraft', 'PolishDraft', 'PolishDraft'])
+    expect(all[2].args).toEqual(['e2e-session', { ...(before[1].args[1] as object), useFunction: true }])
+    expect(all[2].args[1]).toMatchObject({ text: '保留我的草稿', extra: '补充说明', modelId: 'model-1', files: [{ name: 'notes.txt' }, { name: 'extra.txt' }] })
+    await dialog.getByRole('button', { name: /取\s*消/ }).click()
+    await expect(dialog).toBeHidden()
+    await expect(input).toHaveValue('保留我的草稿')
+    await expect(original).toBeVisible()
+    await expect(page.locator('.composer .composer-draft')).toHaveCount(1)
+  })
 }
+
+test('polish ignores a cancelled function retry and does not offer it on unrelated errors', async ({ page }) => {
+  await open(page, 'polish&transport=wails')
+  await page.evaluate(() => {
+    let count = 0
+    window.__e2eHandlers.PolishDraft = async () => {
+      count++
+      if (count === 1) throw new Error('[POLISH_SCHEMA_INVALID] 润色模型返回了空响应，请重新生成或更换模型')
+      if (count === 2) {
+        await new Promise<void>(resolve => window.addEventListener('finish-polish', () => resolve(), { once: true }))
+        return ['甲', '乙', '丙', '丁', '戊']
+      }
+      if (count === 3) throw new Error('401 Unauthorized')
+      throw new Error('润色模型未按要求仅提交一次函数调用，请重新生成或更换模型')
+    }
+  })
+  const input = page.locator('.composer textarea')
+  const polish = page.getByRole('button', { name: '润色', exact: true })
+  const dialog = page.locator('.polish-modal')
+  const retry = dialog.getByRole('button', { name: '用函数模式重试' })
+  await input.fill('我的草稿')
+  await polish.click()
+  await retry.click()
+  await expect(dialog.getByRole('status')).toContainText('正在整理')
+  await dialog.getByRole('button', { name: /取\s*消/ }).click()
+  await expect(dialog).toBeHidden()
+  await expect(input).toHaveValue('我的草稿')
+  await polish.click()
+  await expect(dialog.getByRole('alert')).toContainText('API Key')
+  await page.evaluate(() => window.dispatchEvent(new Event('finish-polish')))
+  await expect(retry).toHaveCount(0)
+  await expect(dialog.getByRole('tab')).toHaveCount(0)
+  await expect(dialog.getByRole('alert')).toContainText('API Key')
+  await dialog.getByRole('button', { name: '重新生成' }).click()
+  await expect(dialog.getByRole('alert')).toContainText('函数调用')
+  await expect(retry).toHaveCount(0)
+  await expect(input).toHaveValue('我的草稿')
+  expect(await page.evaluate(() => window.__e2eCalls.filter(c => c.method === 'PolishDraft' || c.method.startsWith('Send'))
+    .map(c => (c.args[1] as { useFunction?: boolean }).useFunction ?? false))).toEqual([false, true, false, false])
+})
 
 test('polish rejects incomplete results and keeps the draft until a valid version is selected', async ({ page }) => {
   await open(page, 'polish&transport=web', 360)
   await page.evaluate(() => {
-    let first = true
-    window.__e2eHandlers.PolishDraft = async () => {
-      if (first) { first = false; return ['初稿'] }
-      return ['甲', '乙', '丙', '丁', '戊']
-    }
+    const results = [['初稿'], ['甲', '乙', null, '丁', '戊'], ['甲', '乙', '  ', '丁', '戊'], ['甲', '乙', ' 甲 ', '丁', '戊'], ['甲', '乙', '丙', '丁', '戊']]
+    window.__e2eHandlers.PolishDraft = async () => results.shift()
   })
   const input = page.locator('.composer textarea')
   await input.fill('草稿')
   await page.getByRole('button', { name: '润色', exact: true }).click()
   const dialog = page.locator('.polish-modal')
-  await expect(dialog.getByRole('alert')).toContainText('五个不同的非空版本')
-  await expect(dialog.getByRole('tab')).toHaveCount(0)
-  await expect(dialog.getByRole('button', { name: '使用此版本' })).toBeDisabled()
-  await expect(input).toHaveValue('草稿')
-  await dialog.getByRole('button', { name: '重新生成' }).click()
+  for (const hint of ['五个不同的非空版本', '不是字符串', '内容为空', '重复版本']) {
+    await expect(dialog.getByRole('alert')).toContainText(hint)
+    await expect(dialog.getByRole('tab')).toHaveCount(0)
+    await expect(dialog.getByRole('button', { name: '用函数模式重试' })).toHaveCount(0)
+    await expect(dialog.getByRole('button', { name: '使用此版本' })).toBeDisabled()
+    await expect(input).toHaveValue('草稿')
+    await dialog.getByRole('button', { name: '重新生成' }).click()
+  }
   await expect(dialog.getByRole('tab')).toHaveCount(5)
   await dialog.getByRole('tab').last().click()
   await dialog.getByRole('button', { name: '使用此版本' }).click()

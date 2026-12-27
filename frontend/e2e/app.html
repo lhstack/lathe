@@ -462,6 +462,7 @@
             window.__e2eCalls.push({ method, args })
             const handler = handlers[method]
             const value = typeof handler === 'function' ? await handler(...args) : null
+            if (value instanceof Response) return value
             return new Response(JSON.stringify(value ?? null), { status: 200, headers: { 'Content-Type': 'application/json' } })
           }
           return new Response('not found', { status: 404 })

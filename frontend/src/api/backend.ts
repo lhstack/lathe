@@ -418,7 +418,7 @@ export interface SystemPromptView {
   snapshotId?: string
 }
 export interface DraftChange { text: string; revision: string; files: AttachmentInput[]; replaceFiles: boolean }
-export interface PolishRequest { modelId: string; text: string; extra: string; files: AttachmentInput[] }
+export interface PolishRequest { modelId: string; text: string; extra: string; files: AttachmentInput[]; useFunction?: boolean }
 export interface SubagentDebugRequest { agentId: string; prompt: string; files: AttachmentInput[] }
 
 /** 运行期生效状态，与 internal/chat.RuntimeInfo 一一对应。 */

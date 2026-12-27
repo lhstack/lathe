@@ -17,6 +17,7 @@ import (
 	"github.com/tidwall/gjson"
 
 	"lathe/internal/config"
+	"lathe/internal/provider"
 	"lathe/internal/reqlog"
 )
 
@@ -129,6 +130,117 @@ func TestPolishRetryThenFallbackWithPersistentDefault(t *testing.T) {
 		t.Fatal("stale HTTP status across attempts", rows)
 	}
 	checkPromptAssociations(t, s, []reqlog.DiagnosticEntry{rows[0], rows[3], rows[6]})
+}
+
+func TestPolishManualFunctionRetry(t *testing.T) {
+	ctx := t.Context()
+	var calls atomic.Int32
+	const malformed = "建议：\n```json\n{\"steps\":\"PRIVATE-返回内容\",}\n```"
+	s, id, _ := contextGateway(t, config.ProtocolOpenAIChat, 100000, func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		req := gjson.ParseBytes(body)
+		for _, part := range []string{"PRIVATE-draft", "PRIVATE-extra", "PRIVATE-file", "PRIVATE-history"} {
+			if !strings.Contains(req.Get("messages").Raw, part) {
+				t.Error("missing original input")
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch calls.Add(1) {
+		case 1:
+			checkNativePolish(t, config.ProtocolOpenAIChat, req, false)
+			fmt.Fprintf(w, `{"choices":[{"message":{"role":"assistant","content":%q},"finish_reason":"PRIVATE-untrusted"}]}`, malformed)
+		case 2:
+			checkPolishFunction(t, config.ProtocolOpenAIChat, req)
+			writePolishResponse(w, config.ProtocolOpenAIChat, true)
+		default:
+			t.Error("unexpected resubmission")
+		}
+	})
+	settings, err := s.Settings(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings.RetryMax, settings.RetryDelayMs = 2, 100
+	if err := s.SaveSettings(ctx, settings); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveDefaultPolishModel(ctx, "m1"); err != nil {
+		t.Fatal(err)
+	}
+	appendMessage(t, s.store, id, "u", "user", "PRIVATE-history")
+	in := PolishRequest{ModelID: "m1", Text: "PRIVATE-draft", Extra: "PRIVATE-extra", Files: []Attachment{{Name: "notes.txt", MimeType: "text/plain", Base64Data: "UFJJVkFURS1maWxl"}}}
+	rev, err := s.SaveComposerDraft(ctx, id, DraftChange{Text: in.Text, Files: in.Files, ReplaceFiles: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.PolishDraft(ctx, id, in)
+	if got != nil || !errors.Is(err, errPolishOutput) || !strings.HasPrefix(err.Error(), "[POLISH_SCHEMA_INVALID] ") || strings.Contains(err.Error(), "PRIVATE-") || calls.Load() != 1 {
+		t.Fatalf("calls=%d, err=%v", calls.Load(), err)
+	}
+	in.UseFunction = true
+	got, err = s.PolishDraft(ctx, id, in)
+	if err != nil || len(got) != 5 || calls.Load() != 2 {
+		t.Fatalf("calls=%d, versions=%d, err=%v", calls.Load(), len(got), err)
+	}
+	rows := polishDiagnostics(t, s)
+	assertPolishPhases(t, rows, "request,result,validate,finish,request,result,validate,finish")
+	for _, row := range rows[2:4] {
+		if row.ErrorCode != "invalid_json" || row.ResponseBytes == nil || *row.ResponseBytes != len(malformed) || row.FinishReason != "other" || row.JSONErrorOffset != int64(strings.IndexByte(malformed, '}')+1) {
+			t.Fatalf("incorrect or unsafe native diagnostics: %+v", row)
+		}
+	}
+	last := rows[7]
+	if last.OperationID == rows[0].OperationID || last.OutputMode != polishFunction || last.ResponseBytes == nil || *last.ResponseBytes != len(validPolish) || last.FinishReason != "tool_calls" || last.JSONErrorOffset != 0 || last.Outcome != "success" {
+		t.Fatalf("incorrect function diagnostics: %+v", last)
+	}
+	draft, err := s.ComposerDraft(ctx, id)
+	if err != nil || draft.Text != in.Text || draft.Revision != rev || len(draft.Files) != 1 {
+		t.Fatal("original draft was changed", err)
+	}
+	history, err := s.store.ListMessages(ctx, id)
+	if err != nil || len(history) != 1 || history[0].Content != "PRIVATE-history" {
+		t.Fatal("history polluted", err)
+	}
+}
+
+func TestPolishEmptyAndTruncatedDiagnostics(t *testing.T) {
+	for _, tc := range []struct {
+		protocol, response, code, reason, hint string
+		size                                   *int
+		cause                                  error
+	}{
+		{config.ProtocolOpenAIChat, `{"choices":[{"message":{"role":"assistant","content":""},"finish_reason":"stop"}]}`, "empty_result", "stop", "空响应", new(0), errPolishOutput},
+		{config.ProtocolOpenAIChat, `{"choices":[{"message":{"role":"assistant","content":"PRIVATE-残缺"},"finish_reason":"length"}]}`, "output_limit", "length", "截断", new(len("PRIVATE-残缺")), provider.ErrOutputLimit},
+		{config.ProtocolOpenAIChat, `{"choices":[{"message":{"role":"assistant","content":""},"finish_reason":"content_filter"}]}`, "output_refused", "content_filter", "拒绝", new(0), errPolishRefused},
+		{config.ProtocolOpenAIChat, `{"choices":[{"message":{"role":"assistant","content":"{"},"finish_reason":"max_output_tokens"}]}`, "output_limit", "max_output_tokens", "截断", new(1), provider.ErrOutputLimit},
+		{config.ProtocolOpenAIResponses, `{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}`, "max_output_tokens", "max_output_tokens", "截断", nil, provider.ErrResponsesOutputLimit},
+	} {
+		t.Run(tc.protocol+"/"+tc.reason, func(t *testing.T) {
+			ctx := t.Context()
+			var calls atomic.Int32
+			s, id, _ := contextGateway(t, tc.protocol, 100000, func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprint(w, tc.response)
+			})
+			if err := s.SaveDefaultPolishModel(ctx, "m1"); err != nil {
+				t.Fatal(err)
+			}
+			_, err := s.PolishDraft(ctx, id, PolishRequest{ModelID: "m1", Text: "PRIVATE-draft"})
+			if !errors.Is(err, tc.cause) || !strings.Contains(err.Error(), tc.hint) || strings.HasPrefix(err.Error(), "[POLISH_SCHEMA_INVALID] ") != (tc.cause == errPolishOutput) || calls.Load() != 1 {
+				t.Fatalf("calls=%d, error=%v", calls.Load(), err)
+			}
+			rows := polishDiagnostics(t, s)
+			last := rows[len(rows)-1]
+			if rows[0].ResponseBytes != nil || last.ErrorCode != tc.code || last.FinishReason != tc.reason || (last.ResponseBytes == nil) != (tc.size == nil) || (tc.size != nil && *last.ResponseBytes != *tc.size) {
+				t.Fatalf("incorrect response metadata: %+v", rows)
+			}
+		})
+	}
 }
 
 func TestPolishEarlyFailureDiagnostics(t *testing.T) {

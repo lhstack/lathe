@@ -21,10 +21,13 @@ type DiagnosticEntry struct {
 	ToolCallID string `json:"toolCallId,omitempty"`
 	RequestID  string `json:"requestId,omitempty"`
 	// 同一次润色可以包含两种输出方式和多次请求，不记录正文或供应商返回的错误原文。
-	OperationID string `json:"operationId,omitempty"`
-	OutputMode  string `json:"outputMode,omitempty"`
-	Stage       string `json:"stage,omitempty"`
-	HTTPStatus  int    `json:"httpStatus,omitempty"`
+	OperationID     string `json:"operationId,omitempty"`
+	OutputMode      string `json:"outputMode,omitempty"`
+	Stage           string `json:"stage,omitempty"`
+	HTTPStatus      int    `json:"httpStatus,omitempty"`
+	ResponseBytes   *int   `json:"responseBytes,omitempty"` // 0 表示有响应但正文和函数参数为空。
+	FinishReason    string `json:"finishReason,omitempty"`
+	JSONErrorOffset int64  `json:"jsonErrorOffset,omitempty"` // 相对于原始正文或参数的字节位置，从 1 开始。
 
 	Attempt    int    `json:"attempt,omitempty"`
 	Protocol   string `json:"protocol,omitempty"`

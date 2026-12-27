@@ -82,7 +82,7 @@ func (m *retryableModel) Generate(
 		}
 		observer := m.observe(attempt+1, input, opts)
 		out, err := m.inner.Generate(observer.withContext(ctx), input, opts...)
-		observer.add(out)
+		observer.addResponse(out)
 		if err == nil && out != nil && m.policy.CheckOutput != nil && replayableText(out) {
 			err = m.policy.CheckOutput(out)
 		}
