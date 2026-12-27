@@ -17,6 +17,7 @@ const (
 	NameAgentSearch         = "agent:search"
 	NameAgentDone           = "agent:done"
 	NameAgentError          = "agent:error"
+	NameGenerationWarning   = "generation:warning"
 	NameAgentSummarize      = "agent:summarize"
 	NameAgentApproval       = "agent:approval"
 	NameAgentApprovalClosed = "agent:approval-closed"

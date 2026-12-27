@@ -1,0 +1,88 @@
+.gen-tabs { display: flex; flex: none; padding-inline: 18px; border-bottom: 1px solid var(--border-subtle); gap: 20px; }
+.gen-tabs button { cursor: pointer; font: inherit; font-size: 13px; color: var(--text-secondary); border: 0; border-bottom: 2px solid transparent; padding: 10px 2px; background: transparent; }
+.gen-tabs button[aria-selected=true] { color: var(--accent); font-weight: 600; border-bottom-color: currentColor; }
+.gen-page .page-title { margin: 0; }
+.gen-page .page-sub { white-space: normal; }
+.gen-bar, .gen-line, .gen-row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+.gen-bar { padding: 12px 18px; }
+.gen-bar .ant-input-affix-wrapper { flex: 1 1 190px; min-width: 0; }
+.gen-bar .ant-select { min-width: 106px; }
+.gen-list { overflow: auto; min-height: 0; flex: 1; padding: 0 18px 20px; font-size: 13px; }
+.gen-provider { border: 1px solid var(--border-subtle); border-radius: 12px; margin-bottom: 12px; padding: 0 14px; }
+.gen-provider > .gen-line { padding: 14px 0; }
+.gen-provider-name { flex: 1 1 230px; display: flex; align-items: baseline; gap: 8px; cursor: pointer; text-align: start; border: 0; padding: 0; background: none; color: inherit; font: inherit; overflow-wrap: anywhere; }
+.gen-provider-name > span { min-width: 0; }
+.gen-endpoint { display: block; margin-top: 3px; }
+.gen-row { padding: 12px 0; border-top: 1px solid var(--border-subtle); }
+.gen-row > div:first-child { flex: 1.15 1 210px; }
+.gen-row > div:nth-child(2) { flex: 1 1 190px; }
+.gen-row small, .gen-hint { color: var(--text-secondary); font-size: 12px; line-height: 1.6; }
+.gen-line, .gen-row, .gen-hint { overflow-wrap: anywhere; min-width: 0; justify-content: space-between; }
+.gen-line > *, .gen-row > * { min-width: 0; max-width: 100%; }
+.gen-modal .ant-modal-body { max-height: 65dvh; overflow: auto; padding: 6px 3px; }
+.gen-fields, .gen-choice, .gen-fields label:not(.ant-checkbox-wrapper) { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.gen-fields { gap: 14px; }
+.gen-fields .ant-select, .gen-fields .ant-input-number { width: 100%; }
+.gen-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(112px, 1fr)); gap: 8px; }
+.gen-choice { margin-top: 12px; padding: 12px 0 0; border-top: 1px solid var(--border-subtle); }
+.gen-choice [role=alert] { color: var(--ant-color-error, #d45950); }
+.gen-outputs { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(240px,100%),1fr)); gap: 10px; margin: 10px 0; }
+.gen-output { min-width: 0; display: flex; flex-direction: column; gap: 6px; padding: 10px; border: 1px solid var(--border-subtle); border-radius: 12px; }
+.gen-output img, .gen-output video, .gen-output audio { display: block; width: 100%; max-height: 300px; object-fit: contain; border-radius: 7px; }
+.gen-output img { cursor: zoom-in; }
+.gen-output .gen-line { gap: 2px; }
+.gen-path { flex: 1; font: 11px monospace; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
+@media (max-width: 540px) {
+  .gen-list, .gen-bar, .gen-tabs { padding-inline: 12px; }
+  .gen-bar { gap: 6px; }
+  .gen-bar .ant-input-affix-wrapper { flex-basis: 100%; }
+  .gen-bar .ant-select { flex: 1; min-width: 86px; }
+  .gen-bar .ant-btn-primary { padding-inline: 8px; }
+  .gen-provider { padding-inline: 10px; }
+  .gen-row { gap: 5px; }
+}
+
+.gen-page { container-type: inline-size; }
+.gen-page .gen-bar, .gen-catalog-bar, .gen-pagination { flex: none; }
+.gen-catalog-bar, .gen-actions, .gen-pagination { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; min-width: 0; }
+.gen-catalog-bar { padding: 0 18px 10px; }
+.gen-catalog-bar .gen-actions { margin-inline-start: auto; }
+.gen-preset { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 12px; align-items: center; border-top: 1px solid var(--border-subtle); padding: 0 8px; }
+.gen-preset.selected { background: color-mix(in srgb, var(--accent) 7%, transparent); }
+.gen-preset .gen-row { border: none; }
+.gen-page .gen-row .ant-space { flex-shrink: 0; }
+.gen-pagination { justify-content: flex-end; border-top: 1px solid var(--border-subtle); padding: 10px 18px; }
+.gen-pagination .ant-pagination { display: flex; flex-wrap: wrap; max-width: 100%; }
+.gen-pagination .ant-select { min-width: 84px; }
+.gen-provider .gen-actions { justify-content: flex-start; }
+.gen-provider .gen-actions .ant-select { min-width: 118px; }
+.gen-modal .ant-modal-content { display: flex; flex-direction: column; max-height: calc(var(--app-viewport-height, 100dvh) - 32px); overflow-wrap: anywhere; }
+.gen-modal .ant-modal-body { min-height: 0; overscroll-behavior: contain; }
+.gen-modal .ant-modal-title { padding-right: 26px; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.gen-modal .ant-modal-header, .gen-modal .ant-modal-footer { flex: none; }
+.gen-fields, .gen-fields > *, .gen-fields .ant-select, .gen-fields .ant-select-selector, .gen-fields .ant-space-item { min-width: 0; max-width: 100%; }
+.gen-fields .ant-select-selection-item { max-width: 100%; }
+.gen-fields .ant-select-selection-item-content { overflow: hidden; text-overflow: ellipsis; }
+.gen-import .gen-bar { padding: 10px 0; }
+.gen-import .gen-actions { padding-bottom: 8px; }
+.gen-import .gen-remote-row { display: flex; width: 100%; min-width: 0; padding: 10px 2px; margin: 0; border-top: 1px solid var(--border-subtle); }
+.gen-remote-row > span:last-child, .gen-confirm { min-width: 0; overflow-wrap: anywhere; }
+.gen-confirm ul { padding-inline-start: 18px; max-height: 26dvh; overflow-y: auto; }
+.gen-modal.ant-modal-confirm .ant-modal-confirm-body-wrapper { min-height: 0; overflow-y: auto; }
+@container (max-width: 680px) {
+  .gen-preset { padding: 0; gap: 8px; align-items: start; }
+  .gen-preset > .ant-checkbox-wrapper { margin-top: 12px; }
+  .gen-catalog-bar, .gen-pagination { padding-inline: 12px; gap: 6px; }
+  .gen-catalog-bar .gen-actions { margin-inline-start: 0; }
+  .gen-page .gen-row { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; }
+  .gen-provider .gen-actions, .gen-catalog-bar .gen-actions { gap: 6px; }
+  .gen-page .ant-btn-sm { min-height: 30px; }
+  .gen-pagination { justify-content: center; }
+}
+@media (max-height: 620px) {
+  .page-pane.gen-page { overflow-y: auto; }
+  .gen-page .gen-list { overflow: visible; flex: none; padding-bottom: 4px; }
+  .gen-page .page-head { padding-block: 8px; }
+  .gen-page .page-sub { display: none; }
+  .gen-modal .ant-modal-content { padding-block: 12px; }
+}

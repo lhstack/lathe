@@ -9,6 +9,7 @@ import { modelCapabilityTemplateDownload, useDownload } from '../components/Down
 import { CAPABILITY_LABELS, PROTOCOL_LABELS, REASONING_LABELS, parseCapabilities } from '../components/labels'
 import { actionError } from '../lib/errors'
 import './ModelCatalogPage.css'
+import { GenerationPage, GenerationTabs } from './GenerationPage'
 
 const modalities = ['text', 'image', 'audio', 'video']
 const reasoningLabels: Record<string, string> = { ...REASONING_LABELS, no_think: '不思考' }
@@ -19,6 +20,7 @@ const list = (value: string) => value.split(',').filter(Boolean)
 const searchable = (value: string) => value.normalize('NFKC').toLowerCase()
 
 export default function ModelCatalogPage({ onChanged }: { onChanged: () => void }) {
+  const [generation, setGeneration] = useState(false)
   const { modal, message } = AntApp.useApp()
   const requestDownload = useDownload()
   const [presets, setPresets] = useState<ModelCapabilityPreset[]>([])
@@ -127,6 +129,7 @@ export default function ModelCatalogPage({ onChanged }: { onChanged: () => void 
     })
   }
 
+  if (generation) return <GenerationPage catalog back={() => setGeneration(false)} />
   return (
     <section className="page-pane model-catalog" aria-labelledby="model-catalog-title">
       <header className="page-head">
@@ -139,6 +142,7 @@ export default function ModelCatalogPage({ onChanged }: { onChanged: () => void 
           <Button className="catalog-action" size="small" icon={<ReloadOutlined />} loading={loading} onClick={refresh}>刷新</Button>
         </div>
       </header>
+      <GenerationTabs catalog active={false} change={setGeneration} />
       <div className="model-catalog-toolbar">
         <Checkbox className="catalog-page-check" disabled={disabled || !shown.length}
           checked={checkedHere > 0 && checkedHere === shown.length}

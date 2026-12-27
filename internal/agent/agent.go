@@ -207,6 +207,9 @@ type Tool struct {
 	Params *jsonschema.Schema
 	// Policy 是执行策略，空值等同 PolicyRead。
 	Policy string
+	// Optional paid-tool destination for display and scoping always-allow decisions.
+	ApprovalTarget string
+	ApprovalScope  string
 	// Run 接收模型给出的 JSON 参数并返回文本结果。
 	Run func(ctx context.Context, arguments string) (string, error)
 }
@@ -217,6 +220,8 @@ type ApprovalRequest struct {
 	Arguments string
 	// Policy 是该工具的执行策略。
 	Policy string
+	Target string
+	Scope  string
 }
 
 // Decision 是用户对一次工具调用的裁决。
@@ -573,6 +578,8 @@ func (i *invokableTool) authorize(ctx context.Context, arguments string) (bool, 
 		ToolName:  i.tool.Name,
 		Arguments: arguments,
 		Policy:    policy,
+		Target:    i.tool.ApprovalTarget,
+		Scope:     i.tool.ApprovalScope,
 	})
 	if err != nil {
 		return false, "", fmt.Errorf("agent: request approval for %q: %w", i.tool.Name, err)

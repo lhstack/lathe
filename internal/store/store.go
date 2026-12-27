@@ -26,7 +26,7 @@ import (
 // 结构演进只做「加列 / 加表」这类向后兼容的增量变更，
 // 由 ensureColumns 与 schema 里的 CREATE TABLE IF NOT EXISTS 共同保证旧库可用；
 // 需要破坏性重建时才升级版本号并在迁移里显式处理。
-const schemaVersion = 18
+const schemaVersion = 19
 
 // schema 是数据库表结构。
 //
@@ -234,7 +234,7 @@ CREATE TABLE IF NOT EXISTS session_subagents (
 	subagent_id TEXT NOT NULL,
 	PRIMARY KEY (session_id, subagent_id)
 );
-`
+` + generationSchema
 
 // ErrNotFound 表示目标记录不存在。
 var ErrNotFound = errors.New("store: record not found")
@@ -252,6 +252,7 @@ type columnAddition struct {
 //
 // 新库由 schema 直接建出这些列，旧库靠这里补齐，两边结果一致。
 var columnAdditions = []columnAddition{
+	{table: "generation_models", column: "aliases", def: "TEXT NOT NULL DEFAULT ''"},
 	{table: "providers", column: "responses_transport", def: "TEXT NOT NULL DEFAULT 'sse'"},
 	{table: "providers", column: "responses_cache_ttl", def: "TEXT NOT NULL DEFAULT ''"},
 	{table: "providers", column: "responses_diagnostics", def: "INTEGER NOT NULL DEFAULT 0"},
@@ -503,6 +504,10 @@ func Open(dataDir string) (*Store, error) {
 	if _, err := db.Exec(modelCapabilityCatalogSQL, false); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("store: initialize model capability catalog: %w", err)
+	}
+	if err := initializeGenerationPresets(context.Background(), db, false); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("store: initialize generation presets: %w", err)
 	}
 	if err := seedProgrammingPrompt(context.Background(), db); err != nil {
 		db.Close()
@@ -2010,6 +2015,9 @@ func (s *Store) BranchSession(ctx context.Context, sourceID, newID, title string
 	if _, err := tx.ExecContext(ctx, `INSERT INTO session_extras(session_id,kind,payload) SELECT ?,kind,payload FROM session_extras WHERE session_id=? AND kind='preferences'`, newID, sourceID); err != nil {
 		return Session{}, fmt.Errorf("store: copy session preferences: %w", err)
 	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO generation_selection(session_id,kind,model_id) SELECT ?,kind,model_id FROM generation_selection WHERE session_id=?`, newID, sourceID); err != nil {
+		return Session{}, fmt.Errorf("store: copy generation settings: %w", err)
+	}
 
 	// 界面以助手消息的序号分支。额外取紧邻的工具结果，不跨入下一条非工具消息。
 	rows, err := tx.QueryContext(ctx, `SELECT `+messageColumns+` FROM messages
@@ -2459,6 +2467,9 @@ func (s *Store) DeleteSession(ctx context.Context, sessionID string) error {
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM session_extras WHERE session_id=?`, sessionID); err != nil {
 		return fmt.Errorf("store: delete session extras: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM generation_selection WHERE session_id=?`, sessionID); err != nil {
+		return fmt.Errorf("store: delete generation settings: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE id = ?`, sessionID); err != nil {
 		return fmt.Errorf("store: delete session: %w", err)

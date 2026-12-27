@@ -618,11 +618,46 @@ export interface SkillImportResult {
   reason: string
 }
 
+export type GenerationKind = 'image' | 'audio' | 'video'
+export type GenerationSelection = Partial<Record<GenerationKind, string>>
+export interface GenerationProvider {
+  listAPIs: GenerationListAPI[]
+  id: string; name: string; baseURL: string; hasAPIKey: boolean; protocols: string[]
+}
+export interface GenerationCaps {
+  tools: string[]; references: number; count: number; mask: boolean
+  sizes: string[] | null; quality: string[] | null; formats: string[] | null; backgrounds: string[] | null
+  ratios: string[] | null; resolutions: string[] | null; voices: string[] | null
+  speed: boolean; pitch: boolean; duration: number; loop: boolean; influence: boolean; async: boolean
+  keyframes: boolean
+}
+export type GenerationListAPI = 'openai' | 'gemini'
+export type GenerationPick = { name: string; presetId: string }
+export type GenerationDiscovery = { total: number; matches: GenerationPick[] }
+export interface GenerationModel {
+  aliases?: string
+  id: string; providerId: string; name: string; label: string; kind: GenerationKind; protocol: string; caps: GenerationCaps
+}
+export interface GenerationView {
+  limits: GenerationModel[]
+  providers: GenerationProvider[]; models: GenerationModel[]; presets: GenerationModel[]
+  global: GenerationSelection; local: GenerationSelection; effective: GenerationSelection; issues: GenerationSelection
+}
+
 declare global {
   interface Window {
     go?: {
       main: {
         App: {
+          GenerationSettings(sessionId: string): Promise<GenerationView>
+          ProbeGenerationModels(id: string, baseURL: string, api: GenerationListAPI): Promise<GenerationDiscovery>
+          ImportGenerationModels(id: string, baseURL: string, api: GenerationListAPI, picks: GenerationPick[]): Promise<void>
+          DeleteGenerationPresets(ids: string[]): Promise<void>
+          RestoreGenerationPresets(): Promise<void>
+          SaveGenerationProvider(id: string, name: string, baseURL: string, apiKey: string, clear: boolean): Promise<void>
+          SaveGenerationModel(model: GenerationModel): Promise<void>
+          DeleteGenerationEntry(id: string, provider: boolean): Promise<void>
+          SaveGenerationSelection(sessionId: string, selected: GenerationSelection): Promise<void>
           // 供应商与模型
           ListProviders(): Promise<ProviderView[] | null>
           CreateProvider(
@@ -990,6 +1025,16 @@ function hasNativeTools(selection: TurnToolSelection) {
 }
 
 export const backend = {
+  generationSettings: (sessionId: string) => app().GenerationSettings(sessionId),
+  probeGenerationModels: (p: GenerationProvider, api: GenerationListAPI) => app().ProbeGenerationModels(p.id, p.baseURL, api),
+  importGenerationModels: (p: GenerationProvider, api: GenerationListAPI, picks: GenerationPick[]) => app().ImportGenerationModels(p.id, p.baseURL, api, picks),
+  deleteGenerationPresets: (ids: string[]) => app().DeleteGenerationPresets(ids),
+  restoreGenerationPresets: () => app().RestoreGenerationPresets(),
+  saveGenerationProvider: (id: string, name: string, baseURL: string, apiKey: string, clear: boolean) =>
+    app().SaveGenerationProvider(id, name, baseURL, apiKey, clear),
+  saveGenerationModel: (model: GenerationModel) => app().SaveGenerationModel(model),
+  deleteGenerationEntry: (id: string, provider: boolean) => app().DeleteGenerationEntry(id, provider),
+  saveGenerationSelection: (sessionId: string, selected: GenerationSelection) => app().SaveGenerationSelection(sessionId, selected),
   listProviders: async () => (await app().ListProviders()) ?? [],
   // 系统指令适用于所有协议。仅未提交选项的操作（如单独换密钥）使用旧接口。
   createProvider: (name: string, baseURL: string, apiKey: string, modelName: string, protocol: string, options?: ResponsesOptions) =>

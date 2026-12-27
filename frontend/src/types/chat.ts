@@ -254,8 +254,14 @@ export function prettyToolContent(raw: string): string {
   }
 }
 
+export const GENERATION_TOOLS: Record<string, string> = {
+  generate_image: '生成图片', edit_image: '编辑图片', generate_speech: '合成语音',
+  generate_sound: '生成音效', generate_video: '生成视频', edit_video: '编辑视频',
+}
+
 /** 工具名到中文动词的映射，未知工具直接显示原名。 */
 const TOOL_LABELS: Record<string, string> = {
+  ...GENERATION_TOOLS,
   read: '读取文件',
   write: '写入文件',
   edit: '编辑文件',

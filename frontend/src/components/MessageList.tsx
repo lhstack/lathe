@@ -25,6 +25,7 @@ import SearchCard, { SEARCH_STATUS, searchLabel } from './SearchCard'
 import MessageAttachments from './MessageAttachments'
 import RunElapsed from './RunElapsed'
 import ToolCard from './ToolCard'
+import GeneratedFiles from './GeneratedFiles'
 import { copyImage } from './AttachmentContextMenu'
 import { backend } from '../api/backend'
 import type { CommandCard, SubagentRun, TaskNotice } from '../api/events'
@@ -616,6 +617,7 @@ const AssistantMessage = memo(function AssistantMessage(props: {
           {part.reasoning ? <Reasoning text={part.reasoning} /> : null}
           <SearchGroup records={part.searches} />
           {part.tools.length > 0 ? <ToolGroup item={part} onCancelTool={onCancelTool} /> : null}
+          {sessionId && part.tools.length > 0 && <GeneratedFiles sessionId={sessionId} tools={part.tools} onOpenPath={onOpenPath} />}
           {part.cards && props.renderTasks?.(part.cards)}
           {part.content ? <Markdown content={part.content} searches={part.searches} sessionId={sessionId} onOpenPath={onOpenPath} /> : null}
         </Fragment>

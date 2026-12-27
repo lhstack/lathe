@@ -1,3 +1,4 @@
+import GenerationPicker from '../components/GenerationPicker'
 import { PolishModelPicker } from '../components/SessionExtras'
 import { useCallback, useEffect, useState } from 'react'
 import {
@@ -301,6 +302,12 @@ export default function SettingsPage({ onChanged }: Props) {
               setRuntime(prev => prev && { ...prev, polishModelId: id })
               onChanged()
             }} />
+          </section>
+
+          <section className="settings-card">
+            <div className="settings-card-head">生成模型</div>
+            <div className="settings-card-desc">分别为图片、音频与视频指定工具模型。会话可单独覆盖或关闭，未配置时不启用。</div>
+            <GenerationPicker />
           </section>
 
           <section className="settings-card">

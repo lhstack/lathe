@@ -433,6 +433,21 @@
           Object.assign(sessions.find(s => s.id === id), { providerId, modelId, reasoning })
         }
       }
+      if (new URLSearchParams(location.search).has('generatedFixture')) {
+        const isSVG = new URLSearchParams(location.search).get('generatedFixture') === 'svg'
+        const path = isSVG ? '.lathe/generated/images/01234567-aaaa-bbbb-cccc-0123456789ab-01.svg' : 'generated/01234567-aaaa-bbbb-cccc-0123456789ab-01.png'
+        const call = { id: 'paid-1', name: 'generate_image', arguments: '{"prompt":"fixture"}' }
+        const last = messages.pop()
+        messages.push({ ...last, content: '', toolCalls: [call] })
+        messages.push({ ...last, role: 'tool', seq: ++seq, id: 'gen-result', toolName: call.name, toolCallId: call.id,
+          content: JSON.stringify({ kind: 'image', generated: [path, path, '../../secret.png', 'https://invalid.example/a.png'] }) })
+        messages.push({ ...last, seq: ++seq, id: 'gen-reply' })
+        const data = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='
+        const mimeType = isSVG ? 'image/svg+xml' : 'image/png'
+        const media = isSVG ? btoa('<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><circle r="12" cx="16" cy="16"/></svg>') : data
+        handlers.ReadWorkspaceBinary = async () => ({ path, mimeType, dataUrl: `data:${mimeType};base64,${media}`, truncated: false })
+        handlers.DownloadWorkspace = async () => ({ name: 'fixture.png', mimeType: 'image/png', data })
+      }
       const webMode = new URLSearchParams(window.location.search).get('transport') === 'web'
       window.__e2eHandlers = handlers
       if (webMode) {

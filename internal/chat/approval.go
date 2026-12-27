@@ -164,6 +164,12 @@ func (r *approvalRequester) requestFor(
 
 	// 总是允许只授予当前调用方。名称可编辑，授权键使用定义 ID。
 	key := allowKey(sessionID, req.ToolName)
+	if req.Scope != "" {
+		key += "\x00target\x00" + req.Scope
+	}
+	if req.Target != "" {
+		req.Arguments = "生成目标：" + req.Target + "\n" + req.Arguments
+	}
 	if subagentID != "" {
 		key += "\x00subagent\x00" + subagentID
 	}

@@ -8,6 +8,7 @@ import { toolLabel } from '../types/chat'
 import CompactPath from './CompactPath'
 import DirectoryPicker from './DirectoryPicker'
 import SystemPromptPreview from './SystemPromptPreview'
+import GenerationPicker from './GenerationPicker'
 import './SessionExtras.css'
 
 export function PolishModelPicker({ providers, value, global = false, disabled = false, save }: {
@@ -64,6 +65,7 @@ export function SessionExtras({ id, providers, info, preferences }: ExtrasProps)
     <div className="context-kv"><span>润色模型</span>
       <PolishModelPicker providers={providers} value={prefs.polishModelId} disabled={pending} save={polishModelId => save({ polishModelId })} />
     </div>
+    <div className="context-kv"><span>生成模型</span><GenerationPicker sessionId={id} /></div>
     <div className="context-kv"><span>AGENTS.md</span>
       <Button type="link" size="small" onClick={() => setPanel('rules')}>提示词文件 · {prefs.rules.filter(f => f.enabled).length}/{prefs.rules.length}</Button>
     </div>

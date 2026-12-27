@@ -24,6 +24,7 @@ import {
   EVENT_DELTA,
   EVENT_DONE,
   EVENT_ERROR,
+  EVENT_GENERATION_WARNING,
   EVENT_QUEUED,
   EVENT_RETRY,
   EVENT_RETRY_OK,
@@ -1072,6 +1073,10 @@ export default function ChatPanel({
       onFinished(payload.title)
     })
 
+    const offGenerationWarning = onEvent<ErrorPayload>(EVENT_GENERATION_WARNING, (payload) => {
+      if (isCurrent(payload.sessionId)) message.warning(humanizeError(payload.message, '生成工具暂不可用'))
+    })
+
     const offError = onEvent<ErrorPayload>(EVENT_ERROR, (payload) => {
       if (!isCurrent(payload.sessionId)) return
       if (payload.localId) {
@@ -1255,6 +1260,7 @@ export default function ChatPanel({
       offTool()
       offDone()
       offError()
+      offGenerationWarning()
       offSummarize()
       offCompacting()
       offQueued()

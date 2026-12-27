@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Input, Tag, Tooltip } from 'antd'
 import { SafetyOutlined, StopOutlined, CheckOutlined } from '@ant-design/icons'
-import { prettyArguments } from '../types/chat'
+import { GENERATION_TOOLS, prettyArguments } from '../types/chat'
 import { POLICY_LABELS } from './labels'
 import type { ApprovalPayload } from '../api/events'
 
@@ -27,6 +27,7 @@ export default function InlineApproval({ request, onDecide }: Props) {
   }, [request?.requestId])
 
   if (!request) return null
+  const generating = Object.prototype.hasOwnProperty.call(GENERATION_TOOLS, request.toolName)
 
   const decide = (approved: boolean, alwaysAllow: boolean) => {
     onDecide(approved, alwaysAllow, approved ? '' : reason.trim())
@@ -41,14 +42,14 @@ export default function InlineApproval({ request, onDecide }: Props) {
         <span className="approval-inline-title">等待确认</span>
         <span className="approval-inline-tool">{request.toolName}</span>
         <Tag bordered={false} color={request.policy === 'exec' ? 'red' : 'gold'}>
-          {POLICY_LABELS[request.policy] ?? request.policy}
+          {generating ? '付费生成' : POLICY_LABELS[request.policy] ?? request.policy}
         </Tag>
       </div>
 
       <div className="approval-inline-body">
         <div className="approval-inline-desc">
           {request.subagentName && <strong style={{ overflowWrap: 'anywhere' }}>子代理「{request.subagentName}」请求执行命令。 </strong>}
-          {request.policy === 'exec'
+          {generating ? '将提示词和指定素材发送至下列供应商并写入工作区，可能产生费用。取消不保证退款，异步视频会在远端保留任务。' : request.policy === 'exec'
             ? '该命令将以当前用户身份在你的机器上执行，请确认内容无误。'
             : '该操作会修改工作区内的文件，请确认路径与改动范围。'}
         </div>

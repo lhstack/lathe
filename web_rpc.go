@@ -18,6 +18,8 @@ const webMethods = `
 ListProviders CreateProvider UpdateProvider CreateProviderWithOptions UpdateProviderWithOptions DeleteProvider ClearProviderKey TestProvider SyncModels CreateModel UpdateModel DeleteModel DeleteModels
 ListModelCapabilityPresets CreateModelCapabilityPreset UpdateModelCapabilityPreset DeleteModelCapabilityPresets ImportModelCapabilityPresets DownloadModelCapabilityTemplate
 SyncModelCapabilityPresets
+GenerationSettings SaveGenerationProvider SaveGenerationModel DeleteGenerationEntry SaveGenerationSelection
+ProbeGenerationModels ImportGenerationModels DeleteGenerationPresets RestoreGenerationPresets
 NativeToolRules SetSessionNativeTools
 CreateSession ListSessions GetSession ListMessages ListMessagePage RenameSession DeleteSession SetSessionModel SetSessionWebSearch SetSessionPinned SetSessionArchived
 SendMessage SendTrackedMessage SendTrackedMessageWithOptions SendQueuedMessage SendTrackedQueuedMessage SteerQueuedMessage MoveQueuedMessage CancelQueuedMessage EditQueuedMessage QueuedMessageDetail
@@ -45,6 +47,9 @@ const webAttachmentRequestBytes = 320 << 20
 
 func webRPCBodyLimit(method string) int64 {
 	switch method {
+	case "GenerationSettings", "SaveGenerationProvider", "SaveGenerationModel", "DeleteGenerationEntry", "SaveGenerationSelection",
+		"ProbeGenerationModels", "ImportGenerationModels", "DeleteGenerationPresets", "RestoreGenerationPresets":
+		return 256 << 10
 	case "SendMessage", "SendTrackedMessage", "SendTrackedMessageWithOptions",
 		"SendQueuedMessage", "SendTrackedQueuedMessage", "EditQueuedMessage", "SaveComposerDraft", "PolishDraft", "StartSubagentDebug":
 		return webAttachmentRequestBytes
@@ -77,6 +82,10 @@ func webRPC(app *App) http.HandlerFunc {
 		limit := webRPCBodyLimit(name)
 		rejectBody := func() {
 			http.Error(w, fmt.Sprintf("请求读取失败或超过 %d MiB", limit>>20), http.StatusRequestEntityTooLarge)
+			if limit < 1<<20 {
+				http.Error(w, fmt.Sprintf("请求读取失败或超过 %d KiB", limit>>10), http.StatusRequestEntityTooLarge)
+				return
+			}
 		}
 		if r.ContentLength > limit {
 			rejectBody()

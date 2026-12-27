@@ -3168,6 +3168,13 @@ func (s *Service) buildAgent(ctx context.Context, session store.Session, reasoni
 	mediaOptions.Attachments = steering.files
 	agentTools = enabledSystemTools(agentTools, prefs)
 	agentTools = append(agentTools, modelMediaTools(creds, model.Capabilities, mediaOptions, &prepared.videoUsage)...)
+	if input.Role == "user" {
+		generated, err := s.generationTools(ctx, session.ID, workDir, steering.files)
+		if err != nil {
+			return nil, fmt.Errorf("读取生成工具配置：%w", err)
+		}
+		agentTools = append(agentTools, generated...)
+	}
 	for _, connection := range mcpConnections {
 		enabled := func(info mcps.ToolInfo) bool { return policy.tool(connection.config, info.Name).Enabled }
 		agentTools = append(agentTools, connection.registry.FilteredAgentTools(ctx, enabled)...)

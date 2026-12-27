@@ -42,6 +42,7 @@ import {
 } from '../components/labels'
 import CapabilityPicker, { CapabilityField } from '../components/CapabilityPicker'
 import { ProviderModelTable, RemoteModelModal, type ModelChoice } from './ProviderModels'
+import { GenerationPage, GenerationTabs } from './GenerationPage'
 
 const { Text } = Typography
 
@@ -195,6 +196,7 @@ function formatTime(seconds: number): string {
  * 也天然表达「先有供应商，供应商下面才是模型」的从属关系。
  */
 export default function ProvidersPage({ onChanged }: Props) {
+  const [generation, setGeneration] = useState(false)
   const [providers, setProviders] = useState<ProviderView[]>([])
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState(false)
@@ -838,6 +840,7 @@ export default function ProvidersPage({ onChanged }: Props) {
 
   const totalModels = providers.reduce((sum, p) => sum + (p.models?.length ?? 0), 0)
 
+  if (generation) return <GenerationPage back={() => setGeneration(false)} />
   return (
     <div className="page-pane providers-page">
       <div className="page-head">
@@ -864,6 +867,7 @@ export default function ProvidersPage({ onChanged }: Props) {
           </Button>
         </Space>
       </div>
+      <GenerationTabs active={false} change={setGeneration} />
 
       <div className="providers-body">
         {loading && providers.length === 0 ? (
