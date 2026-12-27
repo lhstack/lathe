@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState, type ReactElement } from 'react'
 import { App as AntApp, Image } from 'antd'
 import { SoundOutlined, VideoCameraOutlined } from '@ant-design/icons'
 import { backend } from '../api/backend'
+import { imageDragProps } from '../lib/attachmentDrop'
 import { isExternalURL } from '../lib/markdownTarget'
 import { previewKind } from '../lib/previewKind'
 import WorkspaceResourceContextMenu from './WorkspaceResourceContextMenu'
@@ -129,6 +130,7 @@ export default function MarkdownImage({ src, alt, sessionId, onOpen }: Props) {
     backend
       .readWorkspaceBinary(sessionId, src)
       .then((item) => {
+        if (item.truncated) throw new Error('图片超出内联预览上限，请下载查看')
         remember(dataURLCache, key, item.dataUrl)
         if (!cancelled) setResolved(item.dataUrl)
       })
@@ -191,9 +193,10 @@ export default function MarkdownImage({ src, alt, sessionId, onOpen }: Props) {
     )
   }
   const image = (
-    <div className="md-media md-media-image-frame">
+    <div className="md-media md-media-image-frame" {...imageDragProps(baseName(src), resolved)}>
       <Image
         className="md-media-image"
+        draggable={resolved.startsWith('data:') ? false : undefined}
         src={previewItems[0]}
         alt={alt ?? src}
         width={THUMB_WIDTH}

@@ -117,7 +117,7 @@ export function DraftAttachments({ drafts, onRemove, className = '' }: {
         <div key={file.id} className="composer-draft">
           <AttachmentPreviewButton item={file} className="composer-draft-preview">
             {attachmentKind(file) === 'image' && file.dataUrl ? (
-              <img src={file.dataUrl} alt={file.name} />
+              <img src={file.dataUrl} alt={file.name} draggable={false} />
             ) : (
               <span className="composer-draft-name">{file.name || file.mimeType}</span>
             )}

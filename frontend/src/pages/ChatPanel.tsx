@@ -1340,7 +1340,7 @@ export default function ChatPanel({
     [sessionId, onSessionChanged, message],
   )
 
-  const { importFiles, readingAttachments } = useAttachmentInput(sessionId, setDrafts, composer.reads)
+  const { importFiles, readingAttachments, dropTarget } = useAttachmentInput(sessionId, setDrafts, composer.reads)
   const localSequence = useRef(0)
 
   const handleSend = useCallback(
@@ -2092,7 +2092,7 @@ export default function ChatPanel({
               onClose={() => setCompletion(null)}
             />
           ) : null}
-          <div className="composer">
+          <div className="composer" {...dropTarget(composer.ready)}>
             {composer.ready && <DraftAttachments drafts={drafts} onRemove={removeDraft} />}
             <Input.TextArea
               readOnly={!composer.ready}
@@ -2145,7 +2145,7 @@ export default function ChatPanel({
                   ? pending > 0
                     ? `正在执行 · 已排队 ${pending} 条 · ⌘/Ctrl+Enter 引导`
                     : 'Enter 排队 · ⌘/Ctrl+Enter 引导'
-                  : 'Shift+Enter 换行 · / 命令 · @ 文件 · 可粘贴或添加附件'}
+                  : 'Shift+Enter 换行 · / 命令 · @ 文件 · 可粘贴或拖入附件'}
               </span>
               <div className="composer-actions">
                 <NativeToolsButton key={session.modelId} available={availableTools} enabled={enabledTools}

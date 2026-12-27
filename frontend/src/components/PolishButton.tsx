@@ -29,7 +29,7 @@ export default function PolishButton({ sessionId, modelId, modelLabel, text, fil
   const request = useRef(0)
   const chooser = useRef<HTMLInputElement>(null)
   const original = useRef({ text, files })
-  const { importFiles, readingAttachments } = useAttachmentInput(`${sessionId}:${open}`, setAdded)
+  const { importFiles, readingAttachments, dropTarget } = useAttachmentInput(`${sessionId}:${open}`, setAdded)
   useEffect(() => () => { request.current++ }, [])
   const changed = original.current.text !== text || original.current.files !== files
 
@@ -79,7 +79,7 @@ export default function PolishButton({ sessionId, modelId, modelLabel, text, fil
       {!!items.length && <Tabs activeKey={tab} onChange={setTab} tabBarGutter={12} items={items.map((value, i) => ({
         key: String(i), label: `版本 ${i + 1}`, children: <div className="polish-result" tabIndex={0}>{value}</div>,
       }))} />}
-      <Input.TextArea placeholder="补充要求，例如：突出复现步骤，保留技术术语" value={extra} disabled={loading}
+      <Input.TextArea placeholder="补充要求，例如：突出复现步骤，保留技术术语" value={extra} disabled={loading} {...dropTarget(!loading)}
         onChange={e => setExtra(e.target.value)} onPaste={e => void importFiles(e)} autoSize={{ minRows: 2, maxRows: 5 }} />
       <DraftAttachments drafts={added} onRemove={id => setAdded(prev => prev.filter(f => f.id !== id))} />
       <input hidden type="file" multiple ref={chooser} onChange={e => { void importFiles(Array.from(e.target.files ?? [])); e.target.value = '' }} />

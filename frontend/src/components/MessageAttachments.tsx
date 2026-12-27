@@ -8,6 +8,7 @@ import { Children, cloneElement, useCallback, useEffect, useMemo, useState } fro
 import { App as AntApp, Image } from 'antd'
 import { FileImageOutlined, FileSearchOutlined, PlayCircleOutlined } from '@ant-design/icons'
 import { backend } from '../api/backend'
+import { imageDragProps } from '../lib/attachmentDrop'
 import { actionError } from '../lib/errors'
 import { formatBytes } from '../lib/images'
 import { AttachmentPreviewButton, attachmentKind } from './AttachmentPreview'
@@ -112,24 +113,27 @@ function Thumb({ item, onError }: ItemProps) {
   )
 
   return (
-    <AttachmentContextMenu item={item} imageDataUrl={src} onError={onError}>
-      <Image
-        className="msg-attachment"
-        src={src}
-        alt={item.name || item.mimeType}
-        width={128}
-        height={128}
-        style={{ objectFit: 'cover' }}
-        // 大图只在预览层里放大，避免撑破消息列。
-        preview={{
-          mask: '查看大图',
-          toolbarRender: previewToolbar.toolbarRender,
-          imageRender: renderPreview,
-          onVisibleChange: (visible) => setPreviewOpen(visible),
-          visible: previewOpen,
-        }}
-      />
-    </AttachmentContextMenu>
+    <div {...imageDragProps(item.name, src)}>
+      <AttachmentContextMenu item={item} imageDataUrl={src} onError={onError}>
+        <Image
+          draggable={false}
+          className="msg-attachment"
+          src={src}
+          alt={item.name || item.mimeType}
+          width={128}
+          height={128}
+          style={{ objectFit: 'cover' }}
+          // 大图只在预览层里放大，避免撑破消息列。
+          preview={{
+            mask: '查看大图',
+            toolbarRender: previewToolbar.toolbarRender,
+            imageRender: renderPreview,
+            onVisibleChange: (visible) => setPreviewOpen(visible),
+            visible: previewOpen,
+          }}
+        />
+      </AttachmentContextMenu>
+    </div>
   )
 }
 

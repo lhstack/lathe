@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef } from 'react'
-import type { ClipboardEvent, Dispatch, SetStateAction } from 'react'
+import type { ClipboardEvent, Dispatch, DragEvent, SetStateAction } from 'react'
 import { App as AntApp } from 'antd'
-import { actionError } from '../lib/errors'
+import { isAttachmentDrag, readAttachmentDrop } from '../lib/attachmentDrop'
+import { actionError, humanizeError } from '../lib/errors'
 import { checkAttachmentFile, pasteWithAttachments, readAttachmentFile } from '../lib/images'
 import type { AttachmentDraft } from '../types/chat'
 
@@ -45,10 +46,35 @@ export function useAttachmentInput(draftKey: string, setDrafts: Dispatch<SetStat
     }
   }, [message, setDrafts])
 
+  function dropTarget(enabled: boolean) {
+    return {
+      onDragOver(event: DragEvent<HTMLElement>) {
+        if (!event.currentTarget.contains(event.target as Node) || !isAttachmentDrag(event.dataTransfer)) return
+        event.preventDefault()
+        event.dataTransfer.dropEffect = enabled ? 'copy' : 'none'
+      },
+      onDrop(event: DragEvent<HTMLElement>) {
+        // React Portal 内的润色等弹窗不属于下层会话草稿。
+        if (!event.currentTarget.contains(event.target as Node)) return
+        try {
+          const dropped = readAttachmentDrop(event.dataTransfer)
+          if (!dropped) return
+          event.preventDefault()
+          if (!enabled) return
+          if (Array.isArray(dropped)) void importFiles(dropped)
+          else setDrafts(prev => [...prev, dropped])
+        } catch (err) {
+          event.preventDefault()
+          message.warning(humanizeError(err))
+        }
+      },
+    }
+  }
+
   const readingAttachments = useCallback(() => {
     if (!reads.current.pending) return false
     message.warning('附件正在读取，请稍后再提交')
     return true
   }, [message])
-  return { importFiles, readingAttachments }
+  return { importFiles, readingAttachments, dropTarget }
 }

@@ -91,7 +91,7 @@ export default function QueuedEditor({ sessionId, item, onClose, onSaved }: Prop
     }
   }, [item, localId, sessionId])
 
-  const { importFiles, readingAttachments } = useAttachmentInput(localId, setDrafts)
+  const { importFiles, readingAttachments, dropTarget } = useAttachmentInput(localId, setDrafts)
 
   const removeDraft = (id: string) => {
     setDrafts((prev) => prev.filter((item) => item.id !== id))
@@ -144,7 +144,7 @@ export default function QueuedEditor({ sessionId, item, onClose, onSaved }: Prop
           <Spin size="small" />
         </div>
       ) : (
-        <div className="queued-editor">
+        <div className="queued-editor" {...dropTarget(!saving)}>
           {error ? <div className="queued-editor-error">{error}</div> : null}
           <Input.TextArea
             ref={(node) => {
@@ -160,7 +160,7 @@ export default function QueuedEditor({ sessionId, item, onClose, onSaved }: Prop
           <DraftAttachments drafts={drafts} onRemove={removeDraft} className="queued-editor-drafts" />
 
           <div className="queued-editor-hint">
-            可直接粘贴文件。保存后这条消息保持原来的排队位置。
+            可直接粘贴或拖入文件。保存后这条消息保持原来的排队位置。
           </div>
         </div>
       )}

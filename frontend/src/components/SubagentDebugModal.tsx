@@ -22,7 +22,7 @@ export default function SubagentDebugModal({ sessionId, target, onClose }: Props
   const [prompt, setPrompt] = useState('')
   const [files, setFiles] = useState<AttachmentDraft[]>([])
   const chooser = useRef<HTMLInputElement>(null)
-  const { importFiles, readingAttachments } = useAttachmentInput(sessionId, setFiles)
+  const { importFiles, readingAttachments, dropTarget } = useAttachmentInput(sessionId, setFiles)
   const [selectedId, setSelectedId] = useState<string>()
   const [loading, setLoading] = useState(true)
   const [starting, setStarting] = useState(false)
@@ -113,7 +113,7 @@ export default function SubagentDebugModal({ sessionId, target, onClose }: Props
     </>}>
     <strong aria-label="调试目标">{target.name} · {target.allowBash ? 'Bash 遵循会话审批' : '只读'}</strong>
     {otherRunning && <Alert type="info" message={`本会话正在调试「${otherRunning.name}」，请等待结束或在对应条目中取消。`} />}
-    <Input.TextArea aria-label="调试任务" value={prompt} disabled={busy} placeholder="输入交给子代理的任务，可粘贴附件"
+    <Input.TextArea aria-label="调试任务" value={prompt} disabled={busy} {...dropTarget(!busy)} placeholder="输入交给子代理的任务，可粘贴附件"
       autoSize={{ minRows: 2, maxRows: 6 }} onChange={e => setPrompt(e.target.value)} onPaste={e => void importFiles(e)} />
     <DraftAttachments drafts={files} onRemove={id => setFiles(prev => prev.filter(f => f.id !== id))} />
     <input type="file" hidden multiple ref={chooser} disabled={busy}

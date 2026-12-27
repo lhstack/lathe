@@ -11,7 +11,7 @@ import { backend } from '../api/backend'
 import { actionError } from './errors'
 import type { AttachmentDraft, AttachmentView } from '../types/chat'
 
-/** 粘贴和文件选择共用的单文件上限，与后端 config.MaxAttachmentBytes 对齐。 */
+/** 粘贴、拖放和文件选择共用的单文件上限，与后端 config.MaxAttachmentBytes 对齐。 */
 export const MAX_ATTACHMENT_BYTES = 200 * 1024 * 1024
 const MAX_ATTACHMENT_MB = MAX_ATTACHMENT_BYTES / (1024 * 1024)
 
@@ -24,7 +24,7 @@ export function kindOf(mimeType: string): 'image' | 'video' | 'audio' | '' {
 }
 
 /** 校验文件是否为受支持的附件；不支持时返回面向用户的中文原因。 */
-export function checkAttachmentFile(file: File): string | null {
+export function checkAttachmentFile(file: Pick<File, 'size'>): string | null {
   if (file.size === 0) {
     return '文件内容为空'
   }
@@ -32,6 +32,10 @@ export function checkAttachmentFile(file: File): string | null {
     return `单个文件不能超过 ${MAX_ATTACHMENT_MB} MB，当前 ${formatBytes(file.size)}`
   }
   return null
+}
+
+export function newDraftId(): string {
+  return `draft-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
 }
 
 /** 把一个文件读成 data URL；失败时抛出带原因的异常。 */
@@ -47,7 +51,7 @@ export function readAttachmentFile(file: File): Promise<AttachmentDraft> {
         return
       }
       resolve({
-        id: `draft-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        id: newDraftId(),
         mimeType: file.type || 'application/octet-stream',
         bytes: file.size,
         dataUrl: result,
@@ -77,6 +81,18 @@ export function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
 }
 
+/** 粘贴和拖放都必须在事件返回前取出文件。files 和 items 通常是同一批对象。 */
+export function transferFiles(data: DataTransfer): File[] {
+  const files = Array.from(data.files)
+  if (files.length) return files
+  for (const item of Array.from(data.items ?? [])) {
+    if (item.kind !== 'file') continue
+    const file = item.getAsFile()
+    if (file) files.push(file)
+  }
+  return files
+}
+
 /** 纯文本走原生粘贴；有文件时先替换选区，再异步读取附件。 */
 export async function pasteWithAttachments(
   event: ClipboardEvent<HTMLTextAreaElement>,
@@ -84,15 +100,7 @@ export async function pasteWithAttachments(
   warn: (reason: string) => void,
 ) {
   const data = event.clipboardData
-  // files 与 items 通常是同一批对象的两种表示，不能把两份列表直接拼接。
-  const files = Array.from(data.files)
-  if (!files.length) {
-    for (const item of Array.from(data.items)) {
-      if (item.kind !== 'file') continue
-      const file = item.getAsFile()
-      if (file) files.push(file)
-    }
-  }
+  const files = transferFiles(data)
 
   const html = data.getData('text/html')
   let text = data.getData('text/plain')

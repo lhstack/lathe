@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { App, Button } from 'antd'
 import { backend } from '../api/backend'
+import { imageDragProps } from '../lib/attachmentDrop'
 import { actionError } from '../lib/errors'
 import { GENERATION_TOOLS, type ToolCallView } from '../types/chat'
 import { useDownload, workspaceDownload } from './DownloadProvider'
@@ -64,7 +65,9 @@ function Output({ sessionId, path, onOpenPath }: Props & { path: string }) {
     {error ? <span className="gen-hint">{error}</span> : !src ? <span className="gen-hint">加载生成文件…</span> :
       path.endsWith('.mp4') ? <video controls src={src} preload="metadata" onError={fail} /> :
       /\.(mp3|wav)$/.test(path) ? <audio controls src={src} preload="metadata" onError={fail} /> :
-      <img src={src} alt="生成图片" onClick={() => onOpenPath?.(path)} onError={fail} />}
+      <div {...imageDragProps(path.slice(path.lastIndexOf('/') + 1), src)}>
+        <img src={src} alt="生成图片" draggable={false} onClick={() => onOpenPath?.(path)} onError={fail} />
+      </div>}
     <div className="gen-line"><span className="gen-path" title={path}>{path}</span>
       <Button type="link" size="small" onClick={() => void copyPath()}>复制路径</Button>
       {onOpenPath && <Button type="link" size="small" onClick={() => onOpenPath(path)}>预览</Button>}
