@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { Modal } from 'antd'
 import {
   ApiOutlined,
+  RadarChartOutlined,
   BarChartOutlined,
   CheckSquareOutlined,
   CodeOutlined,
@@ -57,6 +58,13 @@ export default function CommandPalette({
 
   const entries = useMemo<Entry[]>(() => {
     const navigation: Entry[] = [
+      {
+        key: 'view-control',
+        label: '主控中心',
+        hint: '首页、语音与应用控制',
+        icon: <RadarChartOutlined />,
+        run: () => onSelectView('control'),
+      },
       {
         key: 'view-chat',
         label: '对话',

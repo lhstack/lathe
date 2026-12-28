@@ -43,7 +43,10 @@ func main() {
 			trayHost.attach(ctx)
 			trayHost.start()
 		},
-		OnShutdown: app.shutdown,
+		OnShutdown: func(ctx context.Context) {
+			shutdownControlVoice()
+			app.shutdown(ctx)
+		},
 		// macOS 由原生 windowShouldClose 隐藏，不能在退出回调拦截 Dock 或 ⌘Q。
 		HideWindowOnClose: runtime.GOOS == "darwin",
 		OnBeforeClose:     trayHost.onBeforeClose,

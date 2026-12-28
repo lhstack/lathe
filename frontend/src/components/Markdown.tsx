@@ -88,6 +88,8 @@ const codeRenderers: Components = {
 
 interface Props {
   content: string
+  /** 主控没有工作区，不解析内嵌 HTML 或加载模型指定的媒体。 */
+  textOnly?: boolean
   searches?: SearchRecord[]
   /** 会话 id：路径引用与图片都要靠它读取工作区文件。 */
   sessionId?: string
@@ -224,7 +226,7 @@ function LocalHTMLMedia({
 
 
 /** Markdown 正文渲染器，支持安全 HTML、表格、代码高亮与路径引用打开。 */
-function Markdown({ content, searches, sessionId, onOpenPath }: Props) {
+function Markdown({ content, searches, sessionId, onOpenPath, textOnly }: Props) {
   const math = useMemo(() => mathMarkdown(content), [content])
   const htmlSchema = {
     ...defaultSchema,
@@ -250,7 +252,8 @@ function Markdown({ content, searches, sessionId, onOpenPath }: Props) {
       <Equations.Provider value={math.formulas}>
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
-        rehypePlugins={[rehypeRaw, normalizeLinkTargets, [renderCitations, searches], [rehypeSanitize, htmlSchema]]}
+        skipHtml={textOnly}
+        rehypePlugins={textOnly ? [[renderCitations, searches]] : [rehypeRaw, normalizeLinkTargets, [renderCitations, searches], [rehypeSanitize, htmlSchema]]}
         urlTransform={urlTransform}
         components={{
           ...codeRenderers,
@@ -281,6 +284,7 @@ function Markdown({ content, searches, sessionId, onOpenPath }: Props) {
           // 图片是工作区相对路径：浏览器无法直接解析（会拿 webview 的 base URL 去猜，
           // 必然 404），必须回读成 data URL 再渲染。
           img({ src, alt }) {
+            if (textOnly) return <span>{alt || '［图片］'}</span>
             const address = typeof src === 'string' ? src : ''
             if (!address) return null
             // 外链、file:/// 与盘符路径统一走解析器：解析器负责剥前缀 / 拆行号。

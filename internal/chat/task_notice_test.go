@@ -116,6 +116,11 @@ func TestBackgroundCommandNotifiesBusySession(t *testing.T) {
 	if names := bus.names(); slices.Index(names, events.NameAgentTask) <= slices.Index(names, events.NameAgentDone) || !busTaskCount(names, 1) {
 		t.Fatalf("unexpected receipt order: %v", names)
 	}
+	first, firstOK := bus.find(events.NameAgentDone)
+	last, lastOK := bus.last(events.NameAgentDone)
+	if !firstOK || !lastOK || first.(events.Done).TaskTurn || !last.(events.Done).TaskTurn {
+		t.Fatal("only the automatic follow-up should carry taskTurn")
+	}
 	if rows, err := s.ListMessages(ctx, other.ID); err != nil || len(rows) != 0 || s.IsRunning(other.ID) {
 		t.Fatalf("same-directory session received result: %+v %v", rows, err)
 	}

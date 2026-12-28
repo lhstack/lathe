@@ -66,10 +66,47 @@ func (s *Service) PolishDraft(ctx context.Context, id string, in PolishRequest) 
 	if err != nil {
 		return nil, err
 	}
+	return s.polishInput(ctx, trace, creds, m.Capabilities, source, in)
+}
+
+// PolishControlDraft 只使用全局配置和本次显式输入，不查找会话、项目规则或历史。
+func (s *Service) PolishControlDraft(ctx context.Context, in PolishRequest) ([]string, error) {
+	if strings.TrimSpace(in.Text) == "" && len(in.Files) == 0 {
+		return nil, errors.New("请先输入草稿或添加附件")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+	defer cancel()
+	id, err := s.DefaultPolishModel(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("读取全局润色模型失败：%w", err)
+	}
+	if id == "" || id != in.ModelID {
+		return nil, errors.New("全局润色模型未配置或已变更，请在设置中核对后重新打开主控")
+	}
+	m, err := s.store.GetModel(ctx, id)
+	if err != nil {
+		return nil, fmt.Errorf("全局润色模型不可用，请重新配置：%w", err)
+	}
+	creds, _, err := s.credentials(ctx, m.ProviderID, id, "")
+	if err != nil {
+		return nil, err
+	}
+	creds.Responses.Diagnostics = false
+	creds.Responses.CacheTTL = ""
+	if len(in.Files) > 0 {
+		if config.ValidateResponsesURL(creds.BaseURL) != nil && creds.ProviderName != provider.MockProviderName {
+			return nil, errors.New("主控润色附件需要 HTTPS 或本机回环 HTTP 地址，不含凭据或查询参数")
+		}
+		creds.SingleUpload = true
+	}
+	return s.polishInput(ctx, newPolishTrace(nil), creds, m.Capabilities, "", in)
+}
+
+func (s *Service) polishInput(ctx context.Context, trace *polishTrace, creds provider.Credentials, capabilities, source string, in PolishRequest) ([]string, error) {
 	msg := schema.UserMessage(source + "\n\n本次用户草稿：\n" + in.Text + "\n\n用户补充的改写要求：\n" + in.Extra)
 	if len(in.Files) > 0 {
 		trace.entry.Stage = "attachments"
-		if err := appendPolishFiles(ctx, msg, in.Files, creds, narrowCapabilities(creds.Protocol, m.Capabilities)); err != nil {
+		if err := appendPolishFiles(ctx, msg, in.Files, creds, narrowCapabilities(creds.Protocol, capabilities)); err != nil {
 			return nil, err
 		}
 	}
@@ -78,7 +115,11 @@ func (s *Service) PolishDraft(ctx context.Context, id string, in PolishRequest) 
 	if err != nil {
 		return nil, err
 	}
-	return s.generatePolish(ctx, trace, creds, requestRetryPolicy(settings), msg, in.UseFunction)
+	policy := requestRetryPolicy(settings)
+	if creds.SingleUpload {
+		policy.Max = 0
+	}
+	return s.generatePolish(ctx, trace, creds, policy, msg, in.UseFunction)
 }
 
 func (s *Service) polishContext(ctx context.Context, id string, prefs store.SessionPreferences) (string, error) {
@@ -137,6 +178,9 @@ func appendPolishFiles(ctx context.Context, msg *schema.Message, files []Attachm
 		}
 		msg.Content += "\n\n[附件：" + file.Name + "]\n"
 		if kind == "" || kind == config.CapabilityVideo && creds.Protocol == config.ProtocolOpenAIResponses {
+			if kind == config.CapabilityVideo && creds.SingleUpload {
+				return errors.New("当前润色协议不支持视频直发，请更换模型或提取关键帧")
+			}
 			data, err := base64.StdEncoding.DecodeString(raw)
 			if err != nil {
 				return err

@@ -19,6 +19,7 @@ import {
   InfoCircleOutlined,
   MenuOutlined,
   MessageOutlined,
+  RadarChartOutlined,
   PlusOutlined,
   PushpinFilled,
   PushpinOutlined,
@@ -31,6 +32,7 @@ import {
 } from '@ant-design/icons'
 import { backend, type MessageHit, type NativeTool, type ProviderView, type RuntimeInfo, type Session } from './api/backend'
 import ChatPanel from './pages/ChatPanel'
+import ControlCenter from './control/ControlCenter'
 import TerminalPanel from './components/TerminalPanel'
 import TasksPanel from './pages/TasksPanel'
 import ProvidersPage from './pages/ProvidersPage'
@@ -63,6 +65,7 @@ import { EVENT_DONE, EVENT_QUEUED, EVENT_TASK, EVENT_USER, onEvent, type DonePay
 
 /** 左侧图标轨道的入口，顺序即视觉顺序。 */
 const NAV_ITEMS: { key: ViewKey; icon: React.ReactNode }[] = [
+  { key: 'control', icon: <RadarChartOutlined /> },
   { key: 'chat', icon: <MessageOutlined /> },
   { key: 'providers', icon: <ApiOutlined /> },
   { key: 'model-catalog', icon: <DatabaseOutlined /> },
@@ -76,7 +79,7 @@ const NAV_ITEMS: { key: ViewKey; icon: React.ReactNode }[] = [
   { key: 'settings', icon: <SettingOutlined /> },
 ]
 
-const PHONE_TABS: ViewKey[] = ['chat', 'tasks', 'files', 'settings']
+const PHONE_TABS: ViewKey[] = ['control', 'chat', 'tasks', 'files', 'settings']
 const desktopViewport = window.matchMedia('(min-width: 1024px)')
 const tabletViewport = window.matchMedia('(min-width: 768px)')
 
@@ -160,7 +163,7 @@ export default function App() {
 }
 
 function AppShell() {
-  const [view, setView] = useState<ViewKey>('chat')
+  const [view, setView] = useState<ViewKey>('control')
   // 保存期间也按会话隔离，立即发送或切换面板时仍用刚选的值。
   const [pendingTools, setPendingTools] = useState<Record<string, NativeTool[]>>({})
   const [sessions, setSessions] = useState<Session[]>([])
@@ -359,10 +362,6 @@ function AppShell() {
         setSessions(sessionsData)
         setRuntime(info)
         setActiveId(sessionsData[0]?.id ?? '')
-        // 没有任何供应商时直接进供应商页，避免用户对着空界面无从下手。
-        if (providersData.length === 0) {
-          setView('providers')
-        }
       } catch (err) {
         if (!cancelled) message.error(actionError('初始化失败', err))
       } finally {
@@ -1107,7 +1106,10 @@ function AppShell() {
       ) : sidebar}
 
       {/* 主区：随视图切换 */}
-      {view === 'chat' ? (
+      <ControlCenter active={view === 'control'} sessions={sessions} providers={providers}
+        navigate={setView} selectSession={handleSelectSession} createSession={() => void handleCreate()}
+        deleteSession={handleDelete} onChanged={handleSessionChanged} />
+      {view === 'control' ? null : view === 'chat' ? (
         activeSession ? (
           <ChatPanel commands={commands}
             key={activeSession.id}
@@ -1197,6 +1199,10 @@ function AppShell() {
         </Drawer>
       ) : contextPanel}
 
+      {view === 'control' ? <footer className="status-strip">
+        <span className="strip-state">主控中心 · 独立上下文</span>
+        <span className="strip-grow" /><span className="strip-item strip-hint">Ctrl+K</span>
+      </footer> : <>
       {/* 底部状态条 */}
       <footer className="status-strip">
         <span className="strip-item" title={workDir}>
@@ -1224,6 +1230,7 @@ function AppShell() {
         </span>
         <span className="strip-item strip-hint">Ctrl+K</span>
       </footer>
+      </>}
 
       <CommandPalette
         open={paletteOpen}

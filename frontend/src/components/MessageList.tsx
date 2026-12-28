@@ -130,6 +130,19 @@ function restoreTogglePosition(head: HTMLButtonElement, top: number, thread: HTM
   }
 }
 
+export function AssistantActivity({ reasoning, searches, tools = [], onCancelTool }: {
+  reasoning?: string
+  searches?: ChatItem['searches']
+  tools?: ToolCallView[]
+  onCancelTool?: Props['onCancelTool']
+}) {
+  return <>
+    {reasoning ? <Reasoning text={reasoning} /> : null}
+    <SearchGroup records={searches} />
+    {tools.length > 0 ? <ToolGroup item={{ tools }} onCancelTool={onCancelTool} /> : null}
+  </>
+}
+
 function Reasoning({ text }: { text: string }) {
   const [open, setOpen] = useState(false)
   const lines = text.split('\n').length
@@ -613,9 +626,7 @@ const AssistantMessage = memo(function AssistantMessage(props: {
           {part === first ? header : hasActivity(part) ? (
             <div className="msg-role-line"><span className="msg-role">助手</span></div>
           ) : null}
-          {part.reasoning ? <Reasoning text={part.reasoning} /> : null}
-          <SearchGroup records={part.searches} />
-          {part.tools.length > 0 ? <ToolGroup item={part} onCancelTool={onCancelTool} /> : null}
+          <AssistantActivity reasoning={part.reasoning} searches={part.searches} tools={part.tools} onCancelTool={onCancelTool} />
           {sessionId && part.tools.length > 0 && <GeneratedFiles sessionId={sessionId} tools={part.tools} onOpenPath={onOpenPath} />}
           {part.cards && props.renderTasks?.(part.cards)}
           {part.content ? <Markdown content={part.content} searches={part.searches} sessionId={sessionId} onOpenPath={onOpenPath} /> : null}

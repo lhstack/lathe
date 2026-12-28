@@ -129,6 +129,15 @@ func webHandler(app *App, token string) (http.Handler, error) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https: http:; media-src 'self' data: blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
+		// 只为独立的语音 Worker 授权，主页面不获得任意外连或执行 WASM 的权限。
+		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, ".js") {
+			switch {
+			case strings.HasPrefix(r.URL.Path, "/assets/voiceNetwork.worker-"):
+				w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; connect-src https: http://localhost:* http://127.0.0.1:* http://[::1]:*")
+			case strings.HasPrefix(r.URL.Path, "/assets/whisper.worker-"):
+				w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'")
+			}
+		}
 		if r.Method == http.MethodPost {
 			origin, err := url.Parse(r.Header.Get("Origin"))
 			if err != nil || (origin.Scheme != "http" && origin.Scheme != "https") || origin.Host == "" || origin.User != nil || origin.Path != "" || origin.RawQuery != "" || origin.Fragment != "" || !strings.EqualFold(origin.Host, r.Host) {

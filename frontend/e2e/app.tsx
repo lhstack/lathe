@@ -14,6 +14,16 @@ async function renderScreenshotApp() {
   if (isWeb && params.get('transport') === 'web') {
     await connectWeb('lathe-e2e-screenshot-token')
   }
+  // 既有用例从普通对话操作；先走生产启动，再点真实入口。首页用例保留原生初始视图。
+  if (!params.has('home')) {
+    const observer = new MutationObserver(() => {
+      const chat = document.querySelector<HTMLButtonElement>('nav.rail button[aria-label="对话"]')
+      if (!chat) return
+      observer.disconnect()
+      chat.click()
+    })
+    observer.observe(document.getElementById('root')!, { childList: true, subtree: true })
+  }
   ReactDOM.createRoot(document.getElementById('root')!).render(
     <React.StrictMode>
       <ThemeProvider>

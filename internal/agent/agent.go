@@ -222,6 +222,8 @@ type ApprovalRequest struct {
 	Policy string
 	Target string
 	Scope  string
+	// Once 要求逐次人工确认，不使用或创建会话级授权。
+	Once bool
 }
 
 // Decision 是用户对一次工具调用的裁决。
@@ -386,6 +388,24 @@ func newMessageContent(before, after []*schema.Message) (string, bool) {
 	return "", false
 }
 
+// NewToolsNode 供自行编排模型请求的调用方复用 Agent 的工具声明、审批、调用 ID 和错误处理。
+func NewToolsNode(ctx context.Context, opts Options) (*compose.ToolsNode, []*schema.ToolInfo, error) {
+	cfg, err := buildToolsConfig(opts, newToolCallTracker())
+	if err != nil {
+		return nil, nil, err
+	}
+	infos := make([]*schema.ToolInfo, 0, len(opts.Tools))
+	for _, t := range cfg.ToolsNodeConfig.Tools {
+		info, err := t.Info(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+		infos = append(infos, info)
+	}
+	node, err := compose.NewToolNode(ctx, &cfg.ToolsNodeConfig)
+	return node, infos, err
+}
+
 // buildToolsConfig 把自定义工具转成 eino 的工具配置。
 func buildToolsConfig(opts Options, tracker *toolCallTracker) (adk.ToolsConfig, error) {
 	if len(opts.Tools) == 0 {
@@ -427,6 +447,18 @@ func (t *toolCallTracker) allocate() int {
 	index := t.next
 	t.next++
 	return index
+}
+
+// InvokeOnce 让应用中显式发起的单次工具操作走与 Agent 相同的审批和错误边界。
+func InvokeOnce(ctx context.Context, t Tool, args string, approve Approver) (ToolCallEvent, error) {
+	var result ToolCallEvent
+	opts := Options{Approver: approve, OnToolEnd: func(_ context.Context, e ToolCallEvent) { result = e }}
+	wrapped, err := newInvokableTool(t, opts, newToolCallTracker())
+	if err != nil {
+		return result, err
+	}
+	_, err = wrapped.InvokableRun(ctx, args)
+	return result, err
 }
 
 // newInvokableTool 把带 JSON Schema 的函数包装成 InvokableTool。

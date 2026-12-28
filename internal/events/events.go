@@ -7,6 +7,7 @@ import "lathe/internal/config"
 
 // 事件名，与前端订阅保持一一对应。
 const (
+	NameControlWindowHidden = "control:window-hidden"
 	NameAgentDelta          = "agent:delta"
 	NameAgentUser           = "agent:user"
 	NameAgentCommand        = "agent:command"
@@ -250,6 +251,8 @@ type Tool struct {
 
 // Done 标记一轮对话正常结束。
 type Done struct {
+	// TaskTurn 表示本轮由后台结果自动发起，不应再次播报为用户会话完成。
+	TaskTurn      bool                 `json:"taskTurn,omitempty"`
 	Persistent    *PersistentReasoning `json:"persistent,omitempty"`
 	Searches      []SearchRecord       `json:"searches,omitempty"`
 	QueueRevision uint64               `json:"queueRevision"`
@@ -450,6 +453,7 @@ type ApprovalClosed struct {
 
 // Approval 请求用户裁决一次工具调用。
 type Approval struct {
+	Once         bool   `json:"once,omitempty"`
 	SessionID    string `json:"sessionId"`
 	SubagentName string `json:"subagentName,omitempty"`
 	// CallID 用于单独取消工具时移除对应的审批。

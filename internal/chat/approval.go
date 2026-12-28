@@ -46,6 +46,7 @@ type pendingApproval struct {
 	arguments    string
 	reply        chan agent.Decision
 	resolving    bool
+	once         bool
 }
 
 // pendingApprovals 返回某个会话全部挂起中的审批请求，按发起顺序。
@@ -77,6 +78,7 @@ func (r *approvalRequester) pendingApprovals(sessionID string) []events.Approval
 			ToolName:     entry.toolName,
 			SubagentName: entry.subagentName,
 			Arguments:    entry.arguments,
+			Once:         entry.once,
 			Policy:       entry.policy,
 		})
 	}
@@ -158,7 +160,7 @@ func (r *approvalRequester) requestFor(
 	if err := ctx.Err(); err != nil {
 		return agent.Decision{}, err
 	}
-	if !shouldAsk(mode, req.Policy) {
+	if !req.Once && !shouldAsk(mode, req.Policy) {
 		return agent.Decision{Approved: true}, nil
 	}
 
@@ -178,7 +180,7 @@ func (r *approvalRequester) requestFor(
 		r.mu.Unlock()
 		return agent.Decision{}, err
 	}
-	if _, ok := r.alwaysAllow[key]; ok {
+	if _, ok := r.alwaysAllow[key]; ok && !req.Once {
 		r.mu.Unlock()
 		return agent.Decision{Approved: true}, nil
 	}
@@ -192,6 +194,7 @@ func (r *approvalRequester) requestFor(
 		subagentName: subagentName,
 		policy:       req.Policy,
 		arguments:    req.Arguments,
+		once:         req.Once,
 		reply:        reply,
 	}
 	r.mu.Unlock()
@@ -201,7 +204,7 @@ func (r *approvalRequester) requestFor(
 		delete(r.pending, requestID)
 		r.mu.Unlock()
 		// 主助手的工具状态由 agent:tool 收尾；子代理的调用 ID 可能与主助手重复。
-		if subagentID != "" {
+		if subagentID != "" || req.Once {
 			r.emitter.Emit(events.NameAgentApprovalClosed, events.ApprovalClosed{SessionID: sessionID, RequestID: requestID})
 		}
 	}()
@@ -213,6 +216,7 @@ func (r *approvalRequester) requestFor(
 		CallID:       callID,
 		ToolName:     req.ToolName,
 		Arguments:    req.Arguments,
+		Once:         req.Once,
 		Policy:       req.Policy,
 	})
 
@@ -244,6 +248,10 @@ func (r *approvalRequester) resolve(ctx context.Context, requestID string, decis
 	if !ok || entry.resolving {
 		r.mu.Unlock()
 		return errors.New("这次审批已经失效或正在提交，请刷新后重试")
+	}
+	if entry.once && decision.AlwaysAllow {
+		r.mu.Unlock()
+		return errors.New("此次操作只能授权一次，请重新选择")
 	}
 	entry.resolving = true
 	r.mu.Unlock()

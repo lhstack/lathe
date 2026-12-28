@@ -36,6 +36,8 @@ ReasoningLevels Protocols ProtocolReasoningLevels ReasoningLevelsForProtocol App
 SessionUsage UsageTotals UsageBySession WorkDir GetSettings SaveSettings ShellCatalog RuntimeInfo BrowseDir WorkspaceFilePaths ReadWorkspaceFile
 GetDefaultSessionModel SaveDefaultSessionModel
 SaveDefaultPolishModel SaveSessionPreferences BrowseRuleFiles ContextBreakdown SystemPromptPreview ComposerDraft SaveComposerDraft PolishDraft
+ControlChat StopControlReasoning ControlStatus RequestControlCommand ControlPolishModel PolishControlDraft
+ControlProgress
 DesktopDirectory
 SetExtensionPreference ResetProjectOverrides
 ReadWorkspaceBinary BrowseDirectories CreateDirectory DeleteWorkspace RenameWorkspace MoveWorkspace DownloadWorkspace DownloadPreviewWorkspace WorkspacePathInfo CreateWorkspaceFile CreateWorkspaceDirectory SaveWorkspaceText SessionTodos
@@ -47,11 +49,17 @@ const webAttachmentRequestBytes = 320 << 20
 
 func webRPCBodyLimit(method string) int64 {
 	switch method {
+	case "ControlChat":
+		return (2 << 20) + (chat.MaxControlAudioBytes+chat.MaxControlFileBytes+2)/3*4
+	case "StopControlReasoning", "ControlPolishModel", "ControlProgress":
+		return 1 << 10
+	case "RequestControlCommand":
+		return 2 << 20
 	case "GenerationSettings", "SaveGenerationProvider", "SaveGenerationModel", "DeleteGenerationEntry", "SaveGenerationSelection",
 		"ProbeGenerationModels", "ImportGenerationModels", "DeleteGenerationPresets", "RestoreGenerationPresets":
 		return 256 << 10
 	case "SendMessage", "SendTrackedMessage", "SendTrackedMessageWithOptions",
-		"SendQueuedMessage", "SendTrackedQueuedMessage", "EditQueuedMessage", "SaveComposerDraft", "PolishDraft", "StartSubagentDebug":
+		"SendQueuedMessage", "SendTrackedQueuedMessage", "EditQueuedMessage", "SaveComposerDraft", "PolishDraft", "PolishControlDraft", "StartSubagentDebug":
 		return webAttachmentRequestBytes
 	case "ImportPrompts":
 		return chat.PromptFileMaxBytes*6 + 1024
@@ -81,11 +89,11 @@ func webRPC(app *App) http.HandlerFunc {
 		}
 		limit := webRPCBodyLimit(name)
 		rejectBody := func() {
-			http.Error(w, fmt.Sprintf("请求读取失败或超过 %d MiB", limit>>20), http.StatusRequestEntityTooLarge)
 			if limit < 1<<20 {
 				http.Error(w, fmt.Sprintf("请求读取失败或超过 %d KiB", limit>>10), http.StatusRequestEntityTooLarge)
 				return
 			}
+			http.Error(w, fmt.Sprintf("请求读取失败或超过 %d MiB", limit>>20), http.StatusRequestEntityTooLarge)
 		}
 		if r.ContentLength > limit {
 			rejectBody()
@@ -110,6 +118,16 @@ func webRPC(app *App) http.HandlerFunc {
 				return
 			}
 			args[i] = dest.Elem()
+		}
+		// 主控推理可能长时间等待，Web 断开时取消这一条请求，不影响其他页面和会话。
+		if name == "ControlChat" {
+			method = reflect.ValueOf(func(in chat.ControlRequest) (chat.ControlReply, error) {
+				return app.controlChat(r.Context(), in)
+			})
+		} else if name == "PolishControlDraft" {
+			method = reflect.ValueOf(func(in chat.PolishRequest) ([]string, error) {
+				return app.polishControlDraft(r.Context(), in)
+			})
 		}
 		values := method.Call(args)
 		if last := values[len(values)-1]; last.Type() == reflect.TypeFor[error]() {

@@ -22,6 +22,7 @@
         reasoningLevels: ['none', 'minimal', 'low', 'medium', 'high'],
       }
       if (new URLSearchParams(location.search).has('webSearch')) model.capabilities += ',web_search'
+      if (new URLSearchParams(location.search).has('controlAudio')) model.capabilities += ',audio'
       let providers = [{
         id: 'provider-1', name: 'E2E Provider', baseURL: 'https://api.example.test/v1',
         protocol: 'openai-chat', hasAPIKey: true, apiKeyPreview: 'sk-e••••1234', models: [model],
@@ -189,6 +190,15 @@
         { path: '/data/AGENTS.md', kind: 'global', enabled: true }, { path: runtimeInfo.agentsMDPath, kind: 'project', enabled: true },
       ] }
       const handlers = {
+        ControlStatus: async () => ({ tasks: [], approvals: [], asks: [], running: 0, queued: 0, queuedBySession: {} }),
+        ControlMicrophoneInfo: async () => ({ platform: 'windows', native: false }),
+        ConfirmMicrophoneAccess: async () => true,
+        OpenMicrophoneSettings: async () => {},
+        ControlVoiceInfo: async () => ({ native: false, onDevice: false }),
+        ControlProgress: async () => null,
+        ControlPolishModel: async () => polishDefault,
+        PolishControlDraft: async req => Array.from({ length: 5 }, (_, i) => `主控候选${i + 1} ${req.text} ${req.extra}`.trim()),
+        ControlChat: async ({ text }) => ({ text: `主控回答：${text}` }),
         ListProviders: async () => providers,
         NativeToolRules: async () => [
           ...['openai-chat', 'openai-responses', 'anthropic', 'gemini'].map(protocol => ({ protocol, tools: ['web_search'] })),
@@ -449,6 +459,10 @@
         handlers.ReadWorkspaceBinary = async () => ({ path, version: '1:68', mimeType, dataUrl: `data:${mimeType};base64,${media}`, truncated: false })
         handlers.DownloadWorkspace = async () => ({ name: 'fixture.png', mimeType: 'image/png', data })
       }
+      if (new URLSearchParams(location.search).has('noModels')) {
+        providers = []
+        sessions.length = 0
+      }
       const webMode = new URLSearchParams(window.location.search).get('transport') === 'web'
       window.__e2eHandlers = handlers
       if (webMode) {
@@ -482,7 +496,8 @@
           const listeners = eventHandlers.get(name) ?? []
           listeners.push(handler)
           eventHandlers.set(name, listeners)
-          return () => eventHandlers.set(name, listeners.filter((listener) => listener !== handler))
+          // 同名订阅依次卸载时必须基于最新列表，否则会恢复已经移除的回调。
+          return () => eventHandlers.set(name, (eventHandlers.get(name) ?? []).filter((listener) => listener !== handler))
         }, EventsOff: () => {} }
       }
       window.runtime ??= { EventsOn: () => () => {}, EventsOff: () => {} }

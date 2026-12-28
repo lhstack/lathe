@@ -1,13 +1,11 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { Input, App as AntApp, Drawer, Segmented, Tooltip } from 'antd'
+import { App as AntApp, Drawer, Segmented, Tooltip } from 'antd'
 import {
   ArrowDownOutlined,
-  ArrowUpOutlined,
   BulbOutlined,
   ClearOutlined,
   ExportOutlined,
   FolderOutlined,
-  PictureOutlined,
   PlusOutlined,
   RedoOutlined,
   LoadingOutlined,
@@ -86,7 +84,7 @@ import ComposerCompletion, {
 import TodoPanel from '../components/TodoPanel'
 import { actionError, humanizeError } from '../lib/errors'
 import { draftToAttachment } from '../lib/images'
-import { DraftAttachments } from '../components/AttachmentPreview'
+import MessageComposer, { ComposerSendButton } from '../components/MessageComposer'
 import { useAttachmentInput } from '../components/useAttachmentInput'
 import { useComposerDraft } from '../components/useComposerDraft'
 import PolishButton from '../components/PolishButton'
@@ -340,9 +338,6 @@ export default function ChatPanel({
   // 模型弹层：斜杠命令直接把它打开并高亮对应分区。
   const [pickerOpen, setPickerOpen] = useState(false)
   const [pickerFocus, setPickerFocus] = useState<PickerSection | undefined>(undefined)
-  // 待发送的附件草稿：已读成 data URL，随消息一起送后端落盘。
-  // 文件选择与粘贴使用同一套草稿校验。
-  const fileInputRef = useRef<HTMLInputElement | null>(null)
   const { message, modal } = AntApp.useApp()
 
   const sessionId = session.id
@@ -2124,141 +2119,64 @@ export default function ChatPanel({
               onClose={() => setCompletion(null)}
             />
           ) : null}
-          <div className="composer" {...dropTarget(composer.ready)}>
-            {composer.ready && <DraftAttachments drafts={drafts} onRemove={removeDraft} />}
-            <Input.TextArea
-              readOnly={!composer.ready}
-              ref={(node) => {
-                inputRef.current = node?.resizableTextArea?.textArea ?? null
-              }}
-              value={input}
-              onChange={(e) => {
-                setInput(e.target.value)
-                const caret = e.target.selectionStart ?? e.target.value.length
-                setCompletion(detectCompletion(e.target.value, caret, completion))
-              }}
-              onBlur={() => { setCompletion(null); void composer.flush() }}
-              onSelect={(e) => {
-                if (!completion) return
-                const { selectionStart, selectionEnd } = e.currentTarget
-                if (selectionStart !== selectionEnd || selectionStart !== completionRange(completion)[1]) {
-                  setCompletion(null)
-                }
-              }}
-              placeholder="发消息，/ 命令，@ 引用文件，可粘贴图片、音视频和其他文件"
-              autoSize={{ minRows: 1, maxRows: 10 }}
-              variant="borderless"
-              style={{ padding: 0, background: 'transparent', fontSize: 14 }}
-              onPaste={composer.ready ? importFiles : undefined}
-              onKeyDown={(e) => {
-                if (e.nativeEvent.isComposing || e.keyCode === 229 || e.shiftKey) return
-                if (e.key === 'Enter' && e.repeat) {
-                  e.preventDefault()
-                  return
-                }
-                if (e.key === 'Enter' && e.altKey) return
-                const steer = e.key === 'Enter' && (e.metaKey || e.ctrlKey)
-                if (!steer && completionRef.current?.handleKey(e.key)) {
-                  e.preventDefault()
-                  e.stopPropagation()
-                  return
-                }
-                if (e.key === 'Enter') {
-                  e.preventDefault()
-                  e.stopPropagation()
-                  setCompletion(null)
-                  void handleSend(steer)
-                }
-              }}
-            />
-            <div className="composer-bar">
-              <span className="composer-hint">
-                {running
-                  ? pending > 0
-                    ? `正在执行 · 已排队 ${pending} 条 · ⌘/Ctrl+Enter 引导`
-                    : 'Enter 排队 · ⌘/Ctrl+Enter 引导'
-                  : 'Shift+Enter 换行 · / 命令 · @ 文件 · 可粘贴或拖入附件'}
-              </span>
-              <div className="composer-actions">
-                <NativeToolsButton key={session.modelId} available={availableTools} enabled={enabledTools}
-                  saving={pendingTools !== undefined} running={running}
-                  deepSeek={activeProvider?.protocol === 'deepseek-responses'}
-                  reasoning={session.reasoning || activeModel?.reasoning || ''}
-                  onChange={tools => onNativeToolsChange(session, tools)} />
-                <input
-                  ref={fileInputRef}
-                  type="file"
-                  disabled={!composer.ready}
-                  multiple
-                  style={{ display: 'none' }}
-                  onChange={(event) => {
-                    const files = Array.from(event.target.files ?? [])
-                    // 清空 value：同一个文件连续选两次也要能触发 change。
-                    event.target.value = ''
-                    void importFiles(files)
-                  }}
-                />
-                {!running ? (
-                  <Tooltip title="添加附件">
-                    <button
-                      type="button"
-                      className="composer-icon-btn"
-                      aria-label="添加附件"
-                      disabled={!composer.ready}
-                      onClick={() => fileInputRef.current?.click()}
-                    >
-                      <PictureOutlined />
-                    </button>
-                  </Tooltip>
-                ) : null}
-                {!running && asks.some(item => item.restored) && (
-                  <button type="button" className="stop-btn" onClick={handleStop}><StopOutlined /> 取消问答</button>
-                )}
-                {!running && canRegenerate ? (
-                  <Tooltip title="重新生成上一轮回答">
-                    <button
-                      type="button"
-                      className="composer-icon-btn"
-                      onClick={() => void handleRegenerate()}
-                    >
-                      <RedoOutlined />
-                    </button>
-                  </Tooltip>
-                ) : null}
-                {composer.ready && polishModel && <PolishButton key={polishModel.id} sessionId={sessionId} modelId={polishModel.id}
-                  modelLabel={polishModel.label || polishModel.name} text={input} files={drafts} reading={readingAttachments}
-                  apply={(next, attachments) => { composer.replace(next, attachments); setCompletion(null); inputRef.current?.focus() }} />}
-                {running ? (
-                  <>
-                    <Tooltip title="排到队尾：当前回合结束后依次发送">
-                      <button
-                        type="button"
-                        className="stop-btn"
-                        disabled={!hasDraft}
-                        onClick={() => void handleSend()}
-                      >
-                        <PlusOutlined /> 排队
-                      </button>
-                    </Tooltip>
-                    <button type="button" className="stop-btn" onClick={handleStop}>
-                      <StopOutlined /> 停止
-                    </button>
-                  </>
-                ) : (
-                  <Tooltip title="发送 (Enter)">
-                    <button
-                      type="button"
-                      className="send-btn"
-                      disabled={!canSend}
-                      onClick={() => void handleSend()}
-                    >
-                      <ArrowUpOutlined />
-                    </button>
-                  </Tooltip>
-                )}
-              </div>
-            </div>
-          </div>
+          <MessageComposer
+            inputRef={inputRef}
+            readOnly={!composer.ready}
+            drafts={composer.ready ? drafts : []}
+            onRemove={removeDraft}
+            dropHandlers={dropTarget(composer.ready)}
+            importFiles={composer.ready ? importFiles : undefined}
+            hideAttachment={running}
+            value={input}
+            onChange={e => {
+              setInput(e.target.value)
+              const caret = e.target.selectionStart ?? e.target.value.length
+              setCompletion(detectCompletion(e.target.value, caret, completion))
+            }}
+            onBlur={() => { setCompletion(null); void composer.flush() }}
+            onSelect={e => {
+              if (!completion) return
+              const { selectionStart, selectionEnd } = e.currentTarget
+              if (selectionStart !== selectionEnd || selectionStart !== completionRange(completion)[1]) {
+                setCompletion(null)
+              }
+            }}
+            placeholder="发消息，/ 命令，@ 引用文件，可粘贴图片、音视频和其他文件"
+            onCompletionKey={key => completionRef.current?.handleKey(key)}
+            onEnter={steer => { setCompletion(null); void handleSend(steer) }}
+            hint={running
+              ? pending > 0
+                ? `正在执行 · 已排队 ${pending} 条 · ⌘/Ctrl+Enter 引导`
+                : 'Enter 排队 · ⌘/Ctrl+Enter 引导'
+              : 'Shift+Enter 换行 · / 命令 · @ 文件 · 可粘贴或拖入附件'}
+            tools={<NativeToolsButton key={session.modelId} available={availableTools} enabled={enabledTools}
+              saving={pendingTools !== undefined} running={running}
+              deepSeek={activeProvider?.protocol === 'deepseek-responses'}
+              reasoning={session.reasoning || activeModel?.reasoning || ''}
+              onChange={tools => onNativeToolsChange(session, tools)} />}
+          >
+            {!running && asks.some(item => item.restored) && (
+              <button type="button" className="stop-btn" onClick={handleStop}><StopOutlined /> 取消问答</button>
+            )}
+            {!running && canRegenerate && <Tooltip title="重新生成上一轮回答">
+              <button type="button" className="composer-icon-btn" onClick={() => void handleRegenerate()}>
+                <RedoOutlined />
+              </button>
+            </Tooltip>}
+            {composer.ready && polishModel && <PolishButton key={polishModel.id} sessionId={sessionId} modelId={polishModel.id}
+              modelLabel={polishModel.label || polishModel.name} text={input} files={drafts} reading={readingAttachments}
+              apply={(next, attachments) => { composer.replace(next, attachments); setCompletion(null); inputRef.current?.focus() }} />}
+            {running ? <>
+              <Tooltip title="排到队尾：当前回合结束后依次发送">
+                <button type="button" className="stop-btn" disabled={!hasDraft} onClick={() => void handleSend()}>
+                  <PlusOutlined /> 排队
+                </button>
+              </Tooltip>
+              <button type="button" className="stop-btn" onClick={handleStop}>
+                <StopOutlined /> 停止
+              </button>
+            </> : <ComposerSendButton disabled={!canSend} onClick={() => void handleSend()} />}
+          </MessageComposer>
       </div>
 
       <Drawer

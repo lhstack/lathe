@@ -66,7 +66,10 @@ type Emitter interface {
 
 // Service 是对话用例的入口。
 type Service struct {
-	draftLocks       sync.Map // sessionID -> *sync.Mutex, serializes draft file replacement and cleanup
+	controlBash      *controlBashWindow          // 仅桌面窗口授权，受 mu 保护，不属于项目会话。
+	controlClocks    map[string]*controlClock    // 主控持久化推理按本轮随机标识隔离，受 mu 保护。
+	controlProgress  map[string]*controlProgress // 仅本轮存活，不进入会话或公共事件。
+	draftLocks       sync.Map                    // sessionID -> *sync.Mutex, serializes draft file replacement and cleanup
 	cacheComparisons provider.CacheComparisons
 	promptSnapshots  promptSnapshotCache
 	store            *store.Store
@@ -177,8 +180,13 @@ func (s *Service) Close() {
 		return
 	}
 	s.asker.shutdown()
+	s.DisableControlBash("")
 	s.mu.Lock()
 	var runs []<-chan struct{}
+	for _, clock := range s.controlClocks {
+		clock.cancel(context.Canceled)
+		runs = append(runs, clock.done)
+	}
 	for _, run := range s.sessions {
 		run.stopped = true
 		if run.cancel != nil {
@@ -2228,6 +2236,7 @@ func (s *Service) run(
 		}
 		s.mu.Unlock()
 		s.emitter.Emit(events.NameAgentDone, events.Done{
+			TaskTurn:      input.Role == store.RoleTask,
 			Persistent:    persistent,
 			Searches:      records,
 			QueueRevision: revision, SessionID: sessionID, UserSeq: userSeq,
@@ -4024,6 +4033,12 @@ func (s *Service) emitError(sessionID string, err error) {
 		Message:   err.Error(),
 	})
 
+}
+
+// LogMicrophoneDiagnostic 仅供桌面宿主复用当前数据目录的诊断日志，不是前端绑定。
+func (s *Service) LogMicrophoneDiagnostic(entry reqlog.DiagnosticEntry) {
+	entry.Kind = "microphone"
+	s.recorder.WriteDiagnostic(entry)
 }
 
 // logCommandDiagnostic 只记录命令的阶段、状态和关联标识，不接收命令正文、

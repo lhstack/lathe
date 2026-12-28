@@ -36,6 +36,9 @@ func (s *Service) generatePolish(ctx context.Context, trace *polishTrace, creds 
 		if !provider.OutputSchemaUnsupported(err) {
 			return nil, fmt.Errorf("润色请求失败：%w", err)
 		}
+		if creds.SingleUpload {
+			return nil, errors.New("[POLISH_SCHEMA_INVALID] 接口不支持原生结构化输出，附件未自动重发")
+		}
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -78,7 +81,14 @@ func (s *Service) requestPolish(ctx context.Context, trace *polishTrace, creds p
 		return nil, errPolishWindow
 	}
 	trace.entry.Stage = "initialize"
-	cm, err := s.newSessionModel(ctx, creds, trace.entry.SessionID, "polish")
+	var cm model.ToolCallingChatModel
+	var err error
+	if trace.entry.SessionID == "" {
+		// 主控不使用项目缓存、设备标识和请求正文日志。
+		cm, err = provider.NewChatModel(ctx, creds)
+	} else {
+		cm, err = s.newSessionModel(ctx, creds, trace.entry.SessionID, "polish")
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -87,6 +97,9 @@ func (s *Service) requestPolish(ctx context.Context, trace *polishTrace, creds p
 	out, err := cm.Generate(ctx, input, options...)
 	if errors.Is(err, provider.ErrOutputLimit) || errors.Is(err, provider.ErrResponsesOutputLimit) {
 		return nil, polishTruncated{cause: err}
+	}
+	if err != nil && trace.entry.SessionID == "" && (tool != nil || !provider.OutputSchemaUnsupported(err)) {
+		return nil, errors.New("请检查全局润色模型、网络和供应商设置")
 	}
 	return out, err
 }

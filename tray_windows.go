@@ -20,6 +20,8 @@ import (
 	goruntime "runtime"
 	"sync"
 
+	"lathe/internal/events"
+
 	"fyne.io/systray"
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 )
@@ -146,6 +148,8 @@ func (t *tray) hideWindow() {
 	if ctx == nil {
 		return
 	}
+	// WebView 隐藏时可能先暂停页面，先通知主控释放正在使用的麦克风。
+	runtime.EventsEmit(ctx, events.NameControlWindowHidden)
 	runtime.WindowHide(ctx)
 }
 

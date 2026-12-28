@@ -312,6 +312,7 @@ export function formatRelativeTime(timestamp: number): string {
 
 /** 主导航视图。 */
 export type ViewKey =
+  | 'control'
   | 'chat'
   | 'providers'
   | 'model-catalog'
@@ -326,6 +327,7 @@ export type ViewKey =
 
 /** 导航项文案。 */
 export const VIEW_LABELS: Record<ViewKey, string> = {
+  control: '主控中心',
   chat: '对话',
   providers: '供应商',
   'model-catalog': '模型能力库',

@@ -66,7 +66,7 @@ export default function InlineApproval({ request, onDecide }: Props) {
       </div>
 
       <div className="approval-inline-actions">
-        <Tooltip title={request.subagentName ? '仅在本会话内允许此子代理使用该工具，不影响主助手或其他子代理' : '本会话内不再询问该工具'}>
+        {!request.once && <Tooltip title={request.subagentName ? '仅在本会话内允许此子代理使用该工具，不影响主助手或其他子代理' : '本会话内不再询问该工具'}>
           <button
             type="button"
             className="btn-ghost"
@@ -74,7 +74,7 @@ export default function InlineApproval({ request, onDecide }: Props) {
           >
             本会话总是允许
           </button>
-        </Tooltip>
+        </Tooltip>}
         <button
           type="button"
           className="btn-ghost"

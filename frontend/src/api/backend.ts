@@ -4,6 +4,7 @@ import { isWeb, webApp } from './web'
 //
 // 字段名与 Go 侧 json tag 一一对应。
 
+import type { ToolCallView } from '../types/chat'
 import type { ApprovalPayload, AskPayload, CompactingPayload, PersistentReasoning, QueuedItem, RetryPayload, SearchPayload, SearchRecord, SteeringTarget, SubagentPayload, SubagentRun, TaskNotice } from './events'
 
 export interface FileSystemEntry {
@@ -420,6 +421,72 @@ export interface SystemPromptView {
   snapshotId?: string
 }
 export interface DraftChange { text: string; revision: string; files: AttachmentInput[]; replaceFiles: boolean }
+export interface ControlMicrophoneInfo { platform: string; native: boolean; issue?: string }
+export interface ControlVoiceInfo { native: boolean; onDevice: boolean; issue?: string }
+export type ListeningSource = 'local' | 'whisper' | 'direct'
+export type ListeningAction = 'read' | 'cut' | 'discard' | 'mute' | 'resume'
+export interface ControlVoiceState {
+  id: number
+  phase: 'authorizing' | 'starting' | 'restarting' | 'listening' | 'transcribing' | 'finished' | 'error'
+  level?: number
+  activeMs?: number
+  processing?: boolean
+  full?: boolean
+  wav?: string
+  text?: string
+  issue?: string
+}
+export interface ControlTurn { question: string; answer: string }
+export interface ControlAudioTarget {
+  providerId: string
+  providerName: string
+  modelName: string
+  protocol: string
+  baseURL: string
+}
+export interface ControlRequest {
+  modelId: string
+  reasoning?: string
+  runId?: string
+  progressId: string
+  nativeTools?: NativeTool[]
+  text: string
+  history: ControlTurn[]
+  audio?: ControlAudioTarget & { mimeType: 'audio/wav'; base64Data: string }
+  files?: AttachmentInput[]
+}
+export interface ControlBashGrant { id: string; workDir: string; shell: string }
+export interface ControlReference { ref: string; sessionId: string; task?: ControlTask }
+export interface ControlProgress {
+  revision: number
+  text?: string
+  reasoning?: string
+  tools?: ToolCallView[]
+  searches?: SearchRecord[]
+  limited?: boolean
+}
+export interface ControlReply {
+  progress?: ControlProgress
+  failure?: string
+  stopped?: boolean
+  text: string
+  proposal?: string
+  targetRef?: string
+  references?: ControlReference[]
+  queries?: string[]
+  bashRevoked?: boolean
+}
+export interface ControlTask { sessionId: string; kind: 'command' | 'subagent'; id: string; startedAt: number }
+export interface ControlApproval { sessionId: string; requestId: string; toolName: string }
+export interface ControlSnapshot {
+  tasks: ControlTask[]
+  approvals: ControlApproval[]
+  asks: { sessionId: string; requestId: string }[]
+  queued: number
+  queuedBySession: Record<string, number>
+  running: number
+}
+
 export interface PolishRequest { modelId: string; text: string; extra: string; files: AttachmentInput[]; useFunction?: boolean }
 export interface SubagentDebugRequest { agentId: string; prompt: string; files: AttachmentInput[] }
 
@@ -885,6 +952,27 @@ declare global {
           ComposerDraft(id: string): Promise<ComposerDraft>
           SaveComposerDraft(id: string, draft: DraftChange): Promise<string>
           PolishDraft(id: string, request: PolishRequest): Promise<string[]>
+          ControlMicrophoneInfo(): Promise<ControlMicrophoneInfo>
+          ConfirmMicrophoneAccess(): Promise<boolean>
+          OpenMicrophoneSettings(): Promise<void>
+          StartControlRecording(): Promise<ControlVoiceState>
+          StartControlListening(source: ListeningSource, lang: string): Promise<ControlVoiceState>
+          ReadControlListening(id: number, action: ListeningAction): Promise<ControlVoiceState>
+          ControlVoiceInfo(lang: string): Promise<ControlVoiceInfo>
+          StartControlVoice(lang: string): Promise<ControlVoiceState>
+          PollControlVoice(id: number): Promise<ControlVoiceState>
+          FinishControlVoice(id: number): Promise<ControlVoiceState>
+          CancelControlVoice(id: number): Promise<void>
+          ControlPolishModel(): Promise<string>
+          PolishControlDraft(request: PolishRequest): Promise<string[]>
+          ControlProgress(id: string, after: number): Promise<ControlProgress | null>
+          ControlChat(request: ControlRequest): Promise<ControlReply>
+          StopControlReasoning(runId: string): Promise<void>
+          EnableControlBash(modelId: string): Promise<ControlBashGrant>
+          DisableControlBash(grant: string): Promise<void>
+          ControlChatWithBash(grant: string, request: ControlRequest): Promise<ControlReply>
+          ControlStatus(): Promise<ControlSnapshot>
+          RequestControlCommand(sessionId: string, command: string): Promise<boolean>
 
           // 重新生成与内容检索
           RegenerateMessage(sessionId: string): Promise<void>
@@ -1261,6 +1349,27 @@ export const backend = {
   composerDraft: (id: string) => app().ComposerDraft(id),
   saveComposerDraft: (id: string, draft: DraftChange) => app().SaveComposerDraft(id, draft),
   polishDraft: (id: string, request: PolishRequest) => app().PolishDraft(id, request),
+  controlMicrophoneInfo: () => app().ControlMicrophoneInfo(),
+  confirmMicrophoneAccess: () => app().ConfirmMicrophoneAccess(),
+  openMicrophoneSettings: () => app().OpenMicrophoneSettings(),
+  startControlRecording: () => app().StartControlRecording(),
+  startControlListening: (source: ListeningSource, lang: string) => app().StartControlListening(source, lang),
+  readControlListening: (id: number, action: ListeningAction) => app().ReadControlListening(id, action),
+  controlVoiceInfo: (lang: string) => app().ControlVoiceInfo(lang),
+  startControlVoice: (lang: string) => app().StartControlVoice(lang),
+  pollControlVoice: (id: number) => app().PollControlVoice(id),
+  finishControlVoice: (id: number) => app().FinishControlVoice(id),
+  cancelControlVoice: (id: number) => app().CancelControlVoice(id),
+  controlPolishModel: () => app().ControlPolishModel(),
+  polishControlDraft: (request: PolishRequest) => app().PolishControlDraft(request),
+  controlProgress: (id: string, after: number) => app().ControlProgress(id, after),
+  controlChat: (request: ControlRequest) => app().ControlChat(request),
+  stopControlReasoning: (runId: string) => app().StopControlReasoning(runId),
+  enableControlBash: (modelId: string) => app().EnableControlBash(modelId),
+  disableControlBash: (grant: string) => app().DisableControlBash(grant),
+  controlChatWithBash: (grant: string, request: ControlRequest) => app().ControlChatWithBash(grant, request),
+  controlStatus: () => app().ControlStatus(),
+  requestControlCommand: (sessionId: string, command: string) => app().RequestControlCommand(sessionId, command),
 
   setMessageFeedback: (messageId: string, feedback: string) =>
     app().SetMessageFeedback(messageId, feedback),

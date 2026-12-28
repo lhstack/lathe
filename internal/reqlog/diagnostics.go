@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-// DiagnosticEntry 是模型请求与命令执行的安全诊断白名单。
+// DiagnosticEntry 是模型请求、命令执行和原生麦克风的安全诊断白名单。
 //
 // 这里只允许关联标识、阶段、状态、耗时和错误分类等短字段，禁止放入
 // 命令正文、命令输出、请求/响应正文、工具参数或附件内容。
@@ -38,6 +38,18 @@ type DiagnosticEntry struct {
 
 	TreeAttached *bool  `json:"treeAttached,omitempty"`
 	ErrorCode    string `json:"errorCode,omitempty"`
+
+	CaptureMode string            `json:"captureMode,omitempty"`
+	SystemCode  int64             `json:"systemCode,omitempty"`
+	InputFormat *MicrophoneFormat `json:"inputFormat,omitempty"`
+}
+
+// 格式未就绪时 0 也是诊断依据；不包含设备名称和标识。
+type MicrophoneFormat struct {
+	HardwareHz       float64 `json:"hardwareHz"`
+	HardwareChannels uint32  `json:"hardwareChannels"`
+	EngineHz         float64 `json:"engineHz"`
+	EngineChannels   uint32  `json:"engineChannels"`
 }
 
 // WriteDiagnostic 追加一条脱敏后的执行诊断记录。

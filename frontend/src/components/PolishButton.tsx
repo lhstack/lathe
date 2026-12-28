@@ -8,7 +8,7 @@ import { DraftAttachments } from './AttachmentPreview'
 import { useAttachmentInput } from './useAttachmentInput'
 
 interface Props {
-  sessionId: string
+  sessionId: string | null // null 仅用于主控，禁止读取项目会话。
   modelId: string
   modelLabel: string
   text: string
@@ -32,6 +32,7 @@ export default function PolishButton({ sessionId, modelId, modelLabel, text, fil
   const request = useRef(0)
   const chooser = useRef<HTMLInputElement>(null)
   const original = useRef({ text, files })
+  const control = sessionId === null
   const { importFiles, readingAttachments, dropTarget } = useAttachmentInput(`${sessionId}:${open}`, setAdded)
   useEffect(() => () => { request.current++ }, [])
   const changed = original.current.text !== text || original.current.files !== files
@@ -42,10 +43,11 @@ export default function PolishButton({ sessionId, modelId, modelLabel, text, fil
     original.current = { text, files }
     setLoading(true); setError(null); setItems([]); setOpen(true)
     try {
-      const candidates = await backend.polishDraft(sessionId, {
+      const input = {
         modelId, text, extra, files: [...files, ...added].map(f => ({ name: f.name, mimeType: f.mimeType, base64Data: f.dataUrl })),
         ...(useFunction ? { useFunction: true } : {}),
-      })
+      }
+      const candidates = await (control ? backend.polishControlDraft(input) : backend.polishDraft(sessionId, input))
       if (request.current !== version) return
       if (!Array.isArray(candidates) || candidates.length !== 5) throw new Error('润色结果数量不正确，需要五个不同的非空版本，请重新生成')
       if (candidates.some(v => typeof v !== 'string')) throw new Error('润色结果中有版本不是字符串，请重新生成')
@@ -72,7 +74,7 @@ export default function PolishButton({ sessionId, modelId, modelLabel, text, fil
     close()
   }
   return <>
-    <Tooltip title={`润色 · 将当前上下文、输入和附件发送给 ${modelLabel}`}>
+    <Tooltip title={control ? `润色 · 仅将草稿和附件发送给全局润色模型 ${modelLabel}` : `润色 · 将当前上下文、输入和附件发送给 ${modelLabel}`}>
       <button type="button" className="composer-icon-btn polish-button" aria-label="润色" disabled={loading || (!text.trim() && !files.length)} onClick={() => void generate()}>
         <ThunderboltOutlined /><span>润色</span>
       </button>
@@ -83,9 +85,9 @@ export default function PolishButton({ sessionId, modelId, modelLabel, text, fil
         <Button icon={<ReloadOutlined />} loading={loading} onClick={() => void generate()}>重新生成</Button>
         <Button type="primary" disabled={!items.length || loading || changed} onClick={() => files.length ? setConfirm(true) : choose(false)}>使用此版本</Button>
       </div>}>
-      <div className="feature-hint">{modelLabel} · 结合会话上下文、草稿和 {files.length} 个原附件生成，不会自动发送。</div>
+      <div className="feature-hint">{modelLabel} · {control ? '只用' : '结合会话上下文、'}草稿和 {files.length} 个原附件生成，{control && '不含主控历史或录音，'}不会自动发送。</div>
       {error && <Alert type="error" message={error.message} description={error.canRetryWithFunction && !changed && <>
-        <div className="feature-hint">点击重试会将会话上下文、草稿、补充要求和全部附件重新发送给 {modelLabel}，不会发送到对话。</div>
+        <div className="feature-hint">点击重试会将{!control && '会话上下文、'}草稿、补充要求和全部附件重新发送给 {modelLabel}，不会发送到对话。</div>
         <Button size="small" onClick={() => void generate(true)}>用函数模式重试</Button>
       </>} />}
       {changed && <Alert type="warning" message="原稿已变化，请重新生成。" />}

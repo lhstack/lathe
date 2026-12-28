@@ -132,9 +132,16 @@ const (
 )
 
 // Generate 非流式生成。
-func (m *Model) Generate(ctx context.Context, input []*schema.Message, _ ...model.Option) (*schema.Message, error) {
+func (m *Model) Generate(ctx context.Context, input []*schema.Message, opts ...model.Option) (*schema.Message, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	// 主控没有项目工具，不能沿用普通会话的 read/bash 测试脚本。
+	tools := model.GetCommonOptions(&model.Options{}, opts...).Tools
+	if len(tools) > 0 && tools[0] != nil && tools[0].Name == "control" {
+		msg := schema.AssistantMessage("（离线 Mock 模型）已收到主控消息，未执行任何操作。", nil)
+		msg.ResponseMeta = usageMeta(stageDone)
+		return msg, nil
 	}
 	// 本轮（最后一条用户消息之后）已经有工具结果时，进入收尾阶段。
 	if hasToolResultSinceUser(input) {

@@ -2,6 +2,7 @@
 
 import type { MessageAttachment, NativeTool } from './backend'
 
+export const EVENT_CONTROL_WINDOW_HIDDEN = 'control:window-hidden'
 export const EVENT_DELTA = 'agent:delta'
 export const EVENT_USER = 'agent:user'
 export const EVENT_COMMAND = 'agent:command'
@@ -170,6 +171,8 @@ export interface ToolPayload {
 }
 
 export interface DonePayload {
+  /** 后台结果自动续跑，不重复播报为用户对话。 */
+  taskTurn?: boolean
   persistent?: PersistentReasoning
   searches?: SearchRecord[]
   queueRevision: number
@@ -224,6 +227,7 @@ export interface ApprovalClosedPayload {
 }
 
 export interface ApprovalPayload {
+  once?: boolean
   sessionId: string
   subagentName?: string
   callId?: string

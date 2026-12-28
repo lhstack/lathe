@@ -3,10 +3,12 @@ package provider
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"strconv"
 	"sync"
+	"sync/atomic"
 
 	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/schema"
@@ -175,7 +177,32 @@ func modelHTTPClient(creds Credentials, search bool, base http.RoundTripper) *ht
 	if search {
 		base = searchTransport{protocol, base}
 	}
-	return &http.Client{Transport: cacheTransport{protocol: protocol, base: base}}
+	client := &http.Client{Transport: cacheTransport{protocol: protocol, base: base}}
+	if creds.SingleUpload {
+		client.Transport = &singleUploadTransport{base: client.Transport}
+		client.CheckRedirect = rejectUploadRedirect
+	}
+	return client
+}
+
+func rejectUploadRedirect(*http.Request, []*http.Request) error {
+	return http.ErrUseLastResponse
+}
+
+// 即使 SDK 内部决定重试，客户端也只能发出一次请求。
+type singleUploadTransport struct {
+	base http.RoundTripper
+	sent atomic.Bool
+}
+
+func (t *singleUploadTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if t.sent.Swap(true) {
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
+		return nil, errors.New("provider: refused to repeat private upload")
+	}
+	return t.base.RoundTrip(req)
 }
 
 func (t cacheTransport) RoundTrip(req *http.Request) (*http.Response, error) {

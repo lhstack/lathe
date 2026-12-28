@@ -104,6 +104,16 @@ func Tools(capabilities []string, opts Options) []agent.Tool {
 			out = append(out, audioTool(opts))
 		}
 	}
+	if opts.Workspace == nil && opts.Attachments != nil {
+		for i := range out {
+			t := &out[i]
+			t.Description = "按清单中的 path 读取本轮媒体文件，内容仅加入本轮上下文，工具返回读取状态。"
+			if t.Name == ToolReadVideo && opts.InspectVideo != nil {
+				t.Description = "按清单中的 path 读取本轮 MP4，临时上传到供应商并单独计费。用 focus 指定问题和时间范围，观察结果仅加入本轮上下文。"
+			}
+			t.Params.Properties.Set("path", &jsonschema.Schema{Type: "string", Description: "本轮清单中的媒体文件路径"})
+		}
+	}
 	return out
 }
 
@@ -230,6 +240,9 @@ func readMedia(
 
 	source, found := resolveMediaSource(path, opts)
 	if !found {
+		if opts.Workspace == nil && opts.Attachments != nil {
+			return "本轮清单中没有找到该媒体文件，请核对 path", nil
+		}
 		return missingMediaText(path, kind), nil
 	}
 	if !mimeMatches(kind, source.mimeType) {

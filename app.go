@@ -1490,6 +1490,83 @@ func (a *App) PolishDraft(id string, in chat.PolishRequest) ([]string, error) {
 	return s.PolishDraft(a.ctx, id, in)
 }
 
+func (a *App) ControlPolishModel() (string, error) {
+	s, err := a.chatService()
+	if err != nil {
+		return "", err
+	}
+	return s.DefaultPolishModel(a.ctx)
+}
+
+func (a *App) PolishControlDraft(in chat.PolishRequest) ([]string, error) {
+	return a.polishControlDraft(a.ctx, in)
+}
+
+func (a *App) polishControlDraft(ctx context.Context, in chat.PolishRequest) ([]string, error) {
+	s, err := a.chatService()
+	if err != nil {
+		return nil, err
+	}
+	return s.PolishControlDraft(ctx, in)
+}
+
+func (a *App) ControlChat(in chat.ControlRequest) (chat.ControlReply, error) {
+	return a.controlChat(a.ctx, in)
+}
+
+func (a *App) controlChat(ctx context.Context, in chat.ControlRequest) (chat.ControlReply, error) {
+	s, err := a.chatService()
+	if err != nil {
+		return chat.ControlReply{}, err
+	}
+	reply, err := s.ControlChat(ctx, in)
+	if ctx.Err() != nil {
+		return chat.ControlReply{}, ctx.Err()
+	}
+	return controlResponse(reply, err)
+}
+
+// Web/Wails 在返回 error 时会丢弃结果。已产生过程的失败以显式失败字段交付。
+func controlResponse(reply chat.ControlReply, err error) (chat.ControlReply, error) {
+	if err != nil && (reply.Progress != nil || reply.BashRevoked) {
+		reply.Failure = err.Error()
+		return reply, nil
+	}
+	return reply, err
+}
+
+func (a *App) ControlProgress(id string, after int) (*chat.ControlProgress, error) {
+	s, err := a.chatService()
+	if err != nil {
+		return nil, err
+	}
+	return s.ControlProgress(id, after), nil
+}
+
+func (a *App) StopControlReasoning(runID string) error {
+	s, err := a.chatService()
+	if err != nil {
+		return err
+	}
+	return s.StopControlReasoning(runID)
+}
+
+func (a *App) ControlStatus() (chat.ControlSnapshot, error) {
+	s, err := a.chatService()
+	if err != nil {
+		return chat.ControlSnapshot{}, err
+	}
+	return s.ControlStatus(a.ctx)
+}
+
+func (a *App) RequestControlCommand(sessionID, command string) (bool, error) {
+	s, err := a.chatService()
+	if err != nil {
+		return false, err
+	}
+	return s.RequestControlCommand(a.ctx, sessionID, command)
+}
+
 // ShellCatalog 返回当前平台可用的命令 shell 目录。
 //
 // 设置页据此渲染下拉：不可用项置灰并给出原因，配置项失效时

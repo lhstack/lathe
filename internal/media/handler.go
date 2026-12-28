@@ -42,14 +42,20 @@ func (h *InjectionHandler) BeforeModelRewriteState(
 		return ctx, state, nil
 	}
 
-	for _, msg := range state.Messages {
+	h.loader.Inject(state.Messages)
+	return ctx, state, nil
+}
+
+// Inject 按真实调用 ID 填充本次请求的工具消息；调用者决定消息的回放范围。
+func (l *Loader) Inject(messages []*schema.Message) {
+	for _, msg := range messages {
 		if msg == nil || msg.Role != schema.Tool {
 			continue
 		}
 		if msg.ToolCallID == "" || len(msg.UserInputMultiContent) > 0 {
 			continue
 		}
-		parts := h.loader.Peek(msg.ToolCallID)
+		parts := l.Peek(msg.ToolCallID)
 		if len(parts) == 0 {
 			continue
 		}
@@ -65,5 +71,4 @@ func (h *InjectionHandler) BeforeModelRewriteState(
 		msg.UserInputMultiContent = merged
 		msg.Content = ""
 	}
-	return ctx, state, nil
 }

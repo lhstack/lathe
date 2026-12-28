@@ -126,7 +126,7 @@ function RulesDialog({ id, info, initial, busy, cancel, save }: DialogProps<Rule
   </Modal>
 }
 
-function ToolsDialog({ names, initial, busy, cancel, save }: DialogProps<string> & { names: string[] }) {
+export function ToolsDialog({ names, initial, busy, cancel, save, target, children }: DialogProps<string> & { names: string[]; target?: string; children?: React.ReactNode }) {
   const [blocked, setBlocked] = useState(new Set(initial))
   const [query, setQuery] = useState('')
   const [batch, setBatch] = useState(false)
@@ -140,7 +140,9 @@ function ToolsDialog({ names, initial, busy, cancel, save }: DialogProps<string>
     setBlocked(next)
   }
   return <Modal title="系统工具管理" open centered className="feature-dialog" onOk={() => void save([...blocked])} confirmLoading={busy} onCancel={busy ? undefined : cancel} cancelButtonProps={{ disabled: busy }} closable={!busy} okText="保存" cancelText="取消">
+    {children}
     <fieldset className="session-extras" disabled={busy}>
+    {target && <p>仅修改会话「{target}」的系统工具。</p>}
     <p className="feature-hint">下一轮起关闭的工具不再注册。启用仍受模型能力、附件、子代理和审批条件限制；MCP 服务工具和联网另行配置。</p>
     <Input.Search placeholder="搜索名称或工具 ID" value={query} onChange={e => setQuery(e.target.value)} allowClear />
     <div className="tool-batch"><span>已开启 {enabledCount}/{names.length}</span>

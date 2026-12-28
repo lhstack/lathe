@@ -65,7 +65,8 @@ if [[ "$MODE" != web ]]; then
  iconutil -c icns "$iconset" -o "$ICON_ICNS"
 fi
 
-(cd "$SRC/frontend" && npm ci --offline --cache "${NPM_CONFIG_CACHE:-$HOME/.npm}")
+# 主控仅打包浏览器 WASM；避免 Node 依赖的安装脚本在 Linux 上额外联网拉取 CUDA。
+(cd "$SRC/frontend" && ONNXRUNTIME_NODE_INSTALL_CUDA=skip npm ci --offline --cache "${NPM_CONFIG_CACHE:-$HOME/.npm}")
 (cd "$SRC/frontend" && npm run build)
 
 build_web(){
@@ -138,6 +139,8 @@ EOF
 <key>CFBundleVersion</key><string>$VERSION</string>
 <key>LSMinimumSystemVersion</key><string>13.0</string>
 <key>NSHighResolutionCapable</key><true/>
+<key>NSMicrophoneUsageDescription</key><string>在主控中心点击麦克风后录制语音，按选择的方式在本机听写或确认后发送。</string>
+<key>NSSpeechRecognitionUsageDescription</key><string>仅在选择系统听写后，在本机将语音转换为可校对的文字。</string>
 </dict></plist>
 EOF
   chmod 755 "$app/Contents/MacOS/lathe"

@@ -92,4 +92,15 @@ func TestWebPolishFunctionRetry(t *testing.T) {
 			t.Fatalf("unexpected RPC output at step %d: %s", i, text)
 		}
 	}
+	body, err := json.Marshal([]any{input})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest(http.MethodPost, "/api/call/PolishControlDraft", bytes.NewReader(body))
+	r.SetPathValue("method", "PolishControlDraft")
+	out := httptest.NewRecorder()
+	rpc(out, r)
+	if out.Code != 200 || out.Body.String() != `["甲","乙","丙","丁","戊"]` || calls.Load() != 4 {
+		t.Fatalf("control polish: HTTP %d calls=%d", out.Code, calls.Load())
+	}
 }

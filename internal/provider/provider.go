@@ -63,6 +63,8 @@ type Credentials struct {
 	// WebSearch 仅在本轮主模型请求中启用，不从模型能力自动推导。
 	WebSearch bool
 	ReadURL   bool
+	// SingleUpload 仅用于一次性私密输入：单独的客户端，拒绝重定向、重发和请求日志。
+	SingleUpload bool
 	// PromptLogger 记录实际发给供应商的请求正文到独立的 prompts 日志。
 	// 只由宿主注入；未注入时不读取或保存请求正文。
 	PromptLogger    *reqlog.Logger
@@ -117,6 +119,9 @@ const MockModelName = mockmodel.Name
 
 // NewChatModel 构造一个支持工具调用、按推理级别配置的 ChatModel。
 func NewChatModel(ctx context.Context, creds Credentials) (model.ToolCallingChatModel, error) {
+	if creds.SingleUpload {
+		creds.PromptLogger = nil
+	}
 	cm, err := newProtocolModel(ctx, creds)
 	if err != nil {
 		return nil, err

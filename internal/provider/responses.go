@@ -49,9 +49,13 @@ func responseOptions(creds Credentials) []option.RequestOption {
 			base = config.DefaultDeepSeekBaseURL
 		}
 	}
+	client := http.DefaultClient
+	if creds.SingleUpload {
+		client = &http.Client{CheckRedirect: rejectUploadRedirect}
+	}
 	// 直接构造 service，不让环境变量中的组织、项目和凭据污染自定义网关。
 	opts := []option.RequestOption{option.WithBaseURL(base + "/"), option.WithAPIKey(creds.APIKey),
-		option.WithHTTPClient(http.DefaultClient), option.WithMaxRetries(0)}
+		option.WithHTTPClient(client), option.WithMaxRetries(0)}
 	// v4 仅为本机直连网关放行明文 HTTP，保留 SDK 的回环地址二次校验。
 	if strings.HasPrefix(strings.ToLower(base), "http://") && config.ValidateResponsesURL(base) == nil {
 		opts = append(opts, option.WithUnsafeAllowHTTP())

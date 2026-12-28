@@ -92,10 +92,7 @@ func Builtin(opts BuiltinOptions) []agent.Tool {
 			workDir = cwd
 		}
 	}
-	timeout := opts.CommandTimeout
-	if timeout <= 0 {
-		timeout = defaultCmdTime
-	}
+	opts.WorkDir = workDir
 	root := &workspace{root: workDir}
 
 	builtin := []agent.Tool{
@@ -104,12 +101,21 @@ func Builtin(opts BuiltinOptions) []agent.Tool {
 		editTool(root, opts.Snapshots, opts.SessionID),
 		globTool(root),
 		grepTool(root, opts.Snapshots, opts.SessionID),
-		bashToolWithDiagnostics(root, timeout, opts.ShellID, opts.SessionID, opts.TurnSeq, opts.OnCommandDiagnostic),
+		Bash(opts),
 	}
 	if opts.Todos != nil {
 		builtin = append(builtin, TodoTool(opts.Todos, opts.OnTodosChanged))
 	}
 	return builtin
+}
+
+// Bash 单独装配前台命令工具，不授予调用方其他工作区工具。
+func Bash(opts BuiltinOptions) agent.Tool {
+	timeout := opts.CommandTimeout
+	if timeout <= 0 {
+		timeout = defaultCmdTime
+	}
+	return bashToolWithDiagnostics(&workspace{root: opts.WorkDir}, timeout, opts.ShellID, opts.SessionID, opts.TurnSeq, opts.OnCommandDiagnostic)
 }
 
 // workspace 负责把用户给出的路径解析到工作区内，并阻止越界访问。
@@ -219,65 +225,84 @@ func withinScope(root, target string) bool {
 // 没有它，edit 就只能让模型复述原文（old_string），而一次缩进偏差
 // 就会让整次调用报废。
 func readTool(w *workspace, snapshots *hashline.Store, sessionID string) agent.Tool {
+	description := "读取文件内容；路径是目录时改为列出该目录的条目（目录名以 / 结尾）。" +
+		"文件输出是 `[path#TAG]` 头加逐行 `N:内容`，TAG 是整文件指纹，改文件时必须用它。" +
+		"可用 offset/limit 按行读取（行号从 1 开始，是文件里的绝对行号，offset 不会让行号重新编号）；" +
+		"超过上限会截断并在末尾标注。相对路径基于工作目录；" +
+		"只能读工作区内的路径，越界（含指向工作区外的符号链接）会被直接拒绝，" +
+		"需要读工作区外的内容请用 bash。"
+	return newReadTool(description, "文件或目录路径，相对路径基于工作目录", func(ctx context.Context, in readArgs) (string, error) {
+		// 省略 path 等同于工作目录根。
+		if strings.TrimSpace(in.Path) == "" {
+			in.Path = "."
+		}
+		path, err := w.resolve(in.Path)
+		if err != nil {
+			return "", err
+		}
+		info, err := os.Stat(path)
+		if err != nil {
+			return "", err
+		}
+		if info.IsDir() {
+			return listDirectory(ctx, path, in.Path)
+		}
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return "", err
+		}
+		if hashline.LooksBinary(raw) {
+			return "", fmt.Errorf("%s看起来是二进制内容，没有可读的文本", quotePath(in.Path))
+		}
+		return readWindow(in.Path, path, hashline.NormalizeFile(raw), in.Offset, in.Limit, snapshots, sessionID), nil
+	})
+}
+
+// ReadFiles 是只读文件集上的 read，不解析宿主路径，也不登记可编辑快照。
+func ReadFiles(files map[string][]byte) agent.Tool {
+	return newReadTool("按清单中的 path 读取本轮文本文件，返回 [path#TAG] 和带绝对行号的内容。可用 offset、limit 分页。", "清单中的文本文件路径", func(ctx context.Context, in readArgs) (string, error) {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		raw, ok := files[in.Path]
+		if !ok {
+			return "", errors.New("只能读取本轮清单中的文本文件，请核对 path")
+		}
+		return readWindow(in.Path, in.Path, hashline.NormalizeFile(raw), in.Offset, in.Limit, nil, ""), nil
+	})
+}
+
+type readArgs struct {
+	Path   string `json:"path"`
+	Offset int    `json:"offset"`
+	Limit  int    `json:"limit"`
+}
+
+func newReadTool(description, pathDesc string, read func(context.Context, readArgs) (string, error)) agent.Tool {
 	return agent.Tool{
-		Name: "read",
-		Description: "读取文件内容；路径是目录时改为列出该目录的条目（目录名以 / 结尾）。" +
-			"文件输出是 `[path#TAG]` 头加逐行 `N:内容`，TAG 是整文件指纹，改文件时必须用它。" +
-			"可用 offset/limit 按行读取（行号从 1 开始，是文件里的绝对行号，offset 不会让行号重新编号）；" +
-			"超过上限会截断并在末尾标注。相对路径基于工作目录；" +
-			"只能读工作区内的路径，越界（含指向工作区外的符号链接）会被直接拒绝，" +
-			"需要读工作区外的内容请用 bash。",
-		Policy: agent.PolicyRead,
-		Params: mustSchema(`{
+		Name:        "read",
+		Description: description,
+		Policy:      agent.PolicyRead,
+		Params: mustSchema(fmt.Sprintf(`{
 			"type": "object",
 			"properties": {
-				"path": {"type": "string", "description": "文件或目录路径，相对路径基于工作目录"},
+				"path": {"type": "string", "description": %q},
 				"offset": {"type": "integer", "description": "起始行号，从 1 开始；省略表示从头读"},
 				"limit": {"type": "integer", "description": "最多读取的行数；省略表示读到上限"}
 			},
 			"required": ["path"]
-		}`),
+		}`, pathDesc)),
 		Run: func(ctx context.Context, arguments string) (string, error) {
-			var in struct {
-				Path   string `json:"path"`
-				Offset int    `json:"offset"`
-				Limit  int    `json:"limit"`
-			}
+			var in readArgs
 			if strings.TrimSpace(arguments) != "" {
 				if err := decodeArgs(arguments, &in); err != nil {
 					return "", err
 				}
 			}
-			// 省略 path 等同于工作目录根：列目录时它是最常用的起点。
-			if strings.TrimSpace(in.Path) == "" {
-				in.Path = "."
-			}
-			path, err := w.resolve(in.Path)
-			if err != nil {
-				return "", err
-			}
-			info, err := os.Stat(path)
-			if err != nil {
-				return "", err
-			}
-			if info.IsDir() {
-				return listDirectory(ctx, path, in.Path)
-			}
-			if err := ctx.Err(); err != nil {
-				return "", err
-			}
-
-			raw, err := os.ReadFile(path)
-			if err != nil {
-				return "", err
-			}
-			// 二进制内容不给正文：把一段乱码塞进上下文只会浪费 token，
-			// 而模型会把它当作真实内容去引用。
-			if hashline.LooksBinary(raw) {
-				return "", fmt.Errorf("%s看起来是二进制内容，没有可读的文本", quotePath(in.Path))
-			}
-			file := hashline.NormalizeFile(raw)
-			return readWindow(in.Path, path, file, in.Offset, in.Limit, snapshots, sessionID), nil
+			return read(ctx, in)
 		},
 	}
 }
@@ -315,7 +340,7 @@ func readWindow(
 
 	var (
 		builder  strings.Builder
-		seen     = make(map[int]bool, limit)
+		seen     = make(map[int]bool, min(limit, total-start, maxReadBytes))
 		clipped  int
 		usedBody int
 		stopped  bool
