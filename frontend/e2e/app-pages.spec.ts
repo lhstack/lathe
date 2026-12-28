@@ -703,7 +703,7 @@ for (const transport of ['wails', 'web'] as const) {
     await expect(image).toBeHidden()
   })
 
-  test(`image file preview fits the canvas and opens the large image (${transport})`, async ({ page }, testInfo) => {
+  test(`chat links open large images directly and file preview fits the canvas (${transport})`, async ({ page }) => {
     const errors: string[] = []
     page.on('pageerror', error => errors.push(error.message))
     await openApp(page, { width: 1044, height: 613 }, transport)
@@ -728,24 +728,24 @@ for (const transport of ['wails', 'web'] as const) {
     })
     await page.locator('.md-path-link').filter({ hasText: '布局回归图片' }).click()
     const dialog = page.getByRole('dialog')
-    await expectPreviewImage(dialog)
-    expect(await page.evaluate(() => window.__e2eCalls.filter(c => c.method === 'ReadWorkspaceBinary').map(c => c.args)))
-      .toEqual([['e2e-session', 'preview/layout.png']])
-    await dialog.screenshot({ path: testInfo.outputPath('preview.png'), animations: 'disabled' })
-    for (const size of [{ width: 844, height: 390 }, { width: 390, height: 844 }]) {
-      await page.setViewportSize(size)
-      await expectPreviewImage(dialog)
-    }
-    await dialog.getByRole('button', { name: /查看大图/ }).click()
     const large = page.locator('.ant-image-preview-img')
     await expect(large).toBeVisible()
+    await expect(dialog).toHaveCount(1)
+    await expect(page.locator('.ant-modal')).toHaveCount(0)
     await large.evaluate(async (node: HTMLImageElement) => node.decode())
     expect(await large.getAttribute('src')).toBe(dataUrl)
+    for (const size of [{ width: 844, height: 390 }, { width: 390, height: 844 }]) {
+      await page.setViewportSize(size)
+      await expect(large).toBeInViewport({ ratio: 0.99 })
+    }
     await page.locator('.ant-image-preview-close').click()
     await expect(large).toBeHidden()
-    await expectPreviewImage(dialog)
-    await dialog.locator('.ant-modal-close').click()
-    await expect(dialog).toBeHidden()
+    await page.locator('.md-path-link').filter({ hasText: '布局回归图片' }).click()
+    await expect(large).toBeVisible()
+    expect(await page.evaluate(() => window.__e2eCalls.filter(c => c.method === 'ReadWorkspaceBinary').map(c => c.args)))
+      .toEqual([['e2e-session', 'preview/layout.png']])
+    await page.locator('.ant-image-preview-close').click()
+    await expect(large).toBeHidden()
 
     await page.locator('.composer input[type=file]').setInputFiles({
       name: 'draft.png', mimeType: 'image/png', buffer: Buffer.from(dataUrl.split(',')[1], 'base64'),
@@ -784,9 +784,10 @@ test('a late binary result cannot reveal a file after another link has been open
   await page.locator('.md-path-link').filter({ hasText: '慢文件' }).click()
   await expect.poll(() => page.evaluate(() => window.__e2eCalls.some(c => c.method === 'ReadWorkspaceFile'))).toBe(true)
   await page.locator('.md-path-link').filter({ hasText: '图示' }).click()
-  await expect(page.getByRole('dialog').locator('img.preview-image')).toBeVisible()
+  await expect(page.locator('.ant-image-preview-img')).toBeVisible()
   await page.evaluate(() => window.dispatchEvent(new Event('release-binary')))
-  await expect(page.getByRole('dialog')).toContainText('photo.svg')
+  await expect(page.locator('.ant-image-preview-img')).toHaveAttribute('src', /^data:image\/svg/)
+  await expect(page.locator('.ant-modal')).toHaveCount(0)
   expect(await page.evaluate(() => window.__e2eCalls.filter(c => ['ReadWorkspaceBinary', 'RevealWorkspace'].includes(c.method)))).toEqual([
     { method: 'ReadWorkspaceBinary', args: ['e2e-session', 'photo.svg'] },
   ])

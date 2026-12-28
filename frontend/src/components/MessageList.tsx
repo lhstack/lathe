@@ -22,12 +22,12 @@ import { hideCitations } from '../lib/citations'
 import Markdown from './Markdown'
 import { MathText } from './MathText'
 import SearchCard, { SEARCH_STATUS, searchLabel } from './SearchCard'
+import { attachmentImage } from '../lib/chatImages'
 import MessageAttachments from './MessageAttachments'
 import RunElapsed from './RunElapsed'
 import ToolCard from './ToolCard'
 import GeneratedFiles from './GeneratedFiles'
 import { copyImage } from './AttachmentContextMenu'
-import { backend } from '../api/backend'
 import type { CommandCard, SubagentRun, TaskNotice } from '../api/events'
 import type { Commands } from '../pages/useCommands'
 import { actionError, humanizeError } from '../lib/errors'
@@ -224,11 +224,10 @@ function CopyButton({ text }: { text: string }) {
 /**
  * 复制图片按钮：气泡底部操作行里的「复制图片」，与「复制正文」并列。
  *
- * 图片的 dataURL 要先从附件读回来，所以这里按 path 自行回读一次，
- * 不复用缩略图组件的状态——缩略图可以卸载（例如折叠），而按钮常在。
+ * 复用按会话隔离的缩略图缓存，不依赖缩略图是否还挂载。
  * 尚未落盘的草稿（path 为空）没有可读来源，此时只认本地 dataUrl。
  */
-function CopyImageButton({ item }: { item: AttachmentView }) {
+function CopyImageButton({ item, sessionId }: { sessionId: string; item: AttachmentView }) {
   const [busy, setBusy] = useState(false)
   const { message } = AntApp.useApp()
   const label = item.name || '图片'
@@ -237,7 +236,7 @@ function CopyImageButton({ item }: { item: AttachmentView }) {
     setBusy(true)
     try {
       const dataUrl =
-        item.dataUrl || (item.path ? await backend.readAttachment(item.path, item.mimeType) : '')
+        item.dataUrl || (item.path ? await attachmentImage(sessionId, item).read() : '')
       if (!dataUrl) {
         throw new Error('这张图片还没有存到磁盘，暂时不能复制')
       }
@@ -610,7 +609,7 @@ const AssistantMessage = memo(function AssistantMessage(props: {
     <div className="msg-assistant" data-turn={turn} data-index={index}>
       {segments.map(part => (
         <Fragment key={part.input?.id ?? 'initial'}>
-          {part.input && <SteeringBubble input={part.input} />}
+          {part.input && <SteeringBubble sessionId={sessionId} input={part.input} />}
           {part === first ? header : hasActivity(part) ? (
             <div className="msg-role-line"><span className="msg-role">助手</span></div>
           ) : null}
@@ -746,15 +745,16 @@ function TaskMessage({ task, run, item, output, index, onDelete, sessionId, onOp
   )
 }
 
-function UserContent({ item }: { item: Pick<ChatItem, 'attachments' | 'content'> }) {
+function UserContent({ item, sessionId = '' }: { sessionId?: string; item: Pick<ChatItem, 'attachments' | 'content'> }) {
   return <>
-    <MessageAttachments items={item.attachments} />
+    <MessageAttachments sessionId={sessionId} items={item.attachments} />
     {item.content ? <div className="msg-user-bubble"><MathText text={item.content} /></div> : null}
   </>
 }
 
 // 逐字输出只更新末尾的助手消息，不为每个历史提问重绘附件、搜索组和操作栏。
-const UserMessage = memo(function UserMessage({ item, index, time, continuesWithTask, onDelete }: {
+const UserMessage = memo(function UserMessage({ item, index, time, continuesWithTask, onDelete, sessionId = '' }: {
+  sessionId?: string
   item: ChatItem
   index: number
   time: string
@@ -764,7 +764,7 @@ const UserMessage = memo(function UserMessage({ item, index, time, continuesWith
   return (
     <div className="msg-user" data-index={index}>
       <div className="msg-user-stack">
-        <UserContent item={item} />
+        <UserContent sessionId={sessionId} item={item} />
         <SearchGroup records={item.searches} />
         {item.error ? <div className="msg-error">{item.error}</div> : null}
         {item.error || item.stopped || item.continued ? (
@@ -774,7 +774,7 @@ const UserMessage = memo(function UserMessage({ item, index, time, continuesWith
           {time ? <span className="msg-actions-time">{time}</span> : null}
           <MessageTextActions text={item.content} />
           {item.attachments.filter((att) => kindOf(att.mimeType) === 'image').map((att) => (
-            <CopyImageButton key={`${item.id}-copy-${att.id}`} item={att} />
+            <CopyImageButton sessionId={sessionId} key={`${item.id}-copy-${att.id}`} item={att} />
           ))}
           {onDelete ? (
             <Tooltip title={item.seq > 0 ? '删除这一轮（提问与全部回复）' : '这条消息还没落库'}>
@@ -787,11 +787,11 @@ const UserMessage = memo(function UserMessage({ item, index, time, continuesWith
   )
 })
 
-function SteeringBubble({ input }: { input: SteeringInput }) {
+function SteeringBubble({ input, sessionId }: { input: SteeringInput; sessionId?: string }) {
   return (
     <div className="msg-user msg-steering">
       <div className="msg-user-stack">
-        <UserContent item={input} />
+        <UserContent sessionId={sessionId} item={input} />
       </div>
     </div>
   )
@@ -1111,12 +1111,12 @@ function MessageList({
         if (item.role === 'assistant') return assistant(item, relativeIndex)
         const card = standalone.get(relativeIndex)
         const input = item.task ? (card ? taskRow(card) : null) : (
-          <UserMessage key={item.id} item={item} index={relativeIndex} time={formatRelativeTime(item.createdAt)}
+          <UserMessage sessionId={sessionId} key={item.id} item={item} index={relativeIndex} time={formatRelativeTime(item.createdAt)}
             continuesWithTask={items[relativeIndex + 1]?.role === 'task'} onDelete={onDelete} />
         )
         // 任务从末尾转成轮首时仍须是同一层、同一个 key，不能用额外的父节点包裹。
         if (answered.has(item.seq) || !item.steering?.length) return input
-        return [input, ...item.steering.map(guide => <SteeringBubble key={guide.id} input={guide} />)]
+        return [input, ...item.steering.map(guide => <SteeringBubble sessionId={sessionId} key={guide.id} input={guide} />)]
       }).concat(tail.map(card => taskRow(card)))}
       </div>
     </div>

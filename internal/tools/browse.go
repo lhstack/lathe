@@ -287,7 +287,8 @@ const maxPreviewBytes = 24 * 1024 * 1024
 
 // BinaryContent 是一次二进制预览的结果。
 type BinaryContent struct {
-	Path string `json:"path"`
+	Version string `json:"version,omitempty"`
+	Path    string `json:"path"`
 	// DataURL 是可直接塞进 img/video/audio src 的 data URL。
 	DataURL string `json:"dataUrl"`
 	// MimeType 由扩展名推断，用于让浏览器选对解码器。
@@ -313,6 +314,7 @@ func (b *Browser) ReadBinary(rawPath string) (BinaryContent, error) {
 	}
 
 	out := BinaryContent{
+		Version:  previewVersion(info),
 		Path:     b.displayPathOf(abs),
 		MimeType: mimeOf(abs),
 		Size:     info.Size(),

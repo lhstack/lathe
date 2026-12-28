@@ -90,9 +90,15 @@ func statPreviewFile(abs, rawPath string) (os.FileInfo, error) {
 
 // PreviewPathInfo describes whether a referenced path can be offered in the UI menu.
 type PreviewPathInfo struct {
-	Exists bool  `json:"exists"`
-	IsDir  bool  `json:"isDir"`
-	Size   int64 `json:"size"`
+	Version string `json:"version,omitempty"`
+	Exists  bool   `json:"exists"`
+	IsDir   bool   `json:"isDir"`
+	Size    int64  `json:"size"`
+}
+
+// 同名、同大小文件也可能被替换。纳秒时间戳以字符串传输，避免 JS 舍入。
+func previewVersion(info os.FileInfo) string {
+	return fmt.Sprintf("%d:%d", info.ModTime().UnixNano(), info.Size())
 }
 
 // InspectPreviewPath checks a referenced file or directory without reading its contents.
@@ -111,7 +117,7 @@ func (b *Browser) InspectPreviewPath(rawPath string) (PreviewPathInfo, error) {
 	if !info.IsDir() && !info.Mode().IsRegular() {
 		return PreviewPathInfo{}, nil
 	}
-	return PreviewPathInfo{Exists: true, IsDir: info.IsDir(), Size: info.Size()}, nil
+	return PreviewPathInfo{Exists: true, IsDir: info.IsDir(), Size: info.Size(), Version: previewVersion(info)}, nil
 }
 
 // ResolveAccessiblePreviewPath validates and returns an existing file or directory.

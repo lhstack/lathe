@@ -20,22 +20,22 @@ const (
 // TodoItem 是一条待办。
 type TodoItem struct {
 	// ID 由模型给出，同一列表内唯一。
-	ID string
+	ID string `json:"id"`
 	// Content 是待办内容的祈使句式描述。
-	Content string
+	Content string `json:"content"`
 	// ActiveForm 是进行中时的展示文案。
-	ActiveForm string
+	ActiveForm string `json:"activeForm"`
 	// Status 是 pending / in_progress / completed。
-	Status string
+	Status string `json:"status"`
 }
 
 // TodoList 保存单个会话的待办清单。
 //
-// 与 Claude Code 一致：待办只是模型的工作记忆，不落库，
-// 但必须按会话隔离，避免多个会话互相覆盖。
+// 普通清单仅在内存中使用。会话清单先保存快照，成功后才公布新内容。
 type TodoList struct {
 	mu    sync.Mutex
 	items []TodoItem
+	save  func([]TodoItem) error
 }
 
 // NewTodoList 构造一个空清单。
@@ -44,10 +44,21 @@ func NewTodoList() *TodoList {
 }
 
 // Replace 用新清单整体替换旧清单。
-func (l *TodoList) Replace(items []TodoItem) {
+func (l *TodoList) Replace(items []TodoItem) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.save != nil {
+		if err := l.save(items); err != nil {
+			return err
+		}
+	}
 	l.items = items
+	return nil
+}
+
+// NewSessionTodoList 只恢复快照；后续整表替换持锁串行保存，写入失败不发布新状态。
+func NewSessionTodoList(items []TodoItem, save func([]TodoItem) error) *TodoList {
+	return &TodoList{items: items, save: save}
 }
 
 // Snapshot 返回清单的副本，调用方可以安全读取。
@@ -111,7 +122,9 @@ func TodoTool(list *TodoList, onUpdate func(items []TodoItem)) agent.Tool {
 			if err != nil {
 				return "", err
 			}
-			list.Replace(items)
+			if err := list.Replace(items); err != nil {
+				return "", err
+			}
 			if onUpdate != nil {
 				onUpdate(items)
 			}

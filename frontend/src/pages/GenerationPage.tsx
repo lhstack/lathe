@@ -160,6 +160,14 @@ function ProviderDialog({ initial, saving, cancel, save }: DialogProps & { initi
 
 const lists = { sizes: '尺寸（宽x高，可输入）', quality: '质量', formats: '输出格式', backgrounds: '背景', ratios: '宽高比', resolutions: '分辨率', voices: '音色 ID（可输入）' }
 const flags = { mask: '局部蒙版', keyframes: '首尾帧插值', speed: '语速 0.5–2', pitch: '音调 -12–12', loop: '循环', influence: '提示词影响度', async: '异步任务（远端保留）' }
+function isExtraObject(raw?: string) {
+  if (!raw?.trim()) return true
+  try {
+    const value: unknown = JSON.parse(raw)
+    return value !== null && typeof value === 'object' && !Array.isArray(value)
+  } catch { return false }
+}
+
 function ModelDialog({ initial, presets, limits, saving, cancel, save }: DialogProps & { initial: GenerationModel; presets: GenerationModel[]; limits: GenerationModel[] }) {
   const [model, setModel] = useState(initial)
   const [template, setTemplate] = useState(presets.find(p => p.name === initial.name && p.protocol === initial.protocol)?.id)
@@ -168,10 +176,15 @@ function ModelDialog({ initial, presets, limits, saving, cancel, save }: DialogP
   const base = limits.find(p => p.protocol === model.protocol && p.name.toLowerCase() === model.name.trim().toLowerCase()) ?? limits.find(p => p.protocol === model.protocol)
   const max = base?.caps
   const editingImage = c.tools.includes('edit_image')
+  const imageExtras = model.kind === 'image' ? [
+    { key: 'generateExtra', label: '图片生成扩展参数', active: c.tools.includes('generate_image') },
+    { key: 'editExtra', label: '图片编辑扩展参数', active: editingImage },
+  ] as const : []
+  const invalid = imageExtras.some(({ key }) => !isExtraObject(c[key]))
   function update(change: Partial<GenerationCaps>) { setModel({ ...model, caps: { ...c, ...change } }) }
   if (!max) return <Modal open title="协议不可用" onCancel={cancel} footer={null}>请重新选择模型预设。</Modal>
   return <Modal open centered width={640} className="gen-modal" title={model.providerId ? '生成模型能力' : model.id ? '编辑生成预设' : '新增生成预设'}
-    onCancel={cancel} confirmLoading={saving} okText="保存" okButtonProps={{ disabled: !model.name.trim() || !c.tools.length }}
+    onCancel={cancel} confirmLoading={saving} okText="保存" okButtonProps={{ disabled: !model.name.trim() || !c.tools.length || invalid }}
     onOk={() => save(() => backend.saveGenerationModel(model))}>
     <div className="gen-fields">
       {!model.id && presets.length > 0 && <label>从预设填充<Select aria-label="生成预设" showSearch optionFilterProp="label" value={template}
@@ -197,6 +210,9 @@ function ModelDialog({ initial, presets, limits, saving, cancel, save }: DialogP
         if (model.kind === 'image') {
           change.references = tools.includes('edit_image') ? c.references || 1 : 0
           if (!change.references) change.mask = false
+          // 隐藏输入框前只丢弃无法保存的草稿，避免隐藏错误一直阻止保存。
+          if (!tools.includes('edit_image') && !isExtraObject(c.editExtra)) change.editExtra = ''
+          if (!tools.includes('generate_image') && !isExtraObject(c.generateExtra)) change.generateExtra = ''
         }
         if (!tools.includes('generate_video')) change.keyframes = false
         update(change)
@@ -212,7 +228,14 @@ function ModelDialog({ initial, presets, limits, saving, cancel, save }: DialogP
       </label> : null)}
       <Space wrap>{(Object.keys(flags) as (keyof typeof flags)[]).map(key => max[key] && (key !== 'mask' || editingImage) && (key !== 'keyframes' || c.references >= 2 && c.tools.includes('generate_video')) &&
         <Checkbox key={key} checked={c[key]} onChange={e => update({ [key]: e.target.checked })}>{flags[key]}</Checkbox>)}</Space>
-      {c.formats?.includes('svg') && <div className="gen-hint">SVG 每次输出一张静态矢量图，编辑输入仍为 PNG、JPEG 或 WebP。请确认供应商已开通 SVG 权限。</div>}
+      {imageExtras.map(({ key, label, active }) => active && <label key={key}>{label}（JSON，可选）
+        <Input.TextArea aria-label={label} autoSize={{ minRows: 2, maxRows: 6 }} spellCheck={false}
+          placeholder={'{"watermark": false, "seed": 123}'} value={c[key] ?? ''} onChange={e => update({ [key]: e.target.value })}
+          status={isExtraObject(c[key]) ? undefined : 'error'} />
+        {!isExtraObject(c[key]) && <span role="alert">请输入合法的 JSON 对象</span>}
+      </label>)}
+      {imageExtras.some(item => item.active) && <div className="gen-hint">扩展参数只补充请求中缺少的字段，同名字段以原请求为准。</div>}
+    {c.formats?.includes('svg') && <div className="gen-hint">SVG 每次输出一张静态矢量图，编辑输入仍为 PNG、JPEG 或 WebP。请确认供应商已开通 SVG 权限。</div>}
       <div className="gen-hint">只声明真实可用的能力。清空可选项后工具不会传该参数。{model.kind === 'video' && '视频编辑需 MP4（最长 15 秒），首尾帧插值最长 10 秒。'}{model.protocol === 'openai-images' && '自定义尺寸须为 16 的倍数，单边不超过 3840，比例 1:3 至 3:1，总像素 655360 至 8294400。'}</div>
     </div>
   </Modal>

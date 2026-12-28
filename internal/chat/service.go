@@ -98,7 +98,7 @@ type Service struct {
 	taskVersions map[string]map[string]uint64
 	// 单调序号随快照在锁内分配，桥接层的投递顺序不影响新旧判定。
 	queueRevision uint64
-	// todos 按会话保存待办清单，只在内存中，不落库。
+	// todos 按会话保存待办清单，首次访问从会话快照恢复。
 	todos map[string]*tools.TodoList
 	// retries 保存当前请求的失败记录，耗尽时保留到下一轮，成功或停止即丢弃。
 	retries map[string][]events.Retry
@@ -151,7 +151,7 @@ func NewService(st *store.Store, emitter Emitter, cfg *config.Config) *Service {
 		cfg:            cfg,
 		approver:       newApprovalRequester(emitter, st),
 		files:          attachments.NewStore(cfg.DataDir),
-		asker:          newAsker(emitter),
+		asker:          newSessionAsker(emitter, st),
 		subagents:      subagent.NewManager(),
 		debugSubagents: subagent.NewManager(),
 		debugDone:      make(map[string]chan struct{}),
@@ -176,6 +176,7 @@ func (s *Service) Close() {
 	if s == nil || s.closed.Swap(true) {
 		return
 	}
+	s.asker.shutdown()
 	s.mu.Lock()
 	var runs []<-chan struct{}
 	for _, run := range s.sessions {
@@ -477,15 +478,21 @@ func (s *Service) ListApprovals(ctx context.Context, sessionID string, limit int
 	return s.store.ListApprovals(ctx, sessionID, limit)
 }
 
-// TodoList 返回会话的待办清单，供界面在打开会话时回填。
-func (s *Service) TodoList(sessionID string) []tools.TodoItem {
-	s.mu.Lock()
-	list, ok := s.todos[sessionID]
-	s.mu.Unlock()
-	if !ok {
-		return nil
+// SessionTodos 返回会话的待办清单，供界面在打开会话时回填。
+func (s *Service) SessionTodos(ctx context.Context, sessionID string) ([]tools.TodoItem, error) {
+	list, err := s.sessionTodoList(ctx, sessionID)
+	if err != nil {
+		return nil, err
 	}
-	return list.Snapshot()
+	return list.Snapshot(), nil
+}
+
+func (s *Service) TodoList(sessionID string) []tools.TodoItem {
+	items, err := s.SessionTodos(context.Background(), sessionID)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		s.emitError(sessionID, err)
+	}
+	return items
 }
 
 // SearchMessages 在会话正文中检索关键词，供左侧搜索框跨会话检索。
@@ -660,12 +667,16 @@ func (s *Service) SetSessionSubAgents(ctx context.Context, sessionID string, ids
 }
 
 // ResolveAsk 把用户对提问的选择回传给挂起的工具。
-func (s *Service) ResolveAsk(_ context.Context, requestID, answer string) error {
+func (s *Service) ResolveAsk(ctx context.Context, requestID, answer string) error {
 	answer = strings.TrimSpace(answer)
 	if answer == "" {
 		return fmt.Errorf("回答不能为空")
 	}
-	return s.asker.resolve(requestID, answer)
+	handled, err := s.asker.resolve(ctx, requestID, answer)
+	if handled || err != nil {
+		return err
+	}
+	return s.answerAfterRestart(ctx, requestID, answer)
 }
 
 // SessionSubAgentView 是会话子代理选择器的返回形状。
@@ -888,6 +899,11 @@ func (s *Service) Compact(ctx context.Context, sessionID string) (CompactResult,
 		s.finishRun(sessionID, context.WithoutCancel(ctx))
 	}()
 
+	if asks, err := s.store.SessionAsks(runCtx, sessionID); err != nil {
+		return CompactResult{}, fmt.Errorf("读取待回答问题失败：%w", err)
+	} else if len(asks) > 0 {
+		return CompactResult{}, errors.New("请先回答或取消待回答问题，再压缩会话")
+	}
 	s.clearRetries(sessionID)
 	// 手动压缩没有 agent:user，切走后侧栏靠这份快照感知开始；结束由 finishRun 交接。
 	s.emitQueue(sessionID, false)
@@ -1814,11 +1830,36 @@ func (s *Service) queuedMessagesLocked(sessionID string) ([]events.QueuedItem, [
 	return items, tasks
 }
 
-// PendingInteractions 汇总会话当前挂起中的审批与提问。
+// SessionInteractions 汇总会话当前挂起中的审批与提问。
 //
 // 界面切换会话时会把面板整体卸载重建，本地 state 归零；
 // 不提供这个查询入口，就会出现「回合还在阻塞，但卡片消失了」。
+func (s *Service) SessionInteractions(ctx context.Context, sessionID string) (events.Interaction, error) {
+	out := s.liveInteractions(sessionID)
+	if len(out.Asks) != 0 || s.IsRunning(sessionID) {
+		return out, nil
+	}
+	saved, err := s.store.SessionAsks(ctx, sessionID)
+	if err != nil {
+		return out, fmt.Errorf("读取会话提问失败：%w", err)
+	}
+	for _, item := range saved {
+		if item.Answer == "" {
+			out.Asks = append(out.Asks, events.Ask{SessionID: sessionID, CallID: item.CallID, RequestID: item.RequestID, Question: item.Question, Options: item.Options, Multiple: item.Multiple, Restored: true})
+		}
+	}
+	return out, nil
+}
+
 func (s *Service) PendingInteractions(sessionID string) events.Interaction {
+	out, err := s.SessionInteractions(context.Background(), sessionID)
+	if err != nil {
+		s.emitError(sessionID, err)
+	}
+	return out
+}
+
+func (s *Service) liveInteractions(sessionID string) events.Interaction {
 	return events.Interaction{
 		SessionID: sessionID,
 		Approvals: s.approver.pendingApprovals(sessionID),
@@ -2010,13 +2051,35 @@ func deriveTitle(content string) string {
 
 // Stop 取消会话中正在执行的回合，并让它记成「用户主动停止」。
 func (s *Service) Stop(sessionID string) error {
+	// 与恢复、注册提问共用同一锁顺序。显式停止立即丢弃快照；正常退出则保留。
+	if s.asker != nil {
+		s.asker.mu.Lock()
+		defer s.asker.mu.Unlock()
+	}
 	s.mu.Lock()
+	busy := s.sessions[sessionID] != nil
 	cancel := s.markStoppedLocked(sessionID)
 	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if s.store != nil && s.asker != nil && !s.asker.closing && (!busy || cancel != nil) {
+		cleared, err := s.store.CancelSessionAsks(context.Background(), sessionID)
+		if err != nil {
+			return fmt.Errorf("取消待回答问题失败：%w", err)
+		}
+		if cleared {
+			for _, entry := range s.asker.pending {
+				if entry.sessionID == sessionID {
+					entry.persist = false
+				}
+			}
+			return nil
+		}
+	}
 	if cancel == nil {
 		return errors.New("当前回合已结束或正在停止，请刷新会话状态")
 	}
-	cancel()
 	return nil
 }
 
@@ -3107,10 +3170,14 @@ func (s *Service) buildAgent(ctx context.Context, session store.Session, reasoni
 	// shell 只读一次并同时传给前台与后台：两处各读一次会在
 	// 「读完之后设置被改」的窗口里拿到不同的值，而模型只看见一份描述。
 	shellID := s.commandShell(ctx)
+	todos, err := s.sessionTodoList(ctx, session.ID)
+	if err != nil {
+		return nil, err
+	}
 	agentTools := tools.Builtin(tools.BuiltinOptions{
 		WorkDir:             workDir,
 		ShellID:             shellID,
-		Todos:               s.todoListFor(session.ID),
+		Todos:               todos,
 		Snapshots:           s.snapshots,
 		SessionID:           session.ID,
 		OnTodosChanged:      func(items []tools.TodoItem) { s.emitTodos(session.ID, items) },
@@ -3153,7 +3220,13 @@ func (s *Service) buildAgent(ctx context.Context, session store.Session, reasoni
 	agentTools = append(agentTools, tools.BackgroundToolsWithDiagnostics(workDir, shellID, s.processManagerFor(session.ID), target.originID, target.command, session.ID, userSeq, s.logCommandDiagnostic)...)
 
 	// 问答选项与子代理：都是让模型能主动向「外部」请求信息或扩展算力。
-	agentTools = append(agentTools, askTool(s.asker, session.ID))
+	s.mu.Lock()
+	askTurn := store.SessionAsk{InputID: input.ID, ModelID: session.ModelID, Reasoning: reasoning}
+	if run := s.sessions[session.ID]; run != nil {
+		askTurn.NativeTools = run.target.NativeTools
+	}
+	s.mu.Unlock()
+	agentTools = append(agentTools, sessionAskTool(ctx, s.asker, session.ID, askTurn))
 	if prepared.clock != nil {
 		agentTools = append(agentTools, prepared.clock.tools()...)
 	}
@@ -3376,22 +3449,29 @@ func (t *turnAttachments) ReadAttachmentBytes(item store.Attachment) ([]byte, er
 	return t.files.Read(item)
 }
 
-// todoListFor 取得或创建会话的待办清单。
-//
-// 清单只在内存中按会话隔离：它是模型的短期工作记忆，
-// 重启后由模型在新的对话中重新建立。
-func (s *Service) todoListFor(sessionID string) *tools.TodoList {
+func (s *Service) sessionTodoList(ctx context.Context, sessionID string) (*tools.TodoList, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	list, ok := s.todos[sessionID]
-	if !ok {
-		list = tools.NewTodoList()
-		s.todos[sessionID] = list
+	if list, ok := s.todos[sessionID]; ok {
+		return list, nil
 	}
-	return list
+	var items []tools.TodoItem
+	if err := s.store.LoadTodos(ctx, sessionID, &items); err != nil {
+		return nil, fmt.Errorf("读取会话待办失败：%w", err)
+	}
+	list := tools.NewSessionTodoList(items, func(next []tools.TodoItem) error {
+		if !slices.ContainsFunc(next, func(t tools.TodoItem) bool { return t.Status != tools.TodoCompleted }) {
+			next = []tools.TodoItem{}
+		}
+		if err := s.store.SaveTodos(context.Background(), sessionID, next); err != nil {
+			return fmt.Errorf("保存会话待办失败：%w", err)
+		}
+		return nil
+	})
+	s.todos[sessionID] = list
+	return list, nil
 }
 
-// emitTodos 把待办清单推送给前端。
 func (s *Service) emitTodos(sessionID string, items []tools.TodoItem) {
 	payload := make([]events.TodoItem, 0, len(items))
 	for _, item := range items {

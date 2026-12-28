@@ -122,6 +122,38 @@ for (const transport of ['wails', 'web'] as const) {
       await expect(stop(page)).toBeVisible()
     })
 
+    test('重启恢复多题，多选按原序提交，失败保留输入，取消清理', async ({ page }) => {
+      await page.goto(fixture)
+      await expect(page.locator('.msg-assistant')).toHaveCount(4)
+      await page.evaluate(() => {
+        const api = window.__e2eHandlers
+        api.PendingInteractions = async sessionId => ({ sessionId, approvals: [], asks: [
+          { sessionId, requestId: 'ask-one', callId: 'a', question: '选颜色', multiple: true, options: ['红', '绿'], restored: true },
+          { sessionId, requestId: 'ask-two', callId: 'b', question: '补充说明', restored: true },
+        ] })
+        api.ResolveAsk = async id => {
+          if (id === 'ask-two') {
+            window.__e2eEmit('agent:queued', { sessionId: 'second-session', running: false, items: [], pending: 0 })
+            throw new Error('请切回原模型再回答')
+          }
+        }
+        api.StopMessage = async () => {}
+      })
+      await page.locator('.session-row-title').filter({ hasText: '另一段长对话' }).click()
+      const cards = page.locator('.ask-inline')
+      await expect(cards).toHaveCount(2)
+      for (const name of ['绿', '红', '回答']) await cards.first().getByRole('button', { name, exact: true }).click()
+      await expect(cards).toHaveCount(1)
+      expect(await page.evaluate(() => window.__e2eCalls.find(c => c.method === 'ResolveAsk')?.args)).toEqual(['ask-one', '["红","绿"]'])
+      await cards.locator('textarea').first().fill('保留这份回答')
+      await cards.getByRole('button', { name: '回答', exact: true }).click()
+      await expect(page.locator('.ant-message')).toContainText('请切回原模型再回答')
+      await expect(cards.locator('textarea').first()).toHaveValue('保留这份回答')
+      await page.getByRole('button', { name: /取消问答/ }).click()
+      await expect(cards).toHaveCount(0)
+      expect(await page.evaluate(() => window.__e2eCalls.find(c => c.method === 'StopMessage')?.args)).toEqual(['second-session'])
+    })
+
     test('stopping manual compaction is not a failure', async ({ page }) => {
       await page.goto(fixture)
       await expect(page.locator('.msg-assistant')).toHaveCount(4)

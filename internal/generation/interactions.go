@@ -57,6 +57,11 @@ func (c Client) interact(ctx context.Context, a arguments, input []mediaInput) (
 	if async {
 		body["background"] = true
 	}
+	if c.Model.Kind == "image" {
+		if err := c.Model.addImageDefaults(body, len(input) > 0); err != nil {
+			return nil, err
+		}
+	}
 	data, err := c.sendJSON(ctx, interactionPath, body)
 	if err != nil {
 		return nil, err

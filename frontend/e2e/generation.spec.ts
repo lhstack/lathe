@@ -70,6 +70,12 @@ for (const transport of ['web', 'wails']) {
     await page.getByLabel('生成模型 ID').fill('custom-image')
     await page.getByLabel('生成显示名').fill('自定义图像')
     await page.getByLabel('单次生成上限').fill('3')
+    const generate = page.getByLabel('图片生成扩展参数')
+    await generate.fill('[]')
+    await expect(page.locator('.gen-modal [role=alert]')).toContainText('合法的 JSON 对象')
+    await expect(page.locator('.gen-modal').getByRole('button', { name: /保\s*存/ })).toBeDisabled()
+    await generate.fill('{"seed":123}')
+    await page.getByLabel('图片编辑扩展参数').fill('{"watermark":false}')
     await fits(page, '.gen-modal .ant-modal-body')
     await saveDialog(page)
     await expect(page.locator('.gen-row').filter({ hasText: '自定义图像' })).toContainText('单次 ≤ 3 张')
@@ -85,6 +91,8 @@ for (const transport of ['web', 'wails']) {
     await page.locator('.gen-modal .ant-select-selector').first().click()
     await page.locator('.ant-select-item-option').filter({ hasText: '自定义图像' }).click()
     await expect(page.getByLabel('生成模型 ID')).toHaveValue('custom-image')
+    await expect(generate).toHaveValue('{"seed":123}')
+    await expect(page.getByLabel('图片编辑扩展参数')).toHaveValue('{"watermark":false}')
     await page.locator('.gen-modal').getByText('编辑图片', { exact: true }).click()
     await expect(page.getByLabel('编辑图片')).not.toBeChecked()
     await expect(page.getByLabel('参考图上限')).toHaveCount(0)
@@ -92,7 +100,7 @@ for (const transport of ['web', 'wails']) {
     await expect(provider).toContainText('custom-image')
     await fits(page, '.gen-list')
     expect(await page.evaluate(() => window.__e2eCalls.filter(c => c.method === 'SaveGenerationModel').at(-1)?.args[0])).toMatchObject({
-      providerId: 'p2', name: 'custom-image', caps: { references: 0, count: 3, mask: false, tools: ['generate_image'] },
+      providerId: 'p2', name: 'custom-image', caps: { generateExtra: '{"seed":123}', editExtra: '{"watermark":false}', references: 0, count: 3, mask: false, tools: ['generate_image'] },
     })
   })
   test(`${transport}: session can disable, select or inherit independently`, async ({ page }) => {
@@ -150,6 +158,89 @@ test('generated results: show persisted image outside folded tools, validate pat
   const calls = await page.evaluate(() => window.__e2eCalls.filter(c => ['ReadWorkspaceBinary', 'DownloadWorkspace'].includes(c.method)))
   expect(calls.some(c => c.method === 'DownloadWorkspace')).toBeTruthy()
   expect(calls.every(c => c.args[1] === 'generated/01234567-aaaa-bbbb-cccc-0123456789ab-01.png')).toBeTruthy()
+})
+
+for (const transport of ['wails', 'web']) {
+  test(`历史生成图单击直接预览、共享缓存并跟随同名文件更新 (${transport})`, async ({ page }) => {
+    await page.goto(`/e2e/app.html?fourTurns=1&transport=${transport}&generatedFixture=1`)
+    const card = page.locator('.gen-output')
+    const thumb = card.locator('img')
+    const large = page.locator('.ant-image-preview-img')
+    const reads = () => page.evaluate(() => window.__e2eCalls.filter(c => c.method === 'ReadWorkspaceBinary').length)
+    await expect(thumb).toHaveJSProperty('naturalWidth', 1)
+    for (const trigger of [thumb, card.getByRole('button', { name: /预\s*览/ })]) {
+      await trigger.click()
+      await expect(large).toBeVisible()
+      await expect(page.locator('.ant-modal')).toHaveCount(0)
+      expect(await large.getAttribute('src')).toBe(await thumb.getAttribute('src'))
+      await page.locator('.ant-image-preview-close').click()
+      await expect(large).toBeHidden()
+    }
+    expect(await reads()).toBe(1)
+    await thumb.click({ button: 'right' })
+    await expect(page.getByText('复制图片', { exact: true })).toBeVisible()
+    await page.keyboard.press('Escape')
+    await page.evaluate(() => {
+      const api = window.__e2eHandlers
+      const canvas = document.createElement('canvas')
+      canvas.width = 17
+      api.WorkspacePathInfo = async () => ({ exists: true, size: 68, version: '2:68', isDir: false })
+      api.ReadWorkspaceBinary = async (_, path) => ({ path, version: '2:68', dataUrl: canvas.toDataURL(), truncated: false, mimeType: 'image/png' })
+    })
+    await thumb.click()
+    await expect(large).toHaveJSProperty('naturalWidth', 17)
+    await expect(thumb).toHaveJSProperty('naturalWidth', 17)
+    expect(await reads()).toBe(2)
+  })
+}
+
+test('正文同图并发读取合并、失败后可重试', async ({ page }) => {
+  await open(page, true)
+  await page.evaluate(() => {
+    let attempts = 0
+    window.__e2eHandlers.ReadWorkspaceBinary = async (_, path) => {
+      await new Promise(resolve => setTimeout(resolve, 50))
+      if (++attempts === 1) throw new Error('fixture read error')
+      return { path, mimeType: 'image/png', dataUrl: document.createElement('canvas').toDataURL(), truncated: false }
+    }
+    window.__e2eEmit('agent:delta', { sessionId: 'e2e-session', replace: true, content: '![a](retry.png) ![b](retry.png)' })
+  })
+  const retry = page.getByRole('button', { name: /图片无法显示.*重试/ })
+  await expect(retry).toHaveCount(2)
+  await retry.first().click()
+  await expect(page.locator('.md-media-image')).toHaveCount(1)
+  await retry.click()
+  await expect(page.locator('.md-media-image')).toHaveCount(2)
+  expect(await page.evaluate(() => window.__e2eCalls.filter(c => c.method === 'ReadWorkspaceBinary').length)).toBe(2)
+})
+
+test('同名工作区图和附件按来源与会话隔离，返回原会话复用', async ({ page }) => {
+  await page.goto('/e2e/app.html?fourTurns=short&switchSessions&transport=web')
+  await expect(page.locator('.msg-assistant')).toHaveCount(4)
+  await page.evaluate(() => {
+    const api = window.__e2eHandlers
+    const image = (width: number) => {
+      const canvas = document.createElement('canvas')
+      canvas.width = width
+      return canvas.toDataURL()
+    }
+    api.ReadWorkspaceBinary = async (id, path) => ({ path, mimeType: 'image/png', dataUrl: image(id === 'second-session' ? 22 : 11), truncated: false })
+    api.ReadAttachment = async () => image(33)
+    const list = api.ListMessagePage
+    api.ListMessagePage = async (...args) => {
+      const result = await list(...args) as { messages: { role: string; content: string; attachments?: unknown[] }[] }
+      return { ...result, messages: result.messages.map((m, i, all) => i === all.length - 1 ? { ...m, content: '![同名](shared.png)' }
+        : i === 0 ? { ...m, attachments: [{ id: 'a', name: 'shared.png', path: 'shared.png', mimeType: 'image/png', bytes: 68 }] } : m) }
+    }
+  })
+  const rows = page.locator('.session-row-title')
+  for (const [index, width] of [[1, 22], [0, 11], [1, 22]]) {
+    await rows.nth(index).click()
+    await expect(page.locator('.md-media-image')).toHaveJSProperty('naturalWidth', width)
+    await expect(page.locator('img.msg-attachment')).toHaveJSProperty('naturalWidth', 33)
+  }
+  const counts = await page.evaluate(() => ['ReadWorkspaceBinary', 'ReadAttachment'].map(method => window.__e2eCalls.filter(c => c.method === method).length))
+  expect(counts).toEqual([2, 2])
 })
 
 test('optional generation warning does not interrupt an active reply', async ({ page }) => {
@@ -263,6 +354,10 @@ test('SVG 历史预览只作为图片显示，可直接下载', async ({ page })
   const card = page.locator('.gen-output')
   await fits(page, '.gen-output')
   await expect(card.locator('img')).toHaveJSProperty('naturalWidth', 32)
+  await card.locator('img').click()
+  await expect(page.locator('.ant-image-preview-img')).toHaveJSProperty('naturalWidth', 32)
+  await expect(page.locator('.ant-image-preview-body svg')).toHaveCount(0)
+  await page.locator('.ant-image-preview-close').click()
   await card.getByRole('button', { name: /下\s*载/ }).click()
   await expect.poll(() => page.evaluate(() => window.__e2eCalls.find(c => c.method === 'DownloadWorkspace')?.args[1])).toBe('.lathe/generated/images/01234567-aaaa-bbbb-cccc-0123456789ab-01.svg')
 })

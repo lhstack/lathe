@@ -430,6 +430,7 @@ type RetryOK struct {
 
 // Ask 是一次带选项的提问请求。
 type Ask struct {
+	Restored  bool   `json:"restored,omitempty"`
 	SessionID string `json:"sessionId"`
 	// CallID 用于单独取消工具时移除对应的提问。
 	CallID string `json:"callId,omitempty"`

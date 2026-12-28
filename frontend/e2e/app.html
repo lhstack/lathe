@@ -445,7 +445,8 @@
         const data = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='
         const mimeType = isSVG ? 'image/svg+xml' : 'image/png'
         const media = isSVG ? btoa('<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><circle r="12" cx="16" cy="16"/></svg>') : data
-        handlers.ReadWorkspaceBinary = async () => ({ path, mimeType, dataUrl: `data:${mimeType};base64,${media}`, truncated: false })
+        handlers.WorkspacePathInfo = async () => ({ exists: true, isDir: false, version: '1:68', size: 68 })
+        handlers.ReadWorkspaceBinary = async () => ({ path, version: '1:68', mimeType, dataUrl: `data:${mimeType};base64,${media}`, truncated: false })
         handlers.DownloadWorkspace = async () => ({ name: 'fixture.png', mimeType: 'image/png', data })
       }
       const webMode = new URLSearchParams(window.location.search).get('transport') === 'web'

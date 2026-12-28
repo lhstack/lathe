@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // TestPreviewReadsOutsideWorkspace 验证预览允许工作区外的绝对路径。
@@ -120,5 +121,30 @@ func TestPreviewRejectsRemoteURL(t *testing.T) {
 		} else if !strings.Contains(err.Error(), "网络地址") {
 			t.Fatalf("err = %v，应当说明是网络地址", err)
 		}
+	}
+}
+
+func TestPreviewVersionTracksFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "preview.png")
+	if err := os.WriteFile(path, []byte("fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	b := NewBrowser(dir)
+	img, err := b.ReadBinary("preview.png")
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := b.InspectPreviewPath("preview.png")
+	if err != nil || img.Version == "" || info.Version != img.Version {
+		t.Fatalf("read and stat disagree: %+v %v", info, err)
+	}
+	stamp := time.Unix(1234, 0)
+	if err := os.Chtimes(path, stamp, stamp); err != nil {
+		t.Fatal(err)
+	}
+	info, err = b.InspectPreviewPath("preview.png")
+	if err != nil || info.Version == img.Version {
+		t.Fatalf("same-size change not detected: %+v %v", info, err)
 	}
 }

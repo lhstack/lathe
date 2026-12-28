@@ -62,6 +62,9 @@ import { isWeb } from '../api/web'
 import MessageList from '../components/MessageList'
 import type { Commands } from './useCommands'
 import { useSubagentRuns } from './useSubagentRuns'
+import { workspaceImage } from '../lib/chatImages'
+import { previewKind } from '../lib/previewKind'
+import WorkspaceImage from '../components/WorkspaceImage'
 import FilePreview, { desktopLinkPreview, type WorkspacePreview } from '../components/FilePreview'
 import ModelPicker, { type PickerSection } from '../components/ModelPicker'
 import SessionFiles from '../components/SessionFiles'
@@ -333,7 +336,7 @@ export default function ChatPanel({
   const pathRequestRef = useRef(createRequestEpoch())
   // 正文链接打开的预览目标；path 为空表示弹层关闭。
   // line 来自 `[x](a.go#L22)` 这类行号锚点，0 表示从头显示。
-  const [previewPath, setPreviewPath] = useState<{ path: string; line: number; initial?: WorkspacePreview } | null>(null)
+  const [previewPath, setPreviewPath] = useState<{ path: string; line: number; initial?: WorkspacePreview; image?: string } | null>(null)
   // 模型弹层：斜杠命令直接把它打开并高亮对应分区。
   const [pickerOpen, setPickerOpen] = useState(false)
   const [pickerFocus, setPickerFocus] = useState<PickerSection | undefined>(undefined)
@@ -607,10 +610,13 @@ export default function ChatPanel({
     }
   }, [sessionId])
 
-  /** 回填会话当前的待办清单：清单只在后端内存里，切换会话后需要重新拉取。 */
+  /** 回填会话当前的待办清单：切换会话或重启后从会话快照恢复。 */
+  const todoRevision = useRef(0)
   const loadTodos = useCallback(async () => {
+    const revision = ++todoRevision.current
     try {
       const list = await backend.sessionTodos(sessionId)
+      if (revision !== todoRevision.current) return
       setTodos(
         list.map((item) => ({
           id: item.id,
@@ -619,10 +625,10 @@ export default function ChatPanel({
           status: normalizeTodoStatus(item.status),
         })),
       )
-    } catch {
-      setTodos([])
+    } catch (err) {
+      if (revision === todoRevision.current) message.error(actionError('读取待办清单失败', err))
     }
-  }, [sessionId])
+  }, [message, sessionId])
 
   const isLeadingTurn = useCallback((seq?: number) => !seq || (
     seq > latestDoneSeqRef.current && seq >= activeTurnUserSeqRef.current
@@ -709,6 +715,7 @@ export default function ChatPanel({
     setCompletion(null)
     setTurnCursor(0)
     setAsks([])
+    setTodos([])
     setApprovals([])
     decidingApprovals.current.clear()
     // 先问运行状态再回读历史：回合可能仍在跑（例如卡在审批），
@@ -785,7 +792,7 @@ export default function ChatPanel({
     })()
     void loadUsage()
     void loadTodos()
-    // 审批与提问同样只在后端内存里，切回来必须查回去：
+    // 切回会话后恢复实时交互和上次退出时尚未回答的问题：
     // 否则回合仍在阻塞，界面上却既没卡片也无法推进。
     const closed = new Set<string>()
     restoringInteractions.current = closed
@@ -797,7 +804,7 @@ export default function ChatPanel({
           && (item.subagentName || (!closed.has('stop') && !(item.callId && closed.has(`call:${item.callId}`)))))
         const ids = new Set(pending.map(item => item.requestId))
         setApprovals(live => [...pending, ...live.filter(item => !ids.has(item.requestId))])
-        const asks = (value.asks ?? []).filter(item => !closed.has('stop') && !closed.has(item.requestId)
+        const asks = (value.asks ?? []).filter(item => !closed.has(item.restored ? 'restored' : 'stop') && !closed.has(item.requestId)
           && !(item.callId && closed.has(`call:${item.callId}`)))
         const askIDs = new Set(asks.map(item => item.requestId))
         setAsks(live => [...asks, ...live.filter(item => !askIDs.has(item.requestId))])
@@ -809,6 +816,7 @@ export default function ChatPanel({
     return () => {
       active = false
       historyRequestRef.current.invalidate()
+      todoRevision.current++
     }
   }, [applySearch, ensureStreamId, loadHistory, loadUsage, loadTodos, message, receiveSubagent, resetTypewriter, sessionId, setItems])
 
@@ -819,14 +827,15 @@ export default function ChatPanel({
     const lateEvent = (seq?: number) => seq ? !isLeadingTurn(seq) && !inFlight(seq) : runEndedRef.current
 
     // 清理主会话的交互，不影响独立子代理；回读和提交失败都不能复活已结束的卡片。
-    const closeInteractions = (callId?: string) => {
+    const closeInteractions = (callId?: string, keepRestored = false) => {
+      if (!callId && !keepRestored) restoringInteractions.current?.add('restored')
       restoringInteractions.current?.add(callId ? `call:${callId}` : 'stop')
       const keep = (item: ApprovalPayload) => Boolean(item.subagentName || (callId && item.callId !== callId))
       for (const [id, request] of decidingApprovals.current) {
         if (!keep(request)) decidingApprovals.current.delete(id)
       }
       setApprovals(prev => prev.filter(keep))
-      setAsks(prev => callId ? prev.filter(item => item.callId !== callId) : [])
+      setAsks(prev => prev.filter(item => callId ? item.callId !== callId : keepRestored && item.restored))
     }
 
     const offDelta = onEvent<DeltaPayload>(EVENT_DELTA, (payload) => {
@@ -907,6 +916,8 @@ export default function ChatPanel({
       // 按后端回传的占位 id 配对：引导插队会改变落库顺序，
       // 按到达顺序认领会把真实 id/seq 贴到错的用户气泡上。
       if (payload.seq <= 0) return
+      restoringInteractions.current?.add('restored')
+      setAsks(prev => prev.filter(item => !item.restored))
       const role = task ? 'task' : 'user'
       if (task) setPendingTasks((prev) => prev.filter((item) => item.id !== task.id))
       const localId = payload.localId || (payload.content === undefined ? pendingUserIdsRef.current[0] : undefined)
@@ -1216,7 +1227,8 @@ export default function ChatPanel({
         setRunning(payload.running)
         if (!payload.running) {
           activeTurnUserSeqRef.current = 0
-          closeInteractions()
+          // 预检失败或事务操作也会释放执行槽，不能把未消费的恢复卡片一起丢掉。
+          closeInteractions(undefined, true)
         } else if (payload.activeUserSeq != null) activeTurnUserSeqRef.current = payload.activeUserSeq
       }
     })
@@ -1244,6 +1256,7 @@ export default function ChatPanel({
 
     const offTodos = onEvent<TodosPayload>(EVENT_TODOS, (payload) => {
       if (!isCurrent(payload.sessionId)) return
+      todoRevision.current++
       setTodos(
         (payload.items ?? []).map((item) => ({
           ...item,
@@ -1320,11 +1333,12 @@ export default function ChatPanel({
         await backend.resolveAsk(request.requestId, answer)
         restoringInteractions.current?.add(request.requestId)
         setAsks(prev => prev.filter(item => item.requestId !== request.requestId))
+        if (request.restored) void loadHistory()
       } catch (err) {
         message.error(actionError('提交回答失败', err))
       }
     },
-    [message],
+    [loadHistory, message],
   )
 
   /** 切换审批模式。 */
@@ -1480,10 +1494,15 @@ export default function ChatPanel({
     // 停止请求本身不是终态：后端仍需终止工具、保存已生成内容并发布
     // agent:done。这里不提前改 running、气泡或交互卡片，避免停止失败、
     // 进程树仍在收尾时出现「界面空闲但后端仍在运行」的假状态。
-    void backend.stopMessage(sessionId).catch((err: unknown) => {
+    void backend.stopMessage(sessionId).then(() => {
+      if (!running) {
+        restoringInteractions.current?.add('restored')
+        setAsks(prev => prev.filter(item => !item.restored))
+      }
+    }).catch((err: unknown) => {
       message.error(actionError('停止失败', err))
     })
-  }, [sessionId, message])
+  }, [sessionId, message, running])
 
   /**
    * 手动压缩：把历史摘要成一条系统消息，返回新的摘要边界。
@@ -1541,8 +1560,10 @@ export default function ChatPanel({
           setLoadingOlderMessages(false)
           // 清空 RPC 返回前，后端可能已接手在此期间入队的消息。
           void loadHistory()
-          // 待办清单随历史一起清掉（后端已删，这里同步本地）：
+          todoRevision.current++
           setTodos([])
+          restoringInteractions.current?.add('restored')
+          setAsks([])
           setTurnCursor(0)
           message.success('聊天记录已清空')
           onSessionChanged()
@@ -1591,6 +1612,8 @@ export default function ChatPanel({
     turnStartedAtRef.current = Date.now()
     try {
       await backend.regenerateMessage(sessionId, turnTools, question.id)
+      restoringInteractions.current?.add('restored')
+      setAsks(prev => prev.filter(item => !item.restored))
     } catch (err) {
       // 准备失败后队列可能已接手另一轮，不能把它一起停掉。
       if (activeTurnUserSeqRef.current === question.seq) {
@@ -1660,6 +1683,10 @@ export default function ChatPanel({
         onOk: async () => {
           try {
             await backend.deleteMessage(sessionId, item.id)
+            if (item.seq >= question.seq) {
+              restoringInteractions.current?.add('restored')
+              setAsks(prev => prev.filter(item => !item.restored))
+            }
             // 删除会影响工具消息配对与轮次编号，必须回读真实历史。
             await loadHistory()
             message.success('已删除')
@@ -1669,7 +1696,7 @@ export default function ChatPanel({
         },
       })
     },
-    [running, sessionId, message, modal, loadHistory],
+    [running, sessionId, message, modal, loadHistory, question],
   )
 
   const requestDownload = useDownload()
@@ -1794,6 +1821,11 @@ export default function ChatPanel({
       if (!requests.isCurrent(request)) return
       if (!info.exists) {
         void message.info('引用的文件或目录不存在或不可访问')
+        return
+      }
+      if (!info.isDir && previewKind(path) === 'image') {
+        const image = await workspaceImage(sessionId, path).read(info)
+        if (requests.isCurrent(request)) setPreviewPath({ path, line: 0, image })
         return
       }
       if (isWeb) {
@@ -2179,6 +2211,9 @@ export default function ChatPanel({
                     </button>
                   </Tooltip>
                 ) : null}
+                {!running && asks.some(item => item.restored) && (
+                  <button type="button" className="stop-btn" onClick={handleStop}><StopOutlined /> 取消问答</button>
+                )}
                 {!running && canRegenerate ? (
                   <Tooltip title="重新生成上一轮回答">
                     <button
@@ -2245,13 +2280,19 @@ export default function ChatPanel({
       </Drawer>
       {/* 预览必须单独挂在 Drawer 之外：Drawer 关闭时不会挂载子节点，
           放在里面会让「点击正文路径」永远打不开弹层（这正是真实报障）。 */}
-      <FilePreview
+      {previewPath?.image ? <WorkspaceImage mode="link" sessionId={sessionId} path={previewPath.path}
+        src={previewPath.image} alt={previewPath.path} visible onVisibleChange={open => { if (!open) setPreviewPath(null) }}
+        onError={() => {
+          workspaceImage(sessionId, previewPath.path).invalidate()
+          setPreviewPath(null)
+          message.error(actionError('图片预览失败', '浏览器无法解码此图片'))
+        }} /> : <FilePreview
         path={previewPath?.path ?? null}
         initial={previewPath?.initial}
         line={previewPath?.line}
         sessionId={sessionId}
         onClose={() => setPreviewPath(null)}
-      />
+      />}
     </div>
   )
 }

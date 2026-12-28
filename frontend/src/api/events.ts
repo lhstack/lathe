@@ -249,6 +249,7 @@ export interface UsagePayload {
 
 /** 带选项的提问：用户回答后才继续本轮。 */
 export interface AskPayload {
+  restored?: boolean
   sessionId: string
   callId?: string
   requestId: string

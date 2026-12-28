@@ -7,7 +7,7 @@
 import { Children, cloneElement, useCallback, useEffect, useMemo, useState } from 'react'
 import { App as AntApp, Image } from 'antd'
 import { FileImageOutlined, FileSearchOutlined, PlayCircleOutlined } from '@ant-design/icons'
-import { backend } from '../api/backend'
+import { attachmentImage } from '../lib/chatImages'
 import { imageDragProps } from '../lib/attachmentDrop'
 import { actionError } from '../lib/errors'
 import { formatBytes } from '../lib/images'
@@ -17,45 +17,32 @@ import type { AttachmentView } from '../types/chat'
 import AttachmentContextMenu, { runAttachmentAction } from './AttachmentContextMenu'
 
 interface Props {
+  sessionId: string
   items: AttachmentView[]
   /** 未指定时由附件列表统一提示操作错误。 */
   onError?: (message: string) => void
 }
 
-type ItemProps = { item: AttachmentView; onError: (message: string) => void }
+type ItemProps = { sessionId: string; item: AttachmentView; onError: (message: string) => void }
 
 /** 图片缩略图：已有 dataUrl 直接用，否则按路径回读一次。 */
-function Thumb({ item, onError }: ItemProps) {
-  const [src, setSrc] = useState(item.dataUrl ?? '')
+function Thumb({ item, onError, sessionId }: ItemProps) {
+  const image = useMemo(() => attachmentImage(sessionId, item), [sessionId, item])
+  const [src, setSrc] = useState(image.cached ?? '')
+  const [attempt, setAttempt] = useState(0)
   const [failed, setFailed] = useState(false)
   // 预览层的当前缩放/旋转由 antd 自己管，这里只需要知道「当前是不是这张图」。
   const [previewOpen, setPreviewOpen] = useState(false)
   const requestDownload = useDownload()
 
   useEffect(() => {
-    if (item.dataUrl) {
-      setSrc(item.dataUrl)
-      setFailed(false)
-      return
-    }
-    if (!item.path) {
-      setFailed(true)
-      return
-    }
     let cancelled = false
-    backend
-      .readAttachment(item.path, item.mimeType)
-      .then((value) => {
-        if (!cancelled) setSrc(value)
-      })
-      .catch(() => {
-        // 文件被清理或路径异常：明确显示占位，不冒充图片。
-        if (!cancelled) setFailed(true)
-      })
-    return () => {
-      cancelled = true
-    }
-  }, [item.dataUrl, item.path, item.mimeType])
+    setFailed(false)
+    image.read().then(value => {
+      if (!cancelled) setSrc(value)
+    }).catch(() => { if (!cancelled) setFailed(true) })
+    return () => { cancelled = true }
+  }, [image, attempt])
 
   // 预览层复用同一套动作；工具栏按钮与右键菜单点的是同一个函数。
   const previewToolbar = useMemo(
@@ -94,7 +81,7 @@ function Thumb({ item, onError }: ItemProps) {
   )
 
   if (failed) {
-    return <div className="msg-attachment broken">不可读</div>
+    return <button type="button" className="msg-attachment broken" onClick={() => setAttempt(n => n + 1)}>不可读 · 重试</button>
   }
   if (!src) {
     return <div className="msg-attachment loading">载入中…</div>
@@ -117,6 +104,7 @@ function Thumb({ item, onError }: ItemProps) {
       <AttachmentContextMenu item={item} imageDataUrl={src} onError={onError}>
         <Image
           draggable={false}
+          onError={() => { image.invalidate(); setSrc(''); setFailed(true) }}
           className="msg-attachment"
           src={src}
           alt={item.name || item.mimeType}
@@ -138,13 +126,13 @@ function Thumb({ item, onError }: ItemProps) {
 }
 
 /** 一个附件：图片给缩略图，其余模态给文件名与大小。 */
-function Item({ item, onError }: ItemProps) {
+function Item({ item, onError, sessionId }: ItemProps) {
   const kind = attachmentKind(item)
   const label = item.name || item.mimeType
   if (kind === 'image') {
     return (
       <div className="msg-attachment-item">
-        <Thumb item={item} onError={onError} />
+        <Thumb sessionId={sessionId} item={item} onError={onError} />
         <span className="msg-attachment-caption">
           {label} · {formatBytes(item.bytes)}
         </span>
@@ -171,7 +159,7 @@ function Item({ item, onError }: ItemProps) {
 }
 
 /** 附件列表；没有附件时渲染 null，调用方不必判断。 */
-export default function MessageAttachments({ items, onError }: Props) {
+export default function MessageAttachments({ items, onError, sessionId }: Props) {
   const { message } = AntApp.useApp()
   const reportError = useCallback((text: string) => {
     if (onError) return onError(text)
@@ -181,7 +169,7 @@ export default function MessageAttachments({ items, onError }: Props) {
   return (
     <div className="msg-attachments">
       {items.map((item) => (
-        <Item key={item.id} item={item} onError={reportError} />
+        <Item key={JSON.stringify([sessionId, item.id, item.path])} sessionId={sessionId} item={item} onError={reportError} />
       ))}
     </div>
   )

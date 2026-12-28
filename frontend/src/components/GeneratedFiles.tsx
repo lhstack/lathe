@@ -5,6 +5,8 @@ import { imageDragProps } from '../lib/attachmentDrop'
 import { actionError } from '../lib/errors'
 import { GENERATION_TOOLS, type ToolCallView } from '../types/chat'
 import { useDownload, workspaceDownload } from './DownloadProvider'
+import { previewKind } from '../lib/previewKind'
+import WorkspaceImage, { useWorkspaceImage } from './WorkspaceImage'
 import './Generation.css'
 
 // Historical results still point to generated/ at the workspace root.
@@ -38,8 +40,11 @@ export default function GeneratedFiles({ tools, ...props }: Props & { tools: Too
 
 function Output({ sessionId, path, onOpenPath }: Props & { path: string }) {
   const ref = useRef<HTMLDivElement>(null)
-  const [src, setSrc] = useState('')
-  const [error, setError] = useState('')
+  const isImage = previewKind(path) === 'image'
+  const [ready, setReady] = useState(false)
+  const image = useWorkspaceImage(sessionId, path, ready && isImage)
+  const [media, setSrc] = useState('')
+  const [mediaError, setError] = useState('')
   const download = useDownload()
   const { message } = App.useApp()
   async function copyPath() {
@@ -51,6 +56,7 @@ function Output({ sessionId, path, onOpenPath }: Props & { path: string }) {
     const observer = new IntersectionObserver(([entry]) => {
       if (!entry.isIntersecting || !live) return
       observer.disconnect()
+      if (isImage) return setReady(true)
       backend.readWorkspaceBinary(sessionId, path).then(file => {
         if (!live) return
         if (file.truncated) setError('文件超出内联预览上限，请下载查看')
@@ -59,18 +65,22 @@ function Output({ sessionId, path, onOpenPath }: Props & { path: string }) {
     }, { rootMargin: '200px' })
     observer.observe(ref.current!)
     return () => { live = false; observer.disconnect() }
-  }, [sessionId, path])
+  }, [sessionId, path, isImage])
+  const src = isImage ? image.src : media
+  const error = isImage ? image.error : mediaError
   const fail = () => setError('浏览器无法解码此文件，请下载查看')
   return <div className="gen-output" ref={ref}>
     {error ? <span className="gen-hint">{error}</span> : !src ? <span className="gen-hint">加载生成文件…</span> :
       path.endsWith('.mp4') ? <video controls src={src} preload="metadata" onError={fail} /> :
       /\.(mp3|wav)$/.test(path) ? <audio controls src={src} preload="metadata" onError={fail} /> :
       <div {...imageDragProps(path.slice(path.lastIndexOf('/') + 1), src)}>
-        <img src={src} alt="生成图片" draggable={false} onClick={() => onOpenPath?.(path)} onError={fail} />
+        <WorkspaceImage mode="generated" sessionId={sessionId} path={path} src={src} alt="生成图片"
+          visible={image.visible} onVisibleChange={image.onVisibleChange} onError={image.onError} />
       </div>}
     <div className="gen-line"><span className="gen-path" title={path}>{path}</span>
       <Button type="link" size="small" onClick={() => void copyPath()}>复制路径</Button>
-      {onOpenPath && <Button type="link" size="small" onClick={() => onOpenPath(path)}>预览</Button>}
+      {isImage ? <Button type="link" size="small" onClick={() => image.onVisibleChange(true)}>{error ? '重试' : '预览'}</Button> :
+        onOpenPath && <Button type="link" size="small" onClick={() => onOpenPath(path)}>预览</Button>}
       <Button size="small" onClick={() => download(workspaceDownload(sessionId, [path]))}>下载</Button>
     </div>
   </div>

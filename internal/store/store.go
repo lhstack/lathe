@@ -111,6 +111,8 @@ CREATE TABLE IF NOT EXISTS prompt_seeds (
 );
 
 CREATE TABLE IF NOT EXISTS sessions (
+  todo_json        TEXT NOT NULL DEFAULT '[]',
+  pending_asks     TEXT NOT NULL DEFAULT '[]',
 	id               TEXT PRIMARY KEY,
 	title            TEXT NOT NULL DEFAULT '',
 	provider_id      TEXT NOT NULL DEFAULT '',
@@ -257,6 +259,8 @@ var columnAdditions = []columnAddition{
 	{table: "providers", column: "responses_cache_ttl", def: "TEXT NOT NULL DEFAULT ''"},
 	{table: "providers", column: "responses_diagnostics", def: "INTEGER NOT NULL DEFAULT 0"},
 	{table: "providers", column: "instruction_mode", def: "TEXT NOT NULL DEFAULT ''"},
+	{table: "sessions", column: "todo_json", def: "TEXT NOT NULL DEFAULT '[]'"},
+	{table: "sessions", column: "pending_asks", def: "TEXT NOT NULL DEFAULT '[]'"},
 	{table: "sessions", column: "prompt_id", def: "TEXT NOT NULL DEFAULT ''"},
 	{table: "models", column: "capabilities", def: "TEXT NOT NULL DEFAULT ''"},
 	{table: "models", column: "native_tools", def: "TEXT NOT NULL DEFAULT ''"},
@@ -1311,7 +1315,7 @@ func (s *Store) ClearMessages(ctx context.Context, sessionID string) (int, error
 		return 0, fmt.Errorf("store: clear context breakdown: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx,
-		`UPDATE sessions SET summary = '', summarized_until = 0, summary_through = 0, context_used = 0, updated_at = ? WHERE id = ?`,
+		`UPDATE sessions SET todo_json = '[]', pending_asks = '[]', summary = '', summarized_until = 0, summary_through = 0, context_used = 0, updated_at = ? WHERE id = ?`,
 		time.Now().UnixMilli(), sessionID); err != nil {
 		return 0, fmt.Errorf("store: reset summary on clear: %w", err)
 	}
@@ -1495,8 +1499,12 @@ func (s *Store) appendMessageTx(ctx context.Context, tx *sql.Tx, msg Message) (M
 		msg.CacheDiagnostic.encode(), msg.inheritedUsage, tail, msg.CreatedAt); err != nil {
 		return Message{}, fmt.Errorf("store: append message: %w", err)
 	}
-	if _, err := tx.ExecContext(ctx,
-		`UPDATE sessions SET updated_at = ? WHERE id = ?`, now, msg.SessionID); err != nil {
+	// 直到新输入确实落库才作废上一轮的恢复入口；工具结果本身不能清除并行提问。
+	touch := `UPDATE sessions SET updated_at = ? WHERE id = ?`
+	if isTurnStart(msg.Role) {
+		touch = `UPDATE sessions SET updated_at = ?, pending_asks = '[]' WHERE id = ?`
+	}
+	if _, err := tx.ExecContext(ctx, touch, now, msg.SessionID); err != nil {
 		return Message{}, fmt.Errorf("store: touch session: %w", err)
 	}
 	return msg, nil
@@ -1855,6 +1863,12 @@ func (s *Store) DeleteMessage(ctx context.Context, sessionID, messageID string) 
 		return 0, fmt.Errorf("store: message %q: %w", messageID, ErrNotFound)
 	}
 
+	if end == 0 {
+		if err := discardPendingAsks(ctx, tx, sessionID); err != nil {
+			return 0, err
+		}
+	}
+
 	// 标题、时间戳保持原样：删一轮消息不是新活动，不应把会话顶到列表最前。
 	if err := tx.Commit(); err != nil {
 		return 0, fmt.Errorf("store: commit delete message: %w", err)
@@ -1969,6 +1983,9 @@ func (s *Store) truncateMessages(ctx context.Context, sessionID string, seq, res
 		if latest != resetTurnSeq {
 			return errors.New("store: last turn changed before regeneration")
 		}
+	}
+	if err := discardPendingAsks(ctx, tx, sessionID); err != nil {
+		return err
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM messages WHERE session_id = ? AND seq > ?`, sessionID, seq); err != nil {
 		return fmt.Errorf("store: delete messages after %d: %w", seq, err)

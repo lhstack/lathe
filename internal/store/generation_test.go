@@ -41,6 +41,8 @@ func TestGenerationUpgradeSelectionsAndSecrets(t *testing.T) {
 	model := generation.Presets()[0]
 	model.ID = ""
 	model.Name = "custom-test-image"
+	model.Caps.GenerateExtra = `{"seed":9007199254740993}`
+	model.Caps.EditExtra = `{"strength":0.5}`
 	must(db.SaveGenerationModel(ctx, model))
 	model.ProviderID = provider.ID
 	must(db.SaveGenerationModel(ctx, model))
@@ -79,6 +81,9 @@ func TestGenerationUpgradeSelectionsAndSecrets(t *testing.T) {
 	must(err)
 	if len(state.Models) != 1 || len(state.Local) != 2 || state.Local["image"] != id || state.Global["image"] != id {
 		t.Fatalf("settings not inherited: %+v", state.Local)
+	}
+	if got := state.Models[0].Caps; got.GenerateExtra != model.Caps.GenerateExtra || got.EditExtra != model.Caps.EditExtra {
+		t.Fatal("image defaults did not survive reopening the model")
 	}
 	state, err = db.GenerationState(ctx, "s", false)
 	must(err)

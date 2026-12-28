@@ -1,7 +1,7 @@
-import { useEffect, useMemo, useState, type ReactElement } from 'react'
+import { type ReactElement } from 'react'
 import { App as AntApp, Image } from 'antd'
 import { SoundOutlined, VideoCameraOutlined } from '@ant-design/icons'
-import { backend } from '../api/backend'
+import WorkspaceImage, { useWorkspaceImage } from './WorkspaceImage'
 import { imageDragProps } from '../lib/attachmentDrop'
 import { isExternalURL } from '../lib/markdownTarget'
 import { previewKind } from '../lib/previewKind'
@@ -37,35 +37,6 @@ function mediaKindOf(path: string): MediaKind {
   return 'other'
 }
 
-/**
- * 已回读图片的缓存，键是「会话 id + 路径」。
- *
- * 必须有它：流式输出期间正文每 16ms 重渲染一次，Markdown 重新解析会让
- * 图片节点反复卸载重挂，每次重挂都重新走一遍 ReadWorkspaceBinary——
- * 图片于是不断从「有」变成「载入中」再变回来，滚动时尤其明显。
- * 缓存只活在页面内存里，刷新即失效，不影响「文件改了要看新内容」。
- */
-const dataURLCache = new Map<string, string>()
-/** 失败结果也缓存：同一个不存在的路径不必每次滚动都重试一遍。 */
-const failureCache = new Map<string, string>()
-
-/** 上限：一张 24 MiB 的图 base64 后有 32 MiB，不能无限攒。 */
-const maxCachedImages = 40
-
-/** cacheKey 组合会话与路径：不同会话的同名路径是不同文件。 */
-function cacheKey(sessionId: string, src: string): string {
-  return `${sessionId}\u0000${src}`
-}
-
-/** remember 写入缓存，超出上限时丢弃最早的一条。 */
-function remember(cache: Map<string, string>, key: string, value: string): void {
-  cache.set(key, value)
-  if (cache.size > maxCachedImages) {
-    const oldest = cache.keys().next()
-    if (!oldest.done) cache.delete(oldest.value)
-  }
-}
-
 /** 文件名：用于占位块的标题与提示。 */
 function baseName(path: string): string {
   const clean = path.split(/[?#]/)[0]
@@ -87,74 +58,21 @@ function baseName(path: string): string {
  * 必然 404），因此统一走 `readWorkspaceBinary` 回读成 data URL。
  */
 export default function MarkdownImage({ src, alt, sessionId, onOpen }: Props) {
-  const key = cacheKey(sessionId, src)
   const kind = mediaKindOf(src)
   const label = alt?.trim() || baseName(src)
   const { message } = AntApp.useApp()
 
-  const withResourceMenu = (node: ReactElement) => /^(https?:|data:|blob:)/i.test(src.trim())
-    ? node
-        : <WorkspaceResourceContextMenu sessionId={sessionId} path={src} imageDataUrl={kind === 'image' ? resolved : undefined}>{node}</WorkspaceResourceContextMenu>
+  const external = isExternalURL(src)
+  const image = useWorkspaceImage(sessionId, src, !external && kind === 'image')
+  const resolved = external ? src : image.src
+  const withResourceMenu = (node: ReactElement) => external ? node :
+    <WorkspaceResourceContextMenu sessionId={sessionId} path={src}>{node}</WorkspaceResourceContextMenu>
 
-  const [resolved, setResolved] = useState(() => {
-    if (isExternalURL(src)) return src
-    return dataURLCache.get(key) ?? ''
-  })
-  const [failed, setFailed] = useState(() => failureCache.get(key) ?? '')
-
-  useEffect(() => {
-    // 只有图片需要回读；视频/音频在正文里只放占位块。
-    if (kind !== 'image') return
-    // 外链与 data URL 直接可用，不必回读。
-    if (isExternalURL(src)) {
-      setResolved(src)
-      setFailed('')
-      return
-    }
-    // 命中缓存直接渲染，不发请求、也不闪「载入中」。
-    const cached = dataURLCache.get(key)
-    if (cached) {
-      setResolved(cached)
-      setFailed('')
-      return
-    }
-    const known = failureCache.get(key)
-    if (known) {
-      setFailed(known)
-      return
-    }
-
-    let cancelled = false
-    setResolved('')
-    setFailed('')
-    backend
-      .readWorkspaceBinary(sessionId, src)
-      .then((item) => {
-        if (item.truncated) throw new Error('图片超出内联预览上限，请下载查看')
-        remember(dataURLCache, key, item.dataUrl)
-        if (!cancelled) setResolved(item.dataUrl)
-      })
-      .catch((err: unknown) => {
-        const text = err instanceof Error ? err.message : String(err)
-        remember(failureCache, key, text)
-        if (cancelled) return
-        // 错误文案直接展示在图位里：破图图标说不清是路径错还是文件没了。
-        setFailed(text)
-      })
-    return () => {
-      cancelled = true
-    }
-  }, [key, kind, sessionId, src])
-
-  // antd 的预览层是按图片列表组织的，这里只放一张；
-  // src 变化时重建，否则预览层会留在旧图上。
-  const previewItems = useMemo(() => [resolved], [resolved])
-
-  if (kind === 'image' && failed) {
+  if (kind === 'image' && image.error) {
     return withResourceMenu(
-      <span className="md-media md-media-fallback" title={failed}>
-        图片无法显示：{src}
-      </span>,
+      <button type="button" className="md-media md-media-fallback" title={image.error} onClick={image.retry}>
+        图片无法显示：{src} · 重试
+      </button>,
     )
   }
 
@@ -192,24 +110,13 @@ export default function MarkdownImage({ src, alt, sessionId, onOpen }: Props) {
       </span>,
     )
   }
-  const image = (
+  return (
     <div className="md-media md-media-image-frame" {...imageDragProps(baseName(src), resolved)}>
-      <Image
-        className="md-media-image"
+      {external ? <Image className="md-media-image" src={resolved} alt={alt ?? src}
         draggable={resolved.startsWith('data:') ? false : undefined}
-        src={previewItems[0]}
-        alt={alt ?? src}
-        width={THUMB_WIDTH}
-        height={THUMB_HEIGHT}
-        style={{ objectFit: 'contain' }}
-        // 缩略图与大图预览层分别包裹，预览层渲染在 Portal 内。
-        preview={{
-          mask: '预览',
-          src: previewItems[0],
-          imageRender: (previewImage) => withResourceMenu(previewImage as ReactElement),
-        }}
-      />
+        width={THUMB_WIDTH} height={THUMB_HEIGHT} style={{ objectFit: 'contain' }} preview={{ mask: '预览' }} /> :
+        <WorkspaceImage sessionId={sessionId} path={src} src={resolved} mode="markdown" alt={alt ?? src}
+          visible={image.visible} onVisibleChange={image.onVisibleChange} onError={image.onError} />}
     </div>
   )
-  return withResourceMenu(image)
 }

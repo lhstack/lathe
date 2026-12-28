@@ -26,6 +26,9 @@ func (c Client) images(ctx context.Context, a arguments, input []mediaInput) ([]
 			fields["n"] = 1
 		}
 	}
+	if err := c.Model.addImageDefaults(fields, len(input) > 0); err != nil {
+		return nil, err
+	}
 	var b []byte
 	var err error
 	if len(input) == 0 {
@@ -55,7 +58,15 @@ func (c Client) edit(ctx context.Context, fields map[string]any, input []mediaIn
 	var body bytes.Buffer
 	w := multipart.NewWriter(&body)
 	for key, v := range fields {
-		if err := w.WriteField(key, fmt.Sprint(v)); err != nil {
+		value, ok := v.(string)
+		if !ok {
+			encoded, err := json.Marshal(v)
+			if err != nil {
+				return nil, fmt.Errorf("编码图片编辑字段失败：%w", err)
+			}
+			value = string(encoded)
+		}
+		if err := w.WriteField(key, value); err != nil {
 			return nil, err
 		}
 	}

@@ -3,13 +3,13 @@ package chat
 import (
 	"context"
 	"errors"
-	"fmt"
 	"sort"
 	"strings"
 	"sync"
 
 	"lathe/internal/agent"
 	"lathe/internal/events"
+	"lathe/internal/store"
 
 	"github.com/cloudwego/eino/compose"
 	"github.com/google/uuid"
@@ -23,6 +23,7 @@ const maxAskOptions = 6
 
 // askRequest 是一次挂起中的提问，裁决后释放。
 type askRequest struct {
+	persist   bool
 	sessionID string
 	callID    string
 	question  string
@@ -39,11 +40,28 @@ type askRequest struct {
 // 这里问的是业务问题，答案是用户选中的文本或自由输入，
 // 因此不能复用审批的通路。
 type asker struct {
+	store   *store.Store
+	closing bool
 	emitter Emitter
 	mu      sync.Mutex
 	pending map[string]*askRequest
 	// nextSeq 递增分配创建序，只用于把挂起提问排成稳定顺序。
 	nextSeq int64
+}
+
+func newSessionAsker(emitter Emitter, st *store.Store) *asker {
+	a := newAsker(emitter)
+	a.store = st
+	return a
+}
+
+func (a *asker) shutdown() {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	a.closing = true
+	a.mu.Unlock()
 }
 
 func newAsker(emitter Emitter) *asker {
@@ -74,16 +92,30 @@ func (a *asker) forgetSession(sessionID string) {
 
 // ask 发起一次提问并阻塞等待回答。
 func (a *asker) ask(ctx context.Context, sessionID, question string, options []string) (string, error) {
-	return a.askWithMode(ctx, sessionID, question, options, false)
+	return a.askWithMode(ctx, context.Background(), sessionID, store.SessionAsk{}, question, options, false)
 }
 
-func (a *asker) askWithMode(ctx context.Context, sessionID, question string, options []string, multiple bool) (string, error) {
+func (a *asker) askWithMode(ctx, runCtx context.Context, sessionID string, turn store.SessionAsk, question string, options []string, multiple bool) (result string, err error) {
 	callID := compose.GetToolCallID(ctx)
 	requestID := "ask-" + uuid.NewString()
 	reply := make(chan string, 1)
 	a.mu.Lock()
+	if a.closing || ctx.Err() != nil {
+		a.mu.Unlock()
+		return "", context.Canceled
+	}
+	persist := turn.InputID != "" && callID != "" && a.store != nil
+	if persist {
+		turn.RequestID, turn.CallID = requestID, callID
+		turn.Question, turn.Options, turn.Multiple = question, options, multiple
+		if err := a.addPending(ctx, sessionID, turn); err != nil {
+			a.mu.Unlock()
+			return "", err
+		}
+	}
 	a.nextSeq++
 	a.pending[requestID] = &askRequest{
+		persist:   persist,
 		sessionID: sessionID,
 		callID:    callID,
 		question:  question,
@@ -96,6 +128,13 @@ func (a *asker) askWithMode(ctx context.Context, sessionID, question string, opt
 
 	defer func() {
 		a.mu.Lock()
+		// Web 宿主退出时整轮上下文可能比 Close 更早取消。此处只清理单工具取消；
+		// 用户显式停止由 Stop 清空整组，关闭应用则保留快照。
+		if entry := a.pending[requestID]; entry != nil && entry.persist && !a.closing && runCtx.Err() == nil {
+			if e := a.finishPending(context.WithoutCancel(ctx), sessionID, requestID, ""); e != nil {
+				err = errors.Join(err, e)
+			}
+		}
 		delete(a.pending, requestID)
 		a.mu.Unlock()
 	}()
@@ -122,8 +161,7 @@ func (a *asker) askWithMode(ctx context.Context, sessionID, question string, opt
 
 // list 返回某个会话全部挂起中的提问，按创建序排列。
 //
-// 界面切换会话后靠它把卡片恢复回来：挂起状态只在后端内存里，
-// 前端 state 会随面板卸载一起消失。
+// 这里只返回仍有接收通道的提问。重启后的快照由 SessionInteractions 读取。
 func (a *asker) list(sessionID string) []events.Ask {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -156,24 +194,34 @@ func (a *asker) list(sessionID string) []events.Ask {
 }
 
 // resolve 把用户的选择交给挂起的提问。
-func (a *asker) resolve(requestID, answer string) error {
+func (a *asker) resolve(ctx context.Context, requestID, answer string) (bool, error) {
 	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.closing {
+		return true, errors.New("服务正在关闭")
+	}
 	entry, ok := a.pending[requestID]
-	if ok {
-		delete(a.pending, requestID)
-	}
-	a.mu.Unlock()
 	if !ok {
-		return fmt.Errorf("这次提问已经结束或不存在，请刷新后重试")
+		return false, nil
 	}
+	if entry.persist {
+		if err := a.finishPending(ctx, entry.sessionID, requestID, answer); err != nil {
+			return true, err
+		}
+	}
+	delete(a.pending, requestID)
 	entry.reply <- answer
-	return nil
+	return true, nil
 }
 
 // askTool 构造问答选项式的 function calling 工具。
 //
 // 用户可选预设选项、自由输入或提交内置跳过答案，三者都按普通回答处理。
 func askTool(asker *asker, sessionID string) agent.Tool {
+	return sessionAskTool(context.Background(), asker, sessionID, store.SessionAsk{})
+}
+
+func sessionAskTool(runCtx context.Context, asker *asker, sessionID string, turn store.SessionAsk) agent.Tool {
 	return agent.Tool{
 		Name: "ask_user",
 		Description: "向用户提一个问题，可提供选项。用户也可以自填答案或跳过。" +
@@ -207,7 +255,7 @@ func askTool(asker *asker, sessionID string) agent.Tool {
 				return "", errors.New("question is required")
 			}
 			options := normalizeOptions(in.Options)
-			answer, err := asker.askWithMode(ctx, sessionID, question, options, in.Multiple)
+			answer, err := asker.askWithMode(ctx, runCtx, sessionID, turn, question, options, in.Multiple)
 			if err != nil {
 				return "", err
 			}

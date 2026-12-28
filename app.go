@@ -822,7 +822,7 @@ func (a *App) PendingInteractions(sessionID string) (events.Interaction, error) 
 	if err != nil {
 		return events.Interaction{}, err
 	}
-	return service.PendingInteractions(strings.TrimSpace(sessionID)), nil
+	return service.SessionInteractions(a.ctx, strings.TrimSpace(sessionID))
 }
 
 // AttachmentPath 返回附件在磁盘上的绝对路径。
@@ -1713,13 +1713,16 @@ func (a *App) browserFor(sessionID string) (*tools.Browser, error) {
 
 // SessionTodos 返回会话当前的待办清单。
 //
-// 清单只在内存中，重启后为空；界面打开会话时用它回填。
+// 界面打开会话时回填当前待办；重启后由会话快照恢复。
 func (a *App) SessionTodos(sessionID string) ([]events.TodoItem, error) {
 	service, err := a.chatService()
 	if err != nil {
 		return nil, err
 	}
-	items := service.TodoList(sessionID)
+	items, err := service.SessionTodos(a.ctx, sessionID)
+	if err != nil {
+		return nil, err
+	}
 	out := make([]events.TodoItem, 0, len(items))
 	for _, item := range items {
 		out = append(out, events.TodoItem{

@@ -49,24 +49,26 @@ type Model struct {
 }
 
 type Capabilities struct {
-	Tools       []string `json:"tools"`
-	References  int      `json:"references"`
-	Count       int      `json:"count"`
-	Mask        bool     `json:"mask"`
-	Sizes       []string `json:"sizes"`
-	Quality     []string `json:"quality"`
-	Formats     []string `json:"formats"`
-	Backgrounds []string `json:"backgrounds"`
-	Ratios      []string `json:"ratios"`
-	Resolutions []string `json:"resolutions"`
-	Voices      []string `json:"voices"`
-	Speed       bool     `json:"speed"`
-	Pitch       bool     `json:"pitch"`
-	Duration    int      `json:"duration"`
-	Loop        bool     `json:"loop"`
-	Influence   bool     `json:"influence"`
-	Async       bool     `json:"async"`
-	Keyframes   bool     `json:"keyframes"`
+	GenerateExtra string   `json:"generateExtra,omitempty"`
+	EditExtra     string   `json:"editExtra,omitempty"`
+	Tools         []string `json:"tools"`
+	References    int      `json:"references"`
+	Count         int      `json:"count"`
+	Mask          bool     `json:"mask"`
+	Sizes         []string `json:"sizes"`
+	Quality       []string `json:"quality"`
+	Formats       []string `json:"formats"`
+	Backgrounds   []string `json:"backgrounds"`
+	Ratios        []string `json:"ratios"`
+	Resolutions   []string `json:"resolutions"`
+	Voices        []string `json:"voices"`
+	Speed         bool     `json:"speed"`
+	Pitch         bool     `json:"pitch"`
+	Duration      int      `json:"duration"`
+	Loop          bool     `json:"loop"`
+	Influence     bool     `json:"influence"`
+	Async         bool     `json:"async"`
+	Keyframes     bool     `json:"keyframes"`
 }
 
 // Presets supplies factory defaults and immutable validation limits, never the live catalog.
@@ -186,6 +188,9 @@ func (m Model) Validate() error {
 	}
 	if limit.Protocol == "" || m.Kind != limit.Kind {
 		return errors.New("不支持的生成协议或媒体类型")
+	}
+	if err := m.Caps.validateImageDefaults(m.Kind); err != nil {
+		return err
 	}
 	return m.Caps.validate(m.Kind, limit.Caps)
 }

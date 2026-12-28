@@ -10,7 +10,7 @@ import (
 
 // TestClearMessagesDropsTodos 守护「清空聊天记录后待办还挂着」这一报障。
 //
-// 待办是这一会话对话过程的工作记忆，只存在内存里。清空历史却不删它，
+// 待办有内存和会话快照两份状态。清空历史却不删它，
 // 界面下次 loadTodos 会把上一份清单原样拉回来，而对话原文早就不在了。
 //
 // 因此这里是两件事一起验：
@@ -25,7 +25,11 @@ func TestClearMessagesDropsTodos(t *testing.T) {
 	service.emitter = recorder
 
 	// 造一份清单：一项已完成、一项进行中。
-	service.todoListFor(session.ID).Replace([]tools.TodoItem{
+	list, err := service.sessionTodoList(context.Background(), session.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	list.Replace([]tools.TodoItem{
 		{ID: "1", Content: "读文件", ActiveForm: "正在读文件", Status: tools.TodoCompleted},
 		{ID: "2", Content: "改代码", ActiveForm: "正在改代码", Status: tools.TodoInProgress},
 	})
@@ -82,7 +86,11 @@ func TestDeleteSessionDropsTodos(t *testing.T) {
 	service, st, _, modelID := newTestService(t)
 	session := newSession(t, st, modelID)
 
-	service.todoListFor(session.ID).Replace([]tools.TodoItem{
+	list, err := service.sessionTodoList(context.Background(), session.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	list.Replace([]tools.TodoItem{
 		{ID: "1", Content: "干活", Status: tools.TodoPending},
 	})
 

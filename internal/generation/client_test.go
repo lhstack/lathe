@@ -160,8 +160,13 @@ func TestGenerationAudioAndGemini(t *testing.T) {
 		if r.URL.Path != "/interactions" || r.Header.Get("x-goog-api-key") != "test-key" || b.Get("input.0.type").String() != "image" || b.Get("response_format.image_size").String() != "2K" || b.Get("response_format.aspect_ratio").String() != "4:3" || b.Get("store").Bool() {
 			t.Error("image fields")
 		}
+		if !b.Get("response_format.vendor").Bool() || b.Get("response_format.type").Str != "image" || b.Get("generateOnly").Exists() {
+			t.Error("missing or conflicting image edit defaults", b)
+		}
 		json.NewEncoder(w).Encode(map[string]any{"status": "completed", "steps": []any{map[string]any{"type": "model_output", "content": []any{map[string]any{"type": "image", "data": p}}}}})
 	})
+	c.Model.Caps.GenerateExtra = `{"generateOnly":true}`
+	c.Model.Caps.EditExtra = `{"input":"override","store":true,"response_format":{"vendor":true,"type":"text","image_size":"4K"}}`
 	c.Read = func(string) ([]byte, error) { return p, nil }
 	files, err = c.Run(t.Context(), ImageEdit, `{"prompt":"blue","images":["test.png"],"resolution":"2K","aspect_ratio":"4:3"}`)
 	if err != nil || files[0].Ext != "png" {

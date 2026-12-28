@@ -257,6 +257,7 @@ export interface DirEntry {
 
 /** 正文链接与右键菜单共用；超出预览限制的媒体无需读取内容。 */
 export interface WorkspacePathInfo {
+  version?: string
   exists: boolean
   isDir: boolean
   size: number
@@ -287,6 +288,7 @@ export interface FileContent {
 
 /** 二进制预览结果，与 internal/tools.BinaryContent 一一对应。 */
 export interface BinaryContent {
+  version?: string
   path: string
   /** 可直接赋给 img/video/audio 的 src。 */
   dataUrl: string
@@ -625,6 +627,7 @@ export interface GenerationProvider {
   id: string; name: string; baseURL: string; hasAPIKey: boolean; protocols: string[]
 }
 export interface GenerationCaps {
+  generateExtra?: string; editExtra?: string
   tools: string[]; references: number; count: number; mask: boolean
   sizes: string[] | null; quality: string[] | null; formats: string[] | null; backgrounds: string[] | null
   ratios: string[] | null; resolutions: string[] | null; voices: string[] | null
