@@ -56,13 +56,18 @@ export function workspaceImage(sessionId: string, path: string) {
 }
 
 // 附件按不可变的附件 ID 落盘；尚未落盘的草稿只用本地数据，不进入共享缓存。
-export function attachmentImage(sessionId: string, item: AttachmentView) {
+export function attachmentImage(sessionId: string | undefined, item: AttachmentView) {
+  // 本地回显没有持久化路径，不创建或查询任何共享缓存项。
+  if (item.dataUrl) {
+    const src = item.dataUrl
+    return { cached: src, read: async () => src, invalidate: () => {} }
+  }
   const key = JSON.stringify(['attachment', sessionId, item.id, item.path, item.mimeType, item.bytes])
   return {
-    cached: item.dataUrl || images.get(key)?.src,
+    cached: images.get(key)?.src,
     invalidate: () => forget(key),
     read: async () => {
-      if (item.dataUrl) return item.dataUrl
+      if (!sessionId) throw new Error('读取图片附件需要会话标识')
       if (!item.path) throw new Error('图片附件没有可读路径')
       return (await load(key, async cached => cached ?? { src: await backend.readAttachment(item.path, item.mimeType) })).src
     },

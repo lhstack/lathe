@@ -17,13 +17,14 @@ import type { AttachmentView } from '../types/chat'
 import AttachmentContextMenu, { runAttachmentAction } from './AttachmentContextMenu'
 
 interface Props {
-  sessionId: string
+  /** 本地草稿自带 dataUrl，只有回读已落盘的历史附件才需要会话标识。 */
+  sessionId?: string
   items: AttachmentView[]
   /** 未指定时由附件列表统一提示操作错误。 */
   onError?: (message: string) => void
 }
 
-type ItemProps = { sessionId: string; item: AttachmentView; onError: (message: string) => void }
+type ItemProps = { sessionId?: string; item: AttachmentView; onError: (message: string) => void }
 
 /** 图片缩略图：已有 dataUrl 直接用，否则按路径回读一次。 */
 function Thumb({ item, onError, sessionId }: ItemProps) {
