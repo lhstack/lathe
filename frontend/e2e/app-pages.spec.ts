@@ -2477,17 +2477,27 @@ for (const transport of ['wails', 'web'] as const) {
       Object.defineProperty(navigator, 'clipboard', { value: { writeText: async () => {} } })
       window.runtime!.ClipboardSetText = async () => true
       window.__e2eEmit('agent:user', {
-        sessionId: 'e2e-session', seq: 2001, messageId: 'picture', content: '',
-        attachments: [{ id: 'img', name: 'shot.png', path: 'attachments/p.png', mimeType: 'image/png', bytes: 80 }],
+        sessionId: 'e2e-session', seq: 2001, messageId: 'picture', content: '比较这些图片',
+        attachments: Array.from({ length: 3 }, (_, i) => ({
+          id: `img-${i}`, name: `shot-${i}.png`, path: `attachments/p${i}.png`, mimeType: 'image/png', bytes: 80,
+        })),
       })
     })
-    const thumbnail = page.locator('.msg-attachments .ant-image')
+    const pictures = page.locator('.msg-user').filter({ hasText: '比较这些图片' })
+    const thumbnails = pictures.locator('.msg-attachments .ant-image')
+    await expect(thumbnails).toHaveCount(3)
+    await expect(pictures.locator('.msg-user-actions').getByRole('button', { name: '复制', exact: true })).toHaveCount(1)
+    await expect(page.locator('.msg-user-actions, .msg-actions-buttons').getByText('复制图片', { exact: true })).toHaveCount(0)
+    const thumbnail = thumbnails.nth(1)
     const preview = page.locator('.ant-image-preview-img')
     const menu = page.locator('.ant-dropdown:visible [role=menu]')
     await expect(thumbnail).toBeVisible()
     await waitForThreadToSettle(page)
     for (const image of [thumbnail, preview]) {
-      if (image === preview) await thumbnail.click()
+      if (image === preview) {
+        await thumbnail.click()
+        await expect(page.getByRole('button', { name: '复制图片到剪贴板' })).toBeVisible()
+      }
       await image.click({ button: 'right' })
       await expect(menu.getByText('复制图片', { exact: true })).toBeVisible()
       await expect(menu.getByText('复制文件', { exact: true })).toHaveCount(transport === 'web' ? 0 : 1)
@@ -2496,7 +2506,7 @@ for (const transport of ['wails', 'web'] as const) {
       await expect(image).toBeVisible()
     }
     expect(await page.evaluate(() => window.__e2eCalls.filter(c => c.method === 'AttachmentPath').map(c => c.args)))
-      .toEqual([['attachments/p.png'], ['attachments/p.png']])
+      .toEqual([['attachments/p1.png'], ['attachments/p1.png']])
   })
 
   test(`attachment preview plays sent audio on demand and stops when closed (${transport})`, async ({ page }, testInfo) => {

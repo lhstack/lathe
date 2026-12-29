@@ -8,7 +8,6 @@ import {
   CodeOutlined,
   DislikeFilled,
   DislikeOutlined,
-  FileImageOutlined,
   ForkOutlined,
   DeleteOutlined,
   LikeFilled,
@@ -22,16 +21,13 @@ import { hideCitations } from '../lib/citations'
 import Markdown from './Markdown'
 import { MathText } from './MathText'
 import SearchCard, { SEARCH_STATUS, searchLabel } from './SearchCard'
-import { attachmentImage } from '../lib/chatImages'
 import MessageAttachments from './MessageAttachments'
 import RunElapsed from './RunElapsed'
 import ToolCard from './ToolCard'
 import GeneratedFiles from './GeneratedFiles'
-import { copyImage } from './AttachmentContextMenu'
 import type { CommandCard, SubagentRun, TaskNotice } from '../api/events'
 import type { Commands } from '../pages/useCommands'
 import { actionError, humanizeError } from '../lib/errors'
-import { kindOf } from '../lib/images'
 import {
   formatDuration,
   formatRelativeTime,
@@ -43,7 +39,6 @@ import {
   toolCallView,
   TURN_STATUS_LABELS,
   turnStatus,
-  type AttachmentView,
   type ChatItem,
   type MessageFeedback,
   type SteeringInput,
@@ -218,48 +213,6 @@ function CopyButton({ text }: { text: string }) {
     <button type="button" className="msg-action" aria-label={copied ? '已复制' : '复制'} onClick={() => void handleCopy()}>
       {copied ? <CheckOutlined /> : <CopyOutlined />} {copied ? '已复制' : '复制'}
     </button>
-  )
-}
-
-/**
- * 复制图片按钮：气泡底部操作行里的「复制图片」，与「复制正文」并列。
- *
- * 复用按会话隔离的缩略图缓存，不依赖缩略图是否还挂载。
- * 尚未落盘的草稿（path 为空）没有可读来源，此时只认本地 dataUrl。
- */
-function CopyImageButton({ item, sessionId }: { sessionId: string; item: AttachmentView }) {
-  const [busy, setBusy] = useState(false)
-  const { message } = AntApp.useApp()
-  const label = item.name || '图片'
-
-  const handleCopy = async () => {
-    setBusy(true)
-    try {
-      const dataUrl =
-        item.dataUrl || (item.path ? await attachmentImage(sessionId, item).read() : '')
-      if (!dataUrl) {
-        throw new Error('这张图片还没有存到磁盘，暂时不能复制')
-      }
-      await copyImage(item, dataUrl)
-      message.success('图片已复制')
-    } catch (err) {
-      message.error(actionError('复制图片失败', err))
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  return (
-    <Tooltip title={`复制图片：${label}`}>
-      <button
-        type="button"
-        className="msg-action"
-        disabled={busy}
-        onClick={() => void handleCopy()}
-      >
-        <FileImageOutlined /> 复制图片
-      </button>
-    </Tooltip>
   )
 }
 
@@ -773,9 +726,6 @@ const UserMessage = memo(function UserMessage({ item, index, time, continuesWith
         <div className="msg-user-actions">
           {time ? <span className="msg-actions-time">{time}</span> : null}
           <MessageTextActions text={item.content} />
-          {item.attachments.filter((att) => kindOf(att.mimeType) === 'image').map((att) => (
-            <CopyImageButton sessionId={sessionId} key={`${item.id}-copy-${att.id}`} item={att} />
-          ))}
           {onDelete ? (
             <Tooltip title={item.seq > 0 ? '删除这一轮（提问与全部回复）' : '这条消息还没落库'}>
               <button type="button" className="msg-action danger" disabled={item.seq <= 0} onClick={() => onDelete(item)}><DeleteOutlined /></button>
