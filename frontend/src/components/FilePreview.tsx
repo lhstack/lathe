@@ -4,9 +4,9 @@ import { CopyOutlined, DownloadOutlined, EditOutlined, ReloadOutlined, ZoomInOut
 import ReactMarkdown from 'react-markdown'
 import WebLink from './WebLink'
 import remarkGfm from 'remark-gfm'
-import { previewKind } from '../lib/previewKind'
+import { isStreamingMedia, previewKind } from '../lib/previewKind'
 import { formatBytes } from '../types/chat'
-import { backend, type BinaryContent, type FileContent } from '../api/backend'
+import { backend, type BinaryContent, type FileContent, type MediaPreview } from '../api/backend'
 import { actionError } from '../lib/errors'
 import * as XLSX from '@e965/xlsx'
 import * as mammoth from 'mammoth/mammoth.browser'
@@ -16,16 +16,20 @@ import WorkspaceResourceContextMenu from './WorkspaceResourceContextMenu'
 import TextFileEditor, { type EditableTextFile } from './TextFileEditor'
 import { previewDownload, useDownload } from './DownloadProvider'
 
-export type WorkspacePreview = FileContent | BinaryContent
-const maxMediaBytes = 24 * 1024 * 1024
+export type WorkspacePreview = FileContent | BinaryContent | MediaPreview
+
+function previewLimitMB(path: string) {
+  return isStreamingMedia(path) ? 200 : 24
+}
 
 function readPreview(sessionId: string, path: string) {
+  if (isStreamingMedia(path)) return backend.openMediaPreview({ scope: 'workspace', sessionId, path })
   return previewKind(path) === 'text'
     ? backend.readWorkspaceFile(sessionId, path)
     : backend.readWorkspaceBinary(sessionId, path)
 }
 
-function binaryViewKind(item: BinaryContent) {
+function binaryViewKind(item: BinaryContent | MediaPreview) {
   if (item.mimeType.startsWith('image/')) return 'image'
   if (item.mimeType.startsWith('video/')) return 'video'
   if (item.mimeType.startsWith('audio/')) return 'audio'
@@ -38,9 +42,10 @@ function binaryViewKind(item: BinaryContent) {
 export async function desktopLinkPreview(sessionId: string, path: string, size: number): Promise<WorkspacePreview | null> {
   // 安装包、压缩包无需试读；未知后缀和无后缀文件仍按实际内容判断。
   if (/\.(?:dmg|pkg|exe|msi|msix|deb|rpm|apk|appimage|iso|zip|rar|7z|tar|gz|tgz|xz|bz2|zst|jar)$/i.test(path)) return null
-  if (previewKind(path) !== 'text' && (size === 0 || size > maxMediaBytes)) return null
+  if (previewKind(path) !== 'text' && (size === 0 || size > previewLimitMB(path) * 1024 * 1024)) return null
   const item = await readPreview(sessionId, path)
   if ('binary' in item) return item.binary ? null : item
+  if ('streamUrl' in item) return item
   return item.size && !item.truncated && binaryViewKind(item) ? item : null
 }
 
@@ -80,7 +85,8 @@ function PreviewRequest({ sessionId, path, line, size, initial, allowEdit, onSav
   const [loaded, setLoaded] = useState<WorkspacePreview>()
   const result = initial ?? loaded
   const [error, setError] = useState('')
-  const tooLarge = previewKind(path) !== 'text' && size !== undefined && size > maxMediaBytes
+  const limit = previewLimitMB(path)
+  const tooLarge = previewKind(path) !== 'text' && size !== undefined && size > limit * 1024 * 1024
   useEffect(() => {
     if (initial || tooLarge) return
     let active = true
@@ -100,7 +106,7 @@ function PreviewRequest({ sessionId, path, line, size, initial, allowEdit, onSav
   }, [sessionId, path, initial, tooLarge])
 
   if (tooLarge || (result && 'dataUrl' in result && result.truncated)) {
-    return <div className="preview-unsupported">文件超过 24 MB 预览上限，无法完整显示。</div>
+    return <div className="preview-unsupported">文件超过 {limit} MB 预览上限，无法完整显示。</div>
   }
   if (error) return (
     <div className="preview-unsupported" role="alert">
@@ -110,14 +116,14 @@ function PreviewRequest({ sessionId, path, line, size, initial, allowEdit, onSav
   )
   if (!result) return <div className="preview-loading"><Spin /></div>
   if (!result.size && 'dataUrl' in result) return <div className="preview-unsupported">空文件</div>
-  return 'dataUrl' in result
+  return 'dataUrl' in result || 'streamUrl' in result
     ? <WorkspaceResourceContextMenu sessionId={sessionId} path={path}><PreviewBody item={result} /></WorkspaceResourceContextMenu>
     : <WorkspaceResourceContextMenu sessionId={sessionId} path={path}><TextBody file={result} line={line} allowEdit={allowEdit} onSaveText={onSaveText} /></WorkspaceResourceContextMenu>
 }
 
 /** 按 MIME 选择预览元素：图片、视频、音频、PDF，其余一律给说明。 */
 export function PreviewBody({ item, kind = binaryViewKind(item) }: {
-  item: BinaryContent
+  item: BinaryContent | MediaPreview
   kind?: ReturnType<typeof binaryViewKind>
 }) {
   const [failed, setFailed] = useState(false)
@@ -125,6 +131,12 @@ export function PreviewBody({ item, kind = binaryViewKind(item) }: {
   const [zoomed, setZoomed] = useState(false)
   const fail = () => setFailed(true)
   if (failed) return <div className="preview-unsupported">无法解码此文件，文件可能已损坏或当前系统不支持该格式。</div>
+  if (kind === 'video' || kind === 'audio') {
+    const Player = kind
+    const src = 'streamUrl' in item ? item.streamUrl : item.dataUrl
+    return <Player className={`preview-${kind}`} src={src} preload="metadata" controls onError={fail} />
+  }
+  if ('streamUrl' in item) return <div className="preview-unsupported">不支持的音视频格式。</div>
   if (kind === 'image') {
     return (
       <div className="preview-picture">
@@ -143,12 +155,6 @@ export function PreviewBody({ item, kind = binaryViewKind(item) }: {
       </div>
     )
   }
-  if (kind === 'video') {
-    return <video className="preview-video" src={item.dataUrl} controls onError={fail} />
-  }
-  if (kind === 'audio') {
-    return <audio className="preview-audio" src={item.dataUrl} controls onError={fail} />
-  }
   if (kind === 'pdf') {
     return <PDFView item={item} />
   }
@@ -166,9 +172,10 @@ export function FileSystemPreviewView({
   item,
   onSaveText,
 }: {
-  item: import('../api/backend').FileSystemPreview
+  item: import('../api/backend').FileSystemPreview | MediaPreview
   onSaveText?: (path: string, content: string, expectedRevision: string) => Promise<string>
 }) {
+  if ('streamUrl' in item) return <PreviewBody item={item} />
   if (item.dataUrl) {
     return <PreviewBody item={{ path: item.path, dataUrl: item.dataUrl, mimeType: item.mimeType, size: item.size, truncated: item.truncated }} />
   }
@@ -406,7 +413,7 @@ export function PreviewModal({ path, onClose, onDownload, children, width = 860 
  * 工作区文件预览弹层。
  *
  * 分两条读取路径，不是二选一：
- *   - 媒体类（图片/视频/音频/PDF）走 ReadWorkspaceBinary 拿 data URL；
+ *   - 音视频走分段预览地址；图片和文档走 ReadWorkspaceBinary 拿 data URL；
  *   - 其余（源码/文本）走 ReadWorkspaceFile 拿文本。
  *
  * 为什么不用 MIME 判断选路：扩展名可靠、且文本接口对二进制只返回空内容，

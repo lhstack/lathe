@@ -617,7 +617,7 @@ for (const transport of ['wails', 'web'] as const) {
     await openApp(page, { width: 1440, height: 780 }, transport)
     await page.evaluate(() => {
       const api = window.__e2eHandlers
-      api.WorkspacePathInfo = async () => ({ exists: true, isDir: false, size: 30 * 1024 * 1024 })
+      api.WorkspacePathInfo = async () => ({ exists: true, isDir: false, size: 200 * 1024 * 1024 + 1 })
       api.ReadWorkspaceFile = async (_, path) => ({ path, size: 120, content: '', binary: true })
       window.__e2eEmit('agent:delta', { sessionId: 'e2e-session', replace: true,
         content: '[安装包](file:///workspace/Lathe%20arm64.DMG) [压缩包](out/app.tar.gz) [大视频](movie.mp4) [可执行文件](out/lathe)' })
@@ -1836,6 +1836,30 @@ async function openWorkspaceDrawer(page: Page, transport: 'wails' | 'web') {
 }
 
 for (const transport of ['wails', 'web'] as const) {
+  test(`workspace streams media up to 200 MiB (${transport})`, async ({ page }) => {
+    await openWorkspaceDrawer(page, transport)
+    const wav = Buffer.concat([Buffer.from('UklGRqQ+AABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YYA+AAA=', 'base64'), Buffer.alloc(16000, 128)])
+    await page.route('**/api/media/clip', route => route.fulfill({ contentType: 'audio/wav', body: wav }))
+    await page.evaluate(() => {
+      const limit = 200 * 1024 * 1024
+      window.__e2eHandlers.BrowseDir = async () => ({
+        path: 'src', parent: '.', truncated: false,
+        entries: ['clip.wav', 'large.mp4'].map((name, i) => ({ name, path: `src/${name}`, size: limit + i, isDir: false, modTime: 1700000000000 })),
+      })
+      window.__e2eHandlers.OpenMediaPreview = async () => ({ path: 'src/clip.wav', streamUrl: '/api/media/clip', mimeType: 'audio/wav', size: limit })
+    })
+    await page.locator('.files-row').click()
+    await page.locator('.files-row').filter({ hasText: 'clip.wav' }).click()
+    const audio = page.locator('.files-view audio')
+    await expect(audio).toHaveAttribute('src', '/api/media/clip')
+    await expect(audio).toHaveJSProperty('duration', 2)
+    await page.locator('.files-row').filter({ hasText: 'large.mp4' }).click()
+    await expect(page.locator('.files-view')).toContainText('超过 200 MB')
+    await expect(audio).toHaveCount(0)
+    expect(await page.evaluate(() => window.__e2eCalls.filter(c => ['ReadWorkspaceBinary', 'OpenMediaPreview'].includes(c.method))))
+      .toEqual([{ method: 'OpenMediaPreview', args: [{ scope: 'workspace', sessionId: 'e2e-session', path: 'src/clip.wav' }] }])
+  })
+
   test(`workspace icons create folders and files in the displayed directory (${transport})`, async ({ page }, testInfo) => {
     const errors: string[] = []
     page.on('pageerror', error => errors.push(error.message))
@@ -1895,6 +1919,8 @@ for (const transport of ['wails', 'web'] as const) {
     await expect(header.locator('.files-path button').last()).toHaveText('文档')
     await expect(header.locator('.files-path button').last()).toBeInViewport({ ratio: 0.99 })
     await page.locator('.files-tree').click({ button: 'right' })
+    await expect(page.getByRole('menuitem', { name: '新建文件夹' })).toBeVisible()
+    await expect(page.getByRole('menuitem', { name: '重命名' })).toHaveCount(0)
     await page.getByRole('menuitem', { name: /新建文件$/ }).click()
     await expect(input).toHaveValue('')
     await modal.locator('.ant-modal-footer button').first().click()
@@ -1926,6 +1952,7 @@ for (const transport of ['wails', 'web'] as const) {
     for (const name of ['项目 资料', '说明 文件.md']) {
       await page.locator('.files-row').filter({ hasText: name }).click({ button: 'right' })
       await expect(page.getByRole('menuitem', { name: '重命名' })).toBeVisible()
+      await expect(page.getByRole('menuitem', { name: /新建文件/ })).toHaveCount(0)
       if (transport === 'wails') {
         await reveal.hover()
         await expect(page.locator('.ant-dropdown').filter({ has: reveal })).toHaveCSS('opacity', '1')
@@ -2481,10 +2508,11 @@ for (const transport of ['wails', 'web'] as const) {
       Buffer.from('UklGRqQ+AABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YYA+AAA=', 'base64'),
       Buffer.alloc(16000, 128),
     ])
-    const url = `data:audio/wav;base64,${wav.toString('base64')}`
+    const url = '/api/media/test-clip'
+    await page.route('**/api/media/test-clip', route => route.fulfill({ contentType: 'audio/wav', body: wav }))
     const file = { id: 'clip', name: '会议录音-2ba23eba-5b2e-489f-91a7-10b73bb9643e.wav', mimeType: 'audio/wav', path: 'attachments/clip.bin', bytes: wav.length }
     await page.evaluate(({ file, url }) => {
-      window.__e2eHandlers.ReadAttachment = async () => url
+      window.__e2eHandlers.OpenMediaPreview = async () => ({ path: file.path, mimeType: file.mimeType, size: file.bytes, streamUrl: url })
       window.__e2eEmit('agent:user', {
         sessionId: 'e2e-session', seq: 2001, messageId: 'sent', content: '这个音频有什么内容，看看', attachments: [file],
       })
@@ -2492,7 +2520,7 @@ for (const transport of ['wails', 'web'] as const) {
     const card = page.getByRole('button', { name: `预览 ${file.name}` })
     await expect(card).toBeVisible()
     await expect(page.locator('.msg-user audio')).toHaveCount(0)
-    const reads = () => page.evaluate(() => window.__e2eCalls.filter(c => c.method === 'ReadAttachment'))
+    const reads = () => page.evaluate(() => window.__e2eCalls.filter(c => ['ReadAttachment', 'OpenMediaPreview'].includes(c.method)))
     expect(await reads()).toEqual([])
     await page.locator('.msg-user').last().screenshot({ path: testInfo.outputPath('attachment-card.png') })
     await card.locator('.msg-attachment.file').click()
@@ -2501,7 +2529,7 @@ for (const transport of ['wails', 'web'] as const) {
     const player = dialog.locator('audio[controls]')
     await expect(player).toHaveAttribute('src', url)
     await expect(player).toHaveJSProperty('duration', 2)
-    expect(await reads()).toEqual([{ method: 'ReadAttachment', args: [file.path, file.mimeType] }])
+    expect(await reads()).toEqual([{ method: 'OpenMediaPreview', args: [{ scope: 'attachment', path: file.path, mimeType: file.mimeType }] }])
     if (transport === 'wails') {
       await expect.poll(async () => Math.round((await dialog.boundingBox())?.width ?? 0)).toBe(540)
     }

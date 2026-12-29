@@ -286,6 +286,18 @@ export interface FileContent {
   truncated: boolean
 }
 
+export type MediaPreviewRequest =
+  | { scope: 'workspace'; sessionId: string; path: string }
+  | { scope: 'filesystem'; path: string }
+  | { scope: 'attachment'; path: string; mimeType: string }
+
+export interface MediaPreview {
+  path: string
+  mimeType: string
+  size: number
+  streamUrl: string
+}
+
 /** 二进制预览结果，与 internal/tools.BinaryContent 一一对应。 */
 export interface BinaryContent {
   version?: string
@@ -837,6 +849,7 @@ declare global {
           WorkspaceFilePaths(sessionId: string): Promise<{ paths: string[]; truncated: boolean }>
           ReadWorkspaceFile(sessionId: string, path: string): Promise<FileContent>
           SaveWorkspaceText(sessionId: string, path: string, content: string, expectedRevision: string): Promise<string>
+          OpenMediaPreview(request: MediaPreviewRequest): Promise<MediaPreview>
           ReadWorkspaceBinary(sessionId: string, path: string): Promise<BinaryContent>
           DeleteWorkspace(sessionId: string, paths: string[]): Promise<void>
           RenameWorkspace(sessionId: string, path: string, name: string): Promise<void>
@@ -1203,6 +1216,7 @@ export const backend = {
     app().ReadWorkspaceFile(sessionId, path),
   saveWorkspaceText: (sessionId: string, path: string, content: string, expectedRevision: string) =>
     app().SaveWorkspaceText(sessionId, path, content, expectedRevision),
+  openMediaPreview: (request: MediaPreviewRequest) => app().OpenMediaPreview(request),
   readWorkspaceBinary: (sessionId: string, path: string) =>
     app().ReadWorkspaceBinary(sessionId, path),
   desktopDirectory: () => app().DesktopDirectory(),

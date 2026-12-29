@@ -30,6 +30,7 @@ import (
 
 // App 是 Wails 绑定层：这里导出的方法即前端可调用的 API。
 type App struct {
+	media      mediaPreviews
 	ctx        context.Context
 	cfg        *config.Config
 	store      *store.Store
@@ -133,6 +134,7 @@ func (a *App) startup(ctx context.Context) {
 
 // shutdown 关闭数据库与日志。
 func (a *App) shutdown(_ context.Context) {
+	a.media.close()
 	// 终端是宿主级交互进程，退出时必须先结束，不能遗留 shell。
 	a.terminalMu.Lock()
 	if a.terminals != nil {
