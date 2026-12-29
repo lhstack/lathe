@@ -44,6 +44,31 @@ async function setupProgress(page: Page) {
 }
 
 for (const transport of ['wails', 'web']) {
+  test(`${transport} 主控 ask_user 在本轮回答、跳过或停止，不调用项目会话接口`, async ({ page }) => {
+    await open(page, `transport=${transport}`)
+    await setupProgress(page)
+    await page.evaluate(() => {
+      const w = window as any
+      w.progress = { revision: 1, ask: { sessionId: '', requestId: 'question-1', question: '请选择处理方式', options: ['保留', '导出'] } }
+      w.__e2eHandlers.ResolveControlAsk = async (key: string, request: string, answer: string) => {
+        if (key !== w.progressID || request !== 'question-1') throw new Error('跨轮次回答')
+        w.complete({ text: `收到：${answer}` })
+      }
+    })
+    for (const action of ['保留', '跳过', '停止推理']) {
+      await send(page, `主控选择 ${action}`)
+      await expect(log(page).locator('.ask-question')).toHaveText('请选择处理方式')
+      await button(page, action).click()
+      await expect(log(page).locator('.ask-question')).toHaveCount(0)
+      await expect(button(page, '停止推理')).toHaveCount(0)
+    }
+    await expect(log(page)).toContainText('收到：保留')
+    await expect(log(page)).toContainText('收到：用户跳过此回答')
+    expect(await calls(page, 'ResolveControlAsk')).toEqual([[id, 'question-1', '保留'], [id, 'question-1', '用户跳过此回答']])
+    expect(await calls(page, 'ResolveAsk')).toEqual([])
+    expect(await calls(page, 'StopControlReasoning')).toEqual([[id]])
+  })
+
   test(`${transport} 主控全局润色五版只替换草稿，隔离模型、参考附件与主控历史`, async ({ page }) => {
     await open(page, `transport=${transport}&polish&defaultSessionModel`)
     await chooseControlModel(page, 'Claude 测试')

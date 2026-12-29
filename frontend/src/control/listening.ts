@@ -2,7 +2,7 @@ import { backend, type ControlVoiceState, type ListeningAction, type ListeningSo
 import { browserListening } from './browserListening'
 import { pcmWAV, type VoicePrefs } from './capture'
 import { decodeNativeWAV, microphoneInfo, voiceError, type MicrophoneAccess, type VoiceHint } from './microphone'
-import { whisperQueue } from './voiceJobs'
+import { transcriptionQueue } from './voiceJobs'
 
 export interface ListeningState {
   phase: 'authorizing' | 'starting' | 'restarting' | 'listening'
@@ -34,8 +34,7 @@ export function listen(source: ListeningSource, lang: VoicePrefs['lang'], access
   let chain = Promise.resolve()
   let timer: number | undefined
   const startup = window.setTimeout(() => fail(new Error('常驻麦克风启动超时，请检查权限或设备。')), 60000)
-  const enqueue = source === 'whisper' ? whisperQueue(lang, signal, accept,
-    processing => update({ ...state, processing }), fail) : undefined
+  let enqueue: ReturnType<typeof transcriptionQueue> | undefined
 
   function update(next: ListeningState) {
     if (signal.aborted) return
@@ -64,6 +63,11 @@ export function listen(source: ListeningSource, lang: VoicePrefs['lang'], access
   async function open() {
     const info = await microphoneInfo(signal, access)
     signal.throwIfAborted()
+    const adapter = source === 'local' && info.platform === 'windows' ? 'windows-sapi' : source
+    if (adapter === 'whisper' || adapter === 'windows-sapi') {
+      enqueue = transcriptionQueue(adapter, lang, signal, accept,
+        processing => update({ ...state, processing }), fail, events.cleanup)
+    }
     if (info.native) {
       const first = await backend.startControlListening(source, lang)
       const id = first.id
@@ -78,7 +82,7 @@ export function listen(source: ListeningSource, lang: VoicePrefs['lang'], access
       }
       consume('read', first)
     } else {
-      read = await browserListening(source, lang, info.platform, signal, accept, fail, events.cleanup)
+      read = await browserListening(adapter, lang, info.platform, signal, accept, fail, events.cleanup)
     }
     poll()
   }
@@ -95,12 +99,12 @@ export function listen(source: ListeningSource, lang: VoicePrefs['lang'], access
     if (!Number.isInteger(activeMs) || activeMs < 0 || activeMs > 60000 ||
         (level !== undefined && (!Number.isInteger(level) || level < 0 || level > 100))) throw new Error(expired)
     if (frame.text) {
-      if (source !== 'local') throw new Error(expired)
+      if (source !== 'local' || enqueue) throw new Error(expired)
       accept(frame.text)
     }
     let part: ArrayBuffer | undefined
     if (frame.wav !== undefined || frame.pcm) {
-      if (source === 'local' || action === 'discard') throw new Error(expired)
+      if ((!enqueue && source !== 'direct') || action === 'discard') throw new Error(expired)
       const wav = frame.pcm ? pcmWAV(frame.pcm.length, [frame.pcm]) : decodeNativeWAV(frame.wav)
       // 格式校验仍须通过。空白片段不启动识别，也不覆盖上一段可试听的录音。
       if (hasSignal(wav)) {

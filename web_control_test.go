@@ -39,7 +39,7 @@ func TestWebControlWorkerPolicy(t *testing.T) {
 
 func TestWebCannotAccessNativeVoice(t *testing.T) {
 	rpc := webRPC(&App{})
-	for _, name := range []string{"ControlMicrophoneInfo", "ConfirmMicrophoneAccess", "OpenMicrophoneSettings", "StartControlRecording", "StartControlListening", "ReadControlListening", "ControlVoiceInfo", "StartControlVoice", "PollControlVoice", "FinishControlVoice", "CancelControlVoice", "EnableControlBash", "DisableControlBash", "ControlChatWithBash"} {
+	for _, name := range []string{"ControlMicrophoneInfo", "ConfirmMicrophoneAccess", "OpenMicrophoneSettings", "StartControlRecording", "StartControlListening", "ReadControlListening", "ControlVoiceInfo", "StartControlVoice", "StartControlWAVDictation", "PollControlVoice", "FinishControlVoice", "CancelControlVoice", "EnableControlBash", "DisableControlBash", "ControlChatWithBash"} {
 		r := httptest.NewRequest(http.MethodPost, "/api/call/"+name, nil)
 		r.SetPathValue("method", name)
 		w := httptest.NewRecorder()

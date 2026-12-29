@@ -25,6 +25,7 @@ type ControlProgress struct {
 	Text      string                `json:"text,omitempty"`
 	Searches  []events.SearchRecord `json:"searches,omitempty"`
 	Tools     []ControlTool         `json:"tools,omitempty"`
+	Ask       *events.Ask           `json:"ask,omitempty"`
 	Limited   bool                  `json:"limited,omitempty"`
 }
 
@@ -47,6 +48,8 @@ type controlProgress struct {
 	text, reasoning               strings.Builder
 	previewText, previewReasoning int
 	mediaPrefixes                 []string
+	asker                         *asker
+	stop                          context.CancelCauseFunc
 }
 
 // ControlProgress 没有列举入口；尚未注册、结束和无变动均返回空。
@@ -90,7 +93,10 @@ func (s *Service) startControlProgress(in ControlRequest, files *controlFiles) (
 
 func newControlProgress(in ControlRequest, files *controlFiles) *controlProgress {
 	p := &controlProgress{live: in.ProgressID != ""}
-	if in.Audio != nil {
+	if p.live {
+		p.asker = newAsker(p)
+	}
+	if files == nil && in.Audio != nil {
 		p.protectMedia(in.Audio.Base64Data)
 	}
 	if files != nil {
@@ -108,6 +114,7 @@ func (s *Service) finishControlProgress(id string, p *controlProgress, reply *Co
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.closed = true
+	p.view.Ask = nil
 	status := "ok"
 	if err != nil {
 		status = "error"
@@ -135,6 +142,11 @@ func (p *controlProgress) snapshot() *ControlProgress {
 		v.Reasoning += current
 	}
 	v.Tools = slices.Clone(v.Tools)
+	if v.Ask != nil {
+		ask := *v.Ask
+		ask.Options = slices.Clone(ask.Options)
+		v.Ask = &ask
+	}
 	v.Searches = slices.Clone(v.Searches)
 	return &v
 }
@@ -381,5 +393,8 @@ func (p *controlProgress) endTool(tool ControlTool, content string, duration tim
 		tool.Status = "ok"
 	}
 	p.view.Tools[tool.Index] = tool
+	if tool.Name == "ask_user" {
+		p.view.Ask = nil
+	}
 	p.view.Revision++
 }

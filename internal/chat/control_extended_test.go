@@ -37,18 +37,23 @@ func TestControlBashWindow(t *testing.T) {
 		req := gjson.ParseBytes(body)
 		switch calls.Add(1) {
 		case 1:
-			if req.Get("tools.#").Int() != 12 {
-				t.Error("ordinary control acquired bash")
+			if !req.Get(`tools.#(function.name=="bash")`).Exists() {
+				t.Error("missing gated bash tool")
 			}
 			writeControlCall(w, "bash", `{"command":"echo no > unwanted"}`)
 		case 2:
-			if req.Get("tools.12.function.name").String() != "bash" || !req.Get("tools.12.function.parameters.properties.timeout_seconds").Exists() {
+			if !strings.Contains(req.Get("messages.3.content").Str, "未执行命令") {
+				t.Error("ordinary call did not return authorization denial")
+			}
+			io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"未授权"},"finish_reason":"stop"}]}`)
+		case 3:
+			if !req.Get(`tools.#(function.name=="bash").function.parameters.properties.timeout_seconds`).Exists() {
 				t.Error("missing bash tool")
 			}
 			writeControlCall(w, "bash", `{"command":"cat fixture; exit 7","timeout_seconds":5}`)
-		case 3:
+		case 4:
 			output := req.Get("messages.3.content").String()
-			if !strings.Contains(output, "fixture-output") || !strings.Contains(output, "exit status 7") || req.Get("tools.12.function.name").String() != "bash" {
+			if !strings.Contains(output, "fixture-output") || !strings.Contains(output, "exit status 7") || !req.Get(`tools.#(function.name=="bash")`).Exists() {
 				t.Error("lost command output or bash on followup", output)
 			}
 			io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"命令退出码为 7"},"finish_reason":"stop"}]}`)
@@ -65,8 +70,8 @@ func TestControlBashWindow(t *testing.T) {
 	if err != nil || grant.ID == "" {
 		t.Fatal(err)
 	}
-	if _, err := s.ControlChat(ctx, in); err == nil {
-		t.Fatal("ordinary call allowed bash")
+	if out, err := s.ControlChat(ctx, in); err != nil || out.Text != "未授权" || out.Progress == nil || len(out.Progress.Tools) != 1 || out.Progress.Tools[0].Status != "error" {
+		t.Fatal("ordinary call allowed bash", err)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "unwanted")); !os.IsNotExist(err) {
 		t.Fatal("ran ungranted command")
@@ -311,14 +316,14 @@ func TestControlMediaAttachmentNotReplayed(t *testing.T) {
 		data, _ := io.ReadAll(r.Body)
 		switch calls.Add(1) {
 		case 1:
-			if strings.Contains(string(data), wav) || !strings.Contains(string(data), "attachments/1/sample.wav") || !strings.Contains(string(data), "read_audio") {
-				t.Error("initial request should only describe WAV")
+			if strings.Count(string(data), wav) != 1 || !strings.Contains(string(data), "input_audio") || !strings.Contains(string(data), "attachments/1/sample.wav") {
+				t.Error("first request must contain the audio read once")
 			}
 			writeControlCall(w, "read_audio", `{"path":"attachments/1/sample.wav"}`)
 			return
 		case 2:
-			if strings.Count(string(data), wav) != 1 || !strings.Contains(string(data), "input_audio") || !strings.Contains(string(data), "已读取") {
-				t.Error("missing or duplicate WAV after read_audio")
+			if strings.Contains(string(data), wav) || strings.Contains(string(data), "input_audio") || !strings.Contains(string(data), "不重复发送") {
+				t.Error("repeated read_audio must not resend the WAV")
 			}
 			io.WriteString(w, `{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"two","type":"function","function":{"name":"control","arguments":"{\"command\":\"help\"}"}}]},"finish_reason":"tool_calls"}]}`)
 			return
@@ -331,7 +336,7 @@ func TestControlMediaAttachmentNotReplayed(t *testing.T) {
 	in.Audio = nil
 	in.Files = []Attachment{{Name: "sample.wav", MimeType: "audio/wav", Base64Data: "data:audio/wav;base64," + wav}}
 	reply, err := s.ControlChat(t.Context(), in)
-	if err != nil || reply.Text != "ok" || calls.Load() != 3 {
+	if err != nil || reply.Text != "ok" || calls.Load() != 3 || reply.Progress == nil || len(reply.Progress.Tools) != 3 || reply.Progress.Tools[0].Name != "read_audio" || reply.Progress.Tools[1].Status != "error" {
 		t.Fatal(reply, err)
 	}
 }

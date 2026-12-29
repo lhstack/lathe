@@ -1,9 +1,12 @@
 package chat
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 
@@ -29,7 +32,7 @@ type ControlAudio struct {
 // 仅接收设备端规范化的 16 kHz 单声道 PCM16 WAV，最多 60 秒。
 const MaxControlAudioBytes = 44 + 16000*2*60
 
-func (a *ControlAudio) prepare(msg *schema.Message, m store.Model, creds *provider.Credentials) error {
+func (a *ControlAudio) validate(m store.Model, creds provider.Credentials) error {
 	if a.ProviderID != m.ProviderID || a.ProviderName != creds.ProviderName || a.ModelName != creds.ModelName ||
 		a.BaseURL != creds.BaseURL || a.Protocol != creds.Protocol {
 		return errors.New("录音接收方已变更，未上传，请重新选择模型并录音")
@@ -52,33 +55,66 @@ func (a *ControlAudio) prepare(msg *schema.Message, m store.Model, creds *provid
 	if a.MimeType != "audio/wav" || !validControlWAV(a.Base64Data) {
 		return errors.New("录音无效或超过 60 秒，请重新录制单声道 WAV")
 	}
-	part, err := media.DirectInput(media.KindAudio, a.MimeType, a.Base64Data)
-	if err != nil {
-		return err
+	return nil
+}
+
+// 首个请求前在本地走与模型调用相同的 ToolsNode，既能展示真实进度，又不要求模型
+// 猜测纯录音中的意图。只把成功读取的音频放入首个用户消息，不构造模型调用历史。
+func (t *controlDispatch) readInitialAudio(ctx context.Context, msg *schema.Message) error {
+	files := t.files
+	if files == nil || len(files.audioPaths) == 0 {
+		return nil
 	}
+	defer files.loader.Reset()
 	if strings.TrimSpace(msg.Content) != "" {
 		msg.UserInputMultiContent = []schema.MessageInputPart{{Type: schema.ChatMessagePartTypeText, Text: msg.Content}}
 	}
 	msg.Content = ""
-	msg.UserInputMultiContent = append(msg.UserInputMultiContent, part)
-	creds.SingleUpload = true
-	creds.Responses.CacheTTL = ""
-	creds.Responses.Diagnostics = false
+	for i, path := range files.audioPaths {
+		args, err := json.Marshal(map[string]string{"path": path})
+		if err != nil {
+			return fmt.Errorf("准备主控音频路径失败：%w", err)
+		}
+		call := schema.ToolCall{ID: fmt.Sprintf("initial-audio-%d", i), Type: "function",
+			Function: schema.FunctionCall{Name: media.ToolReadAudio, Arguments: string(args)}}
+		results, err := t.node.Invoke(ctx, schema.AssistantMessage("", []schema.ToolCall{call}))
+		if err != nil {
+			return fmt.Errorf("主控读取音频失败：%w", err)
+		}
+		parts := files.loader.Peek(call.ID)
+		if len(parts) != 1 || parts[0].Type != schema.ChatMessagePartTypeAudioURL {
+			if len(results) == 1 && results[0] != nil {
+				return fmt.Errorf("主控未发送音频：%s", results[0].Content)
+			}
+			return errors.New("主控未读取到音频，请检查格式和模型能力")
+		}
+		msg.UserInputMultiContent = append(msg.UserInputMultiContent, parts[0])
+		delete(files.data, path) // 清单保留；后续即使模型再次调用也不能再上传。
+	}
 	return nil
 }
 
 func validControlWAV(data string) bool {
+	return DecodeControlWAV(data) != nil
+}
+
+// DecodeControlWAV 供直发与桌面离线听写共用相同的格式、长度边界。非法输入返回 nil。
+func DecodeControlWAV(data string) []byte {
 	if len(data) > base64.StdEncoding.EncodedLen(MaxControlAudioBytes) || strings.ContainsAny(data, "\r\n") {
-		return false
+		return nil
 	}
 	b, err := base64.StdEncoding.Strict().DecodeString(data)
 	if err != nil || len(b) <= 44 || len(b) > MaxControlAudioBytes || len(b)%2 != 0 {
-		return false
+		return nil
 	}
 	le := binary.LittleEndian
-	return string(b[:4]) == "RIFF" && le.Uint32(b[4:]) == uint32(len(b)-8) &&
+	valid := string(b[:4]) == "RIFF" && le.Uint32(b[4:]) == uint32(len(b)-8) &&
 		string(b[8:16]) == "WAVEfmt " && le.Uint32(b[16:]) == 16 &&
 		le.Uint16(b[20:]) == 1 && le.Uint16(b[22:]) == 1 && le.Uint32(b[24:]) == 16000 &&
 		le.Uint32(b[28:]) == 32000 && le.Uint16(b[32:]) == 2 && le.Uint16(b[34:]) == 16 &&
 		string(b[36:40]) == "data" && le.Uint32(b[40:]) == uint32(len(b)-44)
+	if !valid {
+		return nil
+	}
+	return b
 }

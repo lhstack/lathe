@@ -19,8 +19,10 @@ type ControlMicrophoneInfo struct {
 }
 
 type ControlVoiceInfo struct {
-	Native   bool   `json:"native"`
-	OnDevice bool   `json:"onDevice"`
+	Native   bool `json:"native"`
+	OnDevice bool `json:"onDevice"`
+	// 识别器接收前端采集的 WAV，不拥有输入设备。
+	WAVInput bool   `json:"wavInput,omitempty"`
 	Issue    string `json:"issue,omitempty"`
 }
 
@@ -113,6 +115,9 @@ func (a *App) StartControlVoice(lang string) (ControlVoiceState, error) {
 	if err != nil {
 		return ControlVoiceState{}, err
 	}
+	if info.WAVInput {
+		return ControlVoiceState{}, errors.New("Windows 本机听写需要先采集录音")
+	}
 	if !info.OnDevice {
 		if info.Issue != "" {
 			return ControlVoiceState{}, errors.New(info.Issue)
@@ -132,6 +137,9 @@ func (a *App) StartControlListening(source, lang string) (ControlVoiceState, err
 		}
 		if info.Issue != "" {
 			return ControlVoiceState{}, errors.New(info.Issue)
+		}
+		if info.WAVInput {
+			return ControlVoiceState{}, errors.New("Windows 常驻听写需要先采集录音分段")
 		}
 		if !info.Native || !info.OnDevice {
 			return ControlVoiceState{}, errors.New("系统离线听写不可用")

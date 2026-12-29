@@ -374,7 +374,7 @@ export function VoiceSettings({ prefs, close, save, recipient, audioIssue, initi
   const whisper = useWhisper(true)
   const downloading = whisper.loaded !== undefined
   const summary = {
-    local: system ? (system.onDevice ? `${system.native ? 'macOS' : '浏览器'} 离线听写，转文字后校对` : system.issue) : '正在检查本机语言包…',
+    local: system ? (system.onDevice ? `${system.wavInput ? 'Windows' : system.native ? 'macOS' : '浏览器'} 离线听写，转文字后校对` : system.issue) : '正在检查本机语言包…',
     whisper: whisper.issue || (whisper.ready ? '已下载 · 本机转文字后校对' : '下载一次，断网可用 · 约 42 MiB'),
     direct: audioIssue || `试听后手动发送给 ${recipient}`,
     custom: '结束录音时上传到指定接口，转文字后校对',
@@ -408,7 +408,8 @@ export function VoiceSettings({ prefs, close, save, recipient, audioIssue, initi
         {whisper.error && <small role="alert">{whisper.error}</small>}
         <small>仅下载模型文件并校验，不上传录音。常驻期间复用模型，关闭后释放。</small>
       </div>}
-      {form.source === 'direct' && <p>最长 60 秒，点击“发送录音”后将原音交给上述模型，不等于自动听写。回放仅在当前窗口保留，清空记录后释放，不随历史重发。可用已安装的 Whisper 在本机转文字。</p>}
+      {form.source !== 'custom' && system?.wavInput && <small>Windows 会在本机降噪、调节音量。音频直发的试听和发送使用同一份处理后的录音。</small>}
+      {form.source === 'direct' && <p>最长 60 秒，点击“发送录音”后才将录音交给上述模型，不会自动听写。回放仅在当前窗口保留，清空记录后释放，不随历史重发。可用已安装的 Whisper 在本机转文字。</p>}
       {form.source !== 'custom' && <small>单次录音由你结束；常驻麦克风持续采集，按停顿分句，静音不累计。{form.source === 'direct'
         ? '多句话累计为一条，发送或清空后继续收音。关闭时丢弃未发录音。'
         : '停顿后自动转写到输入框，由你校对并发送，不会自动提交。'}</small>}

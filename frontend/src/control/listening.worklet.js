@@ -1,7 +1,8 @@
 // 单一 16 kHz、单声道输入。采集和截段在同一音频线程顺序执行，不把连续原音发给页面。
 class ListeningProcessor extends AudioWorkletProcessor {
-  constructor({ processorOptions: { source } }) {
+  constructor({ processorOptions: { source, enhance } }) {
     super()
+    this.enhance = enhance
     this.direct = source === 'direct'
     this.capacity = sampleRate * (this.direct ? 60 : 30)
     this.samples = source === 'local' ? null : new Float32Array(this.capacity)
@@ -14,6 +15,7 @@ class ListeningProcessor extends AudioWorkletProcessor {
 
   resetPhrase() {
     this.size = this.silent = this.window = 0
+    this.previous = this.highPass = this.band = this.voiceBand = this.filtered = 0
     this.block = this.sum = this.energy = 0
     this.speech = false
   }
@@ -33,8 +35,21 @@ class ListeningProcessor extends AudioWorkletProcessor {
       const value = input[i]
       if (this.samples) this.samples[this.size] = value
       this.size++
-      this.sum += value
-      this.energy += value * value
+      // Windows 仅对检测支路滤掉慢漂移和低频轰鸣，原样保留样本给分段降噪线程。
+      let detected = value
+      if (this.enhance) {
+        // 固定 16 kHz。三级高通衰减 50/60 Hz 嗡声，再低通减弱高频嘶声。
+        const first = 0.94 * (this.highPass + value - this.previous)
+        const second = 0.94 * (this.band + first - this.highPass)
+        this.voiceBand = 0.94 * (this.voiceBand + second - this.band)
+        this.band = second
+        this.highPass = first
+        this.previous = value
+        this.filtered += 0.4 * (this.voiceBand - this.filtered)
+        detected = this.filtered
+      }
+      this.sum += detected
+      this.energy += detected * detected
       energy += value * value
       if (++this.block === sampleRate * 0.02 || this.size === capacity) this.trackSpeech(capacity)
     }
@@ -44,11 +59,13 @@ class ListeningProcessor extends AudioWorkletProcessor {
     return true
   }
 
-  // 与 control_pcm_darwin.m 使用相同的 20 ms 窗口、起伏判断和噪声底。
+  // 每 20 ms 跟踪噪声底。Windows 放宽轻声起始条件，仍要求连续、起伏的声音。
   trackSpeech(capacity) {
     const mean = this.sum / this.block
     const rms = Math.sqrt(Math.max(0, this.energy / this.block - mean * mean))
-    const gate = this.speech ? Math.max(0.003, this.floor * 1.4) : Math.max(0.0045, this.floor * 2)
+    const gate = this.enhance
+      ? (this.speech ? Math.max(0.00045, this.floor * 1.25) : Math.max(0.00065, this.floor * 1.45))
+      : (this.speech ? Math.max(0.003, this.floor * 1.4) : Math.max(0.0045, this.floor * 2))
     if (rms < gate) {
       this.floor += (rms - this.floor) * 0.08
       this.silent += this.block
@@ -60,7 +77,9 @@ class ListeningProcessor extends AudioWorkletProcessor {
         this.low = Math.min(this.low, rms)
         this.high = Math.max(this.high, rms)
       }
-      if (this.window >= 4 && this.high > this.low * 1.35) {
+      const varied = this.enhance ? this.window >= 3 && this.high > this.low * 1.26
+        : this.window >= 4 && this.high > this.low * 1.35
+      if (varied) {
         this.speech = true
         this.window = 0
       } else if (this.window >= (this.speech ? 15 : 7)) {
@@ -71,7 +90,8 @@ class ListeningProcessor extends AudioWorkletProcessor {
     }
     this.block = this.sum = this.energy = 0
     if (!this.speech && !this.window) {
-      const keep = Math.min(sampleRate * 0.18, capacity >> 1)
+      // 轻声的首字可能先于第一个能稳定判定的人声窗口数百毫秒。
+      const keep = Math.min(sampleRate * (this.enhance ? 0.8 : 0.18), capacity >> 1)
       if (this.size > keep) {
         this.samples?.copyWithin(0, this.size - keep, this.size)
         this.size = keep

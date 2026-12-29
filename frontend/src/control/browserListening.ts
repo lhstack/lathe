@@ -1,6 +1,7 @@
 import type { ListeningAction, ListeningSource } from '../api/backend'
 import { localRecognizer, type VoicePrefs } from './capture'
-import { microphoneDenied, MicrophoneError, OfflineDictationError, openMicrophone, prepareDictation, speechServiceIssue } from './microphone'
+import { microphoneDenied, MicrophoneError, OfflineDictationError, openMicrophone, prepareDictation, prepareWindowsInput, speechServiceIssue } from './microphone'
+import { enhanceRecording } from './voiceJobs'
 
 interface Samples {
   frames: number
@@ -13,7 +14,7 @@ const unsupported = '当前环境不支持本机连续听写，可选择本地 W
 const disconnected = () => new MicrophoneError('device', '麦克风已断开或停止返回音频，已停止收音。')
 
 // Web 和没有原生采集的 WebView 只使用访问端的一条音轨。
-export async function browserListening(source: ListeningSource, lang: VoicePrefs['lang'], platform: string,
+export async function browserListening(source: ListeningSource | 'windows-sapi', lang: VoicePrefs['lang'], platform: string,
   signal: AbortSignal, recognized: (text: string) => void, fail: (error: unknown) => void, cleanup: (text: string) => void) {
   if (!window.isSecureContext && platform !== 'windows') throw new Error('常驻收音需要安全连接，请通过 HTTPS 或本机回环地址打开。')
   const prepared = source === 'local' ? await prepareDictation(platform, signal, () => offlineEngine(lang)) : undefined
@@ -22,7 +23,9 @@ export async function browserListening(source: ListeningSource, lang: VoicePrefs
   if (!window.AudioContext || !window.AudioWorkletNode) {
     throw new Error('当前浏览器或 WebView 不支持常驻麦克风，请检查音频采集支持。')
   }
-  const { stream, track } = prepared?.input ?? await openMicrophone(platform, signal)
+  const enhance = platform === 'windows'
+  const { stream, track } = source === 'windows-sapi' ? await prepareWindowsInput(lang, signal)
+    : prepared?.input ?? await openMicrophone(platform, signal, enhance)
   signal.throwIfAborted()
   track.addEventListener('ended', () => fail(disconnected()), { once: true, signal })
 
@@ -35,7 +38,7 @@ export async function browserListening(source: ListeningSource, lang: VoicePrefs
   catch { throw new Error('无法加载常驻收音模块，请使用单次录音或更新浏览器内核。') }
   signal.throwIfAborted()
   const node = new AudioWorkletNode(audio, 'lathe-listening', {
-    channelCount: 1, channelCountMode: 'explicit', processorOptions: { source },
+    channelCount: 1, channelCountMode: 'explicit', processorOptions: { source, enhance },
     numberOfOutputs: engine ? 1 : 0, outputChannelCount: engine ? [1] : [],
   })
   node.onprocessorerror = () => fail(new Error('本机音频处理异常，已停止收音。'))
@@ -67,6 +70,8 @@ export async function browserListening(source: ListeningSource, lang: VoicePrefs
     if (part.frames !== frames && !track.muted) lastAudio = performance.now()
     frames = part.frames
     if (performance.now() - lastAudio > 5000) throw disconnected()
+    // 只处理本次新截取的片段；已试听、已拼接的音频不能再次增强。
+    if (enhance && part.pcm) part.pcm = await enhanceRecording([part.pcm], signal)
     return { ...part, phase: frames ? 'listening' as const : 'starting' as const }
   }
 }
@@ -75,7 +80,7 @@ export async function browserListening(source: ListeningSource, lang: VoicePrefs
 function runDictation(first: Awaited<ReturnType<typeof offlineEngine>>, speech: MediaStreamTrack,
   lang: VoicePrefs['lang'], platform: string, signal: AbortSignal, recognized: (text: string) => void,
   fail: (error: unknown) => void, cleanup: (text: string) => void) {
-  const hasMicAccess = platform === 'windows' || platform === 'web'
+  const hasMicAccess = platform === 'web'
   return new Promise<void>((resolve, reject) => {
     let current: typeof first | undefined, timer: number | undefined
     let fastEnds = 0

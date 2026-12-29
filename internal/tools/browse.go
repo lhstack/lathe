@@ -340,6 +340,15 @@ func (b *Browser) ReadBinary(rawPath string) (BinaryContent, error) {
 	return out, nil
 }
 
+// PreviewMediaType 只允许播放器支持的本地音视频扩展名进入分段预览。
+func PreviewMediaType(path string) string {
+	kind := mimeOf(path)
+	if strings.HasPrefix(kind, "audio/") || strings.HasPrefix(kind, "video/") {
+		return kind
+	}
+	return ""
+}
+
 // mimeOf 按扩展名推断 MIME，未知类型退回二进制流。
 func mimeOf(path string) string {
 	switch strings.ToLower(filepath.Ext(path)) {

@@ -35,12 +35,12 @@ func TestControlToolsMixedBatch(t *testing.T) {
 	s, _, _ := contextGateway(t, config.ProtocolOpenAIResponses, 64000, func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		req := gjson.ParseBytes(body)
-		for _, name := range []string{"read", "read_img", "bash"} {
+		for _, name := range []string{"read", "read_img", "read_audio", "bash", "ask_user"} {
 			if !req.Get(`tools.#(name=="` + name + `")`).Exists() {
 				t.Error("missing registered tool", name)
 			}
 		}
-		for _, name := range []string{"read_attachment", "read_video", "read_audio", "write", "edit", "glob", "grep"} {
+		for _, name := range []string{"read_attachment", "read_video", "write", "edit", "glob", "grep"} {
 			if req.Get(`tools.#(name=="` + name + `")`).Exists() {
 				t.Error("unexpected tool", name)
 			}
@@ -170,6 +170,28 @@ func TestControlToolsVideoOnDemand(t *testing.T) {
 	}
 }
 
+func TestControlToolsWithoutGrantOrAttachments(t *testing.T) {
+	turn := controlDispatch{service: &Service{}, progress: &controlProgress{}}
+	if _, err := turn.setupTools(t.Context(), provider.Credentials{Protocol: config.ProtocolOpenAIChat}, "text,image,audio"); err != nil {
+		t.Fatal(err)
+	}
+	for i, test := range []struct{ name, args, want string }{
+		{"read", `{"path":"test.txt"}`, "只能读取本轮"},
+		{"read_img", `{"path":"image.png"}`, "本轮清单"},
+		{"read_audio", `{"path":"audio.wav"}`, "本轮清单"},
+		{"bash", `{"command":"echo test"}`, "未执行命令"},
+		{"ask_user", `{"question":"问题"}`, "未连接交互窗口"},
+	} {
+		result, err := turn.dispatch(t.Context(), []schema.ToolCall{menuTool(test.name, test.name, test.args)})
+		if err != nil || len(result) != 1 || !strings.Contains(result[0].Content, test.want) {
+			t.Fatalf("%s: %v %v", test.name, result, err)
+		}
+		if test.name == "bash" && turn.progress.view.Tools[i].Status != "error" {
+			t.Fatal("unauthorized command appeared successful")
+		}
+	}
+}
+
 func TestControlToolsCapabilityAndScope(t *testing.T) {
 	for _, protocol := range []string{config.ProtocolAnthropic, config.ProtocolDeepSeekResponses} {
 		t.Run(protocol, func(t *testing.T) {
@@ -183,12 +205,16 @@ func TestControlToolsCapabilityAndScope(t *testing.T) {
 			if _, err := turn.setupTools(t.Context(), creds, caps); err != nil {
 				t.Fatal(err)
 			}
-			if len(turn.registered) != 1 || !turn.registered["read_img"] {
+			if len(turn.registered) != 5 || !turn.registered["read_img"] || !turn.registered["read_audio"] || turn.registered["read_video"] {
 				t.Fatal(turn.registered)
 			}
 			res, err := turn.dispatch(t.Context(), []schema.ToolCall{menuTool("unsafe", "read_img", `{"path":"../pic.png"}`)})
 			if err != nil || !strings.Contains(res[0].Content, "本轮清单") || len(files.loader.Peek("unsafe")) != 0 {
 				t.Fatal("unexpected external access", err)
+			}
+			res, err = turn.dispatch(t.Context(), []schema.ToolCall{menuTool("audio", "read_audio", `{"path":"attachments/1/pic.png"}`)})
+			if err != nil || !strings.Contains(res[0].Content, "不支持") || len(files.loader.Peek("audio")) != 0 {
+				t.Fatal("unsupported modality not rejected", err)
 			}
 			if _, err := prepareControlFiles([]Attachment{{Name: "sample.wav", MimeType: "audio/wav", Base64Data: controlSilence(3244)}}, schema.UserMessage(""), &creds, narrowCapabilities(protocol, caps)); err == nil {
 				t.Fatal("unsupported audio accepted")

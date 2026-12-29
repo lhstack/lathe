@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { modelFiles, revision } from '../src/control/whisperModel'
+import { enhanceSpeech } from '../src/control/speechEnhancement'
 import { expect, test, type Page } from '@playwright/test'
 import { chooseControlModel } from './control-picker'
 
@@ -88,6 +89,14 @@ async function start(page: Page, transport = 'wails', params = '') {
     header.setUint16(34, 16, true)
     bytes.set(new TextEncoder().encode('data'), 36)
     header.setUint32(40, silence.byteLength - 44, true)
+    // Web 测试页会替换 fetch 模拟 RPC。试听只读本页创建的本地 WAV，不能把 404 文本当音频。
+    const readBlob = window.fetch.bind(window)
+    w.readAudition = async (url: string) => {
+      if (!url.startsWith('blob:')) throw new Error('试听地址不是本地 Blob')
+      const response = await readBlob(url)
+      if (!response.ok || response.headers.get('content-type') !== 'audio/wav') throw new Error('无法读取试听 WAV')
+      return new Uint8Array(await response.arrayBuffer())
+    }
     const revoke = URL.revokeObjectURL.bind(URL)
     w.revoked = []
     URL.revokeObjectURL = url => { w.revoked.push(url); revoke(url) }
@@ -120,6 +129,24 @@ async function start(page: Page, transport = 'wails', params = '') {
     } })
   })
   await page.goto(`/e2e/app.html?home&switchSessions&transport=${transport}&${params}`)
+  if (transport === 'wails') await page.evaluate(() => {
+    const w = window as any, api = w.__e2eHandlers
+    const clips = w.windowsClips = [] as { lang: string; rate: number; released: boolean }[]
+    // Windows 只在本地桥接完整的 PCM16 WAV。禁用浏览器识别以防意外绕过接口。
+    Object.defineProperty(window, 'SpeechRecognition', { configurable: true, value: undefined })
+    api.ControlVoiceInfo = async () => ({ native: true, wavInput: true, onDevice: true })
+    api.StartControlWAVDictation = async (lang: string, encoded: string) => {
+      const data = Uint8Array.from(atob(encoded), c => c.charCodeAt(0))
+      const view = new DataView(data.buffer)
+      if (String.fromCharCode(...data.slice(0, 4)) !== 'RIFF' || view.getUint16(20, true) !== 1 ||
+          view.getUint16(22, true) !== 1 || view.getUint16(34, true) !== 16 ||
+          data.length <= 44 || view.getUint32(40, true) !== data.length - 44) throw new Error('invalid WAV')
+      clips.push({ lang, rate: view.getUint32(24, true), released: (w.track ?? w.silentTrack).readyState === 'ended' })
+      return { id: clips.length, phase: 'transcribing' }
+    }
+    api.PollControlVoice = async (id: number) => ({ id, phase: 'finished', text: '语音草稿' })
+    api.CancelControlVoice = async () => {}
+  })
   await expect(input(page)).toBeVisible()
   await expect(toggle(page, '语音对话')).not.toBeChecked()
   await expect(toggle(page, '完成播报')).not.toBeChecked()
@@ -354,12 +381,12 @@ test.describe('手机 Web 麦克风', () => {
 test('Windows 无系统听写时先确认并验证麦克风，可明确切换到音频直发，绝不隐式上传', async ({ page }) => {
   await start(page, 'wails', 'controlAudio')
   await page.evaluate(() => {
-    Object.defineProperty(window, 'SpeechRecognition', { value: undefined })
     const w = window as any
+    w.__e2eHandlers.ControlVoiceInfo = async () => ({ native: true, wavInput: true, onDevice: false, issue: '未找到 zh-CN 的 Windows 桌面听写引擎' })
     w.__e2eHandlers.ConfirmMicrophoneAccess = async () => w.allow === true
   })
   await toggle(page, '语音对话').click()
-  await expect(page.getByRole('alert')).toContainText('不支持设备端')
+  await expect(page.getByRole('alert')).toContainText('未找到 zh-CN')
   expect(await micRequests(page)).toEqual([])
   await button(page, '开始语音输入').click()
   await expect(page.locator('.cc-orbit')).toContainText('未授权使用麦克风')
@@ -367,6 +394,8 @@ test('Windows 无系统听写时先确认并验证麦克风，可明确切换到
   await page.evaluate(() => { (window as any).allow = true })
   await button(page, '开启常驻麦克风').click()
   await expect(page.locator('.cc-orbit')).toContainText('听写不可用')
+  await expect(page.getByRole('alert')).toContainText('未找到 zh-CN')
+  expect(await page.evaluate(() => (window as any).windowsClips)).toEqual([])
   await expect(button(page, '配置本地 Whisper')).toBeVisible()
   expect(await page.evaluate(() => (window as any).voiceTest)).toMatchObject({ starts: 1, releases: 1, recorders: 0 })
   await button(page, '切换到音频直发').click()
@@ -385,7 +414,7 @@ test('Windows 允许后系统仍拒绝：只在手动点击时打开隐私设置
   await start(page)
   await page.evaluate(() => {
     const w = window as any
-    w.SpeechRecognition.available = async () => 'unavailable'
+    w.__e2eHandlers.ControlVoiceInfo = async () => ({ native: true, wavInput: true, onDevice: false, issue: '缺少语音包' })
     w.voiceTest.mode = 'device:NotAllowedError'
   })
   await toggle(page, '语音对话').click()
@@ -411,11 +440,6 @@ test('Windows 确认框晚于托盘隐藏返回不启动录音；重开后离线
   await page.evaluate(() => {
     const w = window as any
     w.__e2eHandlers.ConfirmMicrophoneAccess = () => new Promise(resolve => { w.confirmMic = resolve })
-    const begin = w.SpeechRecognition.prototype.start
-    w.SpeechRecognition.prototype.start = function (track: MediaStreamTrack) {
-      if (!track || track !== w.track) throw new Error('wrong track')
-      begin.call(this)
-    }
   })
   await toggle(page, '语音对话').click()
   await button(page, '开始语音输入').click()
@@ -432,7 +456,28 @@ test('Windows 确认框晚于托盘隐藏返回不启动录音；重开后离线
   await button(page, '结束识别').click()
   await expect(input(page)).toHaveValue('语音草稿')
   expect(await page.evaluate(() => (window as any).voiceTest.releases)).toBe(1)
+  expect(await page.evaluate(() => (window as any).windowsClips)).toEqual([{ lang: 'zh-CN', rate: 16000, released: true }])
   expect(await micRequests(page)).toEqual([['ConfirmMicrophoneAccess'], ['ConfirmMicrophoneAccess']])
+  expect(await sent(page)).toEqual([])
+})
+
+test('Windows 英语选择传给原生引擎，取消录音不提交音频', async ({ page }) => {
+  await start(page)
+  await toggle(page, '语音对话').click()
+  await button(page, '语音设置').click()
+  const dialog = page.getByRole('dialog')
+  await expect(dialog).toContainText('Windows 离线听写')
+  await dialog.locator('.ant-select').last().click()
+  await page.locator('.ant-select-item-option:visible').filter({ hasText: 'English' }).click()
+  await dialog.getByRole('button', { name: /^保\s*存$/ }).click()
+  await button(page, '开始语音输入').click()
+  await expect(button(page, '结束识别')).toBeEnabled()
+  await button(page, '取消识别').click()
+  expect(await page.evaluate(() => (window as any).windowsClips)).toEqual([])
+  await button(page, '开始语音输入').click()
+  await button(page, '结束识别').click()
+  await expect(input(page)).toHaveValue('语音草稿')
+  expect(await page.evaluate(() => (window as any).windowsClips)).toEqual([{ lang: 'en-US', rate: 16000, released: true }])
   expect(await sent(page)).toEqual([])
 })
 
@@ -441,60 +486,98 @@ test('Windows 离线能力查询挂起不阻塞麦克风授权；取消后迟到
   await toggle(page, '语音对话').click()
   await page.evaluate(() => {
     const w = window as any
-    w.SpeechRecognition.available = () => new Promise(resolve => { w.resolveAvailability = resolve })
+    w.__e2eHandlers.ControlVoiceInfo = () => new Promise(resolve => { w.resolveAvailability = resolve })
   })
   await button(page, '开始语音输入').click()
   await page.waitForFunction(() => !!(window as any).resolveAvailability)
   expect(await micRequests(page)).toEqual([['ConfirmMicrophoneAccess']])
   expect(await page.evaluate(() => (window as any).voiceTest)).toMatchObject({ starts: 1, releases: 0 })
   await button(page, '取消识别').click()
-  await page.evaluate(() => (window as any).resolveAvailability('available'))
+  await page.evaluate(() => (window as any).resolveAvailability({ native: true, wavInput: true, onDevice: true }))
   expect(await page.evaluate(() => (window as any).voiceTest)).toMatchObject({ starts: 1, releases: 1, recorders: 0 })
   await button(page, '开始语音输入').click()
   await expect(page.locator('.cc-orbit')).toContainText('麦克风可用 · 听写不可用')
+  await expect(page.getByRole('alert')).toContainText('未能及时确认')
   expect(await page.evaluate(() => (window as any).voiceTest)).toMatchObject({ starts: 2, releases: 2, recorders: 0 })
   expect(await sent(page)).toEqual([])
 })
 
 test('Windows 已取得音轨但听写服务拒绝时，提供替代输入，不误报设备权限或自动上传', async ({ page }) => {
   await start(page, 'wails', 'controlAudio')
-  await page.evaluate(() => { (window as any).voiceTest.mode = 'deny' })
+  await page.evaluate(() => {
+    ;(window as any).__e2eHandlers.PollControlVoice = async (id: number) => ({ id, phase: 'error', issue: 'Windows 本机听写失败' })
+  })
   await toggle(page, '语音对话').click()
   await button(page, '开始语音输入').click()
-  await expect(page.getByRole('alert')).toContainText('离线听写服务不可用')
+  await button(page, '结束识别').click()
+  await expect(page.getByRole('alert')).toContainText('Windows 本机听写失败')
   await expect(button(page, '打开 Windows 麦克风设置')).toHaveCount(0)
   await expect(button(page, '配置本地 Whisper')).toBeVisible()
   await expect(page.locator('.cc-source')).toContainText('系统听写 · 本机')
-  expect(await page.evaluate(() => (window as any).voiceTest)).toMatchObject({ starts: 2, releases: 1, recorders: 0 })
+  expect(await page.evaluate(() => (window as any).voiceTest)).toMatchObject({ starts: 1, releases: 1, recorders: 1 })
   expect(await micRequests(page)).toEqual([['ConfirmMicrophoneAccess']])
   expect(await sent(page)).toEqual([])
 })
 
-test('Windows 常驻听写只开一次设备，服务拒绝后关闭输入和处理音轨', async ({ page }) => {
+test('Windows 常驻听写使用同一音轨按停顿转写，第二段失败立即释放，不直发', async ({ page }) => {
   await start(page, 'wails', 'nativeRecorder')
   await page.evaluate(() => {
     const w = window as any
-    Object.defineProperty(w.SpeechRecognition.prototype, 'continuous', { writable: true, value: false })
-    w.SpeechRecognition.prototype.start = function (track: MediaStreamTrack) {
-      if (!this.processLocally || !this.continuous || track === w.silentTrack || track.readyState !== 'live') throw new Error('invalid local track')
-      w.localTrack = track
-      w.localEngine = this
-      this.onstart()
-    }
+    w.__e2eHandlers.PollControlVoice = async (id: number) => id === 1
+      ? { id, phase: 'finished', text: '第一段' } : { id, phase: 'error', issue: 'Windows 本机听写失败' }
   })
   await toggle(page, '语音对话').click()
   await startLive(page)
-  await page.evaluate(() => (window as any).localEngine.onerror({ error: 'service-not-allowed' }))
+  const phrase = async () => {
+    await page.evaluate(() => (window as any).setVoice(0.2))
+    await expect(page.getByRole('meter')).not.toHaveAttribute('aria-valuenow', '0')
+    const end = await page.evaluate(() => (window as any).silentContext.currentTime + 0.5)
+    await page.waitForFunction(time => (window as any).silentContext.currentTime > time, end)
+    await page.evaluate(() => (window as any).setVoice(0))
+  }
+  await phrase()
+  await expect(input(page)).toHaveValue('第一段')
+  await expect(preview(page)).toHaveCount(0)
+  await phrase()
   await expect(page.locator('.cc-orbit')).toContainText('麦克风可用 · 听写不可用')
   await expect(button(page, '配置本地 Whisper')).toBeVisible()
   await expect(button(page, '打开 Windows 麦克风设置')).toHaveCount(0)
+  await expect(input(page)).toHaveValue('第一段')
   expect(await page.evaluate(() => {
     const w = window as any
-    return [w.voiceTest.starts, w.silentTrack.readyState, w.localTrack.readyState]
-  })).toEqual([1, 'ended', 'ended'])
+    return [w.voiceTest.starts, w.silentTrack.readyState, w.windowsClips]
+  })).toEqual([1, 'ended', Array(2).fill({ lang: 'zh-CN', rate: 16000, released: false })])
   expect(await micRequests(page)).toEqual([['ConfirmMicrophoneAccess']])
   expect(await sent(page)).toEqual([])
   await page.evaluate(() => (window as any).silentContext.close())
+})
+
+test('Windows 单次识别取消：迟到的任务编号仍取消，迟到文字不能写回', async ({ page }) => {
+  await start(page)
+  await page.evaluate(() => {
+    const w = window as any, api = w.__e2eHandlers
+    const start = api.StartControlWAVDictation
+    api.StartControlWAVDictation = async (...args: any[]) => {
+      const task = await start(...args)
+      if (task.id === 1) await new Promise(resolve => { w.acceptTask = resolve })
+      return task
+    }
+    api.PollControlVoice = (id: number) => new Promise(resolve => {
+      w.lateSpeech = () => resolve({ id, phase: 'finished', text: '迟到文字' })
+    })
+  })
+  await toggle(page, '语音对话').click()
+  await input(page).fill('保留草稿')
+  for (const [id, release] of [[1, 'acceptTask'], [2, 'lateSpeech']] as const) {
+    await button(page, '开始语音输入').click()
+    await button(page, '结束识别').click()
+    await page.waitForFunction(key => !!(window as any)[key], release)
+    await button(page, '取消识别').click()
+    await page.evaluate(key => (window as any)[key](), release)
+    await expect.poll(() => voiceCalls(page)).toContainEqual(['CancelControlVoice', id])
+    await expect(input(page)).toHaveValue('保留草稿')
+  }
+  expect(await sent(page)).toEqual([])
 })
 
 test('自定义识别只在明确提交后上传，不记录音频或令牌，离开页面释放麦克风', async ({ page }) => {
@@ -555,8 +638,11 @@ async function enableDirect(page: Page) {
   await button(page, '语音设置').click()
   await expect(page.getByRole('radio', { name: /系统听写/ })).toBeChecked()
   await expect(page.getByRole('dialog').getByRole('radio')).toHaveCount(4)
-  await page.getByRole('radio', { name: /音频直发/ }).click()
-  await page.getByRole('button', { name: /保\s*存/ }).click()
+  const direct = page.getByRole('radio', { name: /音频直发/ })
+  await direct.click()
+  await expect(direct).toBeChecked()
+  await page.getByRole('dialog').getByRole('button', { name: /^保\s*存$/ }).press('Enter')
+  await expect(page.getByRole('dialog')).toHaveCount(0)
   await toggle(page, '语音对话').click()
 }
 
@@ -580,6 +666,168 @@ function nativeWAV(sample?: Buffer) {
   return Buffer.concat([header, pcm]).toString('base64')
 }
 
+// 固定种子：60 Hz 嗡声、宽带底噪，中间夹一段音量起伏的轻声。无须外部录音。
+function quietSpeech(withVoice = true) {
+  let seed = 53
+  return Float32Array.from({ length: 32000 }, (_, i) => {
+    seed = (Math.imul(1664525, seed) + 1013904223) >>> 0
+    const t = i / 16000
+    const noise = 0.003 * Math.sin(2 * Math.PI * 60 * t) + 0.0015 * (seed / 2147483648 - 1)
+    if (!withVoice || t < 0.5 || t >= 1.5) return noise
+    return noise + (0.003 + 0.002 * Math.sin(2 * Math.PI * 6 * t)) * Math.sin(2 * Math.PI * 320 * t)
+  })
+}
+
+test('本机降噪保留轻声时长、压低稳定底噪，不放大静音、短脉冲或削波', () => {
+  const rms = (a: Float32Array) => Math.sqrt(a.reduce((s, x) => s + x * x, 0) / a.length)
+  const peak = (a: Float32Array) => a.reduce((p, x) => Math.max(p, Math.abs(x)), 0)
+  const mixed = quietSpeech(), output = enhanceSpeech([mixed])
+  expect(output.length).toBe(mixed.length)
+  expect(rms(output.subarray(1000, 6000))).toBeLessThan(rms(mixed.subarray(1000, 6000)) * 0.6)
+  expect(rms(output.subarray(10000, 22000))).toBeGreaterThan(rms(mixed.subarray(10000, 22000)) * 2)
+  const noise = quietSpeech(false)
+  expect(rms(enhanceSpeech([noise]))).toBeLessThan(rms(noise) * 0.2)
+  // 没有 60 Hz 嗡声时，不能靠高通降低总能量来掩盖停顿中的宽带噪声被放大。
+  const hiss = mixed.map((v, i) => v - 0.003 * Math.sin(2 * Math.PI * 60 * i / 16000))
+  const cleaned = enhanceSpeech([hiss])
+  expect(rms(cleaned.subarray(1000, 6000))).toBeLessThan(rms(hiss.subarray(1000, 6000)))
+  expect(rms(cleaned.subarray(10000, 22000))).toBeGreaterThan(rms(hiss.subarray(10000, 22000)) * 2)
+  const silence = new Float32Array(32000)
+  expect(peak(enhanceSpeech([silence]))).toBe(0)
+  silence[4500] = 0.02
+  expect(peak(enhanceSpeech([silence]))).toBeLessThanOrEqual(0.021)
+  expect(peak(enhanceSpeech([mixed.map(x => x * 110)]))).toBeLessThanOrEqual(0.941)
+  expect(() => enhanceSpeech([Float32Array.of(NaN)])).toThrow()
+  expect(() => enhanceSpeech([new Float32Array(16000 * 60 + 1)])).toThrow()
+})
+
+test('Windows 常驻三种输入保留很轻的句首，稳定噪声和单次敲击不触发分句', async () => {
+  const { runInNewContext } = await import('node:vm')
+  const worklet = await readFile(join(process.cwd(), 'src/control/listening.worklet.js'), 'utf8')
+  type Processor = { process(input: Float32Array[][], output: never[]): boolean; read(action: string): void }
+  type Constructor = new (args: { processorOptions: { source: string; enhance: boolean } }) => Processor
+  let Process!: Constructor
+  const chunks: Float32Array[] = []
+  runInNewContext(worklet, {
+    sampleRate: 16000,
+    AudioWorkletProcessor: class { port = { postMessage: ({ pcm }: { pcm?: Float32Array }) => { if (pcm) chunks.push(pcm) } } },
+    registerProcessor: (_: string, ctor: Constructor) => { Process = ctor },
+  })
+  for (const source of ['windows-sapi', 'whisper', 'direct']) {
+    const processor = new Process({ processorOptions: { source, enhance: true } })
+    const feed = (samples: Float32Array) => {
+      for (let i = 0; i < samples.length; i += 128) {
+        processor.process([[samples.subarray(i, i + 128)]], [])
+        if ((i + 128) % 1920 === 0) processor.read('read')
+      }
+      processor.read('read')
+    }
+    const noise = quietSpeech(false)
+    noise[9000] += 0.7
+    feed(noise)
+    expect(chunks).toHaveLength(0)
+    const phrase = quietSpeech(false)
+    for (let i = 0; i < phrase.length; i++) {
+      const t = i / 16000
+      if (t > 0.1 && t < 0.25) phrase[i] += 0.00035 * Math.sin(t * 2 * Math.PI * 220)
+      if (t > 0.8 && t < 1.5) phrase[i] += (0.003 + 0.002 * Math.sin(t * 2 * Math.PI * 6)) * Math.sin(t * 2 * Math.PI * 320)
+    }
+    feed(phrase)
+    feed(quietSpeech(false))
+    expect(chunks).toHaveLength(1)
+    const chunk = chunks.pop()!
+    // 首字的实际采样值必须在识别前的分段中，不能仅依据时长推断。
+    const start = chunk.indexOf(phrase[2400])
+    expect(start).toBeGreaterThanOrEqual(0)
+    expect(chunk.subarray(start, start + 320).every((v, i) => v === phrase[2400 + i])).toBe(true)
+  }
+})
+
+test('Windows 单次听写、Whisper 输入和直发试听共用一次增强的 WAV，发送不再处理', async ({ page }) => {
+  await start(page, 'wails', 'controlAudio')
+  const pcm = quietSpeech().subarray(0, 16000)
+  const wav = Buffer.from(nativeWAV(), 'base64')
+  pcm.forEach((x, i) => wav.writeInt16LE(Math.round(x * 32767), 44 + 2 * i))
+  await page.evaluate(encoded => {
+    const w = window as any
+    w.sample = Uint8Array.from(atob(encoded), c => c.charCodeAt(0))
+    const original = Worker.prototype.postMessage
+    w.enhancements = 0
+    Worker.prototype.postMessage = function (data, transfer) {
+      if (Array.isArray(data) && data[0] instanceof Float32Array) w.enhancements++
+      // 只拦截推理入口，读取交给 Whisper 的真实音频；不下载或伪称运行过模型。
+      if (data.wav instanceof ArrayBuffer && data.language === 'zh') {
+        w.whisperInput = data.wav
+        this.dispatchEvent(new MessageEvent('message', { data: { result: '测试接收' } }))
+        return
+      }
+      return original.call(this, data, transfer)
+    }
+  }, wav.toString('base64'))
+  await toggle(page, '语音对话').click()
+  await button(page, '开始语音输入').click()
+  await button(page, '结束识别').click()
+  await expect(input(page)).toHaveValue('语音草稿')
+  await input(page).fill('')
+  await page.evaluate(async () => {
+    const path = '/src/control/capture.ts'
+    const { capture } = await import(path)
+    await new Promise<void>((resolve, reject) => {
+      const session = capture({ source: 'whisper', lang: 'zh-CN', voice: true, notice: false, token: '', model: '', endpoint: '' },
+        { confirmed: true }, (phase: string) => { if (phase === 'listening') session.submit() },
+        (_: string, error: unknown) => error ? reject(error) : resolve(), reject, () => {})
+    })
+  })
+  await toggle(page, '语音对话').click()
+  await enableDirect(page)
+  const url = await record(page)
+  const summary = await page.evaluate(async url => {
+    const w = window as any
+    const system = w.__e2eCalls.find((c: any) => c.method === 'StartControlWAVDictation').args[1]
+    const bytes: Uint8Array = await w.readAudition(url)
+    const same = (data: Uint8Array) => data.length === bytes.length && data.every((v, i) => bytes[i] === v)
+    w.audition = bytes
+    return { system: same(Uint8Array.from(atob(system), c => c.charCodeAt(0))), whisper: same(new Uint8Array(w.whisperInput)),
+      modified: !same(w.sample), count: w.enhancements, requests: w.voiceTest.requests }
+  }, url)
+  expect(summary).toEqual({ system: true, whisper: true, modified: true, count: 3,
+    requests: Array(3).fill({ audio: { noiseSuppression: { ideal: true }, echoCancellation: { ideal: true }, autoGainControl: { ideal: true } } }) })
+  expect(await sent(page)).toEqual([])
+  await button(page, '发送录音').click()
+  await expect.poll(() => sent(page)).toHaveLength(1)
+  expect(await page.evaluate(() => {
+    const w = window as any
+    const data = atob(w.__e2eCalls.find((c: any) => c.method === 'ControlChat').args[0].audio.base64Data)
+    return w.enhancements === 3 && data.length === w.audition.length && w.audition.every((v: number, i: number) => data.charCodeAt(i) === v)
+  })).toBe(true)
+})
+
+test('Windows 降噪失败或取消都不能回退到直发未处理的音频', async ({ page }) => {
+  await start(page, 'wails', 'controlAudio')
+  await enableDirect(page)
+  await page.evaluate(() => {
+    const w = window as any, post = Worker.prototype.postMessage
+    Worker.prototype.postMessage = function (data, transfer) {
+      if (!Array.isArray(data) || !(data[0] instanceof Float32Array)) return post.call(this, data, transfer)
+      if (!w.holdFilter) this.dispatchEvent(new MessageEvent('message', { data: { error: '处理失败' } }))
+      else w.lateFilter = () => this.dispatchEvent(new MessageEvent('message', { data: { result: data[0] } }))
+    }
+  })
+  await button(page, '开始语音输入').click()
+  await button(page, '结束录音').click()
+  await expect(page.getByRole('alert')).toContainText('降噪失败')
+  await expect(preview(page)).toHaveCount(0)
+  await page.evaluate(() => { (window as any).holdFilter = true })
+  await button(page, '开始语音输入').click()
+  await button(page, '结束录音').click()
+  await page.waitForFunction(() => !!(window as any).lateFilter)
+  await button(page, '取消录音').click()
+  await page.evaluate(() => (window as any).lateFilter())
+  await expect(preview(page)).toHaveCount(0)
+  expect(await sent(page)).toEqual([])
+  expect(await page.evaluate(() => (window as any).voiceTest.releases)).toBe(2)
+})
+
 async function macRecording(page: Page, wav = nativeWAV()) {
   await page.evaluate(wav => {
     const w = window as any, api = w.__e2eHandlers
@@ -594,7 +842,8 @@ async function macRecording(page: Page, wav = nativeWAV()) {
 }
 
 const voiceCalls = (page: Page) => page.evaluate(() => (window as any).__e2eCalls
-  .filter((c: any) => /ControlVoice|ControlMicrophone|ControlRecording|ControlListening/.test(c.method)).map((c: any) => [c.method, ...c.args]))
+  .filter((c: any) => /ControlVoice|ControlMicrophone|ControlRecording|ControlListening|ControlWAVDictation/.test(c.method))
+  .map((c: any) => c.method === 'StartControlWAVDictation' ? [c.method, c.args[0]] : [c.method, ...c.args]))
 
 test('macOS 录音不依赖听写或 WebView，显示实时输入，原音试听后才发送一次', async ({ page }) => {
   await start(page, 'wails', 'controlAudio')
@@ -1418,8 +1667,18 @@ for (const transport of ['web', 'wails']) {
     await expect(preview(page)).not.toHaveAttribute('src', first!)
     await expect.poll(() => page.evaluate(() => (window as any).revoked)).toContain(first)
     expect(await sent(page)).toEqual([])
+    // 两段都已封存，发送时没有新尾段，不能在拼接或发送时二次处理试听音频。
+    await preview(page).evaluate(async (el: HTMLAudioElement) => {
+      const w = window as any
+      w.audition = await w.readAudition(el.src)
+    })
     await send.click()
     await expect.poll(() => sent(page)).toMatchObject([{ audio: { riff: 'RIFF', rate: 16000 } }])
+    expect(await page.evaluate(() => {
+      const w = window as any
+      const data = atob(w.__e2eCalls.find((c: any) => c.method === 'ControlChat').args[0].audio.base64Data)
+      return data.length === w.audition.length && w.audition.every((v: number, i: number) => data.charCodeAt(i) === v)
+    })).toBe(true)
     await expect(send).toBeDisabled()
     await expect(page.locator('.cc-orbit')).toContainText('聆听中')
     await tone(0.12)

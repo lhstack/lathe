@@ -25,8 +25,13 @@ func TestControlChatIsolated(t *testing.T) {
 			return
 		}
 		req := gjson.ParseBytes(data)
-		if req.Get("messages.#").Int() != 4 || req.Get("messages.1.content").String() != "上个问题" || req.Get("messages.2.content").String() != "上个回答" || req.Get("messages.3.content").String() != "再说一句" || req.Get("tools.#").Int() != 12 || req.Get("tools.0.function.name").String() != "control" {
+		if req.Get("messages.#").Int() != 4 || req.Get("messages.1.content").String() != "上个问题" || req.Get("messages.2.content").String() != "上个回答" || req.Get("messages.3.content").String() != "再说一句" || req.Get("tools.#").Int() != 17 || req.Get("tools.0.function.name").String() != "control" {
 			t.Error("unexpected control context or tools")
+		}
+		for _, name := range []string{"read", "bash", "read_img", "read_audio", "ask_user"} {
+			if !req.Get(`tools.#(function.name=="` + name + `")`).Exists() {
+				t.Errorf("missing control tool %s", name)
+			}
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"主控回答"},"finish_reason":"stop"}]}`)

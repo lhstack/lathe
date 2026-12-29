@@ -48,6 +48,7 @@ export function interruptProgress(progress?: ControlProgress): ControlProgress |
   if (!progress) return undefined
   return {
     ...progress,
+    ask: undefined,
     tools: progress.tools?.map(tool => tool.status === 'running' ? { ...tool, status: 'interrupted' } : tool),
     searches: progress.searches?.map(search => search.status === 'running' ? { ...search, status: 'interrupted' } : search),
   }

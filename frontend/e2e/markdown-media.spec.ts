@@ -30,7 +30,10 @@ test.beforeEach(async ({ page }) => {
   page.on('request', (request) => {
     if (request.url().startsWith('https://media.test/')) requests.push(request.url())
   })
-  await page.addInitScript(({ wav }) => {
+  await page.route('**/api/media/*', route => route.fulfill({
+    contentType: 'audio/wav', body: Buffer.from(silentWavDataURL().split(',')[1], 'base64'),
+  }))
+  await page.addInitScript(() => {
     const requests: string[] = []
     Object.defineProperty(window, '__mediaReadRequests', { value: requests, configurable: true })
     Object.defineProperty(window, 'go', {
@@ -38,21 +41,20 @@ test.beforeEach(async ({ page }) => {
       value: {
         main: {
           App: {
-            ReadWorkspaceBinary: async (_sessionId: string, path: string) => {
+            OpenMediaPreview: async ({ path }: { path: string }) => {
               requests.push(path)
               return {
                 path,
-                dataUrl: wav,
+                streamUrl: `/api/media/${path}`,
                 mimeType: path.toLowerCase().endsWith('.mp4') ? 'video/mp4' : 'audio/wav',
                 size: 844,
-                truncated: false,
               }
             },
           },
         },
       },
     })
-  }, { wav: silentWavDataURL() })
+  })
 
   await page.route('https://media.test/**', async (route) => {
     const url = route.request().url()
@@ -121,10 +123,10 @@ test('HTML audio and video retain network URLs and request them', async ({ page 
 test('local HTML audio/video are read through the session workspace API', async ({ page }) => {
   const audio = page.locator('audio.preview-audio')
   const video = page.locator('video.preview-video')
-  await expect(audio.locator('source')).toHaveAttribute('src', /^data:audio\/wav;base64,/)
+  await expect(audio.locator('source')).toHaveAttribute('src', '/api/media/local.wav')
   await expect(video).toHaveAttribute('width', '320')
   await expect(video).toHaveAttribute('height', '180')
-  await expect(video.locator('source')).toHaveAttribute('src', /^data:audio\/wav;base64,/)
+  await expect(video.locator('source')).toHaveAttribute('src', '/api/media/local.mp4')
   await expect.poll(() => page.evaluate(() => (window as unknown as { __mediaReadRequests: string[] }).__mediaReadRequests)).toEqual(
     expect.arrayContaining(['local.wav', 'local.mp4']),
   )

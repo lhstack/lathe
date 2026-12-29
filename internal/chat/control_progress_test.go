@@ -81,7 +81,7 @@ func TestControlProgressNativeStream(t *testing.T) {
 		calls.Add(1)
 		body, _ := io.ReadAll(r.Body)
 		req := gjson.ParseBytes(body)
-		if !req.Get("stream").Bool() || !req.Get(`tools.#(type=="deepseek_read_url")`).Exists() || !req.Get(`tools.#(type=="deepseek_web_search")`).Exists() || req.Get(`tools.#(name=="bash")`).Exists() != (calls.Load() == 2) || strings.Contains(string(body), controlProgressID) {
+		if !req.Get("stream").Bool() || !req.Get(`tools.#(type=="deepseek_read_url")`).Exists() || !req.Get(`tools.#(type=="deepseek_web_search")`).Exists() || !req.Get(`tools.#(name=="bash")`).Exists() || strings.Contains(string(body), controlProgressID) {
 			t.Error("invalid native permissions or leaked progress id")
 		}
 		if calls.Load() == 2 && (!req.Get(`tools.#(name=="read")`).Exists() || !strings.Contains(string(body), "网页、搜索摘要") || strings.Contains(string(body), "不能自行执行命令")) {
@@ -238,7 +238,7 @@ func TestControlProgressStreamedToolAndSingleUpload(t *testing.T) {
 	})
 	in.ProgressID = controlProgressID
 	out, err := s.ControlChat(t.Context(), in)
-	if err != nil || out.Text != "完成" || out.Progress == nil || len(out.Progress.Tools) != 1 || out.Progress.Tools[0].Status != "ok" || requests.Load() != 2 {
+	if err != nil || out.Text != "完成" || out.Progress == nil || len(out.Progress.Tools) != 2 || out.Progress.Tools[0].Name != "read_audio" || out.Progress.Tools[0].Status != "ok" || out.Progress.Tools[1].Name != "control" || requests.Load() != 2 {
 		t.Fatal("failed streamed tool", err, out.Progress, requests.Load())
 	}
 }

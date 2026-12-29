@@ -2,7 +2,8 @@ import { App as AntApp, Button, Input, Modal, Space, Table, Typography } from 'a
 import { ArrowLeftOutlined, DeleteOutlined, DownloadOutlined, FolderOutlined, ReloadOutlined, EditOutlined, ScissorOutlined, EyeOutlined, FileAddOutlined, FolderAddOutlined, FileOutlined, MoreOutlined } from '@ant-design/icons'
 import { useCallback, useEffect, useMemo, useState, type DragEvent, type MouseEvent as ReactMouseEvent } from 'react'
 import type { ColumnsType } from 'antd/es/table'
-import { backend, type FileSystemEntry, type FileSystemListing, type FileSystemPreview } from '../api/backend'
+import { backend, type FileSystemEntry, type FileSystemListing, type FileSystemPreview, type MediaPreview } from '../api/backend'
+import { isStreamingMedia } from '../lib/previewKind'
 import { FileSystemPreviewView } from '../components/FilePreview'
 import TextFileEditor, { type EditableTextFile } from '../components/TextFileEditor'
 import DirectoryPicker from '../components/DirectoryPicker'
@@ -35,7 +36,7 @@ export default function FileSystemPage({ compact }: { compact: boolean }) {
   const [pathInput, setPathInput] = useState('')
   const [selected, setSelected] = useState<string[]>([])
   const [loading, setLoading] = useState(false)
-  const [preview, setPreview] = useState<FileSystemPreview | null>(null)
+  const [preview, setPreview] = useState<FileSystemPreview | (MediaPreview & { name: string }) | null>(null)
   const [editingFile, setEditingFile] = useState<EditableTextFile | null>(null)
   const [moveOpen, setMoveOpen] = useState(false)
   const [moveTargets, setMoveTargets] = useState<string[]>([])
@@ -77,8 +78,14 @@ export default function FileSystemPage({ compact }: { compact: boolean }) {
   }, [contextMenu])
 
   const openPreview = async (entry: FileSystemEntry) => {
-    try { setPreview(await backend.fileSystemPreview(entry.path)) }
-    catch (err) { message.error(actionError('打开预览失败', err)) }
+    try {
+      if (isStreamingMedia(entry.path)) {
+        const media = await backend.openMediaPreview({ scope: 'filesystem', path: entry.path })
+        setPreview({ ...media, name: entry.name })
+      } else {
+        setPreview(await backend.fileSystemPreview(entry.path))
+      }
+    } catch (err) { message.error(actionError('打开预览失败', err)) }
   }
 
   const beginTextEdit = async (entry: FileSystemEntry) => {

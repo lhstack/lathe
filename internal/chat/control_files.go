@@ -22,11 +22,12 @@ const MaxControlFileBytes = 32 << 20
 
 // 仅用本轮内存中的文件，清单路径不解析到磁盘，也不占用项目会话。
 type controlFiles struct {
-	text   map[string][]byte
-	items  map[string]store.Attachment
-	data   map[string][]byte
-	media  []string
-	loader *media.Loader
+	text       map[string][]byte
+	items      map[string]store.Attachment
+	data       map[string][]byte
+	media      []string
+	audioPaths []string
+	loader     *media.Loader
 }
 
 func prepareControlFiles(files []Attachment, msg *schema.Message, creds *provider.Credentials, caps []string) (*controlFiles, error) {
@@ -85,12 +86,17 @@ func prepareControlFiles(files []Attachment, msg *schema.Message, creds *provide
 				tool = media.ToolReadImage
 			case config.CapabilityAudio:
 				tool = media.ToolReadAudio
+				bundle.audioPaths = append(bundle.audioPaths, path)
 			case config.CapabilityVideo:
 				tool = media.ToolReadVideo
 			}
 			bundle.items[path] = store.Attachment{Path: path, Name: file.Name, MimeType: mime, Bytes: int64(len(data))}
 			bundle.data[path] = data
 			bundle.media = append(bundle.media, raw)
+		}
+		if kind == config.CapabilityAudio {
+			fmt.Fprintf(&manifest, "\n%q · %s · %d 字节 · %q 已由 %s 读取，仅随首个请求发送，不要重复读取", file.Name, mime, len(data), path, tool)
+			continue
 		}
 		fmt.Fprintf(&manifest, "\n%q · %s · %d 字节 · %s(path=%q)", file.Name, mime, len(data), tool, path)
 	}
@@ -109,6 +115,9 @@ func (f *controlFiles) AttachmentByPath(path string) (store.Attachment, bool) {
 func (f *controlFiles) ReadAttachmentBytes(item store.Attachment) ([]byte, error) {
 	data, ok := f.data[item.Path]
 	if !ok {
+		if slices.Contains(f.audioPaths, item.Path) {
+			return nil, errors.New("本轮音频已读取，不重复发送")
+		}
 		return nil, errors.New("本轮清单中没有该文件")
 	}
 	return data, nil

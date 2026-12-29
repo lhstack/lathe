@@ -13,6 +13,7 @@ import { draftToAttachment, newDraftId } from '../lib/images'
 import { useAttachmentInput } from '../components/useAttachmentInput'
 import MessageComposer, { ComposerSendButton } from '../components/MessageComposer'
 import MessageAttachments from '../components/MessageAttachments'
+import AskDrawer from '../components/AskDrawer'
 import Markdown from '../components/Markdown'
 import { AssistantActivity } from '../components/MessageList'
 import PolishButton from '../components/PolishButton'
@@ -29,7 +30,8 @@ import ControlSignal from './ControlSignal'
 import ControlInteraction, { type InteractionTarget } from './ControlInteraction'
 import { taskKey, useMonitor } from './useMonitor'
 import { sourceOptions, useVoice, VoiceSettings } from './voice'
-import { encodeRecording, type VoicePrefs } from './capture'
+import type { VoicePrefs } from './capture'
+import { encodeRecording } from './voiceJobs'
 import './control.css'
 
 interface Props {
@@ -215,7 +217,8 @@ export default function ControlCenter(props: Props) {
     } catch { message.warning('无法保存主控模型与推理级别，修改仅当前窗口生效') }
   }
 
-  const runId = pending?.runId
+  const activeAsk = liveProgress?.progress?.ask
+  const runId = pending?.runId ?? (activeAsk ? pending?.progressId : undefined)
   useEffect(() => {
     if (!runId) return
     const leave = () => { void backend.stopControlReasoning(runId).catch(err => message.error(actionError('停止主控推理失败', err))) }
@@ -471,7 +474,7 @@ export default function ControlCenter(props: Props) {
         {models.length > 0 && <ControlModelPicker providers={providers} selected={selected} reasoning={reasoning}
           disabled={busy} change={chooseModel} />}
         {runId && <div className="cc-running" role="status">
-          持久化推理中
+          {activeAsk ? '等待回答' : '持久化推理中'}
           <Button danger size="small" disabled={stopping === runId} onClick={() => void stopReasoning(runId)}>
             {stopping === runId ? '正在停止…' : '停止推理'}
           </Button>
@@ -548,9 +551,13 @@ export default function ControlCenter(props: Props) {
                 {!!t.files?.length && <MessageAttachments items={t.files.map(draftToAttachment)} />}
                 {t.recording && (t === pending ? '正在发送录音…' : <RecordingCard recording={t.recording} onPlayback={voice.onPlayback} insert={insert} />)}
               </div>
-              {t === pending && <div className="cc-thinking" role="status">{stopping ? '正在停止…' : '主控思考中…'}</div>}
+              {t === pending && !activeAsk && <div className="cc-thinking" role="status">{stopping ? '正在停止…' : '主控思考中…'}</div>}
               {t === pending && liveProgress?.issue && <small role="alert">{liveProgress.issue}</small>}
               <ControlActivity progress={t === pending ? liveProgress?.progress : t.progress} queries={t.queries} />
+              {t === pending && activeAsk && t.progressId && !stopping && <AskDrawer asks={[activeAsk]} onAnswer={async (ask, answer) => {
+                try { await backend.resolveControlAsk(t.progressId!, ask.requestId, answer) }
+                catch (err) { message.error(actionError('提交主控回答失败', err)) }
+              }} />}
               {t.error && <div className="cc-error" role="alert">{t.error}</div>}
               {t.answer && <Markdown content={t.answer} searches={t.progress?.searches} textOnly />}
               {proposalCard(t)}

@@ -420,6 +420,7 @@ test('新目录实时结果仍在折叠工具下、助手正文上，拒绝目�
     window.__e2eHandlers.ReadWorkspaceBinary = async (_, path) => path === image
       ? { path, truncated: false, mimeType: 'image/png', dataUrl: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==' }
       : { path, truncated: true }
+    window.__e2eHandlers.OpenMediaPreview = async () => { throw new Error('音视频文件超过 200 MB 预览上限') }
     window.__e2eEmit('agent:user', { sessionId: turn.sessionId, seq: 9, messageId: 'media-9', content: '生成素材' })
     for (const [index, [toolName, path]] of [['generate_image', image], ['generate_speech', audio], ['generate_video', video]].entries()) {
       const call = { ...turn, index, callId: `call-${index}`, toolName }
@@ -432,6 +433,7 @@ test('新目录实时结果仍在折叠工具下、助手正文上，拒绝目�
   await expect(reply.locator('.gen-path')).toHaveText([image, audio, video])
   await expect(reply.locator('.tool-group-head')).toHaveAttribute('aria-expanded', 'false')
   await expect(reply.locator('.gen-output img')).toHaveJSProperty('naturalWidth', 1)
+  await expect(reply.locator('.gen-hint').filter({ hasText: '200 MB' })).toHaveCount(2)
   await page.evaluate(() => window.__e2eEmit('agent:delta', { sessionId: 'e2e-session', userSeq: 9, revision: 1, content: '生成完成' }))
   await expect(reply.locator('.md-body')).toHaveText('生成完成')
   const order = await reply.locator('.tool-group-head, .gen-outputs, .md-body').evaluateAll(nodes => nodes.map(el => el.classList[0]))

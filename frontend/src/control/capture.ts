@@ -1,9 +1,8 @@
-import { backend, type ControlVoiceInfo } from '../api/backend'
+import { backend, type ControlMicrophoneInfo, type ControlVoiceInfo } from '../api/backend'
 import { isWeb } from '../api/web'
-import { humanizeError } from '../lib/errors'
-import { recognizeLocally, uploadRecording } from './voiceJobs'
+import { enhanceRecording, recognizeLocally, recognizeWindows, uploadRecording } from './voiceJobs'
 import { isVoiceEndpoint } from './voiceEndpoint'
-import { captureError, decodeNativeWAV, microphoneDenied, microphoneInfo, openMicrophone, prepareDictation,
+import { captureError, decodeNativeWAV, microphoneDenied, microphoneInfo, openMicrophone, prepareDictation, prepareWindowsInput,
   MicrophoneError, OfflineDictationError, speechServiceIssue, voiceError, watchLevel, type MicrophoneAccess, type VoiceHint } from './microphone'
 
 export interface VoicePrefs {
@@ -120,9 +119,12 @@ export function capture(prefs: VoicePrefs, access: MicrophoneAccess, phase: (sta
     finish(value.trim(), '')
   }
 
-  async function local() {
+  async function start() {
+    const invalid = validateVoice(prefs)
+    if (invalid) return fail(invalid)
     const mic = await microphoneInfo(signal, access)
     if (signal.aborted) return
+    if (prefs.source !== 'local' || mic.platform === 'windows') return record(mic)
     if (mic.native) {
       const info = await backend.controlVoiceInfo(prefs.lang)
       if (signal.aborted) return
@@ -195,28 +197,26 @@ export function capture(prefs: VoicePrefs, access: MicrophoneAccess, phase: (sta
     }
   }
 
-  async function record() {
-    const invalid = validateVoice(prefs)
-    if (invalid) return fail(invalid)
-    const info = await microphoneInfo(signal, access)
-    if (signal.aborted) return
+  async function record(info: ControlMicrophoneInfo) {
     if (info.native) return nativeInput(false)
     if (!window.MediaRecorder) {
       return fail(isWeb ? '当前浏览器不支持麦克风录音。' : '当前桌面 WebView 不支持麦克风录音，请检查系统组件或使用支持录音的浏览器。')
     }
     if (prefs.source !== 'custom' && !window.OfflineAudioContext) return fail('设备不支持本地音频转换，未录音。')
-    const { stream, track, release } = await openMicrophone(info.platform, signal)
+    const enhance = info.platform === 'windows' && prefs.source !== 'custom'
+    const { stream, track, release } = prefs.source === 'local'
+      ? await prepareWindowsInput(prefs.lang, signal) : await openMicrophone(info.platform, signal, enhance)
     if (signal.aborted) return
     releaseStream = release
     phase('starting')
     track.addEventListener('ended', () => {
       if (!submitting) fail(new MicrophoneError('device', '麦克风已断开，录音中断，未上传。'))
     }, { once: true, signal })
-    try { startRecorder(stream, info.platform) }
+    try { startRecorder(stream, info.platform, enhance) }
     catch (err) { fail(captureError(err, info.platform, 'recorder')) }
   }
 
-  function startRecorder(input: MediaStream, platform: string) {
+  function startRecorder(input: MediaStream, platform: string, enhance: boolean) {
     const audio = new MediaRecorder(input)
     recorder = audio
     audio.ondataavailable = e => {
@@ -230,7 +230,7 @@ export function capture(prefs: VoicePrefs, access: MicrophoneAccess, phase: (sta
       if (signal.aborted) return
       stopTracks()
       if (!submitting || !chunks.length) return fail('录音中断或为空，未上传。')
-      void processRecording(audio.mimeType || chunks[0].type)
+      void processRecording(audio.mimeType || chunks[0].type, enhance)
     }
     audio.start(1000)
     if (signal.aborted) return
@@ -238,20 +238,22 @@ export function capture(prefs: VoicePrefs, access: MicrophoneAccess, phase: (sta
     phase('listening')
   }
 
-  async function processRecording(mime: string) {
+  async function processRecording(mime: string, enhance: boolean) {
     const clip = new Blob(chunks, { type: mime })
     chunks.length = 0
     try {
       if (prefs.source === 'custom') return accept(await uploadRecording(prefs, clip, signal))
-      let wav: ArrayBuffer
-      try { wav = await recordingWAV(clip, signal) }
+      let channels: Float32Array[]
+      try { channels = await decodeRecording(clip, signal) }
       catch { return fail('录音格式无法在本机转换或时长超限，未上传，请重新录音。') }
-      return await useWAV(wav)
-    } catch (e) { fail(humanizeError(e, '语音处理失败，请重试。')) }
+      if (enhance) channels = [await enhanceRecording(channels, signal)]
+      return await useWAV(pcmWAV(channels[0].length, channels))
+    } catch (e) { fail(voiceError(e, '语音处理失败，请重试。')) }
   }
 
   async function useWAV(wav: ArrayBuffer) {
     if (signal.aborted || !submitting) return
+    if (prefs.source === 'local') return accept(await recognizeWindows(wav, prefs.lang, signal, cleanupError))
     if (prefs.source === 'direct') return finish('', '', wav)
     if (prefs.source === 'whisper') return accept(await recognizeLocally(wav, prefs.lang, signal))
     if (prefs.source === 'custom') return accept(await uploadRecording(prefs, new Blob([wav], { type: 'audio/wav' }), signal))
@@ -261,7 +263,7 @@ export function capture(prefs: VoicePrefs, access: MicrophoneAccess, phase: (sta
   phase('authorizing')
   // 构造完成后才允许失败回调清除上层引用。
   void Promise.resolve().then(() => {
-    if (!signal.aborted) return prefs.source === 'local' ? local() : record()
+    if (!signal.aborted) return start()
   }).catch(e => fail(voiceError(e, prefs.source === 'local' ? noLocal : '本机录音处理失败。')))
   return {
     cancel: release,
@@ -282,16 +284,14 @@ export function capture(prefs: VoicePrefs, access: MicrophoneAccess, phase: (sta
   }
 }
 
-// 只在本机解码 MediaRecorder 的实际输出，重采样到三种适配器共有的 PCM16 WAV。
-// 试听和发送复用同一份字节，不按文件扩展名或浏览器自报的 MIME 猜测编码。
-async function recordingWAV(blob: Blob, signal: AbortSignal) {
+// 解码并重采样，降噪在量化成 PCM16 之前进行。试听和发送复用同一份 WAV。
+async function decodeRecording(blob: Blob, signal: AbortSignal) {
   const rate = 16000
   const decoder = new OfflineAudioContext(1, 1, rate)
   const buffer = await decoder.decodeAudioData(await blob.arrayBuffer())
   signal.throwIfAborted()
   if (buffer.sampleRate !== rate || !buffer.length || buffer.length > rate * 60 || !buffer.numberOfChannels) throw new Error('invalid audio')
-  const channels = Array.from({ length: buffer.numberOfChannels }, (_, i) => buffer.getChannelData(i))
-  return pcmWAV(buffer.length, channels)
+  return Array.from({ length: buffer.numberOfChannels }, (_, i) => buffer.getChannelData(i))
 }
 
 // 统一构造 16 kHz 单声道 PCM16 头；合并已编码分段时只填充头后的采样数据。
@@ -321,13 +321,4 @@ export function pcmWAV(length: number, channels?: Float32Array[]) {
     view.setInt16(44 + i * 2, Math.round(sample * (sample < 0 ? 32768 : 32767)), true)
   }
   return wav
-}
-
-// 分块大小取 3 的倍数，中间不能出现 base64 填充。只在用户确认时编码。
-export function encodeRecording(wav: ArrayBuffer) {
-  const bytes = new Uint8Array(wav)
-  const chunk = 3 * 8192
-  let result = ''
-  for (let i = 0; i < bytes.length; i += chunk) result += btoa(String.fromCharCode(...bytes.subarray(i, i + chunk)))
-  return result
 }

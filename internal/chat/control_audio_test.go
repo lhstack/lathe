@@ -116,6 +116,14 @@ func TestControlAudioProtocols(t *testing.T) {
 				}
 				if out, err := s.ControlChat(ctx, in); err != nil || out.Text != "ok" || out.Proposal != "" {
 					t.Fatalf("unexpected control reply: %v", err)
+				} else if in.Audio != nil {
+					if out.Progress == nil || len(out.Progress.Tools) != 1 {
+						t.Fatal("missing audio tool card")
+					}
+					card := out.Progress.Tools[0]
+					if card.Name != "read_audio" || card.Status != "ok" || !strings.Contains(card.Arguments, "recording.wav") || !strings.Contains(card.Content, "已读取") || strings.Contains(card.Content+card.Arguments, wav) {
+						t.Fatal("incorrect audio tool result")
+					}
 				}
 			}
 			if calls.Load() != 3 || len(bus.names()) != 0 {

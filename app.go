@@ -36,6 +36,7 @@ type App struct {
 	service    *chat.Service
 	webEvents  chat.Emitter
 	downloads  fileops.DownloadSaver
+	media      mediaPreviews
 	terminalMu sync.Mutex
 	terminals  *terminal.Manager
 	// quit 是宿主注册的「真正退出」入口。
@@ -133,6 +134,7 @@ func (a *App) startup(ctx context.Context) {
 
 // shutdown 关闭数据库与日志。
 func (a *App) shutdown(_ context.Context) {
+	a.media.close()
 	// 终端是宿主级交互进程，退出时必须先结束，不能遗留 shell。
 	a.terminalMu.Lock()
 	if a.terminals != nil {
@@ -1541,6 +1543,14 @@ func (a *App) ControlProgress(id string, after int) (*chat.ControlProgress, erro
 		return nil, err
 	}
 	return s.ControlProgress(id, after), nil
+}
+
+func (a *App) ResolveControlAsk(progressID, requestID, answer string) error {
+	s, err := a.chatService()
+	if err != nil {
+		return err
+	}
+	return s.ResolveControlAsk(a.ctx, progressID, requestID, answer)
 }
 
 func (a *App) StopControlReasoning(runID string) error {

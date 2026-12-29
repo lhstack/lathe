@@ -142,6 +142,9 @@ func (s *Service) controlBashApprover(window *controlBashWindow) agent.Approver 
 		if req.ToolName != "bash" || req.Policy != agent.PolicyExec {
 			return agent.Decision{}, errControlAction
 		}
+		if window == nil {
+			return agent.Decision{Reason: "本轮没有主控命令授权，未执行命令"}, nil
+		}
 		model, err := s.controlModelIdentity(ctx, window.model.id)
 		if err != nil {
 			return agent.Decision{}, err

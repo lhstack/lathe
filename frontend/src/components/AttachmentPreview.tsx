@@ -1,6 +1,6 @@
 import { memo, useState, type ReactElement, type ReactNode } from 'react'
 import { Button, Spin } from 'antd'
-import { backend, type FileContent } from '../api/backend'
+import { backend, type FileContent, type MediaPreview } from '../api/backend'
 import { actionError } from '../lib/errors'
 import { formatBytes, kindOf } from '../lib/images'
 import { previewKind } from '../lib/previewKind'
@@ -48,7 +48,7 @@ interface TriggerProps {
   children: ReactNode
 }
 
-type PreviewState = { dataUrl?: string; error?: string }
+type PreviewState = { dataUrl?: string; media?: MediaPreview; error?: string }
 
 /** 草稿、本地回显和历史消息共用。关闭时卸载播放器，迟到的读取结果不能重新打开弹窗。 */
 export function AttachmentPreviewButton({ item, read, className, children, wrapTrigger }: TriggerProps) {
@@ -60,6 +60,12 @@ export function AttachmentPreviewButton({ item, read, className, children, wrapT
     const request: PreviewState = {}
     setPreview(request)
     try {
+      const kind = attachmentKind(item)
+      if (!item.dataUrl && item.path && (kind === 'audio' || kind === 'video')) {
+        const media = await backend.openMediaPreview({ scope: 'attachment', path: item.path, mimeType: item.mimeType })
+        setPreview(current => current === request ? { media } : current)
+        return
+      }
       const dataUrl = item.dataUrl || (item.path ? await backend.readAttachment(item.path, item.mimeType) : await read?.())
       if (!dataUrl || !/^data:[^,]*;base64,/i.test(dataUrl)) throw new Error('附件数据不可用')
       setPreview(current => current === request ? { dataUrl } : current)
@@ -81,12 +87,14 @@ export function AttachmentPreviewButton({ item, read, className, children, wrapT
       {preview && (
         <PreviewModal path={name} width={attachmentKind(item) === 'audio' ? 540 : 860}
           onClose={() => setPreview(undefined)}
-          onDownload={dataUrl ? () => requestDownload(attachmentDownload(item, dataUrl)) : undefined}>
+          onDownload={dataUrl || preview.media ? () => requestDownload(attachmentDownload(item, dataUrl ?? '')) : undefined}>
           {preview.error ? (
             <div className="preview-unsupported" role="alert">
               <p>{preview.error}</p>
               <Button size="small" onClick={open}>重试</Button>
             </div>
+          ) : preview.media ? (
+            <PreviewBody item={preview.media} />
           ) : dataUrl ? (
             <AttachmentBody item={item} name={name} dataUrl={dataUrl} />
           ) : <div className="preview-loading"><Spin /></div>}

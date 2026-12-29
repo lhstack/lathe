@@ -181,7 +181,7 @@ function LocalHTMLMedia({
   controls = true,
   loop,
   muted,
-  preload,
+  preload = 'metadata',
   height,
   poster,
   playsInline,
@@ -200,9 +200,8 @@ function LocalHTMLMedia({
       const target = parseMarkdownTarget(source.src)
       if (target.kind === 'external') return source
       const localPath = target.kind === 'path' ? target.value : source.src
-      const binary = await backend.readWorkspaceBinary(sessionId, localPath)
-      if (binary.truncated) throw new Error(`媒体文件超过 24 MiB 预览上限：${localPath}`)
-      return { ...source, src: binary.dataUrl, type: source.type || binary.mimeType }
+      const media = await backend.openMediaPreview({ scope: 'workspace', sessionId, path: localPath })
+      return { ...source, src: media.streamUrl, type: source.type || media.mimeType }
     })).then((resolved) => {
       if (active) setResolvedSources(resolved)
     }).catch((err: unknown) => {

@@ -119,6 +119,7 @@ func webHandler(app *App, token string) (http.Handler, error) {
 	app.webEvents = events
 	mux := http.NewServeMux()
 	mux.Handle("GET /", http.FileServerFS(dist))
+	mux.Handle("GET /api/media/{ticket}", &app.media)
 	mux.HandleFunc("POST /api/auth", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	})

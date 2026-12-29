@@ -55,14 +55,18 @@ export async function microphoneInfo(signal: AbortSignal, access: MicrophoneAcce
 }
 
 // 单次和常驻共用一条设备请求路径。getUserMedia 本身不可取消，晚到的流也必须释放。
-export async function openMicrophone(platform: string, signal: AbortSignal) {
+export async function openMicrophone(platform: string, signal: AbortSignal, enhance: boolean) {
   signal.throwIfAborted()
   if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
     throw new Error(platform === 'windows' ? '当前 WebView2 无法请求麦克风，请更新 Microsoft Edge WebView2 运行时。'
       : '当前环境不支持录音，请通过 HTTPS 或本机回环地址打开支持录音的浏览器。')
   }
   let stream: MediaStream
-  try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }) }
+  // 只表达设备偏好。不要求设备具备全部处理能力，也不因失败二次申请权限。
+  const audio = enhance ? {
+    noiseSuppression: { ideal: true }, echoCancellation: { ideal: true }, autoGainControl: { ideal: true },
+  } : true
+  try { stream = await navigator.mediaDevices.getUserMedia({ audio }) }
   catch (err) {
     const reason = captureError(err, platform, 'device')
     if (isPermissionError(err) && (platform === 'windows' || platform === 'web')) {
@@ -92,7 +96,7 @@ export async function openMicrophone(platform: string, signal: AbortSignal) {
 export async function prepareDictation<T>(platform: string, signal: AbortSignal, create: () => Promise<T>) {
   signal.throwIfAborted()
   if (platform !== 'windows' && platform !== 'web') return { engine: await create(), input: undefined }
-  const input = await openMicrophone(platform, signal)
+  const input = await openMicrophone(platform, signal, platform === 'windows')
   signal.throwIfAborted()
   let timer: number | undefined
   let engine: T
@@ -107,8 +111,9 @@ export async function prepareDictation<T>(platform: string, signal: AbortSignal,
     const disconnected = input.track.readyState !== 'live'
     input.release()
     if (disconnected) throw new MicrophoneError('device', '麦克风已断开，听写已停止。')
-    const reason = platform === 'windows' ? '当前 WebView2 无法使用所选语言的离线听写，请选择其他输入方式。'
-      : err instanceof OfflineDictationError ? err.message : '当前浏览器无法启动离线听写，请选择其他输入方式。'
+    const reason = err instanceof OfflineDictationError ? err.message
+      : platform === 'windows' ? '无法检查 Windows 本机听写，请检查离线语音组件。'
+      : '当前浏览器无法启动离线听写，请选择其他输入方式。'
     throw new MicrophoneError('dictation', `已验证麦克风并释放，未保存或上传音频。${reason}`)
   } finally { window.clearTimeout(timer) }
   signal.throwIfAborted()
@@ -118,6 +123,17 @@ export async function prepareDictation<T>(platform: string, signal: AbortSignal,
   }
   return { engine, input }
 }
+// 采集仍由 WebView2 持有。缺少指定语言的系统引擎时在创建录音器前释放同一条音轨。
+export async function prepareWindowsInput(lang: string, signal: AbortSignal) {
+  const { input } = await prepareDictation('windows', signal, async () => {
+    const info = await backend.controlVoiceInfo(lang)
+    if (!info.native || !info.wavInput || !info.onDevice) {
+      throw new OfflineDictationError(info.issue || '当前桌面版本不支持 Windows 本机听写，请检查应用版本。')
+    }
+  })
+  return input!
+}
+
 
 export function microphoneDenied(platform: string) {
   if (platform === 'windows') return '麦克风权限被拒绝。请在 Windows 中开启“麦克风访问”和“允许桌面应用访问麦克风”，然后重新点击录音。'

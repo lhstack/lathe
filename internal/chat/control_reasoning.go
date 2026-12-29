@@ -30,6 +30,14 @@ var errControlStopped = errors.New("主控推理已停止")
 func (s *Service) StopControlReasoning(runID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if p := s.controlProgress[runID]; p != nil {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if p.stop != nil && !p.closed && p.view.Ask != nil {
+			p.stop(errControlStopped)
+			return nil
+		}
+	}
 	clock := s.controlClocks[runID]
 	if clock == nil || clock.ctx.Err() != nil {
 		return errors.New("该轮主控推理已结束或不存在")

@@ -287,6 +287,18 @@ export interface FileContent {
   truncated: boolean
 }
 
+export type MediaPreviewRequest =
+  | { scope: 'workspace'; sessionId: string; path: string }
+  | { scope: 'filesystem'; path: string }
+  | { scope: 'attachment'; path: string; mimeType: string }
+
+export interface MediaPreview {
+  path: string
+  mimeType: string
+  size: number
+  streamUrl: string
+}
+
 /** 二进制预览结果，与 internal/tools.BinaryContent 一一对应。 */
 export interface BinaryContent {
   version?: string
@@ -422,7 +434,7 @@ export interface SystemPromptView {
 }
 export interface DraftChange { text: string; revision: string; files: AttachmentInput[]; replaceFiles: boolean }
 export interface ControlMicrophoneInfo { platform: string; native: boolean; issue?: string }
-export interface ControlVoiceInfo { native: boolean; onDevice: boolean; issue?: string }
+export interface ControlVoiceInfo { native: boolean; onDevice: boolean; wavInput?: boolean; issue?: string }
 export type ListeningSource = 'local' | 'whisper' | 'direct'
 export type ListeningAction = 'read' | 'cut' | 'discard' | 'mute' | 'resume'
 export interface ControlVoiceState {
@@ -462,6 +474,7 @@ export interface ControlProgress {
   text?: string
   reasoning?: string
   tools?: ToolCallView[]
+  ask?: import('./events').AskPayload
   searches?: SearchRecord[]
   limited?: boolean
 }
@@ -904,6 +917,7 @@ declare global {
           WorkspaceFilePaths(sessionId: string): Promise<{ paths: string[]; truncated: boolean }>
           ReadWorkspaceFile(sessionId: string, path: string): Promise<FileContent>
           SaveWorkspaceText(sessionId: string, path: string, content: string, expectedRevision: string): Promise<string>
+          OpenMediaPreview(request: MediaPreviewRequest): Promise<MediaPreview>
           ReadWorkspaceBinary(sessionId: string, path: string): Promise<BinaryContent>
           DeleteWorkspace(sessionId: string, paths: string[]): Promise<void>
           RenameWorkspace(sessionId: string, path: string, name: string): Promise<void>
@@ -960,12 +974,14 @@ declare global {
           ReadControlListening(id: number, action: ListeningAction): Promise<ControlVoiceState>
           ControlVoiceInfo(lang: string): Promise<ControlVoiceInfo>
           StartControlVoice(lang: string): Promise<ControlVoiceState>
+          StartControlWAVDictation(lang: string, data: string): Promise<ControlVoiceState>
           PollControlVoice(id: number): Promise<ControlVoiceState>
           FinishControlVoice(id: number): Promise<ControlVoiceState>
           CancelControlVoice(id: number): Promise<void>
           ControlPolishModel(): Promise<string>
           PolishControlDraft(request: PolishRequest): Promise<string[]>
           ControlProgress(id: string, after: number): Promise<ControlProgress | null>
+          ResolveControlAsk(progressId: string, requestId: string, answer: string): Promise<void>
           ControlChat(request: ControlRequest): Promise<ControlReply>
           StopControlReasoning(runId: string): Promise<void>
           EnableControlBash(modelId: string): Promise<ControlBashGrant>
@@ -1291,6 +1307,7 @@ export const backend = {
     app().ReadWorkspaceFile(sessionId, path),
   saveWorkspaceText: (sessionId: string, path: string, content: string, expectedRevision: string) =>
     app().SaveWorkspaceText(sessionId, path, content, expectedRevision),
+  openMediaPreview: (request: MediaPreviewRequest) => app().OpenMediaPreview(request),
   readWorkspaceBinary: (sessionId: string, path: string) =>
     app().ReadWorkspaceBinary(sessionId, path),
   desktopDirectory: () => app().DesktopDirectory(),
@@ -1357,12 +1374,14 @@ export const backend = {
   readControlListening: (id: number, action: ListeningAction) => app().ReadControlListening(id, action),
   controlVoiceInfo: (lang: string) => app().ControlVoiceInfo(lang),
   startControlVoice: (lang: string) => app().StartControlVoice(lang),
+  startControlWAVDictation: (lang: string, data: string) => app().StartControlWAVDictation(lang, data),
   pollControlVoice: (id: number) => app().PollControlVoice(id),
   finishControlVoice: (id: number) => app().FinishControlVoice(id),
   cancelControlVoice: (id: number) => app().CancelControlVoice(id),
   controlPolishModel: () => app().ControlPolishModel(),
   polishControlDraft: (request: PolishRequest) => app().PolishControlDraft(request),
   controlProgress: (id: string, after: number) => app().ControlProgress(id, after),
+  resolveControlAsk: (progressId: string, requestId: string, answer: string) => app().ResolveControlAsk(progressId, requestId, answer),
   controlChat: (request: ControlRequest) => app().ControlChat(request),
   stopControlReasoning: (runId: string) => app().StopControlReasoning(runId),
   enableControlBash: (modelId: string) => app().EnableControlBash(modelId),

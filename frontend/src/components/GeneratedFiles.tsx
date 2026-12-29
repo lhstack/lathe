@@ -57,10 +57,9 @@ function Output({ sessionId, path, onOpenPath }: Props & { path: string }) {
       if (!entry.isIntersecting || !live) return
       observer.disconnect()
       if (isImage) return setReady(true)
-      backend.readWorkspaceBinary(sessionId, path).then(file => {
+      backend.openMediaPreview({ scope: 'workspace', sessionId, path }).then(file => {
         if (!live) return
-        if (file.truncated) setError('文件超出内联预览上限，请下载查看')
-        else setSrc(file.dataUrl)
+        setSrc(file.streamUrl)
       }).catch(e => { if (live) setError(actionError('生成文件预览失败', e)) })
     }, { rootMargin: '200px' })
     observer.observe(ref.current!)

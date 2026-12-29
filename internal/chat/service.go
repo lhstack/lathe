@@ -187,6 +187,13 @@ func (s *Service) Close() {
 		clock.cancel(context.Canceled)
 		runs = append(runs, clock.done)
 	}
+	for _, p := range s.controlProgress {
+		p.mu.Lock()
+		if p.stop != nil {
+			p.stop(context.Canceled)
+		}
+		p.mu.Unlock()
+	}
 	for _, run := range s.sessions {
 		run.stopped = true
 		if run.cancel != nil {

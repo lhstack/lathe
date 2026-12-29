@@ -418,13 +418,7 @@ function Browser({ sessionId, onReference }: Omit<Props, 'open'>) {
           <Dropdown trigger={['contextMenu']} disabled={!canCreate} menu={{
             items: createActions.map(item => ({ ...item, onClick: () => beginOperation(item.key) })),
           }}>
-          <div className="files-tree" ref={tree} aria-busy={loading} onContextMenu={(event) => {
-            if ((event.target as HTMLElement).closest('.files-row')) {
-              event.stopPropagation()
-              return
-            }
-            event.preventDefault()
-          }}>
+          <div className="files-tree" ref={tree} aria-busy={loading}>
 
             {!listing && loading ? <div className="files-loading"><Spin size="small" /></div> : null}
             {listing && !entries.length && <div className="files-hint">{query ? '没有匹配的文件或目录' : '目录为空'}</div>}
@@ -464,7 +458,8 @@ function Browser({ sessionId, onReference }: Omit<Props, 'open'>) {
                   onDragLeave={(event) => entry.isDir && dragLeaveDestination(entry.path, event)}
                   onDrop={(event) => applyDropToEntry(entry, event)}
                   onDragEnd={() => { setDraggingPaths([]); setDropTarget('') }}
-                  onContextMenu={() => {
+                  onContextMenu={(event) => {
+                    event.stopPropagation()
                     if (!selectedPaths.includes(entry.path)) {
                       setSelectedPaths([entry.path])
                       setSelected(entry.isDir ? '' : entry.path)
