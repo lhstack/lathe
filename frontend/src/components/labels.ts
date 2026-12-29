@@ -16,6 +16,10 @@ export const APPROVAL_HINTS: Record<string, string> = {
   'full-auto': '全部放行，不再弹确认（风险最高）',
 }
 
+export function isCLI(protocol: string) {
+  return protocol === 'codex-cli' || protocol === 'claude-cli'
+}
+
 /** 供应商协议：取值与后端 config.Protocol* 一致。 */
 export const PROTOCOL_LABELS: Record<string, string> = {
   'openai-chat': 'OpenAI 兼容（chat completions）',
@@ -23,6 +27,8 @@ export const PROTOCOL_LABELS: Record<string, string> = {
   'deepseek-responses': 'DeepSeek Responses',
   gemini: 'Google Gemini',
   anthropic: 'Anthropic Messages',
+  'codex-cli': 'Codex CLI',
+  'claude-cli': 'Claude Code',
 }
 
 /** 协议的补充说明，用于供应商表单。 */
@@ -32,6 +38,8 @@ export const PROTOCOL_HINTS: Record<string, string> = {
   'deepseek-responses': '官方或兼容网关的 /responses（SSE）。第三方自定义模型 ID 可按 Flash 格式配置联网工具，请先确认网关支持',
   gemini: '原生 Gemini API（默认 v1beta），使用 API Key，不是 OpenAI 兼容端点',
   anthropic: '官方 Anthropic 端点，推理是「thinking 开关 + output_config.effort」',
+  'codex-cli': '使用本机 Codex 客户端，工具由 Lathe 审批和执行；需要支持隔离式动态工具的版本和模型',
+  'claude-cli': '使用本机 Claude Code，工具通过专用 MCP 交给 Lathe；客户端会补充系统指令',
 }
 
 /** 推理级别：空串表示跟随模型默认；取值与后端 config.ReasoningLevels() 一致。 */

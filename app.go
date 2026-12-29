@@ -13,6 +13,7 @@ import (
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 
 	"lathe/internal/chat"
+	"lathe/internal/cli"
 	"lathe/internal/clipboard"
 	"lathe/internal/config"
 	"lathe/internal/events"
@@ -39,6 +40,7 @@ type App struct {
 	media      mediaPreviews
 	terminalMu sync.Mutex
 	terminals  *terminal.Manager
+	clients    cliClients
 	// quit 是宿主注册的「真正退出」入口。
 	//
 	// 不能让这里直接调 runtime.Quit：那样会绕过托盘把 quitting 置位，
@@ -130,10 +132,12 @@ func (a *App) SetNativeAppearance(mode string) error {
 // startup 保存 Wails 上下文。
 func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx
+	a.startClients(ctx)
 }
 
 // shutdown 关闭数据库与日志。
 func (a *App) shutdown(_ context.Context) {
+	a.clients.close()
 	a.media.close()
 	// 终端是宿主级交互进程，退出时必须先结束，不能遗留 shell。
 	a.terminalMu.Lock()
@@ -198,6 +202,9 @@ func (a *App) ListProviders() ([]ProviderView, error) {
 	}
 	views := make([]ProviderView, 0, len(providers))
 	for _, p := range providers {
+		if !config.DesktopCLI && config.IsCLI(p.Protocol) {
+			continue
+		}
 		view, err := providerView(p, models, presets)
 		if err != nil {
 			return nil, err
@@ -218,6 +225,9 @@ func providerView(p store.Provider, models []store.Model, presets []store.ModelC
 		Responses:         p.Responses,
 		HasAPIKey:         strings.TrimSpace(p.APIKey) != "",
 		APIKeyPreview:     maskKey(p.APIKey),
+	}
+	if config.IsCLI(p.Protocol) {
+		view.APIKeyPreview = ""
 	}
 	for _, m := range models {
 		if m.ProviderID == p.ID {
@@ -262,7 +272,16 @@ func (a *App) CreateProviderWithOptions(name, baseURL, apiKey, modelName, protoc
 	}
 	protocol = config.Protocol(protocol)
 	isMock := name == provider.MockProviderName
-	if baseURL == "" {
+	if config.IsCLI(protocol) {
+		if err := validateClientProvider(name, baseURL, apiKey, protocol, opts, store.Provider{}); err != nil {
+			return ProviderView{}, err
+		}
+		if model := strings.TrimSpace(modelName); model != "" {
+			if err := cli.ValidateModel(model, 0); err != nil {
+				return ProviderView{}, err
+			}
+		}
+	} else if baseURL == "" {
 		switch protocol {
 		case config.ProtocolGemini:
 			baseURL = config.DefaultGeminiBaseURL
@@ -274,7 +293,7 @@ func (a *App) CreateProviderWithOptions(name, baseURL, apiKey, modelName, protoc
 			baseURL = config.DefaultBaseURL
 		}
 	}
-	if !isMock && strings.TrimSpace(apiKey) == "" {
+	if !isMock && !config.IsCLI(protocol) && strings.TrimSpace(apiKey) == "" {
 		return ProviderView{}, errors.New("app: api key is required")
 	}
 
@@ -357,12 +376,26 @@ func (a *App) UpdateProvider(providerID, name, baseURL, apiKey, protocol string)
 func (a *App) UpdateProviderWithOptions(providerID, name, baseURL, apiKey, protocol string, opts config.ResponsesOptions) error {
 	name = strings.TrimSpace(name)
 	baseURL = strings.TrimSpace(baseURL)
-	if name == "" || baseURL == "" {
+	if name == "" || (baseURL == "" && !config.IsCLI(protocol)) {
 		return errors.New("app: provider name and base url are required")
 	}
 	if !config.IsValidProtocol(protocol) {
 		return fmt.Errorf("app: 不支持的协议%q，可选：%s",
 			protocol, strings.Join(config.Protocols(), "|"))
+	}
+	previous, err := a.store.GetProvider(a.ctx, providerID)
+	if err != nil {
+		return err
+	}
+	if !config.DesktopCLI && config.IsCLI(previous.Protocol) {
+		return errors.New("请在桌面端管理 CLI 供应商")
+	}
+	if config.IsCLI(protocol) {
+		if err := validateClientProvider(name, baseURL, apiKey, config.Protocol(protocol), opts, previous); err != nil {
+			return err
+		}
+	} else if config.IsCLI(previous.Protocol) && strings.TrimSpace(apiKey) == "" && name != provider.MockProviderName {
+		return errors.New("从 CLI 切换为 HTTP 需重新填写 API Key")
 	}
 	if config.IsResponsesProtocol(protocol) {
 		if err := config.ValidateResponsesURL(baseURL); err != nil {
@@ -394,6 +427,12 @@ func (a *App) TestProvider(providerID string) ([]string, error) {
 	p, err := a.store.GetProvider(a.ctx, providerID)
 	if err != nil {
 		return nil, err
+	}
+	if config.IsCLI(p.Protocol) {
+		if err := cli.Check(a.ctx, provider.FromStore(p, store.Model{}, "").CLIOptions()); err != nil {
+			return nil, err
+		}
+		return []string{}, nil
 	}
 	if p.Name == provider.MockProviderName {
 		// 离线供应商直接返回内置模型清单，不走 HTTP。
@@ -476,6 +515,9 @@ func (a *App) CreateModel(
 	}
 	p, err := a.store.GetProvider(a.ctx, providerID)
 	if err != nil {
+		return store.Model{}, err
+	}
+	if err := chat.ValidateCLIModel(p.Protocol, modelName, maxOutputTokens, normalized); err != nil {
 		return store.Model{}, err
 	}
 	tools := config.DeclaredNativeTools(normalized)

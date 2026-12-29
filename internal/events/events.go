@@ -8,6 +8,7 @@ import "lathe/internal/config"
 // 事件名，与前端订阅保持一一对应。
 const (
 	NameControlWindowHidden = "control:window-hidden"
+	NameCLIChecked          = "cli:checked"
 	NameAgentDelta          = "agent:delta"
 	NameAgentUser           = "agent:user"
 	NameAgentCommand        = "agent:command"

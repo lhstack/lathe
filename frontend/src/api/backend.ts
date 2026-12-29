@@ -125,7 +125,20 @@ export interface AttachmentInput {
   base64Data: string
 }
 
+export type CLIProtocol = 'codex-cli' | 'claude-cli'
+export type CLIManager = 'npm' | 'pnpm' | 'bun'
+export type CLIAction = 'install' | 'update'
+export interface CLIStatus {
+  protocol: CLIProtocol
+  installed: string
+  latest: string
+  update: boolean
+  problem?: string
+  checkedAt: number
+}
+
 export interface ResponsesOptions {
+  cliAuth?: 'official' | 'key' | 'local'
   instructionMode?: 'native' | 'compat'
   transport: 'sse' | 'ws'
   cacheTTL: '' | '30m' | '12h'
@@ -743,6 +756,8 @@ declare global {
           SaveGenerationSelection(sessionId: string, selected: GenerationSelection): Promise<void>
           // 供应商与模型
           ListProviders(): Promise<ProviderView[] | null>
+          CLIStatus(refresh: boolean): Promise<CLIStatus[]>
+          InstallCLI(protocol: CLIProtocol, manager: CLIManager, action: CLIAction): Promise<CLIStatus[]>
           CreateProvider(
             name: string,
             baseURL: string,
@@ -1143,6 +1158,14 @@ export const backend = {
   deleteGenerationEntry: (id: string, provider: boolean) => app().DeleteGenerationEntry(id, provider),
   saveGenerationSelection: (sessionId: string, selected: GenerationSelection) => app().SaveGenerationSelection(sessionId, selected),
   listProviders: async () => (await app().ListProviders()) ?? [],
+  cliStatus: async (refresh = false) => {
+    if (isWeb) throw new Error('CLI 仅在桌面端可用')
+    return app().CLIStatus(refresh)
+  },
+  installCLI: async (protocol: CLIProtocol, manager: CLIManager, action: CLIAction) => {
+    if (isWeb) throw new Error('CLI 仅在桌面端可用')
+    return app().InstallCLI(protocol, manager, action)
+  },
   // 系统指令适用于所有协议。仅未提交选项的操作（如单独换密钥）使用旧接口。
   createProvider: (name: string, baseURL: string, apiKey: string, modelName: string, protocol: string, options?: ResponsesOptions) =>
     options

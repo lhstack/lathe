@@ -30,6 +30,7 @@ import {
   MoreOutlined,
 } from '@ant-design/icons'
 import { backend, type NativeToolRule, type ProviderModel, type ProviderView, type ResponsesOptions } from '../api/backend'
+import { isWeb } from '../api/web'
 import { matchingTools, modelCapabilities, modelTools, supportedCapabilities } from '../lib/nativeTools'
 import { actionError } from '../lib/errors'
 import {
@@ -37,6 +38,7 @@ import {
   CAPABILITY_LABELS,
   PROTOCOL_HINTS,
   PROTOCOL_LABELS,
+  isCLI,
   protocolLabel,
   reasoningHint,
 } from '../components/labels'
@@ -64,12 +66,12 @@ function NewModelFields({ protocol, gateway, rules, onChange, children }: {
   }
   return <Space direction="vertical" style={{ width: '100%' }} size={8}>
     <Input.TextArea autoFocus rows={4} aria-label="模型 ID"
-      placeholder={'模型 ID，一行一个，例如\ngpt-4o-mini\ngpt-4o'}
+      placeholder={isCLI(protocol) ? '客户端支持的模型 ID，一行一个' : '模型 ID，一行一个，例如\ngpt-4o-mini\ngpt-4o'}
       onChange={e => update(e.target.value.split('\n').map(name => name.trim()).filter(Boolean), caps)} />
     {children}
     {ids.length > 1 && <Text type="secondary">仅列出所有输入模型都支持的原生工具。</Text>}
     {gateway && <Text type="secondary">自定义 ID 使用 DeepSeek Flash 工具格式，请仅勾选网关支持的工具。</Text>}
-    <CapabilityPicker value={caps} tools={matchingTools(rules, protocol, ids, gateway)} onChange={next => update(ids, next)} />
+    <CapabilityPicker cli={isCLI(protocol)} value={caps} tools={matchingTools(rules, protocol, ids, gateway)} onChange={next => update(ids, next)} />
   </Space>
 }
 
@@ -79,15 +81,24 @@ const protocolURLs: Record<string, string> = {
   'deepseek-responses': 'https://api.deepseek.com',
   anthropic: 'https://api.anthropic.com',
   gemini: 'https://generativelanguage.googleapis.com',
+  'codex-cli': 'https://api.openai.com/v1',
+  'claude-cli': 'https://api.anthropic.com',
 }
 
 const defaultResponses: ResponsesOptions = { instructionMode: 'native', transport: 'sse', cacheTTL: '', diagnostics: false }
+
+const cliSources = { official: '官方登录', key: 'API Key', local: '本地配置' }
+const needsKey = (p: ProviderView) => !isCLI(p.protocol) || p.responses?.cliAuth === 'key'
+const sourceLabel = (p: ProviderView) => cliSources[p.responses?.cliAuth ?? 'official']
+const providerHost = (p: ProviderView) => needsKey(p) ? hostOf(p.baseURL) : sourceLabel(p)
 
 // 表单不是警告确认，标题和输入区使用完整宽度。
 const providerFormDialog = { className: 'provider-form-dialog', icon: null, centered: true }
 
 // 静态 confirm 弹窗不会随外层变量变化重绘，协议说明和地址提示由表单自己维护。
-function ProtocolFields({ initial, url, onProtocol, onURL, responses, onResponses }: {
+function ProtocolFields({ initial, url, hasKey, onKey, onProtocol, onURL, responses, onResponses }: {
+  hasKey?: boolean
+  onKey: (value: string) => void
   responses: ResponsesOptions
   onResponses: (value: ResponsesOptions) => void
   initial: string
@@ -97,6 +108,14 @@ function ProtocolFields({ initial, url, onProtocol, onURL, responses, onResponse
 }) {
   const [protocol, setProtocol] = useState(initial)
   const [options, setOptions] = useState(responses)
+  const [endpoint, setEndpoint] = useState(url ?? '')
+  const [key, setKey] = useState('')
+  const cli = isCLI(protocol)
+  const source = options.cliAuth ?? 'official'
+  const resetCredentials = () => {
+    setEndpoint(''); onURL('')
+    setKey(''); onKey('')
+  }
   const changeOptions = (patch: Partial<ResponsesOptions>) => {
     const next = { ...options, ...patch }
     setOptions(next)
@@ -109,21 +128,39 @@ function ProtocolFields({ initial, url, onProtocol, onURL, responses, onResponse
         virtual={false}
         style={{ width: '100%' }}
         value={protocol}
-        options={Object.entries(PROTOCOL_LABELS).map(([value, label]) => ({ value, label }))}
+        options={Object.entries(PROTOCOL_LABELS).filter(([value]) => !isWeb || !isCLI(value)).map(([value, label]) => ({ value, label }))}
         onChange={(value) => {
+          if (value !== protocol && (cli || isCLI(value))) {
+            resetCredentials()
+            changeOptions({ cliAuth: isCLI(value) ? 'official' : undefined })
+          }
           setProtocol(value)
           onProtocol(value)
         }}
       />
       <Text style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
         {PROTOCOL_HINTS[protocol]}。
-        {url && protocol !== initial && '切换协议不会自动更改地址或密钥。联网工具按协议独立设置，请核对端点、模型能力和推理档位。'}
+        {url && protocol !== initial && !cli && !isCLI(initial) && '切换协议不会自动更改地址或密钥。联网工具按协议独立设置，请核对端点、模型能力和推理档位。'}
       </Text>
-      <Input
-        defaultValue={url}
-        placeholder={`Base URL，${url ? '例如' : '留空用'} ${protocolURLs[protocol]}`}
-        onChange={(e) => onURL(e.target.value)}
-      />
+      {cli && <>
+        <Segmented<NonNullable<ResponsesOptions['cliAuth']>> block aria-label="CLI 授权来源" value={source}
+          options={(Object.keys(cliSources) as (keyof typeof cliSources)[]).map(value => ({ value, label: cliSources[value] }))}
+          onChange={cliAuth => { resetCredentials(); changeOptions({ cliAuth }) }} />
+        <Text type="secondary" style={{ fontSize: 12 }}>
+          {source === 'official' ? `请先在终端运行 ${protocol === 'codex-cli' ? 'codex login' : 'claude auth login'} 登录官方账号。权益和额度由客户端决定，不回退到 API Key。`
+            : source === 'local' ? `仅在检查和调用时读取${protocol === 'codex-cli' ? ' config.toml 的提供商 base_url 和 api_key / env_key' : ' settings.json 的 env.ANTHROPIC_BASE_URL 与 ANTHROPIC_API_KEY'}，按 API 计费，不导入登录凭据。`
+              : '使用 API Key 计费，不使用官方账号权益。切换协议、地址或授权来源需重新填写密钥。'}
+          {hasKey && source !== 'key' && '保存将清除原密钥和地址。'}
+        </Text>
+      </>}
+      {(!cli || source === 'key') && <>
+        <Input value={endpoint} aria-label="Base URL"
+          placeholder={`Base URL，${cli ? '必填，例如' : url ? '例如' : '留空用'} ${protocolURLs[protocol]}`}
+          onChange={e => { setEndpoint(e.target.value); onURL(e.target.value) }} />
+        <Input.Password value={key} autoComplete="new-password" aria-label="API Key"
+          placeholder={hasKey && (cli ? protocol === initial && url === endpoint : !isCLI(initial)) ? '留空则保留原密钥' : 'API Key'}
+          onChange={e => { setKey(e.target.value); onKey(e.target.value) }} />
+      </>}
       <div className="responses-options">
         <Text>系统指令</Text>
         <Segmented<NonNullable<ResponsesOptions['instructionMode']>>
@@ -133,7 +170,7 @@ function ProtocolFields({ initial, url, onProtocol, onURL, responses, onResponse
         />
       </div>
       <Text type="secondary" style={{ fontSize: 11.5 }}>
-        原生模式使用协议的系统指令字段。兼容模式不发送系统字段，只把指令作为独立的首条用户消息发送，不修改对话记录。
+        {cli ? '原生模式交给客户端处理系统指令，兼容模式作为会话历史传入。客户端可能补充提示并重复发送图片。' : '原生模式使用协议的系统指令字段。兼容模式不发送系统字段，只把指令作为独立的首条用户消息发送，不修改对话记录。'}
       </Text>
       {protocol === 'openai-responses' && (
         <>
@@ -175,6 +212,7 @@ function hostOf(baseURL: string): string {
 }
 
 function outputBudgetHint(protocol: string): string {
+  if (isCLI(protocol)) return '输出预算由客户端管理，请保持为 0。'
   if (protocol === 'anthropic') return '填 0 时默认使用 32768 tokens，输出预算不超过模型上下文窗口。'
   if (protocol === 'gemini') return '填 0 时默认使用 32768 tokens。'
   return '填 0 时使用供应商默认值。'
@@ -263,15 +301,9 @@ export default function ProvidersPage({ onChanged }: Props) {
               name = e.target.value
             }}
           />
-          <ProtocolFields initial={protocol} responses={responses} onResponses={(v) => { responses = v }} onProtocol={(v) => { protocol = v }} onURL={(v) => { baseURL = v }} />
-          <Input.Password
-            placeholder="API Key"
-            onChange={(e) => {
-              apiKey = e.target.value
-            }}
-          />
+          <ProtocolFields initial={protocol} responses={responses} onResponses={v => { responses = v }} onProtocol={v => { protocol = v }} onURL={v => { baseURL = v }} onKey={v => { apiKey = v }} />
           <Text style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-            创建后先是一个空供应商：在展开区用「获取远端模型」拉取可用模型，或「手动添加」手写模型 ID。
+            创建后请手动添加模型 ID；HTTP 供应商还可获取远端模型。
           </Text>
         </Space>
       ),
@@ -282,7 +314,7 @@ export default function ProvidersPage({ onChanged }: Props) {
           message.warning('供应商名称必填')
           throw new Error('name required')
         }
-        if (!apiKey.trim()) {
+        if ((!isCLI(protocol) || responses.cliAuth === 'key') && !apiKey.trim()) {
           message.warning('API Key 必填')
           throw new Error('api key required')
         }
@@ -346,13 +378,7 @@ export default function ProvidersPage({ onChanged }: Props) {
               name = e.target.value
             }}
           />
-          <ProtocolFields initial={protocol} responses={responses} onResponses={(v) => { responses = v }} url={provider.baseURL} onProtocol={(v) => { protocol = v }} onURL={(v) => { baseURL = v }} />
-          <Input.Password
-            placeholder={provider.hasAPIKey ? '留空则保留原密钥' : 'API Key'}
-            onChange={(e) => {
-              apiKey = e.target.value
-            }}
-          />
+          <ProtocolFields initial={protocol} responses={responses} onResponses={v => { responses = v }} url={provider.baseURL} hasKey={provider.hasAPIKey} onProtocol={v => { protocol = v }} onURL={v => { baseURL = v }} onKey={v => { apiKey = v }} />
         </Space>
       ),
       okText: '保存',
@@ -404,7 +430,7 @@ export default function ProvidersPage({ onChanged }: Props) {
       content: (
         <Space direction="vertical" style={{ width: '100%' }}>
           <Text style={{ color: 'var(--text-muted)', fontSize: 11.5 }}>
-            当前密钥：{provider.apiKeyPreview || '未设置'}。已保存的密钥不能查看或局部编辑，只能整体替换。
+            当前密钥：{provider.apiKeyPreview || (provider.hasAPIKey ? '已设置' : '未设置')}。已保存的密钥不能查看或局部编辑，只能整体替换。
           </Text>
           <Input.Password
             autoFocus
@@ -496,12 +522,12 @@ export default function ProvidersPage({ onChanged }: Props) {
           )}
           <div className="detail-row">
             <span className="detail-key">Base URL</span>
-            <code className="detail-value">{provider.baseURL || '（默认端点）'}</code>
+            <code className="detail-value">{needsKey(provider) ? provider.baseURL || '（默认端点）' : '由客户端管理'}</code>
           </div>
           <div className="detail-row">
-            <span className="detail-key">API 密钥</span>
+            <span className="detail-key">{isCLI(provider.protocol) ? '授权来源' : 'API 密钥'}</span>
             <span className="detail-value">
-              {provider.hasAPIKey ? `已设置 · ${provider.apiKeyPreview}` : '未设置'}
+              {isCLI(provider.protocol) ? sourceLabel(provider) : provider.hasAPIKey ? `已设置 · ${provider.apiKeyPreview}` : '未设置'}
             </span>
           </div>
           <div className="detail-row">
@@ -569,6 +595,7 @@ export default function ProvidersPage({ onChanged }: Props) {
             }}
           />
           <InputNumber
+            disabled={isCLI(provider.protocol)}
             style={{ width: '100%' }}
             defaultValue={0}
             min={0}
@@ -612,7 +639,7 @@ export default function ProvidersPage({ onChanged }: Props) {
   const handleEditModel = (model: ProviderModel, provider: ProviderView) => {
     let label = model.label
     let contextWindow = model.contextWindow
-    let maxOutputTokens = model.maxOutputTokens
+    let maxOutputTokens = isCLI(provider.protocol) ? 0 : model.maxOutputTokens
     let reasoning = model.reasoning
     let capabilities = modelCapabilities(model)
     const levels = model.reasoningLevels
@@ -640,8 +667,9 @@ export default function ProvidersPage({ onChanged }: Props) {
             }}
           />
           <InputNumber
+            disabled={isCLI(provider.protocol)}
             style={{ width: '100%' }}
-            defaultValue={model.maxOutputTokens}
+            defaultValue={maxOutputTokens}
             min={0}
             addonBefore="最大输出 tokens"
             placeholder={outputBudgetHint(provider.protocol)}
@@ -670,8 +698,9 @@ export default function ProvidersPage({ onChanged }: Props) {
             }}
           />
           {provider.nativeToolGateway && <Text type="secondary">自定义 ID 使用 DeepSeek Flash 工具格式，请仅勾选网关支持的工具。</Text>}
-          <Text type="secondary">联网工具的勾选只对当前协议生效，切换协议后可分别配置。</Text>
+          {!isCLI(provider.protocol) && <Text type="secondary">联网工具的勾选只对当前协议生效，切换协议后可分别配置。</Text>}
           <CapabilityField
+            cli={isCLI(provider.protocol)}
             tools={modelTools(model)}
             initialValue={capabilities}
             onChange={(next) => {
@@ -799,6 +828,10 @@ export default function ProvidersPage({ onChanged }: Props) {
     setBusy(true)
     try {
       const names = await backend.testProvider(provider.id)
+      if (isCLI(provider.protocol)) {
+        message.success('已检查本机客户端与授权来源，未请求模型。请手动添加模型 ID。')
+        return
+      }
       const ids = new Set(names.map((name) => name.trim()).filter(Boolean))
       if (ids.size === 0) {
         message.warning('连接成功，但该供应商未返回任何模型')
@@ -813,7 +846,7 @@ export default function ProvidersPage({ onChanged }: Props) {
       setRemote({ provider, models })
     } catch (err) {
       // 探测失败必须把服务端错误原文报出，不做静默回退。
-      message.error(actionError('获取远端模型失败', err))
+      message.error(actionError(isCLI(provider.protocol) ? '检查客户端失败' : '获取远端模型失败', err))
     } finally {
       setBusy(false)
     }
@@ -930,19 +963,21 @@ export default function ProvidersPage({ onChanged }: Props) {
                           {provider.protocol === 'openai-responses' && (provider.responses?.transport === 'ws' ? ' · WS' : ' · SSE')}
                         </span>
                         <span className="provider-count">{models.length} 个模型</span>
+                        {!needsKey(provider) ? <span className="provider-flag">{sourceLabel(provider)}</span> : (
                         <span
                           className={`provider-flag${provider.hasAPIKey ? '' : ' missing'}`}
-                          title={provider.hasAPIKey ? provider.apiKeyPreview : '未设置密钥'}
+                          title={provider.hasAPIKey ? provider.apiKeyPreview || '已配置密钥' : '未设置密钥'}
                         >
                           {provider.hasAPIKey ? <KeyOutlined /> : <CloseCircleOutlined />}
                           {provider.hasAPIKey ? '已配置密钥' : '无密钥'}
                         </span>
+                        )}
                       </span>
                     </button>
                     <button type="button" className="provider-host" title={provider.baseURL}
-                      aria-label={`展开 ${provider.name} 模型：${hostOf(provider.baseURL)}`}
+                      aria-label={`展开 ${provider.name} 模型：${providerHost(provider)}`}
                       onClick={() => toggleExpand(provider.id)}>
-                      {hostOf(provider.baseURL)}
+                      {providerHost(provider)}
                     </button>
                     <Space size={2} className="provider-row-actions providers-wide-only">
                       <Tooltip title="详情">
@@ -989,7 +1024,7 @@ export default function ProvidersPage({ onChanged }: Props) {
                       <Dropdown trigger={['click']} menu={{ items: [
                         { key: 'detail', label: '供应商详情', icon: <InfoCircleOutlined />, onClick: () => handleProviderDetail(provider) },
                         { key: 'edit', label: '编辑供应商', icon: <EditOutlined />, disabled: busy, onClick: () => handleEditProvider(provider) },
-                        { key: 'key', label: '更换密钥', icon: <KeyOutlined />, onClick: () => handleReplaceKey(provider) },
+                        ...(needsKey(provider) ? [{ key: 'key', label: '更换密钥', icon: <KeyOutlined />, onClick: () => handleReplaceKey(provider) }] : []),
                         ...(provider.hasAPIKey ? [{ key: 'clear', label: '清除密钥', icon: <CloseCircleOutlined />,
                           danger: true, onClick: () => handleClearKey(provider) }] : []),
                         { type: 'divider' },
@@ -1004,6 +1039,7 @@ export default function ProvidersPage({ onChanged }: Props) {
                     <div className="provider-row-body">
                       <div className="provider-models-head">
                         <span className="provider-models-title">模型 ({models.length})</span>
+                        {needsKey(provider) && (
                         <Space size={4} className="provider-key-actions providers-wide-only">
                           <Button
                             size="small"
@@ -1024,6 +1060,7 @@ export default function ProvidersPage({ onChanged }: Props) {
                             </Button>
                           ) : null}
                         </Space>
+                        )}
                         <div className="provider-model-add-actions">
                           <Button
                             size="small"
@@ -1033,7 +1070,7 @@ export default function ProvidersPage({ onChanged }: Props) {
                             loading={busy}
                             onClick={() => void handleProbeRemote(provider)}
                           >
-                            获取远端模型
+                            {isCLI(provider.protocol) ? '检查客户端' : '获取远端模型'}
                           </Button>
                           <Button
                             size="small"
@@ -1050,7 +1087,7 @@ export default function ProvidersPage({ onChanged }: Props) {
 
                       {models.length === 0 ? (
                         <div className="model-empty">
-                          这个供应商还没有模型。点「获取远端模型」按端点声明导入，或「手动添加」逐个填。
+                          {isCLI(provider.protocol) ? '检查客户端无需发起推理，请手动添加当前账号或 API 支持的模型 ID。' : '这个供应商还没有模型。点「获取远端模型」按端点声明导入，或「手动添加」逐个填。'}
                         </div>
                       ) : (
                         <ProviderModelTable

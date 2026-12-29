@@ -3,6 +3,7 @@
 import type { MessageAttachment, NativeTool } from './backend'
 
 export const EVENT_CONTROL_WINDOW_HIDDEN = 'control:window-hidden'
+export const EVENT_CLI_CHECKED = 'cli:checked'
 export const EVENT_DELTA = 'agent:delta'
 export const EVENT_USER = 'agent:user'
 export const EVENT_COMMAND = 'agent:command'

@@ -72,6 +72,9 @@ func (s *Service) controlChat(ctx context.Context, in ControlRequest, bash *cont
 	if err != nil {
 		return ControlReply{}, err
 	}
+	if config.IsCLI(creds.Protocol) && (in.Audio != nil || len(in.Files) != 0) {
+		return ControlReply{}, errors.New("CLI 无法保证主控附件或录音仅上传一次，请移除附件、使用本机听写或切换到 HTTP 模型")
+	}
 	if err := s.validateModelReasoning(ctx, creds.Protocol, current.Name, creds.Reasoning); err != nil {
 		return ControlReply{}, err
 	}
@@ -81,6 +84,9 @@ func (s *Service) controlChat(ctx context.Context, in ControlRequest, bash *cont
 			return ControlReply{}, err
 		}
 		input[0].Content = controlBashInstruction
+	}
+	if config.IsCLI(creds.Protocol) {
+		input[0].Content = strings.Replace(input[0].Content, controlToolInstruction, controlBaseInstruction+`本轮没有附件或录音。需要用户澄清时可用 ask_user，回答或跳过均不授予命令权限。`, 1)
 	}
 	if in.NativeTools != 0 {
 		if err := s.validateTurnTools(ctx, config.NativeToolsFor(creds.Protocol, creds.BaseURL), current, in.NativeTools); err != nil {
@@ -149,7 +155,14 @@ func (s *Service) controlChat(ctx context.Context, in ControlRequest, bash *cont
 	// 不复用项目级缓存键、请求记录器或供应商的会话状态。
 	cm, err := provider.NewChatModel(ctx, creds)
 	if err != nil {
+		if config.IsCLI(creds.Protocol) {
+			return ControlReply{}, err
+		}
 		return ControlReply{}, errors.New("主控模型初始化失败，请检查供应商与模型设置")
+	}
+	defer provider.CloseModel(cm)
+	if config.IsCLI(creds.Protocol) {
+		turn.markFailed = func(id string) { provider.MarkToolFailed(cm, id) }
 	}
 	// 有录音或附件时不自动重试。
 	if !creds.SingleUpload {

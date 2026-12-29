@@ -200,6 +200,7 @@
         PolishControlDraft: async req => Array.from({ length: 5 }, (_, i) => `主控候选${i + 1} ${req.text} ${req.extra}`.trim()),
         ControlChat: async ({ text }) => ({ text: `主控回答：${text}` }),
         ListProviders: async () => providers,
+        CLIStatus: async () => [],
         NativeToolRules: async () => [
           ...['openai-chat', 'openai-responses', 'anthropic', 'gemini'].map(protocol => ({ protocol, tools: ['web_search'] })),
           { protocol: 'deepseek-responses', models: ['deepseek-flash'], tools: ['web_search', 'read_url'] },

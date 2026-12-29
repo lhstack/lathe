@@ -42,11 +42,17 @@ const (
 	ProtocolGemini            = "gemini"
 	// ProtocolAnthropic 是 Anthropic Messages 协议。
 	ProtocolAnthropic = "anthropic"
+	ProtocolCodexCLI  = "codex-cli"
+	ProtocolClaudeCLI = "claude-cli"
 )
 
 // Protocols 返回当前支持的协议。
 func Protocols() []string {
-	return []string{ProtocolOpenAIChat, ProtocolOpenAIResponses, ProtocolDeepSeekResponses, ProtocolAnthropic, ProtocolGemini}
+	protocols := []string{ProtocolOpenAIChat, ProtocolOpenAIResponses, ProtocolDeepSeekResponses, ProtocolAnthropic, ProtocolGemini}
+	if DesktopCLI {
+		protocols = append(protocols, ProtocolCodexCLI, ProtocolClaudeCLI)
+	}
+	return protocols
 }
 
 // Protocol 把空值归一为默认协议。
@@ -146,6 +152,10 @@ func ReasoningLevelsFor(protocol string) []string {
 		return []string{ReasoningMinimal, ReasoningLow, ReasoningMedium, ReasoningHigh, ReasoningXHigh, ReasoningMax}
 	case ProtocolAnthropic:
 		return anthropicReasoningLevels()
+	case ProtocolCodexCLI:
+		return []string{ReasoningLow, ReasoningMedium, ReasoningHigh, ReasoningXHigh}
+	case ProtocolClaudeCLI:
+		return []string{ReasoningLow, ReasoningMedium, ReasoningHigh, ReasoningXHigh, ReasoningMax}
 	}
 	return ReasoningLevels()
 }

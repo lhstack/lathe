@@ -7,12 +7,13 @@ import (
 	"strings"
 )
 
-// ResponsesOptions 沿用供应商选项的 RPC 契约。指令模式适用全部协议，其他字段仅用于 OpenAI Responses。
+// ResponsesOptions 沿用供应商选项的 RPC 契约。只保留当前协议使用的字段。
 type ResponsesOptions struct {
 	Transport       string `json:"transport"`
 	CacheTTL        string `json:"cacheTTL"`
 	Diagnostics     bool   `json:"diagnostics"`
 	InstructionMode string `json:"instructionMode,omitempty"`
+	CLIAuth         string `json:"cliAuth,omitempty"`
 }
 
 const (
@@ -20,7 +21,17 @@ const (
 	TransportWS       = "ws"
 	InstructionNative = "native"
 	InstructionCompat = "compat"
+
+	CLIAuthOfficial = "official"
+	CLIAuthKey      = "key"
+	CLIAuthLocal    = "local"
 )
+
+// IsCLI 即使在 Web 宿主也识别桌面库里的协议，防止误走 HTTP 或开放执行权限。
+func IsCLI(protocol string) bool {
+	p := Protocol(protocol)
+	return p == ProtocolCodexCLI || p == ProtocolClaudeCLI
+}
 
 func (o ResponsesOptions) ForProtocol(protocol string) (ResponsesOptions, error) {
 	switch o.InstructionMode {
@@ -28,6 +39,17 @@ func (o ResponsesOptions) ForProtocol(protocol string) (ResponsesOptions, error)
 	default:
 		return ResponsesOptions{}, errors.New("系统指令模式必须是原生或兼容")
 	}
+	if IsCLI(protocol) {
+		switch o.CLIAuth {
+		case "", CLIAuthOfficial:
+			o.CLIAuth = CLIAuthOfficial
+		case CLIAuthKey, CLIAuthLocal:
+		default:
+			return ResponsesOptions{}, errors.New("不支持的 CLI 授权来源")
+		}
+		return ResponsesOptions{Transport: TransportSSE, InstructionMode: o.InstructionMode, CLIAuth: o.CLIAuth}, nil
+	}
+	o.CLIAuth = ""
 	if Protocol(protocol) != ProtocolOpenAIResponses {
 		return ResponsesOptions{Transport: TransportSSE, InstructionMode: o.InstructionMode}, nil
 	}

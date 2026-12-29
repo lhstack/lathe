@@ -92,6 +92,7 @@ func (s *Service) requestPolish(ctx context.Context, trace *polishTrace, creds p
 	if err != nil {
 		return nil, err
 	}
+	defer provider.CloseModel(cm)
 	trace.observe(&policy)
 	cm, _ = conversationModel(cm, creds, policy, instruction)
 	out, err := cm.Generate(ctx, input, options...)

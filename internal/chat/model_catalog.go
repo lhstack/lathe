@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 
+	"lathe/internal/cli"
 	"lathe/internal/config"
 	"lathe/internal/store"
 )
@@ -47,6 +48,9 @@ func (s *Service) UpdateModel(ctx context.Context, model store.Model) error {
 	if err != nil {
 		return fmt.Errorf("读取模型所属供应商的协议：%w", err)
 	}
+	if err := ValidateCLIModel(p.Protocol, current.Name, model.MaxOutputTokens, model.Capabilities); err != nil {
+		return err
+	}
 	target := config.NativeToolsFor(p.Protocol, p.BaseURL)
 	declared := config.DeclaredNativeTools(model.Capabilities)
 	if err := target.Validate(current.Name, declared); err != nil {
@@ -60,6 +64,23 @@ func (s *Service) UpdateModel(ctx context.Context, model store.Model) error {
 		return err
 	}
 	return s.store.UpdateModel(ctx, model)
+}
+
+// ValidateCLIModel applies only to new model settings. Existing HTTP models
+// retain their original declarations when their provider changes protocol.
+func ValidateCLIModel(protocol, name string, maxOutput int, capabilities string) error {
+	if !config.IsCLI(protocol) {
+		return nil
+	}
+	if !config.DesktopCLI {
+		return errors.New("请在桌面端管理 CLI 模型")
+	}
+	for _, cap := range config.SplitCapabilities(capabilities) {
+		if cap != config.CapabilityText && cap != config.CapabilityImage {
+			return errors.New("CLI 只支持文本和图片，请取消音视频与原生联网能力")
+		}
+	}
+	return cli.ValidateModel(name, maxOutput)
 }
 
 // 重新读取预设，防止旧页面在预设变更后提交已经不支持的档位。空串不是显式档位。

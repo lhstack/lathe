@@ -10,6 +10,7 @@ import type { NativeTool } from '../api/backend'
 import { CAPABILITY_HINTS, CAPABILITY_LABELS } from './labels'
 
 interface Props {
+  cli?: boolean
   value: string[]
   tools: NativeTool[]
   onChange: (next: string[]) => void
@@ -18,7 +19,7 @@ interface Props {
 const OPTIONS = ['image', 'video', 'audio'] as const
 
 /** 能力选择器：文本常开，其余可选。 */
-export default function CapabilityPicker({ value, tools, onChange }: Props) {
+export default function CapabilityPicker({ value, tools, onChange, cli }: Props) {
   const toggle = (name: string, checked: boolean) => {
     if (checked) {
       onChange([...value, name])
@@ -45,7 +46,8 @@ export default function CapabilityPicker({ value, tools, onChange }: Props) {
       <Checkbox checked disabled>
         {CAPABILITY_LABELS.text}
       </Checkbox>
-      {OPTIONS.map(option)}
+      {OPTIONS.filter(name => !cli || name === 'image').map(option)}
+      {cli && <Typography.Text type="secondary">仅普通会话可读取图片，客户端可能在后续请求中重复发送。主控不接收私密附件或录音。</Typography.Text>}
       {tools.length > 0 && <Typography.Text style={{ fontSize: 12.5 }}>供应商原生工具</Typography.Text>}
       {tools.map(option)}
     </Space>
@@ -60,10 +62,12 @@ export default function CapabilityPicker({ value, tools, onChange }: Props) {
  * 这里让选择器自己持有勾选状态，只把结果回传给调用方用于提交。
  */
 export function CapabilityField({
+  cli,
   initialValue,
   tools,
   onChange,
 }: {
+  cli?: boolean
   initialValue: string[]
   tools: NativeTool[]
   onChange: (next: string[]) => void
@@ -71,6 +75,7 @@ export function CapabilityField({
   const [value, setValue] = useState<string[]>(initialValue)
   return (
     <CapabilityPicker
+      cli={cli}
       tools={tools}
       value={value}
       onChange={(next) => {

@@ -2308,6 +2308,7 @@ func (s *Service) run(
 			return
 		}
 	}
+	defer provider.CloseModel(prepared.client)
 	if prepared.clock != nil {
 		prepared.clock.start()
 	}
@@ -3319,6 +3320,9 @@ func (s *Service) buildAgent(ctx context.Context, session store.Session, reasoni
 			s.emitToolStart(callbackCtx, session.ID, userSeq, call)
 		},
 		OnToolEnd: func(callbackCtx context.Context, call agent.ToolCallEvent) {
+			if call.Denied || call.Cancelled || call.Failed {
+				provider.MarkToolFailed(prepared.client, call.CallID)
+			}
 			s.emitToolEnd(callbackCtx, session.ID, userSeq, call)
 		},
 	})
@@ -3349,7 +3353,7 @@ func modelMediaTools(creds provider.Credentials, capabilities string, opts media
 func narrowCapabilities(protocol, capabilities string) []string {
 	supported := config.SplitCapabilities(capabilities)
 	protocol = config.Protocol(protocol)
-	if protocol != config.ProtocolAnthropic && protocol != config.ProtocolDeepSeekResponses {
+	if !config.IsCLI(protocol) && protocol != config.ProtocolAnthropic && protocol != config.ProtocolDeepSeekResponses {
 		return supported
 	}
 	out := make([]string, 0, len(supported))
@@ -3553,6 +3557,9 @@ func (s *Service) credentials(ctx context.Context, providerID, modelID, reasonin
 	if m.ProviderID != p.ID {
 		return provider.Credentials{}, store.Model{}, fmt.Errorf(
 			"模型%s不属于供应商%s，请重新选择模型", quoteValue(modelID), quoteValue(providerID))
+	}
+	if config.IsCLI(p.Protocol) && !config.DesktopCLI {
+		return provider.Credentials{}, store.Model{}, errors.New("本地 CLI 仅支持桌面端，请更换模型")
 	}
 	return provider.FromStore(p, m, reasoning), m, nil
 }

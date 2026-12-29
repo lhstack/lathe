@@ -10,6 +10,12 @@ import (
 
 // ModelCapabilities 返回当前协议下的模型视图，不把切换协议产生的投影写回模型。
 func ModelCapabilities(target config.NativeToolTarget, model store.Model, presets []store.ModelCapabilityPreset) (string, error) {
+	if config.IsCLI(target.Protocol) {
+		caps := narrowCapabilities(target.Protocol, model.Capabilities)
+		return strings.Join(slices.DeleteFunc(caps, func(name string) bool {
+			return name == config.CapabilityWebSearch || name == config.CapabilityReadURL
+		}), ","), nil
+	}
 	tools, err := availableNativeTools(target, model, func() ([]store.ModelCapabilityPreset, error) { return presets, nil })
 	if err != nil {
 		return "", err

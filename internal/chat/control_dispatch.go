@@ -97,6 +97,7 @@ type controlDispatch struct {
 	files      *controlFiles
 	timed      bool
 	progress   *controlProgress
+	markFailed func(string)
 }
 
 var errControlAction = errors.New("主控模型返回的操作无效，已拦截本次调用")

@@ -12,6 +12,7 @@ import (
 	"lathe/internal/agent"
 	"lathe/internal/events"
 	"lathe/internal/media"
+	"lathe/internal/provider"
 	"lathe/internal/store"
 	"lathe/internal/subagent"
 	"lathe/internal/tools"
@@ -327,6 +328,7 @@ func (s *Service) runSubAgentInput(ctx context.Context, def store.SubAgent, work
 		return "", err
 	}
 
+	defer provider.CloseModel(chatModel)
 	instruction := strings.TrimSpace(def.Instruction)
 	if instruction == "" {
 		instruction = fmt.Sprintf("你是%s，专注于完成交给你的单一任务，最后给出结论。", def.Name)
@@ -358,6 +360,9 @@ func (s *Service) runSubAgentInput(ctx context.Context, def store.SubAgent, work
 			progress.Tool(toolStartSnapshot(progress.SessionID(), 0, call))
 		},
 		OnToolEnd: func(_ context.Context, call agent.ToolCallEvent) {
+			if call.Denied || call.Cancelled || call.Failed {
+				provider.MarkToolFailed(chatModel, call.CallID)
+			}
 			progress.Tool(toolEndSnapshot(progress.SessionID(), 0, call))
 		},
 	}

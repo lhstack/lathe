@@ -8,6 +8,8 @@ import (
 	"strings"
 	"time"
 
+	"lathe/internal/cli"
+
 	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/schema"
 )
@@ -50,7 +52,7 @@ type RetryPolicy struct {
 // 所有错误都重试，包括鉴权失败与参数错误：这类错误确实不会自愈，
 // 但用户明确要求「所有错误都可以重试，不限制」，
 // 因此这里不自作主张过滤，靠可配置的次数与间隔让用户自行收口。
-// 唯一的例外是 ctx 取消：用户点了停止就该立刻退出，重试会违抗这个意图。
+// 取消时立即退出；有状态的 CLI 会话不能重放请求。
 type retryableModel struct {
 	inner  model.ToolCallingChatModel
 	policy RetryPolicy
@@ -66,6 +68,10 @@ func WithRetry(inner model.ToolCallingChatModel, policy RetryPolicy) model.ToolC
 	// 兼容转换应在重试外层只执行一次，确保每次诊断与协议收到同一份输入。
 	if m, ok := inner.(*instructionModel); ok {
 		return &instructionModel{ToolCallingChatModel: WithRetry(m.ToolCallingChatModel, policy), prefix: m.prefix}
+	}
+	if _, ok := inner.(*cli.Model); ok {
+		// 后续请求会交付不可重放的工具结果，客户端也可能已经消费了本次输入。
+		policy.Max = 0
 	}
 	return &retryableModel{inner: inner, policy: policy}
 }

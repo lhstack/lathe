@@ -26,7 +26,7 @@ import (
 // 结构演进只做「加列 / 加表」这类向后兼容的增量变更，
 // 由 ensureColumns 与 schema 里的 CREATE TABLE IF NOT EXISTS 共同保证旧库可用；
 // 需要破坏性重建时才升级版本号并在迁移里显式处理。
-const schemaVersion = 19
+const schemaVersion = 20
 
 // schema 是数据库表结构。
 //
@@ -61,6 +61,7 @@ CREATE TABLE IF NOT EXISTS providers (
 	responses_cache_ttl TEXT NOT NULL DEFAULT '',
 	responses_diagnostics INTEGER NOT NULL DEFAULT 0,
 	instruction_mode TEXT NOT NULL DEFAULT '',
+	cli_auth   TEXT NOT NULL DEFAULT '',
 	created_at INTEGER NOT NULL,
 	updated_at INTEGER NOT NULL
 );
@@ -259,6 +260,7 @@ var columnAdditions = []columnAddition{
 	{table: "providers", column: "responses_cache_ttl", def: "TEXT NOT NULL DEFAULT ''"},
 	{table: "providers", column: "responses_diagnostics", def: "INTEGER NOT NULL DEFAULT 0"},
 	{table: "providers", column: "instruction_mode", def: "TEXT NOT NULL DEFAULT ''"},
+	{table: "providers", column: "cli_auth", def: "TEXT NOT NULL DEFAULT ''"},
 	{table: "sessions", column: "todo_json", def: "TEXT NOT NULL DEFAULT '[]'"},
 	{table: "sessions", column: "pending_asks", def: "TEXT NOT NULL DEFAULT '[]'"},
 	{table: "sessions", column: "prompt_id", def: "TEXT NOT NULL DEFAULT ''"},
@@ -764,13 +766,16 @@ func (s *Store) CreateProvider(ctx context.Context, p Provider) (Provider, error
 	if err != nil {
 		return Provider{}, err
 	}
+	if config.IsCLI(p.Protocol) && p.Responses.CLIAuth != config.CLIAuthKey {
+		p.APIKey, p.BaseURL = "", ""
+	}
 	now := time.Now().UnixMilli()
 	p.CreatedAt = now
 	p.UpdatedAt = now
 	if _, err := s.db.ExecContext(ctx,
-		`INSERT INTO providers (id, name, base_url, api_key, protocol, responses_transport, responses_cache_ttl, responses_diagnostics, instruction_mode, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		p.ID, p.Name, p.BaseURL, p.APIKey, p.Protocol, p.Responses.Transport, p.Responses.CacheTTL, p.Responses.Diagnostics, p.Responses.InstructionMode, p.CreatedAt, p.UpdatedAt); err != nil {
+		`INSERT INTO providers (id, name, base_url, api_key, protocol, responses_transport, responses_cache_ttl, responses_diagnostics, instruction_mode, cli_auth, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		p.ID, p.Name, p.BaseURL, p.APIKey, p.Protocol, p.Responses.Transport, p.Responses.CacheTTL, p.Responses.Diagnostics, p.Responses.InstructionMode, p.Responses.CLIAuth, p.CreatedAt, p.UpdatedAt); err != nil {
 		return Provider{}, fmt.Errorf("store: create provider: %w", err)
 	}
 	return p, nil
@@ -778,16 +783,24 @@ func (s *Store) CreateProvider(ctx context.Context, p Provider) (Provider, error
 
 // UpdateProvider 更新供应商的名称、地址、协议与凭据。
 //
-// APIKey 为空表示保留原值，避免前端在只改名时把密钥清空。
+// 同一 CLI 协议和显式端点下不填密钥保留旧值；切换来源不沿用。HTTP 仍按原规则保留。
 func (s *Store) UpdateProvider(ctx context.Context, p Provider) error {
 	opts, err := p.Responses.ForProtocol(p.Protocol)
 	if err != nil {
 		return err
 	}
+	clear := config.IsCLI(p.Protocol) && opts.CLIAuth != config.CLIAuthKey
+	if clear {
+		p.BaseURL, p.APIKey = "", ""
+	}
 	_, err = s.db.ExecContext(ctx, `UPDATE providers SET name = ?, base_url = ?, protocol = ?,
-  responses_transport = ?, responses_cache_ttl = ?, responses_diagnostics = ?, instruction_mode = ?,
-  api_key = COALESCE(NULLIF(?, ''), api_key), updated_at = ? WHERE id = ?`,
-		p.Name, p.BaseURL, p.Protocol, opts.Transport, opts.CacheTTL, opts.Diagnostics, opts.InstructionMode, p.APIKey, time.Now().UnixMilli(), p.ID)
+	 responses_transport = ?, responses_cache_ttl = ?, responses_diagnostics = ?, instruction_mode = ?, cli_auth = ?,
+	 api_key = CASE WHEN ? THEN '' WHEN ? <> '' THEN ?
+	   WHEN cli_auth = '' AND ? = '' THEN api_key
+	   WHEN cli_auth = ? AND protocol = ? AND base_url = ? THEN api_key ELSE '' END,
+	 updated_at = ? WHERE id = ?`,
+		p.Name, p.BaseURL, p.Protocol, opts.Transport, opts.CacheTTL, opts.Diagnostics, opts.InstructionMode, opts.CLIAuth,
+		clear, p.APIKey, p.APIKey, opts.CLIAuth, opts.CLIAuth, p.Protocol, p.BaseURL, time.Now().UnixMilli(), p.ID)
 	if err != nil {
 		return fmt.Errorf("store: update provider: %w", err)
 	}
@@ -844,8 +857,8 @@ func (s *Store) DeleteProvider(ctx context.Context, providerID string) error {
 func (s *Store) GetProvider(ctx context.Context, providerID string) (Provider, error) {
 	var p Provider
 	err := s.db.QueryRowContext(ctx,
-		`SELECT id, name, base_url, api_key, protocol, responses_transport, responses_cache_ttl, responses_diagnostics, instruction_mode, created_at, updated_at FROM providers WHERE id = ?`,
-		providerID).Scan(&p.ID, &p.Name, &p.BaseURL, &p.APIKey, &p.Protocol, &p.Responses.Transport, &p.Responses.CacheTTL, &p.Responses.Diagnostics, &p.Responses.InstructionMode, &p.CreatedAt, &p.UpdatedAt)
+		`SELECT id, name, base_url, api_key, protocol, responses_transport, responses_cache_ttl, responses_diagnostics, instruction_mode, cli_auth, created_at, updated_at FROM providers WHERE id = ?`,
+		providerID).Scan(&p.ID, &p.Name, &p.BaseURL, &p.APIKey, &p.Protocol, &p.Responses.Transport, &p.Responses.CacheTTL, &p.Responses.Diagnostics, &p.Responses.InstructionMode, &p.Responses.CLIAuth, &p.CreatedAt, &p.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Provider{}, fmt.Errorf("store: provider %q: %w", providerID, ErrNotFound)
 	}
@@ -858,7 +871,7 @@ func (s *Store) GetProvider(ctx context.Context, providerID string) (Provider, e
 // ListProviders 按创建时间正序返回供应商。
 func (s *Store) ListProviders(ctx context.Context) ([]Provider, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, name, base_url, api_key, protocol, responses_transport, responses_cache_ttl, responses_diagnostics, instruction_mode, created_at, updated_at FROM providers ORDER BY created_at ASC`)
+		`SELECT id, name, base_url, api_key, protocol, responses_transport, responses_cache_ttl, responses_diagnostics, instruction_mode, cli_auth, created_at, updated_at FROM providers ORDER BY created_at ASC`)
 	if err != nil {
 		return nil, fmt.Errorf("store: list providers: %w", err)
 	}
@@ -867,7 +880,7 @@ func (s *Store) ListProviders(ctx context.Context) ([]Provider, error) {
 	var out []Provider
 	for rows.Next() {
 		var p Provider
-		if err := rows.Scan(&p.ID, &p.Name, &p.BaseURL, &p.APIKey, &p.Protocol, &p.Responses.Transport, &p.Responses.CacheTTL, &p.Responses.Diagnostics, &p.Responses.InstructionMode, &p.CreatedAt, &p.UpdatedAt); err != nil {
+		if err := rows.Scan(&p.ID, &p.Name, &p.BaseURL, &p.APIKey, &p.Protocol, &p.Responses.Transport, &p.Responses.CacheTTL, &p.Responses.Diagnostics, &p.Responses.InstructionMode, &p.Responses.CLIAuth, &p.CreatedAt, &p.UpdatedAt); err != nil {
 			return nil, fmt.Errorf("store: scan provider: %w", err)
 		}
 		out = append(out, p)

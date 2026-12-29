@@ -24,11 +24,13 @@ import {
   type Settings as SettingsType,
 } from '../api/backend'
 import { isWeb } from '../api/web'
+import CLISettings from '../components/CLISettings'
 import { useThemeMode } from '../theme'
 import DirectoryPicker from '../components/DirectoryPicker'
 import {
   APPROVAL_HINTS,
   APPROVAL_LABELS,
+  isCLI,
   PROTOCOL_HINTS,
   PROTOCOL_LABELS,
   REASONING_LABELS,
@@ -245,6 +247,8 @@ export default function SettingsPage({ onChanged }: Props) {
                 : ''}
             </div>
           </section>
+
+          {!isWeb && <CLISettings />}
 
           <section className="settings-card" aria-labelledby="default-session-model-heading">
             <div id="default-session-model-heading" className="settings-card-head">新建会话的默认模型</div>
@@ -510,7 +514,7 @@ export default function SettingsPage({ onChanged }: Props) {
             <div className="settings-card-desc">
               以下列出各协议的推理档位。具体模型的可选档位还会根据模型能力库筛选。
             </div>
-            {Object.entries(PROTOCOL_LABELS).map(([protocol, label]) => (
+            {Object.entries(PROTOCOL_LABELS).filter(([protocol]) => !isWeb || !isCLI(protocol)).map(([protocol, label]) => (
               <div key={protocol} className="settings-enum">
                 <div className="settings-enum-label">
                   {label}

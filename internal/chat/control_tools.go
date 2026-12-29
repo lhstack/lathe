@@ -14,7 +14,7 @@ import (
 	"lathe/internal/tools"
 )
 
-// 五个基础工具始终可见；能否读取或执行仍由本轮附件、模型能力和窗口授权决定。
+// 读取和执行仍由本轮附件、模型能力和窗口授权决定。CLI 主控不开放私密媒体。
 func (t *controlDispatch) setupTools(ctx context.Context, creds provider.Credentials, capabilities string) ([]*schema.ToolInfo, error) {
 	infos := controlTools()
 	if t.timed {
@@ -28,6 +28,9 @@ func (t *controlDispatch) setupTools(ctx context.Context, creds provider.Credent
 			current = t.progress.startTool(e.Name, e.Arguments)
 		},
 		OnToolEnd: func(_ context.Context, e agent.ToolCallEvent) {
+			if t.markFailed != nil && (e.Denied || e.Cancelled || e.Failed) {
+				t.markFailed(e.CallID)
+			}
 			if e.Denied || (e.Name == media.ToolReadAudio && (t.files == nil || len(t.files.loader.Peek(e.CallID)) == 0)) {
 				current.Status = "error"
 			}
@@ -70,6 +73,9 @@ func (t *controlDispatch) setupTools(ctx context.Context, creds provider.Credent
 }
 
 func controlMediaTools(files *controlFiles, creds provider.Credentials, capabilities string) []agent.Tool {
+	if config.IsCLI(creds.Protocol) {
+		return nil // 主控附件执行一次上传约束，不能为 CLI 声明不会交付的媒体。
+	}
 	opts := media.Options{Loader: files.loader, Attachments: files}
 	available := modelMediaTools(creds, capabilities, opts, nil)
 	if len(files.media) == 0 {

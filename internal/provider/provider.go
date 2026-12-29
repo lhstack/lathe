@@ -18,6 +18,7 @@ import (
 	"github.com/cloudwego/eino/components/model"
 	openaisdk "github.com/openai/openai-go/v4"
 
+	"lathe/internal/cli"
 	"lathe/internal/config"
 	"lathe/internal/mockmodel"
 	"lathe/internal/reqlog"
@@ -132,7 +133,53 @@ func NewChatModel(ctx context.Context, creds Credentials) (model.ToolCallingChat
 	return &instructionModel{ToolCallingChatModel: cm, prefix: creds.UserInstructionPrefix()}, nil
 }
 
+// CloseModel 在主控限步、审批中断等尚未走到 CLI 终态的路径也要回收进程。
+func CloseModel(cm model.ToolCallingChatModel) {
+	if client := cliClient(cm); client != nil {
+		client.Close()
+	}
+}
+
+// MarkToolFailed forwards actual host outcomes, not heuristics based on output text.
+func MarkToolFailed(cm model.ToolCallingChatModel, callID string) {
+	if client := cliClient(cm); client != nil {
+		client.MarkToolFailed(callID)
+	}
+}
+
+func cliClient(cm model.ToolCallingChatModel) *cli.Model {
+	switch m := cm.(type) {
+	case *cli.Model:
+		return m
+	case *instructionModel:
+		return cliClient(m.ToolCallingChatModel)
+	case *retryableModel:
+		return cliClient(m.inner)
+	}
+	return nil
+}
+
+func (c Credentials) CLIOptions() cli.Options {
+	return cli.Options{Protocol: config.Protocol(c.Protocol), Source: c.Responses.CLIAuth,
+		Model: c.ModelName, Effort: strings.TrimSpace(c.Reasoning), BaseURL: c.BaseURL, APIKey: c.APIKey}
+}
+
 func newProtocolModel(ctx context.Context, creds Credentials) (model.ToolCallingChatModel, error) {
+	if config.IsCLI(creds.Protocol) {
+		if !config.DesktopCLI || creds.ProviderName == MockProviderName {
+			return nil, errors.New("CLI 仅支持桌面端的非 Mock 供应商")
+		}
+		if creds.SingleUpload {
+			return nil, errors.New("CLI 无法保证附件仅上传一次，请移除附件或切换到 HTTP 模型")
+		}
+		if creds.WebSearch || creds.ReadURL || creds.OutputSchema != nil {
+			return nil, errors.New("CLI 隔离模式不支持原生联网工具或结构化输出，请切换到 HTTP 模型")
+		}
+		if err := cli.ValidateModel(creds.ModelName, creds.MaxOutputTokens); err != nil {
+			return nil, err
+		}
+		return cli.New(ctx, creds.CLIOptions())
+	}
 	if strings.TrimSpace(creds.ProviderName) == MockProviderName {
 		return mockmodel.ForModel(creds.ModelName), nil
 	}
@@ -320,6 +367,9 @@ func NewReasoningOption(level string) (*model.Option, error) {
 //   - OpenAI 与 DeepSeek Responses：Authorization: Bearer <key>，GET {base}/models；
 //   - anthropic：x-api-key + anthropic-version，GET {base}/v1/models。
 func ProbeModels(ctx context.Context, protocol, baseURL, apiKey string) ([]string, error) {
+	if config.IsCLI(protocol) {
+		return nil, errors.New("CLI 不使用 HTTP 模型列表，请检查客户端并手动添加模型")
+	}
 	if strings.TrimSpace(apiKey) == "" {
 		return nil, errors.New("provider: api key is required to probe models")
 	}
