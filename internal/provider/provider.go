@@ -16,6 +16,7 @@ import (
 	claudemodel "github.com/cloudwego/eino-ext/components/model/claude"
 	"github.com/cloudwego/eino-ext/components/model/openai"
 	"github.com/cloudwego/eino/components/model"
+	"github.com/cloudwego/eino/schema"
 	openaisdk "github.com/openai/openai-go/v4"
 
 	"lathe/internal/config"
@@ -125,7 +126,7 @@ func NewChatModel(ctx context.Context, creds Credentials) (model.ToolCallingChat
 	if !creds.usesUserInstructions() {
 		return cm, nil
 	}
-	return &instructionModel{ToolCallingChatModel: cm, prefix: creds.UserInstructionPrefix()}, nil
+	return &instructionModel{ToolCallingChatModel: cm, firstRole: schema.User, prefix: creds.UserInstructionPrefix()}, nil
 }
 
 func newProtocolModel(ctx context.Context, creds Credentials) (model.ToolCallingChatModel, error) {
@@ -140,6 +141,11 @@ func newProtocolModel(ctx context.Context, creds Credentials) (model.ToolCalling
 	}
 
 	protocol := config.Protocol(creds.Protocol)
+	opts, err := creds.Responses.ForProtocol(protocol)
+	if err != nil {
+		return nil, err
+	}
+	creds.Responses = opts
 	target := config.NativeToolsFor(protocol, creds.BaseURL)
 	if creds.ReadURL && target.Supported(creds.ModelName)&config.NativeReadURL == 0 {
 		return nil, fmt.Errorf("provider: 当前协议或模型不支持读取链接")
@@ -161,11 +167,6 @@ func newProtocolModel(ctx context.Context, creds Credentials) (model.ToolCalling
 		if err := config.ValidateResponsesURL(creds.BaseURL); err != nil {
 			return nil, err
 		}
-		opts, err := creds.Responses.ForProtocol(protocol)
-		if err != nil {
-			return nil, err
-		}
-		creds.Responses = opts
 		return newResponsesModel(creds), nil
 	case config.ProtocolAnthropic:
 		return newAnthropicModel(ctx, creds)
@@ -217,7 +218,11 @@ func newOpenAIChatModel(ctx context.Context, creds Credentials) (model.ToolCalli
 	if err != nil {
 		return nil, fmt.Errorf("provider: create chat model for %s: %w", creds.ProviderName, err)
 	}
-	return &cacheUsageModel{cm}, nil
+	wrapped := &cacheUsageModel{cm}
+	if creds.Responses.InstructionMode == config.InstructionDeveloper {
+		return &instructionModel{ToolCallingChatModel: wrapped, firstRole: RoleDeveloper}, nil
+	}
+	return wrapped, nil
 }
 
 // newAnthropicModel 构造 Anthropic Messages 模型。

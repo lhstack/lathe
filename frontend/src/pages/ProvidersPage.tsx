@@ -83,8 +83,15 @@ const protocolURLs: Record<string, string> = {
 
 const defaultResponses: ResponsesOptions = { instructionMode: 'native', transport: 'sse', cacheTTL: '', diagnostics: false }
 
-function isResponsesProtocol(protocol: string) {
-  return protocol === 'openai-responses' || protocol === 'deepseek-responses'
+function supportsDeveloperInstructions(protocol: string) {
+  return protocol === 'openai-chat' || protocol === 'openai-responses' || protocol === 'deepseek-responses'
+}
+
+function protocolOptions(protocol: string, creating = false, previous = defaultResponses): ResponsesOptions {
+  const supportsDeveloper = supportsDeveloperInstructions(protocol)
+  const mode = creating && supportsDeveloper ? 'developer' : previous.instructionMode
+  const instructionMode = mode === 'developer' && !supportsDeveloper ? 'native' : mode
+  return { ...defaultResponses, instructionMode }
 }
 
 // 表单不是警告确认，标题和输入区使用完整宽度。
@@ -103,7 +110,7 @@ function ProtocolFields({ initial, creating, url, onProtocol, onURL, responses, 
   const [protocol, setProtocol] = useState(initial)
   const [options, setOptions] = useState(responses)
   const drafts = useRef(new Map<string, ResponsesOptions>())
-  const isResponses = isResponsesProtocol(protocol)
+  const supportsDeveloper = supportsDeveloperInstructions(protocol)
   const updateOptions = (next: ResponsesOptions) => {
     setOptions(next)
     onResponses(next)
@@ -120,9 +127,7 @@ function ProtocolFields({ initial, creating, url, onProtocol, onURL, responses, 
         onChange={(value) => {
           // 仅在新建时默认 Developer。切回协议时恢复手选值，不提交其它协议的隐藏选项。
           drafts.current.set(protocol, options)
-          const mode = creating && isResponsesProtocol(value) ? 'developer' : options.instructionMode
-          const instructionMode = mode === 'developer' && !isResponsesProtocol(value) ? 'native' : mode
-          updateOptions(drafts.current.get(value) ?? { ...defaultResponses, instructionMode })
+          updateOptions(drafts.current.get(value) ?? protocolOptions(value, creating, options))
           setProtocol(value)
           onProtocol(value)
         }}
@@ -140,15 +145,15 @@ function ProtocolFields({ initial, creating, url, onProtocol, onURL, responses, 
         <Text>系统指令</Text>
         <Segmented<NonNullable<ResponsesOptions['instructionMode']>>
           block aria-label="系统指令传递方式" value={options.instructionMode || 'native'}
-          options={isResponses
+          options={supportsDeveloper
             ? [{ value: 'native', label: '原生' }, { value: 'developer', label: 'Developer' }, { value: 'compat', label: '兼容' }]
             : [{ value: 'native', label: '原生' }, { value: 'compat', label: '兼容' }]}
           onChange={instructionMode => changeOptions({ instructionMode })}
         />
       </div>
       <Text type="secondary" style={{ fontSize: 11.5 }}>
-        {isResponses
-          ? '原生使用 instructions 字段。Developer 和兼容分别将指令作为首条 developer 或 user 消息发送。'
+        {supportsDeveloper
+          ? `原生使用 ${protocol === 'openai-chat' ? 'system 消息' : 'instructions 字段'}。Developer 和兼容分别将指令作为首条 developer 或 user 消息发送。`
           : '原生模式使用协议的系统指令字段。兼容模式不发送系统字段，只把指令作为独立的首条用户消息发送，不修改对话记录。'}
       </Text>
       {protocol === 'openai-responses' && (
@@ -265,7 +270,7 @@ export default function ProvidersPage({ onChanged }: Props) {
     let baseURL = ''
     let apiKey = ''
     let protocol = 'openai-chat'
-    let responses = defaultResponses
+    let responses = protocolOptions(protocol, true)
     modal.confirm({
       ...providerFormDialog,
       title: '新建供应商',

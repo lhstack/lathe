@@ -7,6 +7,8 @@ import (
 
 	"github.com/cloudwego/eino/schema"
 	"github.com/google/uuid"
+
+	"lathe/internal/provider"
 )
 
 // 只记录明细观察点的系统文本，不保存请求体、消息对象、工具参数或媒体。
@@ -14,7 +16,7 @@ import (
 func observedSystemPrompt(msgs []*schema.Message, configured promptSections, instruction string) promptSections {
 	var parts promptSections
 	for _, msg := range msgs {
-		if msg == nil || msg.Role != schema.System || msg.Content == "" {
+		if msg == nil || (msg.Role != schema.System && msg.Role != provider.RoleDeveloper) || msg.Content == "" {
 			continue
 		}
 		if len(parts) == 0 && msg.Content == instruction {

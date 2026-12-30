@@ -34,7 +34,7 @@ func checkSystemInstructions(t *testing.T, mode string) {
 		{config.ProtocolAnthropic, "system.0.text", "messages", "content.0.text"},
 		{config.ProtocolGemini, "systemInstruction.parts.0.text", "contents", "parts.0.text"},
 	} {
-		if mode == config.InstructionDeveloper && !config.IsResponsesProtocol(tc.protocol) {
+		if mode == config.InstructionDeveloper && !config.SupportsDeveloperInstructions(tc.protocol) {
 			continue
 		}
 		t.Run(tc.protocol, func(t *testing.T) {
@@ -93,6 +93,20 @@ func checkSystemInstructions(t *testing.T, mode string) {
 				t.Fatal(err)
 			}
 			checkContextDone(t, s, id)
+			history, err := s.store.ListMessages(ctx, id)
+			if err != nil || len(history) != 2 || history[0].Role != "user" || history[0].Content != "主对话问题" || history[1].Role != "assistant" {
+				t.Fatal("instruction must not be persisted as a chat message", err)
+			}
+			if tc.protocol == config.ProtocolOpenAIChat && mode == config.InstructionDeveloper {
+				breakdown, err := s.ContextBreakdown(ctx, id)
+				if err != nil || breakdown.System == 0 || breakdown.PromptSnapshotID == "" {
+					t.Fatal("developer instruction missing from system token counts or snapshot", err)
+				}
+				preview, err := s.SystemPromptPreview(ctx, id)
+				if err != nil || promptSections(preview.Snapshot).text() != Instruction {
+					t.Fatal("developer prompt preview differs from the request", err)
+				}
+			}
 			def, err := s.SaveSubAgent(ctx, store.SubAgent{Name: "review", ProviderID: "p1", ModelID: "m1", Instruction: childInstruction})
 			if err != nil {
 				t.Fatal(err)

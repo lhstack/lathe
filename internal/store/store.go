@@ -759,8 +759,8 @@ type Attachment struct {
 
 // CreateProvider 新建供应商。
 func (s *Store) CreateProvider(ctx context.Context, p Provider) (Provider, error) {
-	// 只对新建时没有指定模式的 Responses 供应商应用默认值。旧库的空值仍表示原生。
-	if p.Responses.InstructionMode == "" && config.IsResponsesProtocol(p.Protocol) {
+	// 仅新建且未指定模式时默认 Developer。读取和更新旧库的空值仍表示原生。
+	if p.Responses.InstructionMode == "" && config.SupportsDeveloperInstructions(p.Protocol) {
 		p.Responses.InstructionMode = config.InstructionDeveloper
 	}
 	var err error

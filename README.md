@@ -104,7 +104,7 @@ xattr -dr com.apple.quarantine "/Applications/Lathe.app"
 ## 开始使用
 
 1. 从 [GitHub Releases](https://github.com/lhstack/lathe/releases) 获取对应平台的构建（如已有发布），或按下文从源码构建。
-2. 打开「供应商」，添加兼容的供应商并登记模型。系统指令可选「原生」（协议的系统字段）或「兼容」（首条 `user` 消息）。新建 OpenAI Responses 和 DeepSeek Responses 供应商默认使用「Developer」（首条 `developer` 消息），已有供应商保留原设置。切换 SSE / WebSocket 不改变指令模式。无需凭据的本地验证可以使用内置离线 Mock 供应商。
+2. 打开「供应商」，添加兼容的供应商并登记模型。系统指令可选「原生」（Chat Completions 使用 `system` 消息，Responses 使用 `instructions` 字段）或「兼容」（独立的首条 `user` 消息）。新建 OpenAI Chat Completions、OpenAI Responses 和 DeepSeek Responses 供应商默认使用「Developer」（首条 `developer` 消息），已有供应商保留原设置。OpenAI Responses 切换 SSE / WebSocket 不改变指令模式。无需凭据的本地验证可以使用内置离线 Mock 供应商。
 3. 进入「对话」，新建会话并选择工作目录。可在「设置」中配置命令 shell 和全局重试策略。
 
 Unix（macOS、Linux）未指定命令 shell 时按 `zsh`、`bash`、`sh` 的顺序选择首个可用项；已明确选择且仍可用的 shell 优先。Windows 默认使用 Windows PowerShell。发行版数据默认存放在 `~/.lathe`，可通过 `AGENT_DATA_DIR` 覆盖。

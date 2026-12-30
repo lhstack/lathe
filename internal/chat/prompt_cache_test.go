@@ -37,6 +37,8 @@ func TestCompatibilityInstructionTokenEstimate(t *testing.T) {
 func TestPromptCacheKeyBySessionAndPurpose(t *testing.T) {
 	ctx := t.Context()
 	s, db, _, modelID := newTestService(t)
+	s.emitter = newEventBus() // 工具事件与用量更新可能并发到达。
+	defer s.Close()
 	first := newSession(t, db, modelID)
 	second, err := db.CreateSession(ctx, store.Session{
 		ID: "second", Title: "第二个会话", ProviderID: first.ProviderID, ModelID: modelID,
@@ -54,7 +56,8 @@ func TestPromptCacheKeyBySessionAndPurpose(t *testing.T) {
 	var requests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
-			Key string `json:"prompt_cache_key"`
+			Key      string `json:"prompt_cache_key"`
+			Messages []struct{ Role, Content string }
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			t.Error(err)
@@ -65,6 +68,14 @@ func TestPromptCacheKeyBySessionAndPurpose(t *testing.T) {
 		if n > len(want) || body.Key != want[n-1] {
 			t.Errorf("request %d: cache key %q, expected sequence %v", n, body.Key, want)
 		}
+		if len(body.Messages) == 0 || body.Messages[0].Role != "developer" || body.Messages[0].Content == "" {
+			t.Errorf("request %d: missing leading developer instruction", n)
+		}
+		for i, msg := range body.Messages {
+			if msg.Role == "system" || (i > 0 && msg.Role == "developer") {
+				t.Errorf("request %d: duplicate or misplaced instruction at %d", n, i)
+			}
+		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		if n == 1 {
 			io.WriteString(w, `data: {"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_glob","type":"function","function":{"name":"glob","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}`+"\n\ndata: [DONE]\n\n")
@@ -73,7 +84,10 @@ func TestPromptCacheKeyBySessionAndPurpose(t *testing.T) {
 		io.WriteString(w, `data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`+"\n\ndata: [DONE]\n\n")
 	}))
 	defer server.Close()
-	if err := db.UpdateProvider(ctx, store.Provider{ID: first.ProviderID, Name: "test", BaseURL: server.URL, Protocol: config.ProtocolOpenAIChat}); err != nil {
+	if err := db.UpdateProvider(ctx, store.Provider{
+		ID: first.ProviderID, Name: "test", BaseURL: server.URL, Protocol: config.ProtocolOpenAIChat,
+		Responses: config.ResponsesOptions{InstructionMode: config.InstructionDeveloper},
+	}); err != nil {
 		t.Fatal(err)
 	}
 	settings, err := s.Settings(ctx)
@@ -88,10 +102,10 @@ func TestPromptCacheKeyBySessionAndPurpose(t *testing.T) {
 		if err := s.Send(ctx, id, "test", "", nil); err != nil {
 			t.Fatal(err)
 		}
-		waitIdleSession(t, s, id)
+		checkContextDone(t, s, id)
 	}
 
-	def, err := s.SaveSubAgent(ctx, store.SubAgent{Name: "helper", ProviderID: first.ProviderID, ModelID: modelID})
+	def, err := s.SaveSubAgent(ctx, store.SubAgent{Name: "helper", ProviderID: first.ProviderID, ModelID: modelID, Instruction: "child"})
 	if err != nil {
 		t.Fatal(err)
 	}

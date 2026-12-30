@@ -26,9 +26,13 @@ func (c Credentials) usesUserInstructions() bool {
 
 const InstructionPrefix = "【会话指令】\n"
 
+// RoleDeveloper 是 Chat Completions 适配器透传的指令角色，诊断时仍计入系统指令。
+const RoleDeveloper schema.RoleType = "developer"
+
 type instructionModel struct {
 	model.ToolCallingChatModel
-	prefix string
+	firstRole schema.RoleType
+	prefix    string
 }
 
 func (m *instructionModel) WithTools(tools []*schema.ToolInfo) (model.ToolCallingChatModel, error) {
@@ -36,20 +40,26 @@ func (m *instructionModel) WithTools(tools []*schema.ToolInfo) (model.ToolCallin
 	if err != nil {
 		return nil, err
 	}
-	return &instructionModel{ToolCallingChatModel: bound, prefix: m.prefix}, nil
+	return m.withModel(bound), nil
+}
+
+// 工具绑定与重试都只替换底层模型，不修改原包装器的指令策略。
+func (m instructionModel) withModel(inner model.ToolCallingChatModel) *instructionModel {
+	m.ToolCallingChatModel = inner
+	return &m
 }
 
 func (m *instructionModel) Generate(ctx context.Context, input []*schema.Message, opts ...model.Option) (*schema.Message, error) {
-	return m.ToolCallingChatModel.Generate(ctx, m.userInput(input), opts...)
+	return m.ToolCallingChatModel.Generate(ctx, m.requestInput(input), opts...)
 }
 
 func (m *instructionModel) Stream(ctx context.Context, input []*schema.Message, opts ...model.Option) (*schema.StreamReader[*schema.Message], error) {
-	return m.ToolCallingChatModel.Stream(ctx, m.userInput(input), opts...)
+	return m.ToolCallingChatModel.Stream(ctx, m.requestInput(input), opts...)
 }
 
-// 只转换发往协议适配器的副本。只有开头的系统指令可加会话标记，
+// 只转换发往协议适配器的副本。只有开头的系统指令可用 developer 角色或加会话标记，
 // 历史中的其他系统文本原位降为普通输入，不能提升为本轮指令。
-func (m *instructionModel) userInput(input []*schema.Message) []*schema.Message {
+func (m *instructionModel) requestInput(input []*schema.Message) []*schema.Message {
 	var out []*schema.Message
 	for i, msg := range input {
 		if msg == nil || msg.Role != schema.System {
@@ -65,11 +75,11 @@ func (m *instructionModel) userInput(input []*schema.Message) []*schema.Message 
 		if strings.TrimSpace(msg.Content) == "" {
 			continue
 		}
-		text := msg.Content
+		role, text := schema.User, msg.Content
 		if len(out) == 0 {
-			text = m.prefix + text
+			role, text = m.firstRole, m.prefix+text
 		}
-		out = append(out, schema.UserMessage(text))
+		out = append(out, &schema.Message{Role: role, Content: text})
 	}
 	if out == nil {
 		return input

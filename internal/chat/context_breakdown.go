@@ -96,7 +96,7 @@ func addMessageTokens(b *store.ContextBreakdown, m *schema.Message) {
 		}
 	}
 	switch m.Role {
-	case schema.System:
+	case schema.System, provider.RoleDeveloper:
 		b.System += text
 	case schema.User:
 		b.User += text

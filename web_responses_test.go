@@ -50,7 +50,7 @@ func TestWebResponsesOptionsRoundTrip(t *testing.T) {
 				t.Fatalf("create: %+v %v", p, err)
 			}
 			modes := []string{config.InstructionNative, config.InstructionCompat}
-			if config.IsResponsesProtocol(protocol) {
+			if config.SupportsDeveloperInstructions(protocol) {
 				modes = append(modes, config.InstructionDeveloper)
 			}
 			for _, mode := range modes {

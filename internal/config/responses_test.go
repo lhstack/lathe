@@ -8,7 +8,7 @@ func TestInstructionModeSurvivesEveryProviderProtocol(t *testing.T) {
 			got, err := (ResponsesOptions{
 				Transport: TransportWS, CacheTTL: "12h", Diagnostics: true, InstructionMode: mode,
 			}).ForProtocol(protocol)
-			if mode == InstructionDeveloper && !IsResponsesProtocol(protocol) {
+			if mode == InstructionDeveloper && protocol != ProtocolOpenAIChat && !IsResponsesProtocol(protocol) {
 				if err == nil {
 					t.Errorf("%s should not accept developer", protocol)
 				}
@@ -28,6 +28,9 @@ func TestInstructionModeSurvivesEveryProviderProtocol(t *testing.T) {
 				t.Errorf("non-Responses options were not normalized: %+v", got)
 			}
 		}
+	}
+	if !SupportsDeveloperInstructions("") || IsResponsesProtocol(ProtocolOpenAIChat) || SupportsDeveloperInstructions("unknown") {
+		t.Fatal("developer capability must not change Chat's protocol classification")
 	}
 	if _, err := (ResponsesOptions{InstructionMode: "guess"}).ForProtocol(ProtocolGemini); err == nil {
 		t.Fatal("invalid instruction mode was accepted")

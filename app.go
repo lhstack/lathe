@@ -266,6 +266,10 @@ func (a *App) CreateProviderWithOptions(name, baseURL, apiKey, modelName, protoc
 	}
 	protocol = config.Protocol(protocol)
 	isMock := name == provider.MockProviderName
+	if isMock && protocol == config.ProtocolOpenAIChat && opts.InstructionMode == "" {
+		// 一键添加的离线 Mock 不走 Chat Completions 网关。
+		opts.InstructionMode = config.InstructionNative
+	}
 	if baseURL == "" {
 		switch protocol {
 		case config.ProtocolGemini:
@@ -355,8 +359,8 @@ func (a *App) UpdateProvider(providerID, name, baseURL, apiKey, protocol string)
 	if err != nil {
 		return err
 	}
-	// 旧绑定不能指定指令模式。切换到非 Responses 协议时不要带入其不支持的角色。
-	if p.Responses.InstructionMode == config.InstructionDeveloper && !config.IsResponsesProtocol(protocol) {
+	// 旧绑定不能指定指令模式。仅在目标协议不支持 Developer 时重置。
+	if p.Responses.InstructionMode == config.InstructionDeveloper && !config.SupportsDeveloperInstructions(protocol) {
 		p.Responses.InstructionMode = config.InstructionNative
 	}
 	return a.UpdateProviderWithOptions(providerID, name, baseURL, apiKey, protocol, p.Responses)
