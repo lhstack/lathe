@@ -23,6 +23,7 @@ import (
 
 	"lathe/internal/agent"
 	"lathe/internal/attachments"
+	"lathe/internal/cli"
 	"lathe/internal/config"
 	"lathe/internal/events"
 	"lathe/internal/fileops"
@@ -71,6 +72,7 @@ type Service struct {
 	controlProgress  map[string]*controlProgress // 仅本轮存活，不进入会话或公共事件。
 	draftLocks       sync.Map                    // sessionID -> *sync.Mutex, serializes draft file replacement and cleanup
 	cacheComparisons provider.CacheComparisons
+	responseSockets  provider.ResponseSockets
 	promptSnapshots  promptSnapshotCache
 	store            *store.Store
 	emitter          Emitter
@@ -124,11 +126,14 @@ type runningSession struct {
 	// 最后一次模型输出和引导入队在同一把锁下交接。
 	sealed bool
 	// 在占用执行槽时固定本轮授权，不能用会话的下一轮偏好代替。非对话操作没有引导目标。
-	target   events.SteeringTarget
-	done     chan struct{}
-	deleting bool
-	searches *searchTurn
-	cancel   context.CancelFunc
+	target       events.SteeringTarget
+	done         chan struct{}
+	deleting     bool
+	searches     *searchTurn
+	codexSteer   chan struct{}
+	codexCancels cli.CodexCancels
+	codexCards   map[string]events.CodexControl // 仅当前执行中的原生卡片，受 s.mu 保护
+	cancel       context.CancelFunc
 	// cancels 记录本轮正在执行的工具调用，供界面按 callID 单独取消。
 	//
 	// 跟着回合走而不是放在 Service 全局：回合结束后旧 callID 必须立即失效，
@@ -229,6 +234,7 @@ func (s *Service) Close() {
 		case <-timeout.Done():
 		}
 	}
+	s.responseSockets.Close()
 	s.promptSnapshots.clear()
 	if s.subagents != nil {
 		s.subagents.StopAll()
@@ -397,6 +403,7 @@ func (s *Service) DeleteSession(ctx context.Context, sessionID string) error {
 	s.approver.forgetSession(sessionID)
 	s.asker.forgetSession(sessionID)
 	s.clearTodos(sessionID)
+	s.responseSockets.Drop(sessionID)
 	s.promptSnapshots.drop(sessionID)
 	// 快照跟着会话走：删了会话就该忘了它看过哪些文件，
 	// 否则会话 ID 被复用时旧 tag 会神奇地对上。
@@ -549,6 +556,7 @@ func (s *Service) DeleteMessage(ctx context.Context, sessionID, messageID string
 		return fmt.Errorf("要删除的消息已不存在，刷新后重试")
 	}
 	s.pruneSubagentRuns(context.WithoutCancel(ctx), sessionID)
+	s.responseSockets.Drop(sessionID)
 	s.promptSnapshots.drop(sessionID)
 	return nil
 }
@@ -574,6 +582,7 @@ func (s *Service) ClearMessages(ctx context.Context, sessionID string) error {
 		return err
 	}
 	s.clearTodos(sessionID)
+	s.responseSockets.Drop(sessionID)
 	s.promptSnapshots.drop(sessionID)
 	s.clearRetries(sessionID)
 	s.clearTaskRuns(sessionID)
@@ -879,6 +888,7 @@ func (s *Service) providerProtocol(ctx context.Context, providerID string) (stri
 
 // CompactResult 是一次手动压缩的结果。
 type CompactResult struct {
+	Native bool `json:"native,omitempty"`
 	// SummarizedUntil 是压缩后的摘要边界，此前的消息不再回放原文。
 	SummarizedUntil int64 `json:"summarizedUntil"`
 	// SummaryRunes 是摘要的字符数，供界面提示工作量。
@@ -922,6 +932,13 @@ func (s *Service) Compact(ctx context.Context, sessionID string) (CompactResult,
 	s.clearRetries(sessionID)
 	// 手动压缩没有 agent:user，切走后侧栏靠这份快照感知开始；结束由 finishRun 交接。
 	s.emitQueue(sessionID, false)
+	p, err := s.store.GetProvider(runCtx, session.ProviderID)
+	if err != nil {
+		return CompactResult{}, err
+	}
+	if p.Protocol == config.ProtocolCodexCLI {
+		return s.compactCodex(runCtx, session)
+	}
 
 	before, err := s.store.LoadSummary(runCtx, sessionID)
 	if err != nil {
@@ -986,6 +1003,7 @@ func (s *Service) compactHistory(runCtx context.Context, session store.Session, 
 
 	// 完整回合压缩后只剩摘要，旧回复的用量锚点不再有效。
 	usage.context = int64(agent.EstimateMessageTokens(schema.SystemMessage(summary)))
+	s.responseSockets.Drop(sessionID)
 	s.promptSnapshots.drop(sessionID)
 	s.saveBreakdown(runCtx, sessionID, store.ContextBreakdown{System: int(usage.context), SnapshotUsed: usage.context, Source: "summary"})
 	s.publishUsage(context.WithoutCancel(runCtx), sessionID, *usage)
@@ -1003,16 +1021,24 @@ func (s *Service) resetContextUsage(ctx context.Context, sessionID string) {
 
 // publishUsage 只在请求边界写入水位；流式临时值不写库，也不计入累计用量。
 func (s *Service) publishUsage(ctx context.Context, sessionID string, usage turnUsage) {
-	if err := s.store.SetSessionContextUsed(ctx, sessionID, int(usage.context)); err != nil {
-		s.emitError(sessionID, err)
-		return
+	if usage.native == nil {
+		if err := s.store.SetSessionContextUsed(ctx, sessionID, int(usage.context)); err != nil {
+			s.emitError(sessionID, err)
+			return
+		}
 	}
 	totals, err := s.store.UsageTotals(ctx, sessionID)
 	if err != nil {
 		s.emitError(sessionID, err)
 		return
 	}
+	var window, reasoning int64
+	if usage.native != nil {
+		window = usage.native.binding.Window
+		reasoning = usage.native.binding.Reasoning
+	}
 	s.emitter.Emit(events.NameAgentUsage, events.Usage{
+		TotalCachedTokens: totals.CachedTokens, ModelContextWindow: window, ReasoningTokens: reasoning,
 		SessionID:                sessionID,
 		PromptTokens:             usage.prompt,
 		CompletionTokens:         usage.completion,
@@ -2023,6 +2049,7 @@ func (s *Service) RegenerateWithOptions(ctx context.Context, sessionID string, o
 		return err
 	}
 
+	s.responseSockets.Drop(sessionID)
 	s.promptSnapshots.drop(sessionID)
 	s.invalidateTaskOrigin(sessionID, question.ID)
 	s.setActiveInput(question)
@@ -2066,13 +2093,30 @@ func deriveTitle(content string) string {
 
 // Stop 取消会话中正在执行的回合，并让它记成「用户主动停止」。
 func (s *Service) Stop(sessionID string) error {
+	return s.stop(sessionID, "", "")
+}
+
+// StopCodexTurn 在标记停止的同一临界区核对回合和卡片；重做也会换 Codex turn ID。
+func (s *Service) StopCodexTurn(sessionID, turnID, callID string) error {
+	if turnID == "" || callID == "" {
+		return errors.New("缺少 Codex 回合或调用标识，未停止本轮")
+	}
+	return s.stop(sessionID, turnID, callID)
+}
+
+func (s *Service) stop(sessionID, turnID, callID string) error {
 	// 与恢复、注册提问共用同一锁顺序。显式停止立即丢弃快照；正常退出则保留。
 	if s.asker != nil {
 		s.asker.mu.Lock()
 		defer s.asker.mu.Unlock()
 	}
 	s.mu.Lock()
-	busy := s.sessions[sessionID] != nil
+	run := s.sessions[sessionID]
+	if turnID != "" && (run == nil || run.codexCards[callID] != (events.CodexControl{TurnID: turnID, Action: events.CodexStopTurn})) {
+		s.mu.Unlock()
+		return errors.New("这次 Codex 调用已结束或状态已变化，未停止当前回合")
+	}
+	busy := run != nil
 	cancel := s.markStoppedLocked(sessionID)
 	s.mu.Unlock()
 	if cancel != nil {
@@ -2100,20 +2144,32 @@ func (s *Service) Stop(sessionID string) error {
 
 // CancelTool 单独取消本次回合里的一次工具调用，回合本身继续。
 //
-// 工具会收到自己的可取消 context，并在结束时把 agent.CancelledOutput
-// 作为结果回传给模型；模型据此调整策略而不是重试同一个调用。
+// Lathe 工具取消自己的 context；Codex 命令由所属回合的协议循环核对并终止。
 func (s *Service) CancelTool(sessionID, callID string) error {
-	callID = strings.TrimSpace(callID)
+	// 原生标识必须逐字匹配；不能把另一个（含首尾空白的）ID 规范化到活动命令。
+	if trimmed := strings.TrimSpace(callID); !strings.HasPrefix(trimmed, "codex:") {
+		callID = trimmed
+	}
 	if callID == "" {
 		return errors.New("这次工具调用缺少标识，无法单独取消")
 	}
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	entry := s.sessions[sessionID]
 	if entry == nil || entry.ended || entry.finalizing || entry.stopped {
+		s.mu.Unlock()
 		return errors.New("本轮对话已经结束或正在停止，这次工具调用不需要再取消")
 	}
+	if strings.HasPrefix(callID, "codex:") {
+		control := entry.codexCards[callID]
+		cancels, done := entry.codexCancels, entry.done
+		s.mu.Unlock()
+		if control.Action != events.CodexCancel || cancels == nil {
+			return errors.New("这次 Codex 命令已结束、正在取消或不支持单独取消")
+		}
+		return cancels.Cancel(callID, done)
+	}
+	defer s.mu.Unlock()
 	if entry.cancels == nil || !entry.cancels.Cancel(callID) {
 		return errors.New("这次工具调用已经结束，无法取消")
 	}
@@ -2174,6 +2230,9 @@ func (s *Service) run(
 			}
 		} else {
 			last = message
+		}
+		if usage.native != nil {
+			runErr = errors.Join(runErr, usage.native.finish(&usage, stopped || runErr != nil))
 		}
 		if last.ID == "" && stopped {
 			last = s.markLastAssistantStopped(finalizeCtx, sessionID)
@@ -2323,7 +2382,7 @@ func (s *Service) run(
 		s.emitError(sessionID, configErr)
 	}
 
-	if opts.tools() != 0 {
+	if opts.tools() != 0 || prepared.creds.Protocol == config.ProtocolCodexCLI {
 		searches = &searchTurn{sessionID: sessionID, userSeq: userSeq, emitter: s.emitter}
 		steering.searches = searches
 		s.mu.Lock()
@@ -2336,6 +2395,16 @@ func (s *Service) run(
 	}
 	usage.video = &prepared.videoUsage
 	usage.breakdown = &prepared.breakdown
+	if prepared.creds.Protocol == config.ProtocolCodexCLI {
+		markCodexInputs(history, 1)
+		native, err := s.bindCodex(ctx, session, input, workDir, policy, prepared, searches, steering)
+		if err != nil {
+			runErr = err
+			return
+		}
+		usage.native = native
+		steering.native = true
+	}
 	a, err := s.buildAgent(ctx, session, reasoning, workDir, mcpConnections, policy, input, prepared, searches, steering)
 	if err != nil {
 		runErr = err
@@ -2363,6 +2432,7 @@ func (s *Service) run(
 					prefix := store.SummaryPrefix{TurnSeq: userSeq, PendingSeq: max(userSeq, steering.batchStartSeq), ToolSeq: usage.lastToolSeq}
 					state, err := s.store.MarkAutoSummary(ctx, sessionID, commit.text, prefix)
 					if err == nil {
+						s.responseSockets.Drop(sessionID)
 						s.logContextRange(sessionID, "commit", "auto", state)
 					}
 					commit.reply <- err
@@ -2399,7 +2469,7 @@ func (s *Service) run(
 			return
 		}
 		// 最终回复也可能触发自动压缩，先完成并落库，再读取压缩期间提交的引导。
-		if usage.compactAfterReply {
+		if usage.native == nil && usage.compactAfterReply {
 			usage.compactAfterReply = false
 			_, compactionErr = s.compactHistory(ctx, session, reasoning, false, &usage)
 			if compactionErr != nil {
@@ -2424,6 +2494,9 @@ func (s *Service) run(
 			return
 		}
 		history = append(prior, inputs...)
+		if usage.native != nil {
+			markCodexInputs(history, len(inputs))
+		}
 		iterationCtx = agent.WithPendingInputs(ctx, len(inputs))
 	}
 }
@@ -2668,9 +2741,13 @@ func (t *assistantTurn) discardPreview() {
 func (s *Service) emitAssistantDelta(sessionID string, userSeq int64, turn *assistantTurn, usage *turnUsage, chunk *schema.Message) {
 	turn.output.Add(chunk.Content)
 	turn.output.Add(chunk.ReasoningContent)
+	used := usage.context + int64(turn.output.Tokens())
+	if usage.native != nil {
+		used = usage.native.contextUsed.Load()
+	}
 	s.publishDelta(events.Delta{
 		SessionID: sessionID, UserSeq: userSeq, Content: chunk.Content, Reasoning: chunk.ReasoningContent,
-		ContextUsed: usage.context + int64(turn.output.Tokens()),
+		ContextUsed: used,
 	})
 }
 
@@ -2826,6 +2903,9 @@ func (s *Service) flushAssistant(
 	// 同一回合的多次模型调用各落一行，写总和会让同一批 token 被重复计入。
 	promptTokens, completionTokens, cachedTokens := usage.takePending()
 	anchor, estimatedReply := agent.ContextTokenUsage(merged)
+	if usage.native != nil {
+		anchor = int(usage.native.contextUsed.Load())
+	}
 	stored, err := s.store.AppendMessage(ctx, provider.WithResponseUsage(store.Message{
 		ID:               uuid.NewString(),
 		SessionID:        sessionID,
@@ -2850,6 +2930,11 @@ func (s *Service) flushAssistant(
 	turn.last = stored
 	turn.chunks = nil
 	turn.output = agent.TextCounter{}
+	if usage.native != nil {
+		// The thread observer already settled costs, even when no assistant row exists.
+		usage.context = usage.native.contextUsed.Load()
+		return stored, nil
+	}
 	beforeReply := usage.context
 	source := "estimated"
 	if anchor > 0 && !stopped {
@@ -2877,6 +2962,7 @@ func (s *Service) flushAssistant(
 
 // turnUsage 汇总本轮模型回报的 token 用量。
 type turnUsage struct {
+	native     *codexProgress
 	breakdown  *atomic.Pointer[store.ContextBreakdown]
 	video      *sync.Map
 	prompt     int64
@@ -2894,7 +2980,7 @@ type turnUsage struct {
 
 // collect 累加一条回复的用量；未回报时不做任何改动。
 func (u *turnUsage) collect(meta *schema.ResponseMeta) {
-	if meta == nil || meta.Usage == nil {
+	if u.native != nil || meta == nil || meta.Usage == nil {
 		return
 	}
 	u.prompt += int64(meta.Usage.PromptTokens)
@@ -3160,6 +3246,7 @@ func (s *Service) ShellCatalog(ctx context.Context) (shell.Catalog, error) {
 func (s *Service) buildAgent(ctx context.Context, session store.Session, reasoning, workDir string, mcpConnections []*mcpConnection, policy extensionPolicy, input store.Message, prepared *turnModel, searches *searchTurn, steering *steeringDelivery) (adk.Agent, error) {
 	userSeq := input.Seq
 	creds, model := prepared.creds, prepared.model
+	native := creds.Protocol == config.ProtocolCodexCLI
 	// 对话与摘要都只重试失败的模型请求，不重跑整个回合或压缩流程。
 	settings, err := s.store.LoadSettings(ctx)
 	if err != nil {
@@ -3187,34 +3274,41 @@ func (s *Service) buildAgent(ctx context.Context, session store.Session, reasoni
 	// shell 只读一次并同时传给前台与后台：两处各读一次会在
 	// 「读完之后设置被改」的窗口里拿到不同的值，而模型只看见一份描述。
 	shellID := s.commandShell(ctx)
-	todos, err := s.sessionTodoList(ctx, session.ID)
-	if err != nil {
-		return nil, err
+	var agentTools []agent.Tool
+	if !native {
+		todos, err := s.sessionTodoList(ctx, session.ID)
+		if err != nil {
+			return nil, err
+		}
+		agentTools = tools.Builtin(tools.BuiltinOptions{
+			WorkDir:             workDir,
+			ShellID:             shellID,
+			Todos:               todos,
+			Snapshots:           s.snapshots,
+			SessionID:           session.ID,
+			OnTodosChanged:      func(items []tools.TodoItem) { s.emitTodos(session.ID, items) },
+			TurnSeq:             userSeq,
+			OnCommandDiagnostic: s.logCommandDiagnostic,
+		})
 	}
-	agentTools := tools.Builtin(tools.BuiltinOptions{
-		WorkDir:             workDir,
-		ShellID:             shellID,
-		Todos:               todos,
-		Snapshots:           s.snapshots,
-		SessionID:           session.ID,
-		OnTodosChanged:      func(items []tools.TodoItem) { s.emitTodos(session.ID, items) },
-		TurnSeq:             userSeq,
-		OnCommandDiagnostic: s.logCommandDiagnostic,
-	})
 	prefs, err := s.sessionPreferences(ctx, session.ID)
 	if err != nil {
 		return nil, err
 	}
 
-	skillList, skillErrs := s.loadSkills(workDir, policy)
-	if len(skillErrs) > 0 {
-		// 坏技能只跳过它自己，但必须让用户看见，不能静静失效。
-		for _, skillErr := range skillErrs {
-			s.emitError(session.ID, skillErr)
+	var skillList []skills.Skill
+	if !native {
+		var skillErrs []error
+		skillList, skillErrs = s.loadSkills(workDir, policy)
+		if len(skillErrs) > 0 {
+			// 坏技能只跳过它自己，但必须让用户看见，不能静静失效。
+			for _, skillErr := range skillErrs {
+				s.emitError(session.ID, skillErr)
+			}
 		}
-	}
-	if len(skillList) > 0 {
-		agentTools = append(agentTools, skills.Tool(skillList))
+		if len(skillList) > 0 {
+			agentTools = append(agentTools, skills.Tool(skillList))
+		}
 	}
 	sections, err := s.chatInstructions(ctx, session.ID, workDir, prefs, skillList, input.Role == store.RoleTask, creds)
 	if err != nil {
@@ -3230,7 +3324,9 @@ func (s *Service) buildAgent(ctx context.Context, session store.Session, reasoni
 	steering.extraPromptTokens = extraPromptTokens
 	// 管理端工具：让模型自己增删改 MCP 配置与技能包（含整块导入）。
 	// 它们改的是用户环境里的配置，因此全部按 PolicyWrite 走审批。
-	agentTools = append(agentTools, s.managementTools(ctx, session.ID, policy, skillList)...)
+	if !native {
+		agentTools = append(agentTools, s.managementTools(ctx, session.ID, policy, skillList)...)
+	}
 
 	// 后台命令：与 bash 共用审批档位与同一个 shell，但不阻塞本轮对话。
 	target := s.taskTargetFor(session.ID, input.ID)
@@ -3256,8 +3352,13 @@ func (s *Service) buildAgent(ctx context.Context, session store.Session, reasoni
 	mediaOptions := media.Options{Loader: loader, Workspace: workspaceReader{workDir: workDir}}
 	steering.files = &turnAttachments{files: s.files, items: input.Attachments}
 	mediaOptions.Attachments = steering.files
-	agentTools = enabledSystemTools(agentTools, prefs)
-	agentTools = append(agentTools, modelMediaTools(creds, model.Capabilities, mediaOptions, &prepared.videoUsage)...)
+	if !native {
+		agentTools = enabledSystemTools(agentTools, prefs)
+		agentTools = append(agentTools, modelMediaTools(creds, model.Capabilities, mediaOptions, &prepared.videoUsage)...)
+	} else if config.HasCapability(model.Capabilities, config.CapabilityAudio) {
+		// Codex handles images itself; expose only the requested audio reader.
+		agentTools = append(agentTools, modelMediaTools(creds, config.CapabilityAudio, mediaOptions, nil)...)
+	}
 	if input.Role == "user" {
 		generated, err := s.generationTools(ctx, session.ID, workDir, steering.files)
 		if err != nil {
@@ -3270,9 +3371,9 @@ func (s *Service) buildAgent(ctx context.Context, session store.Session, reasoni
 		agentTools = append(agentTools, connection.registry.FilteredAgentTools(ctx, enabled)...)
 	}
 	var summaryTrace requestTrace
-	return agent.Build(ctx, agent.Options{
+	options := agent.Options{
+		NativeContext:     native,
 		Model:             chatModel,
-		SummaryModel:      s.summaryModel(session, reasoning, settings, false, &summaryTrace),
 		Instruction:       instruction,
 		ExtraPromptTokens: extraPromptTokens,
 		MaxIterations:     settings.MaxIterations,
@@ -3300,7 +3401,7 @@ func (s *Service) buildAgent(ctx context.Context, session store.Session, reasoni
 		// 模态内容只在本轮请求前注入，不落库、不回放。
 		PendingMedia: loader.Peek,
 		Middlewares: []adk.ChatModelAgentMiddleware{
-			&taskDelivery{service: s, sessionID: session.ID, limit: contextTokens, pending: loader.Peek, extraPromptTokens: extraPromptTokens},
+			&taskDelivery{service: s, sessionID: session.ID, limit: contextTokens, pending: loader.Peek, extraPromptTokens: extraPromptTokens, native: native},
 			steering,
 			media.NewInjectionHandler(loader),
 		},
@@ -3325,7 +3426,11 @@ func (s *Service) buildAgent(ctx context.Context, session store.Session, reasoni
 			}
 			s.emitToolEnd(callbackCtx, session.ID, userSeq, call)
 		},
-	})
+	}
+	if !native {
+		options.SummaryModel = s.summaryModel(session, reasoning, settings, false, &summaryTrace)
+	}
+	return agent.Build(ctx, options)
 }
 
 // 普通会话与调试共用协议限制。只有普通会话会把视频子请求的用量随工具消息落库。
@@ -3358,7 +3463,7 @@ func narrowCapabilities(protocol, capabilities string) []string {
 	}
 	out := make([]string, 0, len(supported))
 	for _, name := range supported {
-		if name == config.CapabilityVideo || name == config.CapabilityAudio {
+		if name == config.CapabilityVideo || (name == config.CapabilityAudio && protocol != config.ProtocolCodexCLI) {
 			continue
 		}
 		out = append(out, name)
@@ -3439,7 +3544,18 @@ func (s *Service) turnAttachments(ctx context.Context, sessionID string, userSeq
 // turnAttachments 是一次对话轮次里可供 read_* 工具读取的附件集合。
 type turnAttachments struct {
 	files *attachments.Store
+	mu    sync.RWMutex
 	items []store.Attachment
+}
+
+// Codex can deliver steering independently of the ADK tool worker.
+func (t *turnAttachments) add(items []store.Attachment) {
+	if len(items) == 0 {
+		return
+	}
+	t.mu.Lock()
+	t.items = append(t.items, items...)
+	t.mu.Unlock()
 }
 
 // AttachmentByPath 按消息里列出的路径查附件。
@@ -3451,6 +3567,8 @@ func (t *turnAttachments) AttachmentByPath(want string) (store.Attachment, bool)
 	if want == "" {
 		return store.Attachment{}, false
 	}
+	t.mu.RLock()
+	defer t.mu.RUnlock()
 	for _, item := range t.items {
 		if item.Path == want || item.WorkspacePath == want {
 			return item, true
@@ -3558,10 +3676,22 @@ func (s *Service) credentials(ctx context.Context, providerID, modelID, reasonin
 		return provider.Credentials{}, store.Model{}, fmt.Errorf(
 			"模型%s不属于供应商%s，请重新选择模型", quoteValue(modelID), quoteValue(providerID))
 	}
-	if config.IsCLI(p.Protocol) && !config.DesktopCLI {
-		return provider.Credentials{}, store.Model{}, errors.New("本地 CLI 仅支持桌面端，请更换模型")
+	creds := provider.FromStore(p, m, reasoning)
+	if config.IsCLI(p.Protocol) {
+		settings, err := s.store.LoadSettings(ctx)
+		if err != nil {
+			return provider.Credentials{}, store.Model{}, fmt.Errorf("读取命令 Shell 设置失败：%w", err)
+		}
+		creds.CommandShell = settings.CommandShell
+		creds.CLIDataDir = s.cfg.DataDir
+		if id := p.Responses.CodexAccountID; id != "" {
+			creds.CodexProfile, err = cli.ResolveCodexProfile(ctx, s.store, s.cfg.DataDir, id)
+			if err != nil {
+				return provider.Credentials{}, store.Model{}, err
+			}
+		}
 	}
-	return provider.FromStore(p, m, reasoning), m, nil
+	return creds, m, nil
 }
 
 // verifySelection 校验模型归属及本次显式指定的推理档位。
@@ -3745,8 +3875,9 @@ type RuntimeInfo struct {
 	SystemTools   []string                 `json:"systemTools"`
 	PolishModelID string                   `json:"polishModelId"`
 	// ContextTokens 是有效窗口；CompactionThreshold 是达到 95% 的触发点。
-	ContextTokens       int `json:"contextTokens"`
-	CompactionThreshold int `json:"compactionThreshold"`
+	ContextTokens       int   `json:"contextTokens"`
+	ReasoningTokens     int64 `json:"reasoningTokens,omitempty"`
+	CompactionThreshold int   `json:"compactionThreshold"`
 }
 
 // RuntimeInfo 返回当前生效的运行期参数，供界面展示。
@@ -3771,21 +3902,51 @@ func (s *Service) RuntimeInfo(ctx context.Context, sessionID string) (RuntimeInf
 		WorkDirSource: source,
 		ContextTokens: effectiveContextTokens(settings.ContextTokens, 0),
 	}
-	// 未显式设置阈值时，回落到会话模型的上下文窗口。
-	// 这一段不能放在 AGENTS.md 检查后面：规则文件缺失时阈值会白白显示为 0。
-	if settings.ContextTokens == 0 && sessionID != "" {
+	// Native Codex owns its window and auto-compaction policy. A configured
+	// Lathe threshold must not be displayed as the server's context limit.
+	native := false
+	if sessionID != "" {
 		session, err := s.store.GetSession(ctx, sessionID)
 		if err != nil {
 			return RuntimeInfo{}, err
 		}
+		if session.ProviderID != "" {
+			p, err := s.store.GetProvider(ctx, session.ProviderID)
+			if err != nil && !errors.Is(err, store.ErrNotFound) {
+				return RuntimeInfo{}, err
+			}
+			native = p.Protocol == config.ProtocolCodexCLI
+		}
 		model, err := s.store.GetModel(ctx, session.ModelID)
 		if err == nil {
-			info.ContextTokens = effectiveContextTokens(settings.ContextTokens, model.ContextWindow)
+			if native {
+				info.ContextTokens = model.ContextWindow
+				input, err := s.store.CodexInput(ctx, sessionID)
+				if err != nil {
+					return RuntimeInfo{}, err
+				}
+				if input.ID != "" {
+					b, err := s.store.CodexCheckpoint(ctx, input, false)
+					if err != nil {
+						return RuntimeInfo{}, err
+					}
+					if b.ModelID == model.ID {
+						info.ReasoningTokens = b.Reasoning
+						if b.Window > 0 {
+							info.ContextTokens = int(b.Window)
+						}
+					}
+				}
+			} else {
+				info.ContextTokens = effectiveContextTokens(settings.ContextTokens, model.ContextWindow)
+			}
 		} else if !errors.Is(err, store.ErrNotFound) {
 			return RuntimeInfo{}, err
 		}
 	}
-	info.CompactionThreshold = agent.CompactionThreshold(info.ContextTokens)
+	if !native {
+		info.CompactionThreshold = agent.CompactionThreshold(info.ContextTokens)
+	}
 
 	info.Preferences, err = s.sessionPreferences(ctx, sessionID)
 	if err != nil {
@@ -3795,7 +3956,9 @@ func (s *Service) RuntimeInfo(ctx context.Context, sessionID string) (RuntimeInf
 	if err != nil {
 		return RuntimeInfo{}, err
 	}
-	info.SystemTools = slices.Clone(configurableTools)
+	if !native {
+		info.SystemTools = slices.Clone(configurableTools)
+	}
 	rows, rules, err := s.resolveRules(info.Preferences, workDir)
 	if err != nil {
 		return RuntimeInfo{}, err
@@ -3902,7 +4065,11 @@ func (s *Service) replayMessages(ctx context.Context, sessionID string, summary 
 func (s *Service) toSchemaMessage(msg store.Message) (*schema.Message, error) {
 	switch schema.RoleType(msg.Role) {
 	case schema.User, store.RoleSteer:
-		return schema.UserMessage(withAttachmentList(msg.Content, msg.Attachments)), nil
+		m := schema.UserMessage(withAttachmentList(msg.Content, msg.Attachments))
+		if len(msg.Attachments) > 0 {
+			m.Extra = map[string]any{"lathe.nativeAttachments": attachmentList(msg.Content, msg.Attachments, true)}
+		}
+		return m, nil
 	case store.RoleTask, store.RoleTaskResult:
 		content, err := taskInput(msg)
 		if err != nil {
@@ -3934,6 +4101,10 @@ func (s *Service) toSchemaMessage(msg store.Message) (*schema.Message, error) {
 // 只写元数据：文件名、MIME、大小、路径，以及可调用的工具名。
 // 回放只从元数据还原路径，绝不内联附件内容或为旧消息虚构工作区路径。
 func withAttachmentList(content string, items []store.Attachment) string {
+	return attachmentList(content, items, false)
+}
+
+func attachmentList(content string, items []store.Attachment, native bool) string {
 	if len(items) == 0 {
 		return content
 	}
@@ -3943,7 +4114,11 @@ func withAttachmentList(content string, items []store.Attachment) string {
 	if strings.TrimSpace(content) != "" {
 		b.WriteString("\n\n")
 	}
-	b.WriteString("附件（普通文件仅提供元数据，文本可用 read 读取；.lathe/attachments/ 下的路径相对会话工作目录，后续轮次可复用；图片、音频和视频按当前模型能力用对应工具读取）：\n")
+	if native {
+		b.WriteString("附件（路径相对会话工作目录；用原生文件工具读取文本、用 view_image 查看图片；仅在已提供 read_audio 时按需收听音频）：\n")
+	} else {
+		b.WriteString("附件（普通文件仅提供元数据，文本可用 read 读取；.lathe/attachments/ 下的路径相对会话工作目录，后续轮次可复用；图片、音频和视频按当前模型能力用对应工具读取）：\n")
+	}
 	for _, item := range items {
 		name := item.Name
 		if strings.TrimSpace(name) == "" {
@@ -3951,6 +4126,9 @@ func withAttachmentList(content string, items []store.Attachment) string {
 		}
 		fmt.Fprintf(&b, "- %s（%s，%s）", name, item.MimeType, humanSize(item.Bytes))
 		tool := toolNameForMime(item.MimeType)
+		if native {
+			tool = ""
+		}
 		if item.WorkspacePath != "" {
 			fmt.Fprintf(&b, "，path=%s", item.WorkspacePath)
 			if tool != "" {

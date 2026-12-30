@@ -21,6 +21,8 @@ import (
 
 // Options 是装配 Agent 所需的参数。
 type Options struct {
+	// NativeContext leaves context budgeting and compaction to a persistent agent runtime.
+	NativeContext bool
 	// Model 是支持工具调用的聊天模型。
 	Model model.ToolCallingChatModel
 	// SummaryModel 用于生成历史摘要，通常与 Model 相同。
@@ -255,21 +257,23 @@ func Build(ctx context.Context, opts Options) (adk.Agent, error) {
 	if err != nil {
 		return nil, err
 	}
-	// 自动压缩还要拼回待发问题和媒体，不能在 Eino 生成候选摘要时提前持久化。
-	candidate := opts
-	candidate.OnSummarized = nil
-	summarizeHandler, err := newSummarizeHandler(ctx, candidate, true)
-	if err != nil {
-		return nil, err
-	}
-
-	// 先估算并压缩，再将原始媒体注入主模型请求。
 	handlers := make([]adk.ChatModelAgentMiddleware, 0, len(opts.Middlewares)+1)
-	summarizeHandler, err = automaticSummary(summarizeHandler, opts)
-	if err != nil {
-		return nil, err
+	if !opts.NativeContext {
+		// 自动压缩还要拼回待发问题和媒体，不能在 Eino 生成候选摘要时提前持久化。
+		candidate := opts
+		candidate.OnSummarized = nil
+		summarizeHandler, err := newSummarizeHandler(ctx, candidate, true)
+		if err != nil {
+			return nil, err
+		}
+
+		// 先估算并压缩，再将原始媒体注入主模型请求。
+		summarizeHandler, err = automaticSummary(summarizeHandler, opts)
+		if err != nil {
+			return nil, err
+		}
+		handlers = append(handlers, summarizeHandler)
 	}
-	handlers = append(handlers, summarizeHandler)
 	handlers = append(handlers, opts.Middlewares...)
 
 	a, err := adk.NewChatModelAgent(ctx, &adk.ChatModelAgentConfig{

@@ -97,6 +97,12 @@
           createdAt: now - (400 - seq) * 60000,
         })
       }
+      if (new URLSearchParams(location.search).has('nativeCodex')) {
+        providers[0].protocol = 'codex-cli'
+        messages.at(-2).nativeItems = [{ sessionId: session.id, userSeq: messages.at(-2).seq,
+          callId: 'codex:fixture:cmd', index: 0, toolName: 'codex_command', arguments: '{"command":"fixture"}',
+          status: 'ok', content: 'fixture command output', durationMs: 12 }]
+      }
       if (new URLSearchParams(location.search).has('math')) {
         messages.at(-2).content = '用户 $x^2$，价格 $10 到 $20。'
         messages.at(-1).content = '行内 \\(x_1+1\\) 与 $a^2$\n\n$$\\frac{1}{2}$$\n\n\\[x^2+y^2\\]\n\n`$code$`\n\n```js\nconst s = "$no$"\n```\n\n$\\notARealCommand{}$'
@@ -138,6 +144,7 @@
         dataDir: '/tmp/lathe-e2e', workDir: '/workspace/e2e', workDirSource: 'session',
         agentsMDInjected: true, agentsMDPath: '/workspace/e2e/AGENTS.md', agentsMDRunes: 1840,
         contextTokens: 64000, compactionThreshold: 52000,
+        reasoningTokens: providers[0].protocol === 'codex-cli' ? 17 : undefined,
       }
       // 旧的 80 行窗口会从同批 bash、grep 的结果开始，漏掉提问和两次调用。
       function splitTurnHistory(sessionId, older) {
@@ -200,7 +207,10 @@
         PolishControlDraft: async req => Array.from({ length: 5 }, (_, i) => `主控候选${i + 1} ${req.text} ${req.extra}`.trim()),
         ControlChat: async ({ text }) => ({ text: `主控回答：${text}` }),
         ListProviders: async () => providers,
-        CLIStatus: async () => [],
+        CLIStatus: async () => ({ shell: 'sh (POSIX)', checkedAt: 0, clients: [], managers: [] }),
+        CLIInstallStatus: async () => ({ id: '', phase: '' }),
+        ListCodexAccounts: async () => [],
+        CheckCodexAccount: async () => ({ loggedIn: false, account: {} }),
         NativeToolRules: async () => [
           ...['openai-chat', 'openai-responses', 'anthropic', 'gemini'].map(protocol => ({ protocol, tools: ['web_search'] })),
           { protocol: 'deepseek-responses', models: ['deepseek-flash'], tools: ['web_search', 'read_url'] },

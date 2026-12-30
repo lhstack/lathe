@@ -2,6 +2,8 @@ import { expect, test, type Page } from '@playwright/test'
 
 const stop = (page: Page) => page.locator('.composer-actions .stop-btn').filter({ hasText: '停止' })
 const reply = (page: Page) => page.locator('.msg-assistant[data-turn="5"]')
+const controlCalls = (page: Page) => page.evaluate(() => window.__e2eCalls.filter(c =>
+  ['CancelToolCall', 'StopMessage', 'StopCodexTurn'].includes(c.method)))
 
 for (const transport of ['wails', 'web'] as const) {
   test.describe(`stop recovery ${transport}`, () => {
@@ -85,6 +87,187 @@ for (const transport of ['wails', 'web'] as const) {
       await expect(reply(page)).toContainText('继续并完成')
       await expect(group).toHaveText('2 次工具调用 · 1 个已取消')
       await expect(page.locator('.ask-inline')).toHaveCount(0)
+    })
+
+    test('Codex cancels only the selected native terminal and keeps the reply running', async ({ page }) => {
+      await page.goto(`${fixture}&nativeCodex`)
+      await expect(page.locator('.msg-assistant')).toHaveCount(4)
+      const turn = { sessionId: 'e2e-session', userSeq: 9 }
+      const target = { ...turn, callId: 'codex:native:cmd', index: 0, toolName: 'codex_command', status: 'running',
+        arguments: '{"command":"long fixture"}', codex: { turnId: 'native', action: 'cancel' } }
+      await page.evaluate(target => {
+        window.__e2eHandlers.CancelToolCall = async () => new Promise<void>(resolve =>
+          window.addEventListener('cancel-resolved', () => resolve(), { once: true }))
+        window.__e2eEmit('agent:user', { sessionId: target.sessionId, seq: 9, messageId: 'u9', content: '两条原生命令' })
+        window.__e2eEmit('agent:tool', target)
+        window.__e2eEmit('agent:tool', { ...target, callId: 'codex:native:peer', index: 1 })
+      }, target)
+      const group = reply(page).locator('.tool-group-head')
+      await group.click()
+      const cards = reply(page).locator('.tool-card')
+      const button = cards.first().locator('.tool-cancel')
+      await expect(button).toHaveText('取消')
+      await button.click()
+      await expect(button).toHaveText('正在取消')
+      await expect(button).toBeDisabled()
+      await expect(cards.nth(1).locator('.tool-cancel')).toBeEnabled()
+      await page.evaluate(target => window.__e2eEmit('agent:tool', {
+        ...target, codex: { ...target.codex, action: 'cancelling' }, content: 'partial output',
+      }), target)
+      await group.click()
+      await group.click()
+      await expect(button).toBeDisabled()
+      await expect(stop(page)).toBeVisible()
+      expect(await controlCalls(page)).toEqual([{ method: 'CancelToolCall', args: [turn.sessionId, target.callId] }])
+      await page.evaluate(target => {
+        window.__e2eEmit('agent:tool', { ...target, codex: undefined, status: 'cancelled', content: 'actual terminal output' })
+        window.dispatchEvent(new Event('cancel-resolved'))
+      }, target)
+      await expect(cards.first()).toContainText('已取消')
+      await expect(group).toContainText('1 个运行中 · 1 个已取消')
+      await cards.first().locator('.tool-head').click()
+      await expect(cards.first()).toContainText('actual terminal output')
+      await page.evaluate(({ target, turn }) => {
+        window.__e2eEmit('agent:tool', { ...target, index: 1, callId: 'codex:native:peer', status: 'ok', codex: undefined })
+        window.__e2eEmit('agent:done', { ...turn, messageId: 'a10', seq: 10, content: '模型继续完成', queueRevision: 3 })
+      }, { target, turn })
+      await expect(reply(page)).toContainText('模型继续完成')
+      await expect(group).toHaveText('2 次工具调用 · 1 个已取消')
+      await expect(stop(page)).toHaveCount(0)
+    })
+
+    test('Codex unsupported operations require explicit full-turn confirmation, never escalate a failed cancel', async ({ page }) => {
+      await page.goto(`${fixture}&nativeCodex`)
+      await expect(page.locator('.msg-assistant')).toHaveCount(4)
+      const turn = { sessionId: 'e2e-session', userSeq: 9 }
+      const cmd = { ...turn, index: 0, callId: 'codex:turn:cmd', toolName: 'codex_command', status: 'running' }
+      const codex = { turnId: 'turn', action: 'stopTurn' }
+      await page.evaluate(({ cmd, codex }) => {
+        window.__e2eHandlers.CancelToolCall = async () => {
+          window.__e2eEmit('agent:tool', { ...cmd, codex })
+          throw new Error('无法确认命令的活动终端')
+        }
+        window.__e2eHandlers.StopCodexTurn = async () => undefined
+        window.__e2eEmit('agent:user', { sessionId: cmd.sessionId, seq: 9, messageId: 'user', content: '原生操作' })
+        window.__e2eEmit('agent:tool', { ...cmd, codex: { ...codex, action: 'cancel' } })
+        window.__e2eEmit('agent:tool', { ...cmd, callId: 'codex:turn:patch', toolName: 'codex_patch', index: 1, codex })
+      }, { cmd, codex })
+      await reply(page).locator('.tool-group-head').click()
+      const buttons = reply(page).locator('.tool-stop-turn')
+      await expect(buttons).toHaveCount(1)
+      await reply(page).locator('.tool-cancel').click()
+      await expect(page.locator('.ant-message')).toContainText('取消失败')
+      await expect(buttons).toHaveCount(2)
+      await expect(reply(page).locator('.tool-card.cancelled')).toHaveCount(0)
+      expect(await controlCalls(page)).toEqual([{ method: 'CancelToolCall', args: [turn.sessionId, cmd.callId] }])
+      const dialog = page.getByRole('dialog')
+      await buttons.first().click()
+      await expect(dialog).toContainText('不能单独取消')
+      await dialog.getByRole('button', { name: '继续执行' }).click()
+      await expect(dialog).toHaveCount(0)
+      await buttons.last().click()
+      await expect(dialog).toContainText('其他正在执行的工具')
+      expect(await controlCalls(page)).toHaveLength(1)
+      await dialog.getByRole('button', { name: '停止本轮' }).click()
+      await expect(dialog).toHaveCount(0)
+      expect((await controlCalls(page)).slice(1)).toEqual([{ method: 'StopCodexTurn', args: [turn.sessionId, 'turn', 'codex:turn:patch'] }])
+      await expect(stop(page)).toBeVisible()
+      await page.evaluate(turn => window.__e2eEmit('agent:done', { ...turn, stopped: true, queueRevision: 3 }), turn)
+      await expect(stop(page)).toHaveCount(0)
+      const owner = page.locator('.msg-user').filter({ hasText: '原生操作' })
+      await expect(owner.locator('.tool-group-title')).toContainText('2 个已中断')
+      await owner.locator('.tool-group-head').click()
+      await expect(owner.locator('.tool-stop-turn,.tool-cancel')).toHaveCount(0)
+      await page.evaluate(cmd => window.__e2eEmit('agent:tool', { ...cmd, status: 'ok', content: '停止前已完成' }), cmd)
+      await expect(owner.locator('.tool-group-title')).toContainText('1 个已中断')
+      await expect(owner.locator('.tool-card.ok')).toHaveCount(1)
+      await expect(reply(page)).toHaveCount(0)
+    })
+
+    test('Codex restores pre-text controls, rejects a delayed search confirmation and displays history', async ({ page }) => {
+      await page.goto(`${fixture}&nativeCodex`)
+      await expect(page.locator('.msg-assistant')).toHaveCount(4)
+      await page.evaluate(() => {
+        const api = window.__e2eHandlers
+        const list = api.ListMessagePage
+        const cmd = { sessionId: 'second-session', userSeq: 7, index: 0, callId: 'codex:old:cmd', toolName: 'codex_command' }
+        const codex = { turnId: 'old', action: 'cancelling' }
+        api.ListMessagePage = async (...args) => {
+          const result = await list(...args) as { messages: Record<string, unknown>[] }
+          const active = args[0] === 'second-session'
+          result.messages = result.messages.filter(m => !active || m.seq !== 8).map(m => m.seq !== 7 ? m : {
+            ...m, nativeItems: active ? [{ ...cmd, status: 'running', codex }] : [
+              { ...cmd, sessionId: args[0], status: 'cancelled', content: '历史终止输出' },
+              { ...cmd, sessionId: args[0], index: 1, callId: 'codex:old:orphan', status: 'running', codex },
+            ],
+          })
+          return result
+        }
+        api.SessionRunState = async id => ({ running: id === 'second-session', activeUserSeq: id === 'second-session' ? 7 : 0,
+          queueRevision: 2, pending: 0, searches: id === 'second-session' ? [{ sessionId: id, userSeq: 7,
+            search: { id: 'codex:lookup', revision: 1, status: 'running', codex: { turnId: 'old', action: 'stopTurn' } } }] : [] })
+      })
+      await page.locator('.session-row-title').filter({ hasText: '另一段长对话' }).click()
+      const old = page.locator('.msg-assistant[data-turn="4"]')
+      await expect(old).toHaveCount(1)
+      await old.locator('.tool-group > .tool-group-head').click()
+      await expect(old.locator('.tool-cancel')).toHaveText('正在取消')
+      await expect(old.locator('.tool-cancel')).toBeDisabled()
+      const search = old.locator('.search-card')
+      await expect(search.locator('.tool-cancel')).toHaveCount(0)
+      await search.locator('.tool-stop-turn').click()
+      const dialog = page.getByRole('dialog')
+      await expect(dialog).toContainText('停止本轮对话')
+      await page.evaluate(() => {
+        const sessionId = 'second-session'
+        window.__e2eEmit('agent:done', { sessionId, userSeq: 7, seq: 8, messageId: 'final', content: '上一轮已结束',
+          searches: [{ id: 'codex:lookup', revision: 2, status: 'ok' }], queueRevision: 3, more: true })
+        window.__e2eEmit('agent:user', { sessionId, seq: 9, messageId: 'next', content: '新的回合' })
+        window.__e2eEmit('agent:search', { sessionId, userSeq: 9, search: { id: 'codex:lookup', status: 'running', revision: 1,
+          codex: { turnId: 'new', action: 'stopTurn' } } })
+      })
+      await expect(reply(page).locator('.tool-stop-turn')).toHaveCount(1)
+      await dialog.getByRole('button', { name: '停止本轮' }).click()
+      await expect(dialog).toHaveCount(0)
+      expect(await controlCalls(page)).toEqual([])
+      await reply(page).locator('.tool-stop-turn').click()
+      await dialog.getByRole('button', { name: '停止本轮' }).click()
+      await expect(dialog).toHaveCount(0)
+      expect(await controlCalls(page)).toEqual([{ method: 'StopCodexTurn', args: ['second-session', 'new', 'codex:lookup'] }])
+      await page.locator('.session-row-title').filter({ hasText: 'E2E 会话' }).click()
+      await expect(old.locator('.tool-group-title')).toHaveText('2 次工具调用 · 1 个已中断 · 1 个已取消')
+      await old.locator('.tool-group-head').click()
+      await expect(old).toContainText('历史终止输出')
+      await expect(old.locator('.tool-cancel,.tool-stop-turn')).toHaveCount(0)
+    })
+
+    test('Codex grouped searches and command controls fit a phone viewport', async ({ page }) => {
+      await page.setViewportSize({ width: 390, height: 844 })
+      await page.goto(`${fixture}&nativeCodex`)
+      await expect(page.locator('.msg-assistant')).toHaveCount(4)
+      await page.evaluate(() => {
+        const turn = { sessionId: 'e2e-session', userSeq: 9 }
+        const codex = { turnId: 'phone', action: 'stopTurn' }
+        window.__e2eEmit('agent:user', { ...turn, seq: 9, messageId: 'phone', content: '检查窄屏' })
+        for (const id of ['codex:s1', 'codex:s2']) {
+          window.__e2eEmit('agent:search', { ...turn, search: { id, codex, revision: 1, status: 'running',
+            steps: [{ kind: 'search', query: '很长的查询'.repeat(50) }] } })
+        }
+        window.__e2eEmit('agent:tool', { ...turn, callId: 'codex:phone:c', toolName: 'codex_command', index: 0,
+          status: 'running', arguments: JSON.stringify({ command: 'fixture'.repeat(60) }), codex: { ...codex, action: 'cancelling' } })
+      })
+      await reply(page).locator('.search-group .activity-group-head').click()
+      await reply(page).locator('.tool-group > .tool-group-head').click()
+      const rows = reply(page).locator('.tool-head-row')
+      await expect(rows).toHaveCount(3)
+      await expect(rows.locator('.tool-stop-turn')).toHaveCount(2)
+      await expect(rows.locator('.tool-cancel')).toBeDisabled()
+      for (const row of await rows.all()) {
+        expect(await row.evaluate(el => {
+          const head = el.children[0].getBoundingClientRect(), action = el.children[1].getBoundingClientRect()
+          return el.scrollWidth <= el.clientWidth + 1 && head.right <= action.left + 1 && action.right <= innerWidth
+        })).toBe(true)
+      }
     })
 
     test('switching restores the active tool; old events and delayed interactions cannot affect its successor', async ({ page }) => {

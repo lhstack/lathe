@@ -102,7 +102,7 @@ func contextInput(messages []*schema.Message, tools []*schema.ToolInfo) *reqlog.
 			size += len(part.Text)
 		}
 		switch msg.Role {
-		case schema.System:
+		case schema.System, provider.RoleDeveloper:
 			stats.System++
 			stats.SystemBytes += size
 		case schema.User:

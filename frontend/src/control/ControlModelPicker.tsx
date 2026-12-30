@@ -29,7 +29,7 @@ export default function ControlModelPicker({ providers, selected, reasoning, dis
   const invalid = invalidControlLevel(selected, reasoning)
   const effective = reasoning || selected?.model.reasoning || ''
   const label = invalid ? '档位不可用' : reasoningLabel(effective)
-  const hint = effective === 'persistent' ? '本轮可读时与等待，使用 24 小时预算，满 12 小时后在下次请求前刷新。可在主控停止，长时间运行可能增加费用。'
+  const hint = selected?.protocol === 'openai-responses' && effective === 'persistent' ? '本轮可读时与等待，使用 24 小时预算，满 12 小时后在下次请求前刷新。可在主控停止，长时间运行可能增加费用。'
     : reasoningHint(selected?.protocol || '', effective) || REASONING_HINTS[effective]
   const content = <div className="model-picker-panel cc-picker">
     <div className="model-picker-section">

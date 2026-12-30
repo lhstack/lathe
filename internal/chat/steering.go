@@ -44,6 +44,12 @@ func (s *Service) queueSteeringLocked(id string, msg QueuedMessage, index int) e
 	}
 	msg.Steer = true
 	s.queue[id] = slices.Insert(q, steeringCount(q), msg)
+	if run.codexSteer != nil {
+		select {
+		case run.codexSteer <- struct{}{}:
+		default:
+		}
+	}
 	s.wakeClockLocked(id)
 	return nil
 }
@@ -83,6 +89,7 @@ func (s *Service) takeSteering(id string, seq int64, ending, failed bool) []Queu
 // 此时前一批中最慢的工具结果也已经写入，不会把用户消息夹进 tool_calls 中间。
 type steeringDelivery struct {
 	*adk.BaseChatModelAgentMiddleware
+	native            bool
 	service           *Service
 	id                string
 	remaining         int
@@ -128,6 +135,9 @@ func (d *steeringDelivery) BeforeModelRewriteState(ctx context.Context, state *a
 				return ctx, nil, result.err
 			}
 			after.Messages = append(slices.Clip(state.Messages), result.inputs...)
+			if d.native {
+				return ctx, &after, ctx.Err()
+			}
 			used := agent.EstimateState(&after, d.pending, d.extraPromptTokens)
 			estimate := agent.EstimateEvent{Estimated: used, Messages: len(after.Messages), Threshold: agent.CompactionThreshold(d.limit)}
 			if err := adk.SendEvent(ctx, &adk.AgentEvent{Action: &adk.AgentAction{CustomizedAction: estimate}}); err != nil {
@@ -168,6 +178,9 @@ func (d *steeringDelivery) appendInputs(ctx context.Context, seq int64, batch []
 		if err != nil {
 			return nil, err
 		}
+		if d.native {
+			useCodexAttachments(input)
+		}
 		inputs = append(inputs, input)
 	}
 	stored, err := s.store.AppendTurnBatch(context.WithoutCancel(ctx), rows, 0)
@@ -178,7 +191,7 @@ func (d *steeringDelivery) appendInputs(ctx context.Context, seq int64, batch []
 	d.searches.advanceSegment(len(stored))
 	for i, row := range stored {
 		if d.files != nil {
-			d.files.items = append(d.files.items, row.Attachments...)
+			d.files.add(row.Attachments)
 		}
 		receipt := events.User{SessionID: d.id, InTurnSeq: seq, Seq: row.Seq, MessageID: row.ID, LocalID: batch[i].LocalID, Content: row.Content}
 		receipt.CreatedAt = row.CreatedAt

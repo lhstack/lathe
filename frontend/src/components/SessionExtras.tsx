@@ -51,8 +51,8 @@ export function useSessionPreferences(id: string | undefined, initial: SessionPr
   return { prefs, pending, save }
 }
 
-type ExtrasProps = { id: string; providers: ProviderView[]; info: RuntimeInfo; preferences: ReturnType<typeof useSessionPreferences> }
-export function SessionExtras({ id, providers, info, preferences }: ExtrasProps) {
+type ExtrasProps = { id: string; providers: ProviderView[]; info: RuntimeInfo; preferences: ReturnType<typeof useSessionPreferences>; nativeCodex: boolean }
+export function SessionExtras({ id, providers, info, preferences, nativeCodex }: ExtrasProps) {
   const [panel, setPanel] = useState<'rules' | 'tools' | null>(null)
   const { prefs, pending } = preferences
   if (!prefs) return null
@@ -69,12 +69,14 @@ export function SessionExtras({ id, providers, info, preferences }: ExtrasProps)
     <div className="context-kv"><span>AGENTS.md</span>
       <Button type="link" size="small" onClick={() => setPanel('rules')}>提示词文件 · {prefs.rules.filter(f => f.enabled).length}/{prefs.rules.length}</Button>
     </div>
+    {nativeCodex ? <div className="context-hint">Codex 负责前台工具、技能发现和上下文压缩。MCP 与后台任务由 Lathe 管理。</div> : <>
     <div className="context-kv"><Tooltip title="关闭后模型只收到一条按需查找技能的指令。"><span>注入技能清单</span></Tooltip>
       <Switch aria-label="注入技能清单" size="small" checked={!prefs.skillsOnDemand} disabled={pending} onChange={v => void save({ skillsOnDemand: !v })} />
     </div>
     <div className="context-kv"><span>系统工具</span><Button type="link" size="small" onClick={() => setPanel('tools')}>工具管理 · {names.filter(name => !disabled.includes(name)).length}/{names.length}</Button></div>
+    </>}
     {panel === 'rules' && <RulesDialog id={id} info={info} initial={prefs.rules} busy={pending} cancel={() => setPanel(null)} save={rules => save({ rules })} />}
-    {panel === 'tools' && <ToolsDialog names={names} initial={disabled} busy={pending} cancel={() => setPanel(null)} save={disabledTools => save({ disabledTools })} />}
+    {!nativeCodex && panel === 'tools' && <ToolsDialog names={names} initial={disabled} busy={pending} cancel={() => setPanel(null)} save={disabledTools => save({ disabledTools })} />}
   </fieldset>
 }
 

@@ -3440,6 +3440,37 @@ for (const transport of ['wails', 'web'] as const) {
     expect(errors).toEqual([])
   })
 
+  test(`Codex native web search distinguishes completion from a gateway failure (${transport})`, async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 900 })
+    await page.goto(`/e2e/app.html?transport=${transport}&fourTurns=short&webSearch`)
+    await expect(page.locator('.msg-assistant[data-turn="4"]')).toBeVisible()
+    const turn = { sessionId: 'e2e-session', userSeq: 9 }
+    const search = { id: 'codex:one', revision: 1, status: 'running' }
+    await page.evaluate(({ turn, search }) => {
+      window.__e2eEmit('agent:user', { ...turn, seq: 9, messageId: 'search-user', content: '联网查一下' })
+      window.__e2eEmit('agent:search', { ...turn, search })
+    }, { turn, search })
+    const card = page.locator('.search-card')
+    await expect(card).toContainText('Codex 原生联网搜索')
+    await card.getByRole('button').click()
+    await expect(card).toContainText('正在等待供应商返回联网详情')
+    const completed = { ...search, revision: 2, status: 'ok', steps: [{ kind: 'search', query: '隔离查询' }] }
+    await page.evaluate(payload => window.__e2eEmit('agent:search', payload), { ...turn, search: completed })
+    await expect(card).toHaveCount(1)
+    await expect(card).toContainText('调用结束')
+    await expect(card).toContainText('未提供可核对的来源')
+    const failed = { ...completed, id: 'codex:two', status: 'error', error: '原生搜索接口不存在或不受支持，请确认网关支持 Base URL 下的 POST /alpha/search' }
+    await page.evaluate(payload => window.__e2eEmit('agent:done', payload), {
+      ...turn, messageId: 'search-reply', seq: 10, content: '查询已结束', searches: [completed, failed],
+    })
+    await page.locator('.chat-head .ant-segmented').getByText('轨迹').click()
+    const row = page.locator('.trace-row[data-kind="search"]').filter({ hasText: '失败' })
+    await expect(row).toHaveCount(1)
+    await row.getByRole('button').click()
+    await expect(row).toContainText('Codex 原生联网搜索')
+    await expect(row).toContainText('POST /alpha/search')
+  })
+
   test(`native web search restores live and saved records when switching sessions (${transport})`, async ({ page }) => {
     await page.setViewportSize({ width: 1440, height: 900 })
     await page.goto(`/e2e/app.html?transport=${transport}&fourTurns=short&switchSessions`)

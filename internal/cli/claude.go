@@ -33,7 +33,7 @@ func (t *turn) claude(o Options, exe executable, dir string, req request) error 
 		return errors.New("无法创建 Claude Code 临时指令")
 	}
 	official := o.Source == config.CLIAuthOfficial
-	env := clientEnv(o.Protocol, official, dir)
+	env := exe.clientEnv(o.Protocol, official, dir)
 	// The client has its own retry loop, independent of provider.WithRetry.
 	// Never replay a turn with tool results or silently switch request modes.
 	env = append(env, "CLAUDE_CODE_MAX_RETRIES=0", "CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK=1",

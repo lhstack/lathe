@@ -20,6 +20,11 @@ import (
 
 // 同一会话中保留一个正在压缩的子任务，另两个任务按各自模型窗口执行。
 func TestSubAgentSummaryUsesOwnModel(t *testing.T) {
+	t.Run("native", func(t *testing.T) { checkSubAgentSummary(t, config.InstructionNative, "system") })
+	t.Run("default", func(t *testing.T) { checkSubAgentSummary(t, "", "developer") })
+}
+
+func checkSubAgentSummary(t *testing.T, mode, wantRole string) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	s, db, _, parentModel := newTestService(t)
@@ -67,6 +72,14 @@ func TestSubAgentSummaryUsesOwnModel(t *testing.T) {
 		if req.Reasoning != run.model.Reasoning || req.Output != run.model.MaxOutputTokens {
 			t.Errorf("%s: reasoning=%q, output=%d", req.Model, req.Reasoning, req.Output)
 		}
+		if req.Messages[0].Role != wantRole {
+			t.Errorf("%s: first role=%q, want %q", req.Model, req.Messages[0].Role, wantRole)
+		}
+		for _, msg := range req.Messages[1:] {
+			if msg.Role == "developer" || msg.Role == "system" {
+				t.Errorf("%s: duplicate instruction in history", req.Model)
+			}
+		}
 		last := req.Messages[len(req.Messages)-1]
 		w.Header().Set("Content-Type", "text/event-stream")
 		if strings.Contains(last.Content, "精简交接文档") {
@@ -97,7 +110,7 @@ func TestSubAgentSummaryUsesOwnModel(t *testing.T) {
 			fmt.Fprintf(w, `data: {"choices":[{"index":0,"delta":{"role":"assistant","content":%q},"finish_reason":%q}]}`+"\n\n", body, finish)
 		} else {
 			n := run.chats.Add(1)
-			if req.Messages[0].Role != "system" || req.Messages[0].Content != "专属指令："+req.Model {
+			if req.Messages[0].Content != "专属指令："+req.Model {
 				t.Errorf("%s chat %d missing own instruction (first role=%q)", req.Model, n, req.Messages[0].Role)
 			}
 			if req.Model == "narrow" && n > 1 {
@@ -124,7 +137,10 @@ func TestSubAgentSummaryUsesOwnModel(t *testing.T) {
 	if err := db.UpdateProvider(ctx, store.Provider{ID: "p1", Name: "parent", Protocol: config.ProtocolOpenAIChat, BaseURL: server.URL + "/parent"}); err != nil {
 		t.Fatal(err)
 	}
-	p, err := db.CreateProvider(ctx, store.Provider{ID: "children", Name: "children", Protocol: config.ProtocolOpenAIChat, BaseURL: server.URL, APIKey: "local-test"})
+	p, err := db.CreateProvider(ctx, store.Provider{
+		ID: "children", Name: "children", Protocol: config.ProtocolOpenAIChat, BaseURL: server.URL, APIKey: "local-test",
+		Responses: config.ResponsesOptions{InstructionMode: mode},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}

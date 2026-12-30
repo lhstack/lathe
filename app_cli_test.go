@@ -7,7 +7,6 @@ import (
 	"testing"
 
 	"lathe/internal/config"
-	"lathe/internal/provider"
 	"lathe/internal/store"
 )
 
@@ -20,46 +19,29 @@ func TestCLIProviderBoundary(t *testing.T) {
 	defer db.Close()
 	a := NewApp(&config.Config{DataDir: dir}, db)
 	a.ctx = t.Context()
-	for _, method := range []string{"InstallCLI", "CLIStatus"} {
-		if _, ok := reflect.TypeOf(a).MethodByName(method); ok != config.DesktopCLI {
+	for _, method := range []string{"InstallCLI", "CLIStatus", "InstallCLIManager"} {
+		if _, ok := reflect.TypeOf(a).MethodByName(method); !ok {
 			t.Fatalf("unexpected RPC surface: %s", method)
 		}
 	}
 	for _, protocol := range []string{config.ProtocolCodexCLI, config.ProtocolClaudeCLI} {
 		p, err := a.CreateProvider(protocol, "", "", "", protocol)
-		if !config.DesktopCLI {
-			if err == nil {
-				t.Fatal("created a CLI provider in Web")
-			}
-			if _, err = db.CreateProvider(a.ctx, store.Provider{ID: protocol, Name: "test", Protocol: protocol}); err != nil {
-				t.Fatal(err)
-			}
-			if list, err := a.ListProviders(); err != nil || len(list) != 0 {
-				t.Fatal("CLI visible on Web")
-			}
-			if _, err := a.TestProvider(protocol); err == nil {
-				t.Fatal("CLI test available on Web")
-			}
-			stored, err := db.GetProvider(a.ctx, protocol)
-			if err != nil {
-				t.Fatal(err)
-			}
-			creds := provider.FromStore(stored, store.Model{Name: "fixture"}, "")
-			if _, err := provider.NewChatModel(a.ctx, creds); err == nil || !strings.Contains(err.Error(), "桌面端") {
-				t.Fatalf("stored CLI provider not blocked at Web model boundary: %v", err)
-			}
-			continue
-		}
 		if err != nil || p.BaseURL != "" || p.HasAPIKey || p.Responses.CLIAuth != "official" || len(p.Models) != 0 {
 			t.Fatal("official defaults", err)
 		}
-		if _, err = a.CreateModel(p.ID, "id", "", 64000, 0, []string{"audio"}); err == nil {
-			t.Fatal("audio enabled")
+		if _, err = a.CreateModel(p.ID, "id", "", 64000, 0, []string{"video"}); err == nil {
+			t.Fatal("video enabled")
 		}
 		if _, err = a.CreateModel(p.ID, "id", "", 64000, 42, nil); err == nil {
 			t.Fatal("output cap enabled")
 		}
-		if _, err = a.CreateModel(p.ID, "id", "", 64000, 0, []string{"image"}); err != nil {
+		if protocol == config.ProtocolCodexCLI {
+			if _, err = a.CreateModel(p.ID, "gpt-6.3-astra", "", 64000, 0, []string{"image", "audio"}); err != nil {
+				t.Fatal(err)
+			}
+		} else if _, err = a.CreateModel(p.ID, "id", "", 64000, 0, []string{"audio"}); err == nil {
+			t.Fatal("Claude accepted audio")
+		} else if _, err = a.CreateModel(p.ID, "id", "", 64000, 0, []string{"image"}); err != nil {
 			t.Fatal(err)
 		}
 		opts := config.ResponsesOptions{CLIAuth: config.CLIAuthKey}
@@ -94,5 +76,72 @@ func TestCLIProviderBoundary(t *testing.T) {
 		if stored, err := db.GetProvider(a.ctx, p.ID); err != nil || stored.APIKey != "" || stored.BaseURL != "" || stored.Responses.CLIAuth != "local" {
 			t.Fatal("local mode retained credentials", err)
 		}
+	}
+}
+
+func TestCLIOutputBudgetRoundTrip(t *testing.T) {
+	for _, protocol := range []string{config.ProtocolCodexCLI, config.ProtocolClaudeCLI} {
+		t.Run(protocol, func(t *testing.T) {
+			a, db := newTestApp(t)
+			t.Cleanup(a.service.Close)
+			const url = "https://example.test/v1"
+			p, err := a.CreateProvider("fixture", url, "http-fixture", "", config.ProtocolOpenAIResponses)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m, err := a.CreateModel(p.ID, "gpt-5.4", "original", 64000, 32768, []string{"text"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkBudget := func(wantView, wantStored int) store.Model {
+				t.Helper()
+				list, err := a.ListProviders()
+				if err != nil || len(list) != 1 || len(list[0].Models) != 1 || list[0].Models[0].ID != m.ID {
+					t.Fatalf("expected the existing model in the provider list: %v", err)
+				}
+				stored, err := db.GetModel(a.ctx, m.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if view := list[0].Models[0].MaxOutputTokens; view != wantView || stored.MaxOutputTokens != wantStored {
+					t.Fatalf("view=%d stored=%d, want %d/%d", view, stored.MaxOutputTokens, wantView, wantStored)
+				}
+				return stored
+			}
+			original := checkBudget(32768, 32768)
+			if err := a.UpdateProviderWithOptions(p.ID, p.Name, "", "", protocol, config.ResponsesOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			checkBudget(0, 32768)
+			if protocol == config.ProtocolCodexCLI {
+				models, err := a.SyncModels(p.ID, []string{m.Name})
+				if err != nil || len(models) != 1 || models[0].ID != m.ID || models[0].MaxOutputTokens != 0 {
+					t.Fatalf("sync did not project the existing model: %v, %v", models, err)
+				}
+			}
+			if err := a.UpdateModel(m.ID, "invalid", 96000, 42, "", nil); err == nil || !strings.Contains(err.Error(), "回复预算由客户端管理") {
+				t.Fatalf("expected CLI budget validation, got %v", err)
+			}
+			if checkBudget(0, 32768) != original {
+				t.Fatal("protocol change, sync or rejected edit changed the stored model")
+			}
+			if err := a.UpdateModel(m.ID, "renamed", 96000, 0, config.ReasoningMedium, []string{"text", "image"}); err != nil {
+				t.Fatal(err)
+			}
+			saved := checkBudget(0, 32768)
+			if saved.Label != "renamed" || saved.ContextWindow != 96000 || saved.Reasoning != config.ReasoningMedium || !config.HasCapability(saved.Capabilities, "image") {
+				t.Fatal("CLI edit did not save other fields")
+			}
+			if err := a.UpdateProviderWithOptions(p.ID, p.Name, url, "http-fixture", config.ProtocolOpenAIResponses, config.ResponsesOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			checkBudget(32768, 32768)
+			for _, budget := range []int{8192, 0} {
+				if err := a.UpdateModel(m.ID, "renamed", 96000, budget, "", []string{"text"}); err != nil {
+					t.Fatal(err)
+				}
+				checkBudget(budget, budget)
+			}
+		})
 	}
 }

@@ -16,6 +16,8 @@ import (
 // 对照 frontend/src/api/backend.ts 显式授权；宿主生命周期、事件注入、剪贴板和系统对话框不对外开放。
 const webMethods = `
 ListProviders CreateProvider UpdateProvider CreateProviderWithOptions UpdateProviderWithOptions DeleteProvider ClearProviderKey TestProvider SyncModels CreateModel UpdateModel DeleteModel DeleteModels
+CLIStatus InstallCLI InstallCLIManager StartCLIInstall CLIInstallStatus CancelCLIInstall
+ListCodexModels ListCodexAccounts CheckCodexAccount StartCodexLogin CodexLoginStatus CancelCodexLogin
 ListModelCapabilityPresets CreateModelCapabilityPreset UpdateModelCapabilityPreset DeleteModelCapabilityPresets ImportModelCapabilityPresets DownloadModelCapabilityTemplate
 SyncModelCapabilityPresets
 GenerationSettings SaveGenerationProvider SaveGenerationModel DeleteGenerationEntry SaveGenerationSelection
@@ -24,7 +26,7 @@ NativeToolRules SetSessionNativeTools
 CreateSession ListSessions GetSession ListMessages ListMessagePage RenameSession DeleteSession SetSessionModel SetSessionWebSearch SetSessionPinned SetSessionArchived
 SendMessage SendTrackedMessage SendTrackedMessageWithOptions SendQueuedMessage SendTrackedQueuedMessage SteerQueuedMessage MoveQueuedMessage CancelQueuedMessage EditQueuedMessage QueuedMessageDetail
 SteerQueuedMessageWithOptions
-SessionRunState PendingInteractions AttachmentPath ReadAttachment StopMessage CancelToolCall RegenerateMessage RegenerateMessageWithOptions SearchMessages DownloadSessionMarkdown
+SessionRunState PendingInteractions AttachmentPath ReadAttachment StopMessage StopCodexTurn CancelToolCall RegenerateMessage RegenerateMessageWithOptions SearchMessages DownloadSessionMarkdown
 RenewPersistentReasoning StopPersistentReasoning
 SetMessageFeedback DeleteMessage BranchSession CompactSession ClearSessionMessages SetSessionCompactionModel SetSessionCompactionSync ResolveAsk
 ListPrompts ListPromptPreviews GetPrompt PromptOptions SavePrompt DeletePrompts ImportPrompts ExportPrompts SetSessionPrompt
@@ -50,9 +52,13 @@ const webAttachmentRequestBytes = 320 << 20
 
 func webRPCBodyLimit(method string) int64 {
 	switch method {
+	case "StopCodexTurn":
+		return 8 << 10
 	case "ControlChat":
 		return (2 << 20) + (chat.MaxControlAudioBytes+chat.MaxControlFileBytes+2)/3*4
-	case "StopControlReasoning", "ControlPolishModel", "ControlProgress":
+	case "StopControlReasoning", "ControlPolishModel", "ControlProgress", "CLIStatus", "InstallCLI", "InstallCLIManager",
+		"StartCLIInstall", "CLIInstallStatus", "CancelCLIInstall",
+		"ListCodexModels", "ListCodexAccounts", "CheckCodexAccount", "StartCodexLogin", "CodexLoginStatus", "CancelCodexLogin":
 		return 1 << 10
 	case "RequestControlCommand":
 		return 2 << 20

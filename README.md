@@ -92,6 +92,22 @@ macOS 桌面版的单次录音和常驻麦克风诊断写入同目录的 `diagno
 
 Web 版默认监听 `127.0.0.1:3210`，启动日志会输出访问令牌；浏览器打开服务地址后输入令牌，刷新页面需要重新登录。可通过 `LATHE_WEB_PORT` 固定端口、`LATHE_WEB_TOKEN` 配置至少 16 个字符的令牌。Docker 部署时可设置 `LATHE_WEB_ADDR=0.0.0.0` 并发布对应端口；对外访问应放在 HTTPS 反向代理后，并限制容器日志的读取权限，因为日志包含登录令牌。桌面应用不使用 Web 令牌。
 
+### CLI 客户端与运行账号
+
+桌面版和 Web 版均可在「设置 → CLI 客户端」检测 Codex CLI、Claude Code、npm、pnpm 和 bun，在「供应商」选择 CLI 协议和授权来源。Web 使用 **服务器或容器里运行 Lathe 的账号**、配置和工作目录，不调用浏览器所在电脑的程序。持有 Web 访问令牌的用户可以确认安装或更新服务器上的客户端和包管理器，也可以使用同一实例已保存的 Codex 授权；请仅向可信用户发放令牌，并尽量用非特权账号运行。
+
+**Codex CLI → 官方登录**：在新建或编辑供应商时点击「授权」，桌面版会打开系统浏览器，Web 版在官方页面输入一次性设备码。请只确认自己发起的授权。需要支持相应登录方式的 Codex App Server；Lathe 不收集账号密码。可「新增授权」保存多个账号，每个供应商单选一项，保存后从下一轮生效。原有供应商默认跟随系统 Codex 登录，不更改终端账号。切换授权不会接管旧线程；继续原会话会把历史上下文提交给新账号，如需隔离历史请新建会话。
+
+重新授权需核对原账号及工作区，成功后更新引用同一份授权的所有供应商；取消或失败不替换原授权。对系统登录重新授权时，会在 Lathe 新建独立授权。数据库只存账号关联、身份摘要和展示信息，登录凭据由 Codex 保存在 Lathe 数据目录的 `codex-accounts` 独立配置目录下。请妥善保护数据目录与备份，不要将其作为共享工作区。
+
+**Codex CLI → 获取远端模型**：保存供应商后展开，点击「获取远端模型」并勾选导入。官方登录使用所选账号的 Codex 模型列表；API Key 模式请求所填 Base URL 下的 `/models`，不读取个人 Codex 配置；本地配置模式可指定与 `base_url` 同源的 `model_catalog_url`。自定义网关如需读取环境变量，请在对应的 `[model_providers.…]` 中明确指定 `env_key = "OPENAI_API_KEY"`，仅设置 `requires_openai_auth = true` 不会授权转发密钥。「检查客户端」不请求模型目录，也不会发起推理。
+
+普通会话中，`gpt-6.3-astra` 可通过 `read_audio` 读取音频；`gpt-6-astra` 不支持音频。两者均可选 `max`，前者还可选 `persistent`（持续推理）。推理档位单选，由 Codex 原生处理，不使用 Responses 的本地计时器。导入不会覆盖已有模型，原有模型需自行核对音频能力。
+
+CLI 检测、安装和运行都使用设置中生效的命令 Shell 解析工具路径（Bash/Zsh 为 `-lc`，sh 为 `-c`，Windows 沿用命令工具的启动方式）。仅向子进程传递必要的路径和工具链变量，不转发整个登录环境。每天按宿主时间 06:00 查询 npm 版本，启动或唤醒时补检；状态检查不会触发安装。未安装的包管理器可选中，确认安装后再单独安装客户端。没有可用安装器或权限不足时，请为运行账号手动安装 Node.js（含 npm）并配置 PATH；不会自动提权。
+
+如果 pnpm 缺少全局命令目录，可在安装确认框勾选「使用 Lathe 专用目录」，客户端会安装到数据目录下的 `pnpm-cli`，不会修改系统 PATH 或 Shell 配置。安装期间不可重复提交。「关闭」只隐藏弹窗，返回设置可「查看进度」；「取消安装」或「取消更新」会停止进程树，等待回收后再复检，不回滚已经写入的文件。
+
 桌面与 Web 版均可在「设置 → 外观主题」切换亮色/暗色；偏好保存在该设备/浏览器的本地存储中，默认暗色。
 
 当前 macOS DMG 未使用 Apple Developer ID 签名及公证。安装时双击打开 DMG，将 `Lathe.app` 拖到镜像中的「Applications」快捷方式。若首次启动时 Gatekeeper 仍阻止打开，先确认文件来源可信，再对应用程序目录移除下载隔离标记：
@@ -106,7 +122,7 @@ xattr -dr com.apple.quarantine "/Applications/Lathe.app"
 ## 开始使用
 
 1. 从 [GitHub Releases](https://github.com/lhstack/lathe/releases) 获取对应平台的构建（如已有发布），或按下文从源码构建。
-2. 打开「供应商」，添加兼容的供应商并登记模型。所有协议均可选择系统指令的传递方式：「原生」（默认）使用协议的系统字段，「兼容」将指令作为独立的首条用户消息发送，不改写会话历史。无需凭据的本地验证可以使用内置离线 Mock 供应商。
+2. 打开「供应商」，添加兼容的供应商并登记模型。系统指令可选「原生」（Chat Completions 使用 `system` 消息，Responses 使用 `instructions` 字段）或「兼容」（独立的首条 `user` 消息）。新建 OpenAI Chat Completions、OpenAI Responses 和 DeepSeek Responses 供应商默认使用「Developer」（首条 `developer` 消息），已有供应商保留原设置。OpenAI Responses 切换 SSE / WebSocket 不改变指令模式。无需凭据的本地验证可以使用内置离线 Mock 供应商。
 3. 进入「对话」，新建会话并选择工作目录。可在「设置」中配置命令 shell 和全局重试策略。
 
 Unix（macOS、Linux）未指定命令 shell 时按 `zsh`、`bash`、`sh` 的顺序选择首个可用项；已明确选择且仍可用的 shell 优先。Windows 默认使用 Windows PowerShell。发行版数据默认存放在 `~/.lathe`，可通过 `AGENT_DATA_DIR` 覆盖。

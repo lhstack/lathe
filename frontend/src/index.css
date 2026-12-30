@@ -1175,12 +1175,14 @@ body {
   align-items: stretch;
 }
 
-.tool-head-row .tool-head {
+.tool-head-row .tool-head,
+.tool-head-row .tool-group-head {
   flex: 1;
   min-width: 0;
 }
 
-/* 单次调用的取消按钮：只在运行中出现，克制到不抢输出岗位。 */
+/* 单次取消与整轮停止使用不同的按钮和提示。 */
+.tool-stop-turn,
 .tool-cancel {
   display: inline-flex;
   align-items: center;
@@ -1195,7 +1197,16 @@ body {
   cursor: pointer;
 }
 
-.tool-cancel:hover {
+.tool-cancel:disabled {
+  cursor: wait;
+}
+
+.tool-stop-turn {
+  color: var(--warning);
+}
+
+.tool-stop-turn:hover,
+.tool-cancel:enabled:hover {
   background: var(--warning-soft);
   color: var(--warning);
 }
@@ -5126,6 +5137,29 @@ button.dir-picker-crumb:hover {
   width: 100%; min-width: 0; max-width: 100%; flex-wrap: nowrap;
 }
 .provider-form-dialog .responses-options > * { min-width: 0; }
+.codex-accounts {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.codex-accounts .ant-radio-group {
+  display: grid;
+  gap: 6px;
+  max-height: 152px;
+  overflow: auto;
+}
+.codex-accounts .ant-radio-wrapper { min-width: 0; margin: 0; font-size: 13px; }
+.codex-accounts .ant-radio-wrapper > span:last-child { min-width: 0; }
+.codex-account-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.codex-account-actions > :first-child { margin-right: auto; }
+.codex-login-pending { display: grid; gap: 6px; }
+.codex-login-pending code { font-size: 16px; user-select: all; letter-spacing: 1px; }
+.codex-accounts .ant-typography { font-size: inherit; }
 .provider-form-dialog .ant-space-item > .ant-input,
 .provider-form-dialog .ant-space-item > .ant-input-affix-wrapper,
 .provider-form-dialog .ant-space-item > .ant-select { width: 100%; min-width: 0; box-sizing: border-box; }

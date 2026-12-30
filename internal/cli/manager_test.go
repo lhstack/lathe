@@ -1,5 +1,3 @@
-//go:build !web
-
 package cli
 
 import (
@@ -9,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,10 +19,12 @@ func TestCLIDailyCheckAndManualInstall(t *testing.T) {
 	if due(date.Add(-time.Second), "") || !due(date, "") || !due(date.Add(11*time.Hour), "2026-02-02") || due(date.Add(12*time.Hour), "2026-02-03") || !due(date.AddDate(0, 0, 1), "2026-02-03") {
 		t.Fatal("06:00 schedule or resume deduplication")
 	}
-	versions := map[string]string{config.ProtocolCodexCLI: "0.9.0"}
-	checks, installs := 0, 0
-	m := Manager{ctx: t.Context(), file: filepath.Join(t.TempDir(), "state.json"), latest: func(_ context.Context, p string) (string, error) { checks++; return "0.10.0", nil }, detect: func(_ context.Context, p string) (string, error) { return versions[p], nil }}
-	m.install = func(_ context.Context, manager string, args []string) error {
+	versions := map[string]string{config.ProtocolCodexCLI: "0.9.0", "npm": "10.0.0", "pnpm": "9.0.0"}
+	var checks atomic.Int32
+	installs := 0
+	m := fixtureManager(t, versions)
+	m.latest = func(_ context.Context, p string) (string, error) { checks.Add(1); return "0.10.0", nil }
+	m.install = func(_ context.Context, _ commandEnv, manager string, args []string) error {
 		installs++
 		if manager == "npm" && slices.Equal(args, []string{"install", "-g", "@openai/codex@latest"}) {
 			versions[config.ProtocolCodexCLI] = "0.10.0"
@@ -44,7 +45,7 @@ func TestCLIDailyCheckAndManualInstall(t *testing.T) {
 		t.Fatal("missing restart cache")
 	}
 	list, err := m.Status(false)
-	if err != nil || !list[0].Update || list[1].Installed != "" || checks != 2 || installs != 0 {
+	if err != nil || !list.Clients[0].Update || !list.Clients[1].Missing || checks.Load() != 5 || installs != 0 {
 		t.Fatal(list, err)
 	}
 	for _, bad := range [][3]string{{"other", "npm", "install"}, {config.ProtocolCodexCLI, "sh", "update"}, {config.ProtocolCodexCLI, "npm", "uninstall"}, {config.ProtocolClaudeCLI, "pnpm", "update"}, {config.ProtocolCodexCLI, "npm", "install"}} {
@@ -55,10 +56,10 @@ func TestCLIDailyCheckAndManualInstall(t *testing.T) {
 	if installs != 0 {
 		t.Fatal("unexpected install")
 	}
-	if list, err = m.Install(config.ProtocolCodexCLI, "npm", "update"); err != nil || list[0].Update || list[0].Installed != "0.10.0" {
+	if list, err = m.Install(config.ProtocolCodexCLI, "npm", "update"); err != nil || list.Clients[0].Update || list.Clients[0].Installed != "0.10.0" {
 		t.Fatal(list, err)
 	}
-	if list, err = m.Install(config.ProtocolClaudeCLI, "pnpm", "install"); err != nil || list[1].Installed != "0.10.0" || installs != 2 {
+	if list, err = m.Install(config.ProtocolClaudeCLI, "pnpm", "install"); err != nil || list.Clients[1].Installed != "0.10.0" || installs != 2 {
 		t.Fatal(list, err)
 	}
 	if args, err := installArgs(config.ProtocolClaudeCLI, "bun", "install"); err != nil || !slices.Equal(args, []string{"add", "-g", "@anthropic-ai/claude-code@latest"}) {
@@ -69,11 +70,26 @@ func TestCLIDailyCheckAndManualInstall(t *testing.T) {
 	}
 }
 
+func fixtureManager(t *testing.T, versions map[string]string) *Manager {
+	t.Helper()
+	bin := t.TempDir()
+	return &Manager{ctx: t.Context(), file: filepath.Join(t.TempDir(), "state.json"),
+		pnpmProbe:   func(context.Context, commandEnv) (string, error) { return bin, nil },
+		environment: func(context.Context) (commandEnv, error) { return commandEnv{shell: "fixture"}, nil },
+		detect: func(_ context.Context, _ commandEnv, key string) (string, error) {
+			if v, ok := versions[key]; ok {
+				return v, nil
+			}
+			return "", errMissing
+		},
+	}
+}
+
 func TestCLIManagerShutdownCancelsWork(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
-	started := make(chan struct{})
+	started := make(chan struct{}, 5)
 	m := &Manager{ctx: ctx, cancel: cancel, done: make(chan struct{}), file: filepath.Join(t.TempDir(), "state"), latest: func(ctx context.Context, _ string) (string, error) {
-		close(started)
+		started <- struct{}{}
 		<-ctx.Done()
 		return "", ctx.Err()
 	}}
@@ -95,8 +111,12 @@ func TestCLILocalVersion(t *testing.T) {
 	if os.Getenv("LATHE_TEST_CLI") != "1" {
 		t.Skip("requires installed clients")
 	}
+	env, err := resolveEnvironment(t.Context(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, p := range clientProtocols {
-		version, err := detectVersion(t.Context(), p)
+		version, err := detectVersion(t.Context(), env, p)
 		if err != nil {
 			t.Error(p, err)
 		} else {

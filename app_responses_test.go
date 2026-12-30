@@ -15,7 +15,7 @@ func TestResponsesProviderOptions(t *testing.T) {
 	const key = "test-never-return-this-key"
 	const protocol = config.ProtocolOpenAIResponses
 	p, err := app.CreateProvider("test", "", key, "", protocol)
-	if err != nil || p.Responses.Transport != "sse" || p.Responses.Diagnostics || p.Responses.CacheTTL != "" {
+	if err != nil || p.Responses.Transport != "sse" || p.Responses.InstructionMode != config.InstructionDeveloper || p.Responses.Diagnostics || p.Responses.CacheTTL != "" {
 		t.Fatalf("default: %+v %v", p, err)
 	}
 	opts := config.ResponsesOptions{Transport: "ws", CacheTTL: "12h", Diagnostics: true}
@@ -49,13 +49,78 @@ func TestResponsesProviderOptions(t *testing.T) {
 		t.Fatal(err)
 	}
 	row, err = st.GetProvider(t.Context(), p.ID)
-	if err != nil || row.Responses != p.Responses {
+	if err != nil || row.Responses != (config.ResponsesOptions{Transport: config.TransportSSE}) {
 		t.Fatal("Responses options leaked to chat")
 	}
 	for _, protocol := range config.Protocols() {
-		if config.IsValidReasoningFor(protocol, config.ReasoningPersistent) != (protocol == config.ProtocolOpenAIResponses) {
-			t.Errorf("persistent: %s", protocol)
+		wantPersistent := protocol == config.ProtocolOpenAIResponses || protocol == config.ProtocolCodexCLI
+		if got := config.IsValidReasoningFor(protocol, config.ReasoningPersistent); got != wantPersistent {
+			t.Errorf("persistent: %s got %t, want %t", protocol, got, wantPersistent)
 		}
+	}
+}
+
+func TestResponsesInstructionDefaultsAndOverrides(t *testing.T) {
+	for _, protocol := range []string{config.ProtocolOpenAIChat, config.ProtocolOpenAIResponses, config.ProtocolDeepSeekResponses} {
+		t.Run(protocol, func(t *testing.T) {
+			app, db := newTestApp(t)
+			for _, choice := range []string{"", config.InstructionNative, config.InstructionCompat, config.InstructionDeveloper} {
+				p, err := app.CreateProviderWithOptions("test-"+choice, "", "fixture", "", protocol, config.ResponsesOptions{InstructionMode: choice})
+				if err != nil {
+					t.Fatal(err)
+				}
+				want := choice
+				if want == "" {
+					want = config.InstructionDeveloper
+				}
+				if p.Responses.InstructionMode != want {
+					t.Fatalf("create %q: got %q, want %q", choice, p.Responses.InstructionMode, want)
+				}
+				if err := app.UpdateProvider(p.ID, p.Name, p.BaseURL, "", protocol); err != nil {
+					t.Fatal(err)
+				}
+				row, err := db.GetProvider(t.Context(), p.ID)
+				if err != nil || row.Responses.InstructionMode != want {
+					t.Fatalf("saved choice: %q, want %q, err=%v", row.Responses.InstructionMode, want, err)
+				}
+				if err := app.UpdateProvider(p.ID, p.Name, p.BaseURL, "", config.ProtocolOpenAIChat); err != nil {
+					t.Fatal(err)
+				}
+				row, err = db.GetProvider(t.Context(), p.ID)
+				if err != nil || row.Responses.InstructionMode != want {
+					t.Fatalf("switch to chat: got %q, want %q, err=%v", row.Responses.InstructionMode, want, err)
+				}
+				if err := app.UpdateProvider(p.ID, p.Name, p.BaseURL, "", config.ProtocolGemini); err != nil {
+					t.Fatal(err)
+				}
+				if want == config.InstructionDeveloper {
+					want = config.InstructionNative
+				}
+				row, err = db.GetProvider(t.Context(), p.ID)
+				if err != nil || row.Responses.InstructionMode != want {
+					t.Fatalf("switch to Gemini: got %q, want %q, err=%v", row.Responses.InstructionMode, want, err)
+				}
+			}
+		})
+	}
+}
+
+func TestLegacyChatInstructionMode(t *testing.T) {
+	app, db := newTestApp(t)
+	p, err := app.CreateProvider("gateway", "", "fixture", "", "")
+	if err != nil || p.Protocol != config.ProtocolOpenAIChat || p.Responses.InstructionMode != config.InstructionDeveloper {
+		t.Fatalf("new default protocol: %+v, %v", p.Responses, err)
+	}
+	// 模拟历史库中没有选择过指令模式的记录，再用旧绑定改名。
+	if err := app.UpdateProviderWithOptions(p.ID, p.Name, p.BaseURL, "", p.Protocol, config.ResponsesOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.UpdateProvider(p.ID, "renamed", p.BaseURL, "", p.Protocol); err != nil {
+		t.Fatal(err)
+	}
+	row, err := db.GetProvider(t.Context(), p.ID)
+	if err != nil || row.Responses.InstructionMode != "" || row.Name != "renamed" {
+		t.Fatalf("old empty mode changed: %+v, %v", row.Responses, err)
 	}
 }
 

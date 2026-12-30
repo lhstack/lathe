@@ -30,28 +30,82 @@ func program(protocol string) string {
 	return ""
 }
 
-type executable struct{ path, script string }
+type executable struct {
+	path, script string
+	env          commandEnv
+}
 
 // Windows npm shims are batch scripts. Use the published entry point directly;
 // neither prompts, tool names nor user input may be interpreted by cmd.exe.
-func locate(name string) (executable, error) {
-	path, err := exec.LookPath(name)
-	if err != nil || !filepath.IsAbs(path) {
-		return executable{}, fmt.Errorf("未找到 %s，请在桌面设置中安装并确认 PATH", name)
+func (e commandEnv) locate(name string) (executable, error) {
+	if e.managedBin != "" && (name == "codex" || name == "claude") {
+		if managed, err := (commandEnv{path: e.managedBin}).lookup(name); err == nil {
+			if runtime.GOOS == "windows" && !strings.EqualFold(filepath.Ext(managed), ".exe") {
+				return e.windowsEntry(name, managed)
+			}
+			return executable{path: managed, env: e}, nil
+		} else if !errors.Is(err, errMissing) {
+			return executable{}, err
+		}
+	}
+	path, err := e.lookup(name)
+	if err != nil {
+		return executable{}, err
 	}
 	if runtime.GOOS != "windows" || strings.EqualFold(filepath.Ext(path), ".exe") {
-		return executable{path: path}, nil
+		return executable{path: path, env: e}, nil
 	}
+	return e.windowsEntry(name, path)
+}
+
+func (e commandEnv) windowsEntry(name, path string) (executable, error) {
 	dir := filepath.Dir(path)
-	entry := map[string]string{"codex": "@openai/codex/bin/codex.js", "claude": "@anthropic-ai/claude-code/bin/claude.exe", "npm": "npm/bin/npm-cli.js", "pnpm": "pnpm/bin/pnpm.cjs"}[name]
-	file := filepath.Join(dir, "node_modules", filepath.FromSlash(entry))
-	if st, e := os.Stat(file); entry != "" && e == nil && st.Mode().IsRegular() {
-		if strings.HasSuffix(file, ".exe") {
-			return executable{path: file}, nil
+	entries := map[string][]string{
+		"codex":  {"@openai/codex/bin/codex.js"},
+		"claude": {"@anthropic-ai/claude-code/bin/claude.exe", "@anthropic-ai/claude-code/cli.js"},
+		"npm":    {"npm/bin/npm-cli.js"},
+		"pnpm":   {"pnpm/bin/pnpm.cjs", "corepack/dist/pnpm.js"},
+		"bun":    {"bun/bin/bun.exe"},
+	}
+	if dir == e.managedBin && (name == "codex" || name == "claude") {
+		// pnpm places its published package under global/<layout>/node_modules.
+		// Never execute the cmd shim or guess between multiple global layouts.
+		layouts, err := os.ReadDir(filepath.Join(dir, "global"))
+		if err != nil {
+			return executable{}, errors.New("无法读取 pnpm 专用全局目录，请检查安装结果")
 		}
-		node, e := exec.LookPath("node.exe")
-		if e == nil && filepath.IsAbs(node) {
-			return executable{path: node, script: file}, nil
+		var found string
+		for _, layout := range layouts {
+			if !layout.IsDir() || strings.Trim(layout.Name(), "0123456789") != "" {
+				continue
+			}
+			root := filepath.Join(dir, "global", layout.Name())
+			for _, entry := range entries[name] {
+				if st, err := os.Stat(filepath.Join(root, "node_modules", filepath.FromSlash(entry))); err == nil && st.Mode().IsRegular() {
+					if found != "" {
+						return executable{}, errors.New("pnpm 存在多套客户端入口，请检查专用全局目录")
+					}
+					found = root
+					break
+				}
+			}
+		}
+		if found == "" {
+			return executable{}, errors.New("pnpm 专用目录中未找到 Windows 客户端入口")
+		}
+		dir = found
+	}
+	for _, entry := range entries[name] {
+		file := filepath.Join(dir, "node_modules", filepath.FromSlash(entry))
+		if st, err := os.Stat(file); err != nil || !st.Mode().IsRegular() {
+			continue
+		}
+		if strings.HasSuffix(file, ".exe") {
+			return executable{path: file, env: e}, nil
+		}
+		node, err := e.lookup("node.exe")
+		if err == nil {
+			return executable{path: node, script: file, env: e}, nil
 		}
 	}
 	return executable{}, fmt.Errorf("无法直接启动 %s 的 Windows 入口，请检查安装路径及 Node.js", name)
@@ -63,7 +117,7 @@ func (x executable) command(dir string, env []string, args ...string) *exec.Cmd 
 	}
 	cmd := exec.Command(x.path, args...)
 	cmd.Dir = dir
-	cmd.Env = env
+	cmd.Env = append(append(env, x.env.tools...), "PATH="+x.env.path)
 	return cmd
 }
 
@@ -71,7 +125,7 @@ func (x executable) command(dir string, env []string, args ...string) *exec.Cmd 
 // options, project shell startup files or other credentials from the host.
 func baseEnv() []string {
 	var env []string
-	for _, k := range strings.Fields("PATH HOME USER USERNAME USERPROFILE HOMEDRIVE HOMEPATH APPDATA LOCALAPPDATA PROGRAMDATA PROGRAMFILES PROGRAMFILES(X86) SystemRoot SystemDrive WINDIR COMSPEC PATHEXT TEMP TMP TMPDIR OS PROCESSOR_ARCHITECTURE NUMBER_OF_PROCESSORS LANG LC_ALL TZ XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS SSL_CERT_FILE SSL_CERT_DIR") {
+	for _, k := range strings.Fields("HOME USER USERNAME USERPROFILE HOMEDRIVE HOMEPATH APPDATA LOCALAPPDATA PROGRAMDATA PROGRAMFILES PROGRAMFILES(X86) SystemRoot SystemDrive WINDIR COMSPEC PATHEXT TEMP TMP TMPDIR OS PROCESSOR_ARCHITECTURE NUMBER_OF_PROCESSORS LANG LC_ALL TZ XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS SSL_CERT_FILE SSL_CERT_DIR") {
 		if v, ok := os.LookupEnv(k); ok {
 			env = append(env, k+"="+v)
 		}
@@ -79,7 +133,7 @@ func baseEnv() []string {
 	return env
 }
 
-func clientEnv(protocol string, official bool, dir string) []string {
+func (x executable) clientEnv(protocol string, official bool, dir string) []string {
 	env := append(baseEnv(), "NO_COLOR=1", "NO_PROXY=127.0.0.1,localhost", "DISABLE_AUTOUPDATER=1", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1", "CLAUDE_CODE_DISABLE_AUTO_MEMORY=1", "ENABLE_TOOL_SEARCH=false")
 	if !official {
 		// Keep static-key clients and version probes away from user profiles.
@@ -91,12 +145,12 @@ func clientEnv(protocol string, official bool, dir string) []string {
 		if protocol == config.ProtocolClaudeCLI {
 			key = "CLAUDE_CONFIG_DIR"
 		}
-		if v := os.Getenv(key); filepath.IsAbs(v) {
+		if v := x.env.profiles[key]; filepath.IsAbs(v) {
 			env = append(env, key+"="+v)
 		}
 	}
 	if runtime.GOOS == "windows" && protocol == config.ProtocolClaudeCLI {
-		if git, err := exec.LookPath("git.exe"); err == nil {
+		if git, err := x.env.lookup("git.exe"); err == nil {
 			bash := filepath.Join(filepath.Dir(filepath.Dir(git)), "bin", "bash.exe")
 			if st, err := os.Stat(bash); err == nil && st.Mode().IsRegular() {
 				env = append(env, "CLAUDE_CODE_GIT_BASH_PATH="+bash)
@@ -155,14 +209,19 @@ func runCommand(ctx context.Context, cmd *exec.Cmd, out io.Writer) error {
 // process keeps stdout (protocol frames) separate from stderr. A single owner
 // waits and releases the process group/job, including on failed handshakes.
 type process struct {
-	in     io.WriteCloser
-	out    *os.File
-	tree   *winproc.Tree
-	cmd    *exec.Cmd
-	mu     sync.Mutex
-	frames chan []byte
-	done   chan struct{}
-	cancel context.CancelFunc
+	in            io.WriteCloser
+	out           *os.File
+	tree          *winproc.Tree
+	cmd           *exec.Cmd
+	mu            sync.Mutex
+	frames        chan []byte
+	early         [][]byte // owner only: notifications racing the turn/start response
+	done          chan struct{}
+	cancel        context.CancelFunc
+	loginFlow     bool   // only the dedicated sign-in process accepts owner changes
+	expectedOwner string // pinned before any turn can start
+	exited        chan struct{}
+	diagnostic    *bounded
 }
 
 func start(ctx context.Context, cmd *exec.Cmd) (*process, error) {
@@ -179,6 +238,9 @@ func start(ctx context.Context, cmd *exec.Cmd) (*process, error) {
 		return nil, errProcess
 	}
 	cmd.Stdout = write
+	var diagnostic bounded
+	cmd.Stderr = &diagnostic
+	cmd.WaitDelay = 2 * time.Second
 	winproc.Hide(cmd)
 	winproc.SetProcessGroup(cmd)
 	err = cmd.Start()
@@ -198,6 +260,8 @@ func start(ctx context.Context, cmd *exec.Cmd) (*process, error) {
 	}
 	life, cancel := context.WithCancel(ctx)
 	p := &process{in: in, out: out, tree: tree, cmd: cmd, frames: make(chan []byte, 8), done: make(chan struct{}), cancel: cancel}
+	p.diagnostic = &diagnostic
+	p.exited = make(chan struct{})
 	go p.read(life)
 	go p.watch(life)
 	return p, nil
@@ -219,7 +283,7 @@ func (p *process) read(ctx context.Context) {
 }
 func (p *process) watch(ctx context.Context) {
 	defer close(p.done)
-	waited := make(chan struct{})
+	waited := p.exited
 	go func() { _ = p.cmd.Wait(); close(waited) }()
 	select {
 	case <-ctx.Done():

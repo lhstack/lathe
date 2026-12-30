@@ -45,11 +45,20 @@ func TestWebResponsesOptionsRoundTrip(t *testing.T) {
 			if protocol == config.ProtocolOpenAIResponses {
 				opts.Transport, opts.CacheTTL, opts.Diagnostics = "ws", "30m", true
 			}
+			var endpoint string
+			if config.IsCLI(protocol) {
+				opts.CLIAuth = config.CLIAuthKey
+				endpoint = "http://127.0.0.1:1/v1"
+			}
 			var p ProviderView
-			if err := json.Unmarshal(call("CreateProviderWithOptions", "provider", "", "fixture-never-return-key", "", protocol, opts), &p); err != nil || p.Responses != opts {
+			if err := json.Unmarshal(call("CreateProviderWithOptions", "provider", endpoint, "fixture-never-return-key", "", protocol, opts), &p); err != nil || p.Responses != opts {
 				t.Fatalf("create: %+v %v", p, err)
 			}
-			for _, mode := range []string{config.InstructionNative, config.InstructionCompat} {
+			modes := []string{config.InstructionNative, config.InstructionCompat}
+			if config.SupportsDeveloperInstructions(protocol) {
+				modes = append(modes, config.InstructionDeveloper)
+			}
+			for _, mode := range modes {
 				opts.Transport, opts.InstructionMode = "sse", mode
 				call("UpdateProviderWithOptions", p.ID, p.Name, p.BaseURL, "", p.Protocol, opts)
 				var views []ProviderView
@@ -58,6 +67,42 @@ func TestWebResponsesOptionsRoundTrip(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestWebCLIOutputBudgetRoundTrip(t *testing.T) {
+	call := responsesWebCaller(t)
+	const url, key = "https://example.test/v1", "fixture-never-return-key"
+	var p ProviderView
+	if err := json.Unmarshal(call("CreateProviderWithOptions", "fixture", url, key, "", config.ProtocolOpenAIResponses, config.ResponsesOptions{}), &p); err != nil {
+		t.Fatal(err)
+	}
+	var model ProviderModelView
+	if err := json.Unmarshal(call("CreateModel", p.ID, "gpt-5.4", "original", 64000, 32768, []string{"text"}), &model); err != nil {
+		t.Fatal(err)
+	}
+	check := func(label, want string) {
+		t.Helper()
+		var views []struct {
+			Models []struct {
+				Label           string
+				MaxOutputTokens json.RawMessage `json:"maxOutputTokens"`
+			}
+		}
+		if err := json.Unmarshal(call("ListProviders"), &views); err != nil || len(views) != 1 || len(views[0].Models) != 1 {
+			t.Fatalf("expected one model: %v", err)
+		}
+		if got := views[0].Models[0]; got.Label != label || string(got.MaxOutputTokens) != want {
+			t.Fatalf("model label=%q budget=%s, want %q/%s", got.Label, got.MaxOutputTokens, label, want)
+		}
+	}
+	check("original", "32768")
+	for _, protocol := range []string{config.ProtocolCodexCLI, config.ProtocolClaudeCLI} {
+		call("UpdateProviderWithOptions", p.ID, p.Name, "", "", protocol, config.ResponsesOptions{CLIAuth: config.CLIAuthOfficial})
+		call("UpdateModel", model.ID, protocol, 96000, 0, "", []string{"text"})
+		check(protocol, "0")
+		call("UpdateProviderWithOptions", p.ID, p.Name, url, key, config.ProtocolOpenAIResponses, config.ResponsesOptions{})
+		check(protocol, "32768")
 	}
 }
 

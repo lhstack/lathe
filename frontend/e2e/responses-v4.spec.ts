@@ -90,6 +90,56 @@ test('mobile provider forms fill the dialog and delete confirmation stays center
   expect(await page.evaluate(() => window.__e2eCalls.some(c => c.method === 'DeleteProvider'))).toBe(false)
 })
 
+test('desktop: Responses and CLI keep separate instruction, transport and authorization settings', async ({ page }) => {
+  await page.goto('/e2e/app.html?fourTurns=short&transport=wails')
+  await expect(page.locator('.msg-assistant').first()).toBeVisible()
+  await mockProviderOptions(page)
+  await openPage(page, '供应商')
+  await page.getByRole('button', { name: /新建供应商/ }).first().click()
+  const modal = page.getByRole('dialog')
+  const choose = async (label: string) => {
+    await modal.locator('.ant-select-selector').first().click()
+    await page.getByRole('option', { name: label, exact: true }).click()
+  }
+  const selected = modal.locator('.responses-options .ant-segmented-item-selected')
+  const url = modal.getByPlaceholder(/^Base URL/)
+  const key = modal.getByPlaceholder('API Key')
+  await modal.getByPlaceholder(/^名称/).fill('CLI 切换测试')
+  await choose('OpenAI Responses')
+  await modal.getByText('WebSocket', { exact: true }).click()
+  await modal.getByRole('checkbox').check()
+  await url.fill('https://gateway.example.test')
+  await key.fill('http-fixture')
+  await page.evaluate(() => {
+    window.__e2eHandlers.ListCodexAccounts = async () => [{ id: 'fixture-account', email: 'fixture@example.test' }]
+    window.__e2eHandlers.CheckCodexAccount = async () => ({ loggedIn: false, account: {} })
+  })
+  await choose('Codex CLI')
+  await modal.getByRole('radio', { name: /fixture@example.test/ }).check()
+  await expect(selected).toHaveText(['原生'])
+  await expect(modal.locator('.responses-options .ant-segmented-item')).toHaveText(['原生', '兼容'])
+  await modal.getByText('API Key', { exact: true }).click()
+  await expect(url).toHaveValue('')
+  await expect(key).toHaveValue('')
+  await key.fill('cli-fixture')
+  await choose('OpenAI 兼容（chat completions）')
+  await expect(selected).toHaveText(['Developer'])
+  await expect(url).toHaveValue('')
+  await expect(key).toHaveValue('')
+  await expect(modal.getByText('传输方式')).toHaveCount(0)
+  await choose('OpenAI Responses')
+  await expect(selected).toHaveText(['Developer', 'WebSocket'])
+  await expect(modal.getByRole('checkbox')).toBeChecked()
+  await expect(key).toHaveValue('')
+  await choose('Codex CLI')
+  await expect(modal.getByRole('radio', { name: '跟随系统 Codex 登录' })).toBeChecked()
+  await modal.getByRole('button', { name: /创\s*建/ }).click()
+  await expect(modal).toBeHidden()
+  expect(await page.evaluate(() => window.__e2eCalls.find(c => c.method === 'CreateProviderWithOptions')?.args)).toEqual([
+    'CLI 切换测试', '', '', '', 'codex-cli', { cliAuth: 'official', instructionMode: 'native', transport: 'sse', cacheTTL: '', diagnostics: false },
+  ])
+})
+
 for (const [mode, width] of [['wails', 1440], ['web', 390]] as const) {
   test(`${mode}: cache hit rate excludes unreported input and refreshes after background usage`, async ({ page }, info) => {
     const errors: string[] = []
@@ -129,6 +179,84 @@ for (const [mode, width] of [['wails', 1440], ['web', 390]] as const) {
     expect(await page.locator('.usage-body').evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
     expect(errors).toEqual([])
   })
+
+  for (const [protocol, label] of [['codex-cli', 'Codex CLI'], ['claude-cli', 'Claude Code']] as const) {
+    test(`${mode}: ${label} manages output budget without losing the Responses limit`, async ({ page }) => {
+      await page.setViewportSize({ width, height: 860 })
+      await page.goto(`/e2e/app.html?fourTurns=short&transport=${mode}`)
+      await expect(page.locator('.msg-assistant').first()).toBeVisible()
+      await page.evaluate(async () => {
+        const api = window.__e2eHandlers
+        const [provider] = await api.ListProviders() as ProviderView[]
+        provider.protocol = 'openai-responses'
+        const model = provider.models![0]
+        model.maxOutputTokens = 32768
+        // 故意保留旧数字，确保即使拿到切换前的模型副本，CLI 也不会展示或提交 HTTP 上限。
+        api.ListProviders = async () => [{ ...provider, models: [{ ...model }] }]
+        api.UpdateProviderWithOptions = async (_id, _name, baseURL, _key, protocol, responses) => {
+          Object.assign(provider, { baseURL, protocol, responses })
+        }
+        api.UpdateModel = async (_id, label, _ctx, limit) => {
+          model.label = String(label)
+          if (provider.protocol === 'openai-responses') model.maxOutputTokens = Number(limit)
+        }
+      })
+      await openPage(page, '供应商')
+      const row = page.locator('.provider-row').first()
+      const output = row.locator('.model-out')
+      const dialog = page.getByRole('dialog')
+      const field = dialog.getByRole('spinbutton', { name: '最大输出 tokens' })
+      const save = async () => {
+        await dialog.getByRole('button', { name: /保\s*存/ }).click()
+        await expect(dialog).toBeHidden()
+      }
+      const changeProtocol = async (name: string) => {
+        await editProvider(page, row, mode)
+        await dialog.locator('.ant-select-selector').first().click()
+        await page.getByRole('option', { name, exact: true }).click()
+        if (name === 'OpenAI Responses') {
+          await dialog.getByPlaceholder(/^Base URL/).fill('https://example.test/v1')
+          await dialog.getByPlaceholder('API Key').fill('fixture-only')
+        }
+        await save()
+      }
+      const checkDetail = async (text: string) => {
+        if (mode === 'web') {
+          await row.getByRole('button', { name: 'e2e-model 操作' }).click()
+          await page.getByRole('menuitem', { name: '模型详情' }).click()
+        } else await row.getByRole('button', { name: '模型详情' }).click()
+        await expect(dialog.locator('.detail-row').filter({ hasText: '输出预算' })).toContainText(text)
+        await dialog.getByRole('button', { name: /关\s*闭/ }).click()
+        await expect(dialog).toBeHidden()
+      }
+
+      await expect(output).toContainText('32,768')
+      await changeProtocol(label)
+      await expect(output).toContainText('由客户端管理')
+      await expect(output).not.toContainText('32,768')
+      expect(await output.evaluate(el => el.scrollWidth <= el.clientWidth + 1 && el.getBoundingClientRect().right <= innerWidth + 1)).toBe(true)
+      await checkDetail('由客户端管理')
+      await editModel(page, row, mode)
+      await expect(field).toBeDisabled()
+      await expect(field).toHaveValue('')
+      await expect(dialog).toContainText('输出预算由客户端管理')
+      await expect(dialog).toContainText('切回 HTTP')
+      await dialog.getByPlaceholder('显示名称').fill('CLI label')
+      await save()
+      await expect(row.locator('.model-label')).toHaveText('CLI label')
+      expect(await page.evaluate(() => window.__e2eCalls.find(c => c.method === 'UpdateModel')?.args.slice(0, 4))).toEqual(['model-1', 'CLI label', 64000, 0])
+      await changeProtocol('OpenAI Responses')
+      await expect(output).toContainText('32,768')
+      await checkDetail('32,768 tokens')
+      await editModel(page, row, mode)
+      await expect(field).toBeEnabled()
+      await expect(field).toHaveValue('32768')
+      await field.fill('0')
+      await save()
+      await expect(output).toContainText('默认')
+      expect(await page.evaluate(() => window.__e2eCalls.filter(c => c.method === 'UpdateProviderWithOptions').map(c => c.args[4]))).toEqual([protocol, 'openai-responses'])
+    })
+  }
 
   test(`${mode}: video capability stays aligned when adding and editing a model`, async ({ page }, testInfo) => {
     const errors: string[] = []
@@ -182,10 +310,11 @@ for (const [mode, width] of [['wails', 1440], ['web', 390]] as const) {
   })
 
   for (const [protocol, label] of [
-    ['openai-chat', 'OpenAI 兼容（chat completions）'], ['deepseek-responses', 'DeepSeek Responses'],
+    ['openai-chat', 'OpenAI 兼容（chat completions）'], ['openai-responses', 'OpenAI Responses'],
+    ['deepseek-responses', 'DeepSeek Responses'],
     ['anthropic', 'Anthropic Messages'], ['gemini', 'Google Gemini'],
   ]) {
-    test(`${mode}: ${protocol} saves both instruction modes when creating and editing`, async ({ page }) => {
+    test(`${mode}: ${protocol} saves instruction defaults and manual choices when creating and editing`, async ({ page }) => {
       await page.setViewportSize({ width, height: 900 })
       await page.goto(`/e2e/app.html?fourTurns=short&transport=${mode}`)
       await expect(page.locator('.msg-assistant').first()).toBeVisible()
@@ -200,14 +329,22 @@ for (const [mode, width] of [['wails', 1440], ['web', 390]] as const) {
         await modal.locator('.ant-select-selector').first().click()
         await page.getByRole('option', { name: label, exact: true }).click()
       }
-      await expect(modal.getByText('传输方式')).toHaveCount(0)
-      await expect(selected).toHaveText('原生')
-      await control.getByText('兼容', { exact: true }).click()
+      const supportsDeveloper = ['openai-chat', 'openai-responses', 'deepseek-responses'].includes(protocol)
+      await expect(modal.getByText('传输方式')).toHaveCount(protocol === 'openai-responses' ? 1 : 0)
+      await expect(modal.getByText('提示词前缀缓存', { exact: true })).toHaveCount(protocol === 'openai-responses' ? 1 : 0)
+      if (protocol === 'openai-chat') await expect(modal.getByText(/原生使用 system 消息.*developer 或 user 消息/)).toBeVisible()
+      await expect(control.locator('.ant-segmented-item')).toHaveText(supportsDeveloper ? ['原生', 'Developer', '兼容'] : ['原生', '兼容'])
+      await expect(selected).toHaveText(supportsDeveloper ? 'Developer' : '原生')
+      if (supportsDeveloper) {
+        await expect.poll(() => selected.locator('.ant-segmented-item-label').evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
+      } else {
+        await control.getByText('兼容', { exact: true }).click()
+      }
       await modal.getByPlaceholder('API Key').fill('fixture-only')
       await modal.getByRole('button', { name: /创\s*建/ }).click()
       await expect(modal).toBeHidden()
       const row = page.locator('.provider-row').filter({ hasText: '通用指令测试' })
-      for (const [before, after] of [['兼容', '原生'], ['原生', '兼容']]) {
+      for (const [before, after] of [[supportsDeveloper ? 'Developer' : '兼容', '原生'], ['原生', '兼容']]) {
         await editProvider(page, row, mode)
         await expect(selected).toHaveText(before)
         await control.getByText(after, { exact: true }).click()
@@ -218,12 +355,87 @@ for (const [mode, width] of [['wails', 1440], ['web', 390]] as const) {
       await expect(selected).toHaveText('兼容')
       expect(await page.evaluate(() => window.__e2eCalls.filter(c => /^(Create|Update)Provider/.test(c.method))
         .map(c => [c.method, c.args[4], (c.args[5] as ResponsesOptions)?.instructionMode]))).toEqual([
-        ['CreateProviderWithOptions', protocol, 'compat'],
+        ['CreateProviderWithOptions', protocol, supportsDeveloper ? 'developer' : 'compat'],
         ['UpdateProviderWithOptions', protocol, 'native'],
         ['UpdateProviderWithOptions', protocol, 'compat'],
       ])
     })
   }
+
+  test(`${mode}: legacy Chat stays native until edited and never sends Responses transport options`, async ({ page }) => {
+    await page.setViewportSize({ width: mode === 'web' ? 320 : width, height: 900 })
+    await page.goto(`/e2e/app.html?fourTurns=short&transport=${mode}`)
+    await expect(page.locator('.msg-assistant').first()).toBeVisible()
+    await mockProviderOptions(page)
+    await page.evaluate(async () => {
+      const api = window.__e2eHandlers
+      const [existing] = await api.ListProviders() as ProviderView[]
+      await api.UpdateProviderWithOptions(existing.id, existing.name, existing.baseURL, '', 'openai-chat',
+        { transport: 'sse', cacheTTL: '', diagnostics: false })
+    })
+    await openPage(page, '供应商')
+    const row = page.locator('.provider-row').first()
+    const modal = page.getByRole('dialog')
+    const control = modal.locator('.responses-options').filter({ hasText: '系统指令' })
+    const selected = control.locator('.ant-segmented-item-selected')
+    const switchProtocol = async (name: string) => {
+      await modal.locator('.ant-select-selector').first().click()
+      await page.getByRole('option', { name, exact: true }).click()
+    }
+    await editProvider(page, row, mode)
+    await expect(selected).toHaveText('原生')
+    await control.getByText('Developer', { exact: true }).click()
+    await switchProtocol('OpenAI Responses')
+    await expect(selected).toHaveText('Developer')
+    await modal.getByText('WebSocket', { exact: true }).click()
+    await modal.getByRole('checkbox').check()
+    await switchProtocol('OpenAI 兼容（chat completions）')
+    await expect(selected).toHaveText('Developer')
+    await expect(modal.getByText('传输方式')).toHaveCount(0)
+    await expect(modal.getByRole('checkbox')).toHaveCount(0)
+    await expect.poll(() => selected.locator('.ant-segmented-item-label').evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
+    await modal.getByRole('button', { name: /保\s*存/ }).click()
+    await expect(modal).toBeHidden()
+    await editProvider(page, row, mode)
+    await expect(selected).toHaveText('Developer')
+    expect(await page.evaluate(() => window.__e2eCalls.filter(c => c.method === 'UpdateProviderWithOptions').map(c => c.args.slice(4))))
+      .toEqual([['openai-chat', { instructionMode: 'developer', transport: 'sse', cacheTTL: '', diagnostics: false }]])
+  })
+
+  test(`${mode}: existing Responses keeps native until Developer is saved and preserves it across transports`, async ({ page }) => {
+    await page.setViewportSize({ width: mode === 'web' ? 320 : width, height: 900 })
+    await page.goto(`/e2e/app.html?fourTurns=short&transport=${mode}`)
+    await expect(page.locator('.msg-assistant').first()).toBeVisible()
+    await mockProviderOptions(page)
+    await page.evaluate(async () => {
+      const api = window.__e2eHandlers
+      const [existing] = await api.ListProviders() as ProviderView[]
+      await api.UpdateProviderWithOptions(existing.id, existing.name, existing.baseURL, '', 'openai-responses',
+        { transport: 'sse', cacheTTL: '', diagnostics: false })
+    })
+    await openPage(page, '供应商')
+    const row = page.locator('.provider-row').first()
+    const modal = page.getByRole('dialog')
+    const control = modal.locator('.responses-options').filter({ hasText: '系统指令' })
+    const selected = control.locator('.ant-segmented-item-selected')
+    await editProvider(page, row, mode)
+    await expect(selected).toHaveText('原生')
+    await control.getByText('Developer', { exact: true }).click()
+    await modal.getByText('WebSocket', { exact: true }).click()
+    await expect(selected).toHaveText('Developer')
+    await expect.poll(() => selected.locator('.ant-segmented-item-label').evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
+    await modal.getByRole('button', { name: /保\s*存/ }).click()
+    await expect(modal).toBeHidden()
+    await expect(row.locator('.provider-protocol')).toHaveText('OpenAI Responses · WS')
+    await editProvider(page, row, mode)
+    await expect(selected).toHaveText('Developer')
+    await modal.getByText('SSE（默认）', { exact: true }).click()
+    await expect(selected).toHaveText('Developer')
+    await modal.getByRole('button', { name: /保\s*存/ }).click()
+    await expect(modal).toBeHidden()
+    const options = await page.evaluate(() => window.__e2eCalls.filter(c => c.method === 'UpdateProviderWithOptions').map(c => c.args[5]))
+    expect(options).toEqual(['ws', 'sse'].map(transport => ({ instructionMode: 'developer', transport, cacheTTL: '', diagnostics: false })))
+  })
 
   test(`${mode}: Responses transport, cache settings and usage`, async ({ page }, testInfo) => {
     const errors: string[] = []
@@ -254,10 +466,23 @@ for (const [mode, width] of [['wails', 1440], ['web', 390]] as const) {
     await expect(modal.getByText('传输方式')).toHaveCount(0)
     const instructions = modal.locator('.responses-options').filter({ hasText: '系统指令' })
     const selectedMode = instructions.locator('.ant-segmented-item-selected')
+    await expect(instructions.locator('.ant-segmented-item')).toHaveText(['原生', 'Developer', '兼容'])
+    await expect(selectedMode).toHaveText('Developer')
+    await expect(modal.getByText(/原生使用 system 消息/)).toBeVisible()
+    await instructions.getByText('兼容', { exact: true }).click()
+    await choose(0, 'OpenAI Responses')
+    await expect(selectedMode).toHaveText('Developer')
+    await instructions.getByText('原生', { exact: true }).click()
+    await choose(0, 'DeepSeek Responses')
+    await expect(selectedMode).toHaveText('Developer')
+    await choose(0, 'Google Gemini')
     await expect(instructions.locator('.ant-segmented-item')).toHaveText(['原生', '兼容'])
     await expect(selectedMode).toHaveText('原生')
     await expect(modal.getByText(/兼容模式不发送系统字段/)).toBeVisible()
+    await choose(0, 'OpenAI 兼容（chat completions）')
+    await expect(selectedMode).toHaveText('兼容')
     await choose(0, 'OpenAI Responses')
+    await expect(selectedMode).toHaveText('原生')
     await instructions.getByText('兼容', { exact: true }).click()
     await expect(selectedMode).toHaveText('兼容')
     await expect(modal.locator('.responses-options').nth(1).locator('.ant-segmented-item-selected')).toHaveText('SSE（默认）')

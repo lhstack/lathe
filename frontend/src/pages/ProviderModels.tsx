@@ -2,14 +2,22 @@ import { memo, useCallback, useLayoutEffect, useRef, useState, type ReactNode } 
 import { Button, Checkbox, Dropdown, Input, Modal, Tag, Tooltip } from 'antd'
 import { DeleteOutlined, EditOutlined, InfoCircleOutlined, MoreOutlined, SearchOutlined } from '@ant-design/icons'
 import type { ProviderModel } from '../api/backend'
-import { CAPABILITY_HINTS, CAPABILITY_LABELS, REASONING_LABELS } from '../components/labels'
+import { CAPABILITY_HINTS, CAPABILITY_LABELS, isCLI, REASONING_LABELS } from '../components/labels'
 import { modelCapabilities } from '../lib/nativeTools'
 
 interface ModelActions {
-  defaultOutputHint: string
+  protocol: string
   onDetail: (model: ProviderModel) => void
   onEdit: (model: ProviderModel) => void
   onDelete: (models: ProviderModel | ProviderModel[]) => void
+}
+
+export function outputBudgetHint(protocol: string, tokens = 0): string {
+  if (isCLI(protocol)) return '输出预算由客户端管理。切回 HTTP 协议后，原来的输出预算仍然有效。'
+  if (tokens > 0) return `${tokens.toLocaleString()} tokens，覆盖思考、正文与工具参数`
+  if (protocol === 'anthropic') return '填 0 时默认使用 32768 tokens，输出预算不超过模型上下文窗口。'
+  if (protocol === 'gemini') return '填 0 时默认使用 32768 tokens。'
+  return '填 0 时使用供应商默认值。'
 }
 
 /** 每个展开的供应商独立管理筛选和勾选，收起后不遗留待删除项。 */
@@ -65,7 +73,7 @@ export function ProviderModelTable({ models, ...actions }: ModelActions & { mode
 }
 
 // 勾选单行时不重新渲染其他行的标签、提示和操作按钮。
-const ModelRow = memo(function ModelRow({ model, checked, choose, defaultOutputHint, onDetail, onEdit, onDelete }: ModelActions & {
+const ModelRow = memo(function ModelRow({ model, checked, choose, protocol, onDetail, onEdit, onDelete }: ModelActions & {
   model: ProviderModel
   checked: boolean
   choose: (models: ModelChoice[], checked: boolean) => void
@@ -74,7 +82,7 @@ const ModelRow = memo(function ModelRow({ model, checked, choose, defaultOutputH
   const capabilityTitle = capabilities
     .map((item) => `${CAPABILITY_LABELS[item] ?? item}：${CAPABILITY_HINTS[item] ?? ''}`)
     .join('\n') || '未声明'
-  const output = model.maxOutputTokens > 0 ? model.maxOutputTokens.toLocaleString() : ''
+  const output = isCLI(protocol) ? '由客户端管理' : model.maxOutputTokens > 0 ? model.maxOutputTokens.toLocaleString() : '默认'
   return (
     <div className={`model-row${checked ? ' selected' : ''}`}>
       <Checkbox
@@ -86,8 +94,8 @@ const ModelRow = memo(function ModelRow({ model, checked, choose, defaultOutputH
       </Checkbox>
       <span className={`model-label${!model.label || model.label === model.name ? ' same-name' : ''}`} title={model.label || model.name}>{model.label || model.name}</span>
       <span className="model-ctx"><span className="model-field-label">上下文</span>{model.contextWindow > 0 ? model.contextWindow.toLocaleString() : '—'}</span>
-      <span className="model-out" title={output ? `${output} tokens，覆盖思考、正文与工具参数` : defaultOutputHint}>
-        <span className="model-field-label">输出</span>{output || '默认'}
+      <span className="model-out" title={outputBudgetHint(protocol, model.maxOutputTokens)}>
+        <span className="model-field-label">输出</span>{output}
       </span>
       <span className="model-reasoning">
         <span className="model-field-label">推理</span>

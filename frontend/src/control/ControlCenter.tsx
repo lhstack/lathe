@@ -108,7 +108,7 @@ export default function ControlCenter(props: Props) {
   const modelId = chosen ?? (models.length === 1 ? models[0].value : undefined)
   const selected = models.find(m => m.value === modelId)
   const invalidLevel = invalidControlLevel(selected, reasoning)
-  const persistent = (reasoning || selected?.model.reasoning) === 'persistent'
+  const persistent = selected?.protocol === 'openai-responses' && (reasoning || selected.model.reasoning) === 'persistent'
   const recognized = useCallback((text: string, continuous: boolean) => {
     if (continuous) setDictated(true)
     setDraft(d => d ? `${d} ${text}` : text)

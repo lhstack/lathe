@@ -78,6 +78,7 @@ func NativeToolRules() []NativeToolRule {
 	return []NativeToolRule{
 		{Protocol: ProtocolOpenAIChat, Tools: NativeSearch},
 		{Protocol: ProtocolOpenAIResponses, Tools: NativeSearch},
+		{Protocol: ProtocolCodexCLI, Tools: NativeSearch},
 		{Protocol: ProtocolAnthropic, Tools: NativeSearch},
 		{Protocol: ProtocolGemini, Tools: NativeSearch},
 		{Protocol: ProtocolDeepSeekResponses, Models: []string{DeepSeekFlash}, Tools: NativeSearch | NativeReadURL},

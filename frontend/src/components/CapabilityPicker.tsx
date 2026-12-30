@@ -10,7 +10,7 @@ import type { NativeTool } from '../api/backend'
 import { CAPABILITY_HINTS, CAPABILITY_LABELS } from './labels'
 
 interface Props {
-  cli?: boolean
+  protocol?: string
   value: string[]
   tools: NativeTool[]
   onChange: (next: string[]) => void
@@ -19,7 +19,9 @@ interface Props {
 const OPTIONS = ['image', 'video', 'audio'] as const
 
 /** 能力选择器：文本常开，其余可选。 */
-export default function CapabilityPicker({ value, tools, onChange, cli }: Props) {
+export default function CapabilityPicker({ value, tools, onChange, protocol }: Props) {
+  const codex = protocol === 'codex-cli'
+  const cli = codex || protocol === 'claude-cli'
   const toggle = (name: string, checked: boolean) => {
     if (checked) {
       onChange([...value, name])
@@ -46,8 +48,8 @@ export default function CapabilityPicker({ value, tools, onChange, cli }: Props)
       <Checkbox checked disabled>
         {CAPABILITY_LABELS.text}
       </Checkbox>
-      {OPTIONS.filter(name => !cli || name === 'image').map(option)}
-      {cli && <Typography.Text type="secondary">仅普通会话可读取图片，客户端可能在后续请求中重复发送。主控不接收私密附件或录音。</Typography.Text>}
+      {OPTIONS.filter(name => !cli || name === 'image' || (codex && name === 'audio')).map(option)}
+      {cli && <Typography.Text type="secondary">仅为支持的模型勾选{codex ? '图片或音频' : '图片'}。普通会话中客户端可能重复发送媒体；主控不接收私密附件或录音。</Typography.Text>}
       {tools.length > 0 && <Typography.Text style={{ fontSize: 12.5 }}>供应商原生工具</Typography.Text>}
       {tools.map(option)}
     </Space>
@@ -62,12 +64,12 @@ export default function CapabilityPicker({ value, tools, onChange, cli }: Props)
  * 这里让选择器自己持有勾选状态，只把结果回传给调用方用于提交。
  */
 export function CapabilityField({
-  cli,
+  protocol,
   initialValue,
   tools,
   onChange,
 }: {
-  cli?: boolean
+  protocol?: string
   initialValue: string[]
   tools: NativeTool[]
   onChange: (next: string[]) => void
@@ -75,7 +77,7 @@ export function CapabilityField({
   const [value, setValue] = useState<string[]>(initialValue)
   return (
     <CapabilityPicker
-      cli={cli}
+      protocol={protocol}
       tools={tools}
       value={value}
       onChange={(next) => {

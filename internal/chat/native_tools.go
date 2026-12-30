@@ -10,7 +10,7 @@ import (
 
 // ModelCapabilities 返回当前协议下的模型视图，不把切换协议产生的投影写回模型。
 func ModelCapabilities(target config.NativeToolTarget, model store.Model, presets []store.ModelCapabilityPreset) (string, error) {
-	if config.IsCLI(target.Protocol) {
+	if target.Protocol == config.ProtocolClaudeCLI {
 		caps := narrowCapabilities(target.Protocol, model.Capabilities)
 		return strings.Join(slices.DeleteFunc(caps, func(name string) bool {
 			return name == config.CapabilityWebSearch || name == config.CapabilityReadURL
@@ -20,7 +20,7 @@ func ModelCapabilities(target config.NativeToolTarget, model store.Model, preset
 	if err != nil {
 		return "", err
 	}
-	caps := slices.DeleteFunc(config.SplitCapabilities(model.Capabilities), func(name string) bool {
+	caps := slices.DeleteFunc(narrowCapabilities(target.Protocol, model.Capabilities), func(name string) bool {
 		return name == config.CapabilityWebSearch || name == config.CapabilityReadURL
 	})
 	return strings.Join(append(caps, tools.Names()...), ","), nil

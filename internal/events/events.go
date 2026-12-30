@@ -71,9 +71,22 @@ type Search struct {
 	Search    SearchRecord `json:"search"`
 }
 
+// CodexControl 只描述当前卡片的可用操作，不向界面暴露终端进程标识。
+type CodexControl struct {
+	TurnID string `json:"turnId"`
+	Action string `json:"action"`
+}
+
+const (
+	CodexCancel     = "cancel"
+	CodexCancelling = "cancelling"
+	CodexStopTurn   = "stopTurn"
+)
+
 // SearchRecord 随消息保存，不含会话标识和供应商原始对象。
 type SearchRecord struct {
-	ID string `json:"id"`
+	ID    string        `json:"id"`
+	Codex *CodexControl `json:"codex,omitempty"`
 	// Segment 是首次发起检索时本轮已有的引导数；分支重排消息序号不影响它。
 	Segment   int          `json:"segment"`
 	Revision  int          `json:"revision"`
@@ -230,7 +243,8 @@ type Tool struct {
 	UserSeq int64 `json:"userSeq,omitempty"`
 	// CallID 是模型给出的工具调用标识，与消息里 toolCalls[].id 同源。
 	// 空串表示框架未提供（自建调用），此时只能按 Index 展示。
-	CallID string `json:"callId,omitempty"`
+	CallID string        `json:"callId,omitempty"`
+	Codex  *CodexControl `json:"codex,omitempty"`
 	// Index 是本轮内的工具调用分配序号，仅用于排序与兜底。
 	Index int `json:"index"`
 	// ToolName 是工具名。
@@ -395,6 +409,7 @@ type Summarize struct {
 
 // Compacting 只推送状态和字符数，不包含摘要或推理原文。
 type Compacting struct {
+	Native           bool   `json:"native,omitempty"`
 	Attempt          int    `json:"attempt"` // 实际发出的请求序号，首次为 1
 	AttemptStartedAt int64  `json:"attemptStartedAt"`
 	WaitingRetry     bool   `json:"waitingRetry"`
@@ -468,8 +483,21 @@ type Approval struct {
 	Policy string `json:"policy"`
 }
 
+// CodexTokens 是线程累计或最近一次请求的快照。缓存和推理是明细，不另加到总量。
+type CodexTokens struct {
+	Input      int64 `json:"inputTokens"`
+	Output     int64 `json:"outputTokens"`
+	Cached     int64 `json:"cachedInputTokens"`
+	CacheWrite int64 `json:"cacheWriteInputTokens"`
+	Reasoning  int64 `json:"reasoningOutputTokens"`
+	Total      int64 `json:"totalTokens"`
+}
+
 // Usage 报告本轮模型回报的 token 用量。
 type Usage struct {
+	ModelContextWindow       int64  `json:"modelContextWindow,omitempty"`
+	TotalCachedTokens        int64  `json:"totalCachedTokens"`
+	ReasoningTokens          int64  `json:"reasoningTokens,omitempty"`
 	TotalCacheWriteTokens    *int64 `json:"totalCacheWriteTokens,omitempty"`
 	TotalWebSearchRequests   *int64 `json:"totalWebSearchRequests,omitempty"`
 	TotalWebFetchRequests    *int64 `json:"totalWebFetchRequests,omitempty"`

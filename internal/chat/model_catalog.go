@@ -51,6 +51,10 @@ func (s *Service) UpdateModel(ctx context.Context, model store.Model) error {
 	if err := ValidateCLIModel(p.Protocol, current.Name, model.MaxOutputTokens, model.Capabilities); err != nil {
 		return err
 	}
+	if config.IsCLI(p.Protocol) {
+		// CLI 提交的 0 仅表示由客户端管理，不能清掉切回 HTTP 后仍需使用的预算。
+		model.MaxOutputTokens = current.MaxOutputTokens
+	}
 	target := config.NativeToolsFor(p.Protocol, p.BaseURL)
 	declared := config.DeclaredNativeTools(model.Capabilities)
 	if err := target.Validate(current.Name, declared); err != nil {
@@ -72,12 +76,12 @@ func ValidateCLIModel(protocol, name string, maxOutput int, capabilities string)
 	if !config.IsCLI(protocol) {
 		return nil
 	}
-	if !config.DesktopCLI {
-		return errors.New("请在桌面端管理 CLI 模型")
-	}
 	for _, cap := range config.SplitCapabilities(capabilities) {
+		if protocol == config.ProtocolCodexCLI && (cap == config.CapabilityWebSearch || cap == config.CapabilityAudio) {
+			continue
+		}
 		if cap != config.CapabilityText && cap != config.CapabilityImage {
-			return errors.New("CLI 只支持文本和图片，请取消音视频与原生联网能力")
+			return errors.New("CLI 支持文本和图片输入，仅 Codex 可声明音频输入和原生联网搜索，不支持视频")
 		}
 	}
 	return cli.ValidateModel(name, maxOutput)

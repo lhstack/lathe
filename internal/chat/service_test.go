@@ -23,11 +23,14 @@ import (
 
 // recordingEmitter 记录被推送的事件，测试中不触碰前端。
 type recordingEmitter struct {
+	mu       sync.Mutex
 	names    []string
 	payloads []any
 }
 
 func (r *recordingEmitter) Emit(name string, payload any) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	r.names = append(r.names, name)
 	r.payloads = append(r.payloads, payload)
 }

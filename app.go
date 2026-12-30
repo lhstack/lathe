@@ -202,9 +202,6 @@ func (a *App) ListProviders() ([]ProviderView, error) {
 	}
 	views := make([]ProviderView, 0, len(providers))
 	for _, p := range providers {
-		if !config.DesktopCLI && config.IsCLI(p.Protocol) {
-			continue
-		}
 		view, err := providerView(p, models, presets)
 		if err != nil {
 			return nil, err
@@ -236,6 +233,7 @@ func providerView(p store.Provider, models []store.Model, presets []store.ModelC
 				return ProviderView{}, fmt.Errorf("读取模型「%s」的联网工具：%w", m.Name, err)
 			}
 			m.Capabilities = caps
+			m.MaxOutputTokens = config.MaxOutputTokensFor(target.Protocol, m.MaxOutputTokens)
 			view.Models = append(view.Models, ProviderModelView{
 				Model:                m,
 				ReasoningLevels:      chat.ModelReasoningLevels(view.Protocol, m.Name, presets),
@@ -272,6 +270,10 @@ func (a *App) CreateProviderWithOptions(name, baseURL, apiKey, modelName, protoc
 	}
 	protocol = config.Protocol(protocol)
 	isMock := name == provider.MockProviderName
+	if isMock && protocol == config.ProtocolOpenAIChat && opts.InstructionMode == "" {
+		// 一键添加的离线 Mock 不走 Chat Completions 网关。
+		opts.InstructionMode = config.InstructionNative
+	}
 	if config.IsCLI(protocol) {
 		if err := validateClientProvider(name, baseURL, apiKey, protocol, opts, store.Provider{}); err != nil {
 			return ProviderView{}, err
@@ -370,6 +372,10 @@ func (a *App) UpdateProvider(providerID, name, baseURL, apiKey, protocol string)
 	if err != nil {
 		return err
 	}
+	// 旧绑定不能指定指令模式。仅在目标协议不支持 Developer 时重置。
+	if p.Responses.InstructionMode == config.InstructionDeveloper && !config.SupportsDeveloperInstructions(protocol) {
+		p.Responses.InstructionMode = config.InstructionNative
+	}
 	return a.UpdateProviderWithOptions(providerID, name, baseURL, apiKey, protocol, p.Responses)
 }
 
@@ -386,9 +392,6 @@ func (a *App) UpdateProviderWithOptions(providerID, name, baseURL, apiKey, proto
 	previous, err := a.store.GetProvider(a.ctx, providerID)
 	if err != nil {
 		return err
-	}
-	if !config.DesktopCLI && config.IsCLI(previous.Protocol) {
-		return errors.New("请在桌面端管理 CLI 供应商")
 	}
 	if config.IsCLI(protocol) {
 		if err := validateClientProvider(name, baseURL, apiKey, config.Protocol(protocol), opts, previous); err != nil {
@@ -422,6 +425,36 @@ func (a *App) ClearProviderKey(providerID string) error {
 	return a.store.ClearProviderKey(a.ctx, providerID)
 }
 
+// ListCodexModels is explicit: checking the executable must not query a catalog.
+func (a *App) ListCodexModels(providerID string) ([]string, error) {
+	p, err := a.store.GetProvider(a.ctx, providerID)
+	if err != nil {
+		return nil, err
+	}
+	if p.Protocol != config.ProtocolCodexCLI || p.Name == provider.MockProviderName {
+		return nil, errors.New("该供应商不支持 Codex 模型目录")
+	}
+	o, err := a.cliProviderOptions(p)
+	if err != nil {
+		return nil, err
+	}
+	return cli.ListCodexModels(a.ctx, o)
+}
+
+func (a *App) cliProviderOptions(p store.Provider) (cli.Options, error) {
+	o := provider.FromStore(p, store.Model{}, "").CLIOptions()
+	shell, err := a.clientShell(a.ctx)
+	if err != nil {
+		return cli.Options{}, err
+	}
+	o.CommandShell = shell
+	o.DataDir = a.cfg.DataDir
+	if o.CodexAccountID != "" {
+		o.CodexProfile, err = cli.ResolveCodexProfile(a.ctx, a.store, a.cfg.DataDir, o.CodexAccountID)
+	}
+	return o, err
+}
+
 // TestProvider 验证供应商凭据可用，并返回可用模型 ID。
 func (a *App) TestProvider(providerID string) ([]string, error) {
 	p, err := a.store.GetProvider(a.ctx, providerID)
@@ -429,7 +462,11 @@ func (a *App) TestProvider(providerID string) ([]string, error) {
 		return nil, err
 	}
 	if config.IsCLI(p.Protocol) {
-		if err := cli.Check(a.ctx, provider.FromStore(p, store.Model{}, "").CLIOptions()); err != nil {
+		options, err := a.cliProviderOptions(p)
+		if err != nil {
+			return nil, err
+		}
+		if err := cli.Check(a.ctx, options); err != nil {
 			return nil, err
 		}
 		return []string{}, nil
@@ -926,6 +963,15 @@ func (a *App) StopMessage(sessionID string) error {
 		return err
 	}
 	return service.Stop(sessionID)
+}
+
+// StopCodexTurn 仅接受仍在运行、且无法单独取消的原生卡片的整轮停止确认。
+func (a *App) StopCodexTurn(sessionID, turnID, callID string) error {
+	service, err := a.chatService()
+	if err != nil {
+		return err
+	}
+	return service.StopCodexTurn(sessionID, turnID, callID)
 }
 
 // CancelToolCall 单独取消本轮里的一次工具调用，回合本身继续跑。

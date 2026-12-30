@@ -262,6 +262,32 @@ test('mobile: rule order, multiple resources, skills, system tools and token det
   expect(prefs).toMatchObject({ rules: [{ kind: 'project' }, { kind: 'global' }, { kind: 'custom' }], skillsOnDemand: true, disabledTools: ['write', 'bash', 'read_skill', 'skill_list'] })
 })
 
+test('Codex native chat uses server context, restores tool cards and hides only Lathe overrides', async ({ page }) => {
+  await open(page, 'transport=wails&nativeCodex')
+  await page.getByRole('button', { name: '展开会话状态栏' }).click()
+  const panel = page.locator('.context-panel')
+  await expect(panel).toContainText('Codex 负责前台工具')
+  await expect(panel).toContainText('生成模型')
+  await expect(panel).toContainText('子代理')
+  await expect(panel.getByText('系统工具')).toHaveCount(0)
+  await expect(panel.getByText('注入技能清单')).toHaveCount(0)
+  await expect(panel.getByRole('radiogroup', { name: '摘要请求模式' })).toHaveCount(0)
+  const reasoning = panel.locator('.context-kv').filter({ hasText: '本轮推理' })
+  await expect(reasoning).toContainText('17')
+  await page.evaluate(() => window.__e2eEmit('agent:usage', { sessionId: 'e2e-session', contextUsed: 321, modelContextWindow: 900,
+    promptTokens: 100, completionTokens: 20, totalPromptTokens: 400, totalCompletionTokens: 21, totalCachedTokens: 87, reasoningTokens: 11 }))
+  await expect(reasoning).toContainText('11')
+  await expect(panel).toContainText('321 / 900')
+  await expect(panel).toContainText('421')
+  await expect(panel).toContainText('87')
+  const answer = page.locator('.msg-assistant').last()
+  await answer.getByRole('button', { name: /1 次工具调用/ }).click()
+  await answer.locator('.tool-head').click()
+  await expect(answer).toContainText('Codex · 前台命令')
+  await expect(answer).toContainText('fixture command output')
+  await expect(answer.locator('.tool-card')).toHaveCount(1)
+})
+
 test('context details pair estimates with the same snapshot and refresh on usage', async ({ page }) => {
   await open(page, 'transport=wails')
   await page.evaluate(() => {

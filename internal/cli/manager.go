@@ -1,12 +1,9 @@
-//go:build !web
-
 package cli
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -19,16 +16,42 @@ import (
 	"lathe/internal/config"
 )
 
+type Snapshot struct {
+	Shell     string          `json:"shell"`
+	CheckedAt int64           `json:"checkedAt"`
+	Clients   []Status        `json:"clients"`
+	Managers  []ManagerStatus `json:"managers"`
+}
+
 type Status struct {
-	Protocol  string `json:"protocol"`
-	Installed string `json:"installed"`
-	Latest    string `json:"latest"`
-	Update    bool   `json:"update"`
-	Problem   string `json:"problem,omitempty"`
-	CheckedAt int64  `json:"checkedAt"`
+	Protocol string `json:"protocol"`
+	Version
+}
+
+type ManagerStatus struct {
+	Name string `json:"name"`
+	Version
+	Installer string `json:"installer,omitempty"`
+	Command   string `json:"command,omitempty"`
+	Hint      string `json:"hint,omitempty"`
+	PNPMDir   string `json:"pnpmDir,omitempty"`
+}
+
+type Version struct {
+	Missing         bool   `json:"missing"`
+	Installed       string `json:"installed"`
+	Latest          string `json:"latest"`
+	Update          bool   `json:"update"`
+	Problem         string `json:"problem,omitempty"`
+	RegistryProblem string `json:"registryProblem,omitempty"`
 }
 
 var clientProtocols = []string{config.ProtocolCodexCLI, config.ProtocolClaudeCLI}
+var managerNames = []string{"npm", "pnpm", "bun"}
+
+func isManager(name string) bool {
+	return name == "npm" || name == "pnpm" || name == "bun"
+}
 
 func packageName(protocol string) string {
 	switch protocol {
@@ -49,22 +72,35 @@ type versionCache struct {
 }
 
 type Manager struct {
-	ctx     context.Context
-	cancel  context.CancelFunc
-	done    chan struct{}
-	mu      sync.Mutex // serialize detection, installs and the daily check
-	file    string
-	cache   versionCache
-	latest  func(context.Context, string) (string, error)
-	detect  func(context.Context, string) (string, error)
-	install func(context.Context, string, []string) error
-	checked func()
+	ctx         context.Context
+	cancel      context.CancelFunc
+	done        chan struct{}
+	mu          sync.Mutex // serialize detection, installs and the daily check
+	file        string
+	cache       versionCache
+	latest      func(context.Context, string) (string, error)
+	environment func(context.Context) (commandEnv, error)
+	detect      func(context.Context, commandEnv, string) (string, error)
+	install     func(context.Context, commandEnv, string, []string) error
+	checked     func()
+	dataDir     string
+	pnpmProbe   func(context.Context, commandEnv) (string, error)
+	jobMu       sync.Mutex // independent of mu: status and cancellation never queue behind an install
+	job         *installJob
 }
 
-func NewManager(parent context.Context, dataDir string, checked func()) *Manager {
+func NewManager(parent context.Context, dataDir string, configured func(context.Context) (string, error), checked func()) *Manager {
 	ctx, cancel := context.WithCancel(parent)
 	m := &Manager{ctx: ctx, cancel: cancel, done: make(chan struct{}), file: filepath.Join(dataDir, "cli-versions.json"), latest: latestVersion, detect: detectVersion, install: installPackage}
 	m.checked = checked
+	m.dataDir, m.pnpmProbe = dataDir, probePNPM
+	m.environment = func(ctx context.Context) (commandEnv, error) {
+		id, err := configured(ctx)
+		if err != nil {
+			return commandEnv{}, err
+		}
+		return clientEnvironment(ctx, id, dataDir)
+	}
 	if data, err := os.ReadFile(m.file); err == nil {
 		var cached versionCache
 		if json.Unmarshal(data, &cached) == nil {
@@ -83,76 +119,85 @@ func (m *Manager) Close() {
 }
 
 // Status(false) refreshes local executables, never the registry.
-func (m *Manager) Status(refresh bool) ([]Status, error) {
+func (m *Manager) Status(refresh bool) (Snapshot, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err := m.ctx.Err(); err != nil {
-		return nil, err
+		return Snapshot{}, err
 	}
 	if refresh {
 		if err := m.check(time.Now()); err != nil {
-			return nil, err
+			if m.ctx.Err() != nil {
+				return Snapshot{}, m.ctx.Err()
+			}
+			return Snapshot{}, errors.New("无法保存 CLI 版本检查结果，请检查应用数据目录权限")
 		}
 	}
-	return m.status()
+	return m.status(m.ctx)
 }
 
-func (m *Manager) Install(protocol, manager, action string) ([]Status, error) {
-	args, err := installArgs(protocol, manager, action)
+func (m *Manager) status(ctx context.Context) (Snapshot, error) {
+	env, err := m.environment(ctx)
 	if err != nil {
-		return nil, err
+		return Snapshot{}, err
 	}
-	if !m.mu.TryLock() {
-		return nil, errors.New("正在检查或安装 CLI，请稍后再试")
-	}
-	defer m.mu.Unlock()
-	if err := m.ctx.Err(); err != nil {
-		return nil, err
-	}
-	before, _ := m.detect(m.ctx, protocol)
-	if action == "update" && (before == "" || !hasUpdate(before, m.cache.Latest[protocol])) {
-		return nil, errors.New("没有确认可用的更新，请重新检查版本")
-	}
-	if action == "install" && before != "" {
-		return nil, errors.New("客户端已安装，请重新检查版本")
-	}
-	if err := m.install(m.ctx, manager, args); err != nil {
-		return nil, err
-	}
-	list, err := m.status()
-	if err != nil {
-		return nil, err
-	}
-	for _, s := range list {
-		if s.Protocol == protocol && (s.Installed == "" || (before != "" && !hasUpdate(before, s.Installed))) {
-			return nil, errors.New("包管理器已结束，但未检测到新版本，请检查全局安装目录和 PATH 优先级")
-		}
-	}
-	return list, nil
-}
-
-func (m *Manager) status() ([]Status, error) {
-	out := make([]Status, 0, len(clientProtocols))
+	out := Snapshot{Shell: env.shell, CheckedAt: m.cache.CheckedAt}
 	for _, p := range clientProtocols {
-		s := Status{Protocol: p, CheckedAt: m.cache.CheckedAt}
-		v, err := m.detect(m.ctx, p)
-		if m.ctx.Err() != nil {
-			return nil, m.ctx.Err()
+		out.Clients = append(out.Clients, Status{Protocol: p, Version: m.version(ctx, env, p)})
+	}
+	var npmReady bool
+	for _, name := range managerNames {
+		out.Managers = append(out.Managers, ManagerStatus{Name: name, Version: m.version(ctx, env, name)})
+		if name == "npm" {
+			npmReady = out.Managers[len(out.Managers)-1].Installed != ""
 		}
-		if err != nil {
-			s.Problem = err.Error()
-		} else {
-			s.Installed = v
+	}
+	if err := ctx.Err(); err != nil {
+		return Snapshot{}, err
+	}
+	for i := range out.Managers {
+		manager := &out.Managers[i]
+		if manager.Name == "pnpm" && manager.Installed != "" {
+			bin, err := m.pnpmProbe(ctx, env)
+			if err != nil {
+				manager.PNPMDir, manager.Hint = "error", err.Error()
+			} else if bin == "" {
+				manager.PNPMDir = "missing"
+			} else {
+				manager.PNPMDir = "configured"
+			}
 		}
-		if latest := m.cache.Latest[p]; releasePattern.MatchString(latest) && len(latest) <= 80 {
-			s.Latest = latest
-			s.Update = hasUpdate(v, latest)
-		} else if s.CheckedAt > 0 {
-			s.Problem = strings.TrimSpace(s.Problem + " 未获取到 npm 版本，请检查网络后重试")
+		if !manager.Missing && !manager.Update {
+			continue
 		}
-		out = append(out, s)
+		plan := managerPlan(env, manager.Name, npmReady)
+		manager.Installer = plan.program
+		if plan.hint != "" {
+			manager.Hint = plan.hint
+		}
+		if plan.program != "" {
+			manager.Command = plan.program + " " + strings.Join(plan.args, " ")
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return Snapshot{}, err
 	}
 	return out, nil
+}
+
+func (m *Manager) version(ctx context.Context, env commandEnv, key string) Version {
+	v, err := m.detect(ctx, env, key)
+	s := Version{Installed: v, Missing: errors.Is(err, errMissing)}
+	if err != nil && !s.Missing {
+		s.Problem = err.Error()
+	}
+	if latest := m.cache.Latest[key]; releasePattern.MatchString(latest) && len(latest) <= 80 {
+		s.Latest = latest
+		s.Update = hasUpdate(v, latest)
+	} else if m.cache.CheckedAt > 0 {
+		s.RegistryProblem = "未获取到 npm 最新版本，请检查网络后重试"
+	}
+	return s
 }
 
 func (m *Manager) schedule() {
@@ -190,12 +235,24 @@ func (m *Manager) check(now time.Time) error {
 	if now.Hour() >= 6 {
 		cache.Date = now.Format(time.DateOnly)
 	}
-	for _, p := range clientProtocols {
-		if v, err := m.latest(m.ctx, p); err == nil {
-			cache.Latest[p] = v
-		}
-		if err := m.ctx.Err(); err != nil {
-			return err
+	// Bound the whole registry refresh to a single request timeout window.
+	keys := append(clientProtocols[:len(clientProtocols):len(clientProtocols)], managerNames...)
+	versions := make([]string, len(keys))
+	var wg sync.WaitGroup
+	for i, key := range keys {
+		wg.Go(func() {
+			if v, err := m.latest(m.ctx, key); err == nil {
+				versions[i] = v
+			}
+		})
+	}
+	wg.Wait()
+	if err := m.ctx.Err(); err != nil {
+		return err
+	}
+	for i, key := range keys {
+		if versions[i] != "" {
+			cache.Latest[key] = versions[i]
 		}
 	}
 	m.cache = cache
@@ -219,8 +276,12 @@ func (m *Manager) check(now time.Time) error {
 	return os.Rename(f.Name(), m.file)
 }
 
-func detectVersion(ctx context.Context, p string) (string, error) {
-	x, err := locate(program(p))
+func detectVersion(ctx context.Context, env commandEnv, p string) (string, error) {
+	name := program(p)
+	if isManager(p) {
+		name = p
+	}
+	x, err := env.locate(name)
 	if err != nil {
 		return "", err
 	}
@@ -229,6 +290,9 @@ func detectVersion(ctx context.Context, p string) (string, error) {
 
 func latestVersion(parent context.Context, p string) (string, error) {
 	pkg := packageName(p)
+	if isManager(p) {
+		pkg = p
+	}
 	if pkg == "" {
 		return "", errSource
 	}
@@ -280,28 +344,4 @@ func installArgs(protocol, manager, action string) ([]string, error) {
 		return []string{"add", "-g", pkg + "@latest"}, nil
 	}
 	return nil, errors.New("请选择 npm、pnpm 或 bun")
-}
-
-func installPackage(parent context.Context, name string, args []string) error {
-	x, err := locate(name)
-	if err != nil {
-		return err
-	}
-	dir, err := os.MkdirTemp("", "lathe-install-*")
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(dir)
-	env := baseEnv()
-	for _, key := range []string{"PNPM_HOME", "BUN_INSTALL", "NPM_CONFIG_PREFIX"} {
-		if value := os.Getenv(key); value != "" {
-			env = append(env, key+"="+value)
-		}
-	}
-	ctx, cancel := context.WithTimeout(parent, 5*time.Minute)
-	defer cancel()
-	if err := runCommand(ctx, x.command(dir, env, args...), io.Discard); err != nil {
-		return fmt.Errorf("%s 安装失败，请检查网络、全局目录和写入权限：%w", name, err)
-	}
-	return nil
 }

@@ -28,20 +28,14 @@ env_key="DEMO_API_KEY"
 wire_api="responses"`},
 	} {
 		dir := t.TempDir()
-		t.Setenv(test.dir, dir)
+		env := commandEnv{profiles: map[string]string{test.dir: dir}}
 		t.Setenv("DEMO_API_KEY", "test-key")
 		path := filepath.Join(dir, test.file)
 		if err := os.WriteFile(path, []byte(test.body), 0600); err != nil {
 			t.Fatal(err)
 		}
 		o := Options{Protocol: test.p, Source: config.CLIAuthLocal}
-		if !config.DesktopCLI {
-			if err := Check(t.Context(), o); !errors.Is(err, errDesktop) {
-				t.Fatal(err)
-			}
-			continue
-		}
-		got, err := localConfig(o)
+		got, err := env.localConfig(t.Context(), o)
 		if err != nil || got.BaseURL != "https://example.org" || got.APIKey != "test-key" {
 			t.Fatal("local config", err)
 		}
@@ -52,7 +46,7 @@ wire_api="responses"`},
 		if err := os.WriteFile(path, []byte("malformed test-key"), 0600); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := localConfig(o); err == nil || strings.Contains(err.Error(), "test-key") {
+		if _, err := env.localConfig(t.Context(), o); err == nil || strings.Contains(err.Error(), "test-key") {
 			t.Fatal("expected redacted error")
 		}
 		if err := ValidateProvider(got, false); err == nil {
@@ -135,7 +129,7 @@ func TestCLIResultsByIDAndHistory(t *testing.T) {
 	if err != nil || in.system != "system" || !strings.Contains(in.text, "done") || !strings.HasSuffix(in.text, "new") {
 		t.Fatal("history not reconstructed")
 	}
-	if _, err := parts(&schema.Message{UserInputMultiContent: []schema.MessageInputPart{{Type: schema.ChatMessagePartTypeAudioURL}}}); !errors.Is(err, errMedia) {
+	if _, err := parts(&schema.Message{UserInputMultiContent: []schema.MessageInputPart{{Type: schema.ChatMessagePartTypeAudioURL}}}, true); !errors.Is(err, errMedia) {
 		t.Fatal("raw audio not rejected")
 	}
 }

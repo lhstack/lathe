@@ -5,6 +5,7 @@ import { isWeb, webApp } from './web'
 // 字段名与 Go 侧 json tag 一一对应。
 
 import type { ToolCallView } from '../types/chat'
+import type { ToolPayload } from './events'
 import type { ApprovalPayload, AskPayload, CompactingPayload, PersistentReasoning, QueuedItem, RetryPayload, SearchPayload, SearchRecord, SteeringTarget, SubagentPayload, SubagentRun, TaskNotice } from './events'
 
 export interface FileSystemEntry {
@@ -128,18 +129,44 @@ export interface AttachmentInput {
 export type CLIProtocol = 'codex-cli' | 'claude-cli'
 export type CLIManager = 'npm' | 'pnpm' | 'bun'
 export type CLIAction = 'install' | 'update'
-export interface CLIStatus {
-  protocol: CLIProtocol
+interface CLIVersion {
+  missing: boolean
   installed: string
   latest: string
   update: boolean
   problem?: string
+  registryProblem?: string
+}
+export interface CLIStatus extends CLIVersion {
+  protocol: CLIProtocol
+}
+export interface CLIManagerStatus extends CLIVersion {
+  name: CLIManager
+  installer?: string
+  command?: string
+  hint?: string
+  pnpmDir?: 'configured' | 'missing' | 'error'
+}
+export interface CLIInstallState {
+  id: string
+  target: CLIManager | CLIProtocol
+  installer: string
+  action: CLIAction
+  privateDir: boolean
+  phase: '' | 'running' | 'cancelling' | 'checking' | 'succeeded' | 'failed' | 'cancelled'
+  problem?: string
+}
+export interface CLISnapshot {
+  shell: string
+  clients: CLIStatus[]
+  managers: CLIManagerStatus[]
   checkedAt: number
 }
 
 export interface ResponsesOptions {
+  codexAccountId?: string
   cliAuth?: 'official' | 'key' | 'local'
-  instructionMode?: 'native' | 'compat'
+  instructionMode?: 'native' | 'developer' | 'compat'
   transport: 'sse' | 'ws'
   cacheTTL: '' | '30m' | '12h'
   diagnostics: boolean
@@ -530,6 +557,7 @@ export interface RuntimeInfo {
   agentsMDPath: string
   agentsMDRunes: number
   contextTokens: number
+  reasoningTokens?: number
   compactionThreshold: number
 }
 
@@ -576,6 +604,8 @@ export interface MessageToolCall {  id: string
 }
 
 export interface Message extends ResponseCounters {
+  /** 原生工具的展示快照；不是待执行的模型调用。 */
+  nativeItems?: ToolPayload[]
   cacheDiagnostic?: CacheDiagnostic
   cachedTokens?: number
   searches?: SearchRecord[]
@@ -756,8 +786,17 @@ declare global {
           SaveGenerationSelection(sessionId: string, selected: GenerationSelection): Promise<void>
           // 供应商与模型
           ListProviders(): Promise<ProviderView[] | null>
-          CLIStatus(refresh: boolean): Promise<CLIStatus[]>
-          InstallCLI(protocol: CLIProtocol, manager: CLIManager, action: CLIAction): Promise<CLIStatus[]>
+          ListCodexAccounts(): Promise<CodexAccount[]>
+          CheckCodexAccount(id: string): Promise<CodexAccountStatus>
+          StartCodexLogin(id: string, renew: boolean): Promise<CodexLoginTicket>
+          CodexLoginStatus(id: string): Promise<CodexLoginResult>
+          CancelCodexLogin(id: string): Promise<void>
+          CLIStatus(refresh: boolean): Promise<CLISnapshot>
+          InstallCLI(protocol: CLIProtocol, manager: CLIManager, action: CLIAction): Promise<CLISnapshot>
+          InstallCLIManager(name: CLIManager, installer: string, action: CLIAction): Promise<CLISnapshot>
+          StartCLIInstall(target: CLIProtocol | CLIManager, installer: string, action: CLIAction, privateDir: boolean): Promise<CLIInstallState>
+          CLIInstallStatus(): Promise<CLIInstallState>
+          CancelCLIInstall(id: string): Promise<CLIInstallState>
           CreateProvider(
             name: string,
             baseURL: string,
@@ -777,6 +816,7 @@ declare global {
           DeleteProvider(providerId: string): Promise<void>
           ClearProviderKey(providerId: string): Promise<void>
           TestProvider(providerId: string): Promise<string[] | null>
+          ListCodexModels(providerId: string): Promise<string[] | null>
           SyncModels(providerId: string, modelNames: string[]): Promise<StoredModel[] | null>
           NativeToolRules(): Promise<NativeToolRule[]>
           ListModelCapabilityPresets(): Promise<ModelCapabilityPreset[] | null>
@@ -901,6 +941,7 @@ declare global {
           // 按需取一条排队消息的完整内容（含附件 data URL）。
           QueuedMessageDetail(sessionId: string, localId: string): Promise<QueuedItem>
           StopMessage(sessionId: string): Promise<void>
+          StopCodexTurn(sessionId: string, turnId: string, callId: string): Promise<void>
           // 单独取消一次正在执行的工具调用，回合本身继续。
           CancelToolCall(sessionId: string, callId: string): Promise<void>
           // 从界面退出应用（与托盘「退出」同一条路径）。
@@ -1126,6 +1167,7 @@ declare global {
 
 /** 一次手动压缩的结果，与 internal/chat.CompactResult 一一对应。 */
 export interface CompactResult {
+  native?: boolean
   /** 压缩后的摘要边界，此前的消息不再回放原文。 */
   summarizedUntil: number
   /** 摘要字符数，供界面提示工作量。 */
@@ -1158,14 +1200,17 @@ export const backend = {
   deleteGenerationEntry: (id: string, provider: boolean) => app().DeleteGenerationEntry(id, provider),
   saveGenerationSelection: (sessionId: string, selected: GenerationSelection) => app().SaveGenerationSelection(sessionId, selected),
   listProviders: async () => (await app().ListProviders()) ?? [],
-  cliStatus: async (refresh = false) => {
-    if (isWeb) throw new Error('CLI 仅在桌面端可用')
-    return app().CLIStatus(refresh)
-  },
-  installCLI: async (protocol: CLIProtocol, manager: CLIManager, action: CLIAction) => {
-    if (isWeb) throw new Error('CLI 仅在桌面端可用')
-    return app().InstallCLI(protocol, manager, action)
-  },
+  listCodexAccounts: () => app().ListCodexAccounts(),
+  checkCodexAccount: (id: string) => app().CheckCodexAccount(id),
+  startCodexLogin: (id: string, renew: boolean) => app().StartCodexLogin(id, renew),
+  codexLoginStatus: (id: string) => app().CodexLoginStatus(id),
+  cancelCodexLogin: (id: string) => app().CancelCodexLogin(id),
+  cliStatus: (refresh = false) => app().CLIStatus(refresh),
+  installCLI: (protocol: CLIProtocol, manager: CLIManager, action: CLIAction) => app().InstallCLI(protocol, manager, action),
+  installCLIManager: (name: CLIManager, installer: string, action: CLIAction) => app().InstallCLIManager(name, installer, action),
+  startCLIInstall: (target: CLIProtocol | CLIManager, installer: string, action: CLIAction, privateDir: boolean) => app().StartCLIInstall(target, installer, action, privateDir),
+  cliInstallStatus: () => app().CLIInstallStatus(),
+  cancelCLIInstall: (id: string) => app().CancelCLIInstall(id),
   // 系统指令适用于所有协议。仅未提交选项的操作（如单独换密钥）使用旧接口。
   createProvider: (name: string, baseURL: string, apiKey: string, modelName: string, protocol: string, options?: ResponsesOptions) =>
     options
@@ -1178,6 +1223,7 @@ export const backend = {
   deleteProvider: (providerId: string) => app().DeleteProvider(providerId),
   clearProviderKey: (providerId: string) => app().ClearProviderKey(providerId),
   testProvider: async (providerId: string) => (await app().TestProvider(providerId)) ?? [],
+  listCodexModels: async (providerId: string) => (await app().ListCodexModels(providerId)) ?? [],
   syncModels: async (providerId: string, modelNames: string[]) =>
     (await app().SyncModels(providerId, modelNames)) ?? [],
   nativeToolRules: async () => (await app().NativeToolRules()) ?? [],
@@ -1281,6 +1327,8 @@ export const backend = {
   queuedMessageDetail: (sessionId: string, localId: string) =>
     app().QueuedMessageDetail(sessionId, localId),
   stopMessage: (sessionId: string) => app().StopMessage(sessionId),
+  stopCodexTurn: (sessionId: string, turnId: string, callId: string) =>
+    app().StopCodexTurn(sessionId, turnId, callId),
   cancelToolCall: (sessionId: string, callId: string) =>
     app().CancelToolCall(sessionId, callId),
   quit: () => app().Quit(),
@@ -1500,3 +1548,23 @@ export const backend = {
   importSkills: async (workDir: string, scope: string, sourceDir: string) =>
     (await app().ImportSkills(workDir, scope, sourceDir)) ?? [],
 }
+
+export interface CodexAccount {
+  id: string
+  email: string
+  plan: string
+  workspace: string
+}
+export interface CodexAccountStatus {
+  loggedIn: boolean
+  account: CodexAccount
+}
+export interface CodexLoginTicket {
+  id: string
+  url: string
+  userCode?: string
+}
+export type CodexLoginResult =
+  | { state: 'pending' | 'cancelled' }
+  | { state: 'failed' | 'expired'; problem: string }
+  | { state: 'succeeded'; account: CodexAccount }

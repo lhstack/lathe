@@ -30,7 +30,6 @@ import DirectoryPicker from '../components/DirectoryPicker'
 import {
   APPROVAL_HINTS,
   APPROVAL_LABELS,
-  isCLI,
   PROTOCOL_HINTS,
   PROTOCOL_LABELS,
   REASONING_LABELS,
@@ -248,7 +247,7 @@ export default function SettingsPage({ onChanged }: Props) {
             </div>
           </section>
 
-          {!isWeb && <CLISettings />}
+          <CLISettings key={shells?.effective?.id} />
 
           <section className="settings-card" aria-labelledby="default-session-model-heading">
             <div id="default-session-model-heading" className="settings-card-head">新建会话的默认模型</div>
@@ -427,7 +426,7 @@ export default function SettingsPage({ onChanged }: Props) {
           <section className="settings-card">
             <div className="settings-card-head">命令 shell</div>
             <div className="settings-card-desc">
-              <code>bash</code> 与后台命令（<code>run_command_background</code>）用哪个 shell 执行。
+              <code>bash</code>、后台命令（<code>run_command_background</code>）和 CLI 检测、安装与运行共用此 shell 环境。
               不可用的项会置灰并写明原因；
               选中的 shell 装不上时自动回落到第一个可用项，并在下方提示。
               这里改的是此后开始的命令，已在运行的不受影响。
@@ -514,7 +513,7 @@ export default function SettingsPage({ onChanged }: Props) {
             <div className="settings-card-desc">
               以下列出各协议的推理档位。具体模型的可选档位还会根据模型能力库筛选。
             </div>
-            {Object.entries(PROTOCOL_LABELS).filter(([protocol]) => !isWeb || !isCLI(protocol)).map(([protocol, label]) => (
+            {Object.entries(PROTOCOL_LABELS).map(([protocol, label]) => (
               <div key={protocol} className="settings-enum">
                 <div className="settings-enum-label">
                   {label}

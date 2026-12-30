@@ -20,7 +20,7 @@ func (m *responsesModel) Stream(ctx context.Context, messages []*schema.Message,
 	return m.streamRequest(ctx, req)
 }
 
-func (m *responsesModel) streamRequest(ctx context.Context, req responses.ResponseNewParams) (*schema.StreamReader[*schema.Message], error) {
+func (m *responsesModel) streamRequest(ctx context.Context, req responseRequest) (*schema.StreamReader[*schema.Message], error) {
 	stream, err := m.openEvents(ctx, req)
 	if err != nil {
 		return nil, err
@@ -62,9 +62,18 @@ func (m *responsesModel) streamRequest(ctx context.Context, req responses.Respon
 			}
 			if err == nil && done {
 				m.comparison.remember(ev.Response.ID)
+				if stream.socket != nil && (ev.Response.Status == "completed" || ev.Response.Status == "") {
+					// finish 已从终态消息去掉即时发送过的正文，回放比较需要完整文字。
+					full := *chunk
+					full.Content = state.text.sent.String() + chunk.Content
+					stream.socket.completed(ev.Response.ID, &full)
+				}
 			}
 			if chunk != nil || err != nil {
 				if writer.Send(chunk, err) {
+					if stream.socket != nil {
+						stream.socket.nextID = ""
+					}
 					return
 				}
 			}

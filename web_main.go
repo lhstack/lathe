@@ -45,7 +45,6 @@ func runWeb() error {
 		return err
 	}
 	defer app.shutdown(ctx)
-	app.startup(ctx)
 	token, err := webAccessToken()
 	if err != nil {
 		return err
@@ -54,6 +53,8 @@ func runWeb() error {
 	if err != nil {
 		return err
 	}
+	// The daily CLI check can emit immediately. Attach the Web event sink first.
+	app.startup(ctx)
 	server := &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 2 * time.Minute, IdleTimeout: time.Minute,
 		BaseContext: func(net.Listener) context.Context { return ctx }}
 	result := make(chan error, 1)

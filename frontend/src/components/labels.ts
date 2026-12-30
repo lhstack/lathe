@@ -38,8 +38,8 @@ export const PROTOCOL_HINTS: Record<string, string> = {
   'deepseek-responses': '官方或兼容网关的 /responses（SSE）。第三方自定义模型 ID 可按 Flash 格式配置联网工具，请先确认网关支持',
   gemini: '原生 Gemini API（默认 v1beta），使用 API Key，不是 OpenAI 兼容端点',
   anthropic: '官方 Anthropic 端点，推理是「thinking 开关 + output_config.effort」',
-  'codex-cli': '使用本机 Codex 客户端，工具由 Lathe 审批和执行；需要支持隔离式动态工具的版本和模型',
-  'claude-cli': '使用本机 Claude Code，工具通过专用 MCP 交给 Lathe；客户端会补充系统指令',
+  'codex-cli': '普通会话由 Codex 执行前台工具、计划与上下文压缩；Lathe 负责审批、提问、后台任务、子代理、生成工具和 MCP。需支持 App Server 动态工具与技能扩展',
+  'claude-cli': '使用 Claude Code，工具通过专用 MCP 交给 Lathe；客户端会补充系统指令',
 }
 
 /** 推理级别：空串表示跟随模型默认；取值与后端 config.ReasoningLevels() 一致。 */
@@ -153,6 +153,8 @@ export function protocolLabel(protocol: string): string {
 
 /** 返回某个协议下推理级别的说明。 */
 export function reasoningHint(protocol: string, level: string): string {
+  if (protocol === 'codex-cli' && level === 'persistent') return '持续推理（persistent），由 Codex 管理本轮推理预算，可能增加耗时和费用。仅适用于支持该档位的模型。'
+  if (protocol === 'codex-cli' && level === 'max') return '最高推理预算（max），仅适用于支持该档位的模型。'
   if (protocol === 'deepseek-responses' && !level) return '不指定，由 DeepSeek 决定（默认开启推理）'
   if (protocol === 'gemini' && level) {
     const budgets: Record<string, number> = { minimal: 128, low: 1024, medium: 4096, high: 8192, xhigh: 16384, max: 24576 }

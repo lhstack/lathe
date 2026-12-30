@@ -2,8 +2,12 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
+
+	"github.com/cloudwego/eino/schema"
+	"github.com/tidwall/gjson"
 
 	"lathe/internal/config"
 	"lathe/internal/store"
@@ -82,6 +86,8 @@ func TestOutputBudgetByProtocol(t *testing.T) {
 		{config.ProtocolGemini, 200000, 65536, 65536},
 		{config.ProtocolOpenAIChat, 200000, 0, 0},
 		{config.ProtocolOpenAIResponses, 200000, 0, 0},
+		{config.ProtocolCodexCLI, 200000, 32768, 0},
+		{config.ProtocolClaudeCLI, 200000, 32768, 0},
 	}
 	for _, item := range cases {
 		for _, sync := range []bool{false, true} {
@@ -152,5 +158,56 @@ func TestFromStoreCarriesProtocol(t *testing.T) {
 	// 显式传入的 reasoning 覆盖模型上的默认值。
 	if got := FromStore(storeProvider("p", ""), storeModel(config.ReasoningHigh), config.ReasoningLow); got.Reasoning != config.ReasoningLow {
 		t.Fatalf("reasoning = %q, want %q", got.Reasoning, config.ReasoningLow)
+	}
+}
+
+func TestFromStoreOutputBudgetFollowsProtocol(t *testing.T) {
+	p := storeProvider("p", config.ProtocolOpenAIResponses)
+	m := storeModel("")
+	m.MaxOutputTokens = 32768
+	for _, tc := range []struct {
+		protocol string
+		want     int
+	}{
+		{config.ProtocolOpenAIResponses, 32768},
+		{config.ProtocolCodexCLI, 0},
+		{config.ProtocolClaudeCLI, 0},
+		{config.ProtocolOpenAIResponses, 32768},
+	} {
+		p.Protocol = tc.protocol
+		creds := FromStore(p, m, "")
+		if creds.MaxOutputTokens != tc.want || creds.OutputBudget() != tc.want {
+			t.Fatalf("%s: configured=%d effective=%d, want %d", tc.protocol, creds.MaxOutputTokens, creds.OutputBudget(), tc.want)
+		}
+	}
+}
+
+func TestResponsesOutputBudgetOnWire(t *testing.T) {
+	p := storeProvider("p", config.ProtocolOpenAIResponses)
+	m := storeModel("")
+	for _, limit := range []int{32768, 8192, 0} {
+		m.MaxOutputTokens = limit
+		client := newResponsesModel(FromStore(p, m, ""))
+		req, err := client.request([]*schema.Message{schema.UserMessage("hello")}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := json.Marshal(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		field := gjson.GetBytes(data, "max_output_tokens")
+		if field.Exists() != (limit != 0) || field.Int() != int64(limit) {
+			t.Fatalf("limit=%d: max_output_tokens=%q", limit, field.Raw)
+		}
+	}
+}
+
+func TestNewChatModelRejectsExplicitCLIOutputBudget(t *testing.T) {
+	for _, protocol := range []string{config.ProtocolCodexCLI, config.ProtocolClaudeCLI} {
+		_, err := NewChatModel(t.Context(), Credentials{Protocol: protocol, ModelName: "fixture", MaxOutputTokens: 42})
+		if err == nil || !strings.Contains(err.Error(), "回复预算由客户端管理") {
+			t.Fatalf("%s: expected CLI budget validation, got %v", protocol, err)
+		}
 	}
 }

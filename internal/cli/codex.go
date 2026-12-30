@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/cloudwego/eino/schema"
@@ -42,10 +44,7 @@ func (t *turn) codex(o Options, exe executable, dir string, req request) error {
 	if thread == "" || !r.Get("isolatedDynamicTools").Bool() || r.Get("modelProvider").String() != provider || r.Get("model").String() != o.Model || r.Get("approvalPolicy").String() != "never" || r.Get("sandbox.type").String() != "readOnly" || !r.Get("instructionSources").IsArray() || len(r.Get("instructionSources").Array()) != 0 {
 		return errIsolation
 	}
-	input := []fields{{"type": "text", "text": req.text, "text_elements": []any{}}}
-	for _, img := range req.images {
-		input = append(input, fields{"type": "image", "url": img.url()})
-	}
+	input := codexInput(req.text, req.images, req.audio)
 	startArgs := fields{"threadId": thread, "input": input}
 	if o.Effort != "" {
 		startArgs["effort"] = o.Effort
@@ -62,10 +61,24 @@ func (t *turn) codex(o Options, exe executable, dir string, req request) error {
 }
 
 func codexProcess(ctx context.Context, o Options, exe executable, dir string) (*process, string, error) {
+	return startCodex(ctx, o, exe, dir, nil)
+}
+
+func startCodex(ctx context.Context, o Options, exe executable, dir string, native *CodexSession) (*process, string, error) {
 	official := o.Source == config.CLIAuthOfficial
-	env := clientEnv(o.Protocol, official, dir)
+	env := exe.clientEnv(o.Protocol, official, dir)
 	args := codexArgs(official)
+	if official && o.CodexProfile.home != "" {
+		if !privateProfileDir(o.CodexProfile.home) {
+			return nil, "", errProfileMissing
+		}
+		env = append(env, "CODEX_HOME="+o.CodexProfile.home)
+		args = append(args, "-c", `cli_auth_credentials_store="file"`)
+	}
 	provider := "openai"
+	if native != nil {
+		args = native.args(args)
+	}
 	if !official {
 		provider = "lathe"
 		// Only the variable name, never its value, is written to this private file.
@@ -84,12 +97,31 @@ supports_websockets = false
 request_max_retries = 0
 stream_max_retries = 0
 `
-		if err := os.WriteFile(filepath.Join(dir, "config.toml"), []byte(cfg), 0600); err != nil {
-			return nil, "", fmt.Errorf("创建临时 Codex 配置失败：%w", err)
+		if native == nil {
+			if err := os.WriteFile(filepath.Join(dir, "config.toml"), []byte(cfg), 0600); err != nil {
+				return nil, "", fmt.Errorf("创建临时 Codex 配置失败：%w", err)
+			}
+		} else {
+			// Only the rollout store survives. Never rewrite a user's config.toml.
+			if err := os.MkdirAll(native.Home, 0700); err != nil {
+				return nil, "", fmt.Errorf("创建 Codex 线程目录失败：%w", err)
+			}
+			env = append(env, "CODEX_HOME="+native.Home)
+			// Responses Lite needs the provider's standalone web.run endpoint;
+			// web_search="live" alone only selects the search mode. Do not
+			// impersonate the built-in OpenAI provider or change shell networking.
+			search := ""
+			if native.searchEnabled() && (o.standaloneWebSearch == nil || *o.standaloneWebSearch) {
+				search = ",supports_standalone_web_search=true"
+			}
+			args = append(args, "-c", `model_provider="lathe"`, "-c", `model_providers.lathe={name="Lathe",base_url=`+string(url)+`,wire_api="responses",env_key="LATHE_MODEL_API_KEY",requires_openai_auth=false,supports_websockets=false,request_max_retries=0,stream_max_retries=0`+search+`}`)
 		}
 		env = append(env, "LATHE_MODEL_API_KEY="+o.APIKey)
 	}
 	p, err := start(ctx, exe.command(dir, env, args...))
+	if err == nil {
+		p.expectedOwner = o.CodexProfile.owner
+	}
 	return p, provider, err
 }
 
@@ -104,6 +136,17 @@ func codexArgs(official bool) []string {
 }
 
 func codexInit(ctx context.Context, p *process, official bool) error {
+	if err := codexHandshake(ctx, p, official); err != nil {
+		return err
+	}
+	if !official {
+		return nil
+	}
+	_, err := readCodexAccount(ctx, p)
+	return err
+}
+
+func codexHandshake(ctx context.Context, p *process, official bool) error {
 	_, err := p.exchange(ctx, 1, "initialize", fields{"clientInfo": fields{"name": "lathe", "title": "Lathe", "version": "0.1.0"}, "capabilities": fields{"experimentalApi": true, "requestAttestation": false}})
 	if err != nil {
 		return err
@@ -118,13 +161,6 @@ func codexInit(ctx context.Context, p *process, official bool) error {
 		}
 		if !officialCodexProvider(providers) {
 			return errors.New("Codex 当前端点不是内置 OpenAI 默认端点，请检查自定义地址或显式选择 API 配置")
-		}
-		r, err := p.exchange(ctx, 2, "account/read", fields{"refreshToken": false})
-		if err != nil {
-			return err
-		}
-		if r.Get("account.type").String() != "chatgpt" || r.Get("requiresOpenaiAuth").Type != gjson.True {
-			return errors.New("未确认 ChatGPT 登录，请在本机运行 codex login；不会自动切到 API Key")
 		}
 	}
 	return nil
@@ -144,21 +180,41 @@ func officialCodexProvider(providers gjson.Result) bool {
 
 func (p *process) exchange(ctx context.Context, id int, method string, params fields) (gjson.Result, error) {
 	if err := p.send(fields{"id": id, "method": method, "params": params}); err != nil {
-		return gjson.Result{}, err
+		return gjson.Result{}, p.codexExit(method, err)
 	}
 	deadline := time.Now().Add(35 * time.Second)
 	for {
 		data, err := p.next(ctx, time.Until(deadline))
 		if err != nil {
-			return gjson.Result{}, err
+			return gjson.Result{}, p.codexExit(method, err)
 		}
 		msg := gjson.ParseBytes(data)
+		if method == "turn/start" && msg.Get("method").Exists() {
+			notice := msg.Get("method").String()
+			if strings.HasPrefix(notice, "item/") || strings.HasPrefix(notice, "turn/") || notice == "thread/tokenUsage/updated" {
+				if len(p.early) >= 128 {
+					return gjson.Result{}, errProtocol
+				}
+				p.early = append(p.early, data)
+				continue
+			}
+		}
+		if p.loginFlow && method == "account/login/start" && msg.Get("method").String() == "account/login/completed" {
+			if len(p.early) >= 8 {
+				return gjson.Result{}, errProtocol
+			}
+			p.early = append(p.early, data)
+			continue
+		}
 		if !msg.Get("id").Exists() {
 			switch msg.Get("method").String() {
 			case "account/updated":
+				if p.loginFlow || msg.Get("params.reason").String() == "workspaceRoutingReady" {
+					continue
+				}
 				return gjson.Result{}, errSource
 			case "error":
-				return gjson.Result{}, errProcess
+				return gjson.Result{}, codexFailure(method, msg.Get("params.error").Raw)
 			}
 			continue
 		}
@@ -166,23 +222,108 @@ func (p *process) exchange(ctx context.Context, id int, method string, params fi
 			return gjson.Result{}, errProtocol
 		}
 		if msg.Get("error").Exists() || !msg.Get("result").IsObject() {
-			return gjson.Result{}, fmt.Errorf("Codex %s 失败，请检查模型、客户端版本和隔离支持", method)
+			return gjson.Result{}, codexFailure(method, msg.Get("error").Raw)
 		}
 		return msg.Get("result"), nil
 	}
 }
 
-func (t *turn) codexEvents(p *process, thread, id string) error {
+func (t *turn) codexEvents(p *process, thread, id string) (err error) {
 	var usage *schema.TokenUsage
 	pending := map[string]bool{}
 	answers := make(chan codexReply)
 	frames := p.frames
+	var approvals sync.WaitGroup
+	approvalReplies := make(chan *codexApprovalReply)
+	approving := map[string]*codexApprovalReply{}
 	wait, cancel := context.WithCancel(t.ctx)
+	defer approvals.Wait()
 	defer cancel()
+	items := newCodexItems(t)
+	manual := t.native != nil && t.native.manual
+	var cancels CodexCancels
+	var turnEnded bool
+	if !manual && t.native != nil && t.native.Cancels != nil {
+		cancels = t.native.Cancels
+		items.terminals = &codexTerminals{items: items, p: p, thread: thread, turn: id, commands: make(map[string]*codexCommand)}
+		defer func() {
+			if closeErr := items.terminals.close(); closeErr != nil {
+				err = errors.Join(err, closeErr)
+			}
+		}()
+	}
+	var steerPending bool
+	var manualFinished bool
+	var steerID int
+	var manualAck bool
+	var early chan []byte
+	if len(p.early) > 0 {
+		early = make(chan []byte, len(p.early))
+		for _, data := range p.early {
+			early <- data
+		}
+		p.early = nil
+	}
 	for {
+		if turnEnded && !items.terminals.waitingForAck() {
+			return nil
+		}
+		var ready <-chan struct{}
+		if t.native != nil && !manual && !turnEnded && len(pending) == 0 && len(approving) == 0 && !steerPending {
+			ready = t.native.SteerReady
+		}
+		if len(early) > 0 {
+			frames = early
+		} else {
+			frames = p.frames
+		}
 		select {
 		case <-t.ctx.Done():
+			if turnEnded {
+				return nil
+			}
+			if t.native != nil && id != "" {
+				return t.interruptCodex(p, thread, id, early)
+			}
 			return t.ctx.Err()
+		case req := <-cancels:
+			if err := items.terminals.cancel(req); err != nil {
+				return err
+			}
+		case <-items.terminals.wake():
+			if err := items.terminals.tick(); err != nil {
+				return err
+			}
+		case reply := <-approvalReplies:
+			if approving[reply.rpc] != reply {
+				continue // the original item ended while waiting for review
+			}
+			delete(approving, reply.rpc)
+			if t.ctx.Err() != nil {
+				return t.interruptCodex(p, thread, id, early)
+			}
+			if reply.err != nil {
+				return reply.err
+			}
+			if items.finished[reply.item] || !bytes.Equal(items.patches[reply.item], reply.patch) {
+				return errors.New("Codex 审批目标已变化，未发送审批结果")
+			}
+			if err := p.send(fields{"id": json.RawMessage(reply.rpc), "result": reply.result}); err != nil {
+				return err
+			}
+		case <-ready:
+			texts, err := t.native.NextSteer()
+			if err != nil {
+				return err
+			}
+			if len(texts) == 0 {
+				continue
+			}
+			steerID++
+			if err := p.send(fields{"id": 100 + steerID, "method": "turn/steer", "params": fields{"threadId": thread, "expectedTurnId": id, "input": codexInput(strings.Join(texts, "\n\n"), nil, nil)}}); err != nil {
+				return err
+			}
+			steerPending = true
 		case reply := <-answers:
 			delete(pending, reply.call)
 			if err := p.send(fields{"id": reply.rpc, "result": reply.result.codex()}); err != nil {
@@ -190,7 +331,10 @@ func (t *turn) codexEvents(p *process, thread, id string) error {
 			}
 		case line, ok := <-frames:
 			if !ok {
-				return errProcess
+				if turnEnded {
+					return nil
+				}
+				return p.codexExit("回合执行", errProcess)
 			}
 			if !json.Valid(line) {
 				return errProtocol
@@ -198,17 +342,111 @@ func (t *turn) codexEvents(p *process, thread, id string) error {
 			msg := gjson.ParseBytes(line)
 			method := msg.Get("method").String()
 			v := msg.Get("params")
-			if msg.Get("id").Exists() && method != "item/tool/call" {
-				return errIsolation
+			if items.terminals != nil && method == "" && msg.Get("id").Type == gjson.String && strings.HasPrefix(msg.Get("id").String(), terminalRPCPrefix) {
+				if err := items.terminals.response(msg); err != nil {
+					return err
+				}
+				continue
+			}
+			if turnEnded {
+				continue
+			}
+			if t.native != nil && !manual {
+				select {
+				case t.events <- event{}:
+				default:
+				}
+			}
+			if t.native != nil && method == "" && msg.Get("id").Type == gjson.Number {
+				if manual && !manualAck && msg.Get("id").Int() == 4 && msg.Get("result").IsObject() {
+					manualAck = true
+					if manualFinished {
+						return nil
+					}
+					continue
+				}
+				if steerPending && msg.Get("id").Int() == int64(100+steerID) && msg.Get("result.turnId").String() == id {
+					steerPending = false
+					continue
+				}
+				return errors.New("Codex 未确认压缩或引导请求")
 			}
 			if v.Get("threadId").Exists() && v.Get("threadId").String() != thread {
+				return errPair
+			}
+			if manual && id == "" {
+				switch {
+				case method == "turn/started":
+					id = v.Get("turn.id").String()
+				case method == "item/started" && v.Get("item.type").String() == "contextCompaction":
+					id = v.Get("turnId").String()
+				}
+				if id != "" {
+					if v.Get("threadId").String() != thread {
+						return errPair
+					}
+					if err := t.native.Bind(thread, id, t.native.Fingerprint, false); err != nil {
+						return err
+					}
+				}
+			}
+			if t.native != nil && method == "thread/tokenUsage/updated" && v.Get("turnId").String() != id {
+				continue
+			} // replay on resume
+			if t.native != nil && (method == "turn/started" || method == "turn/completed") && (v.Get("threadId").String() != thread || v.Get("turn.id").String() != id || id == "") {
 				return errPair
 			}
 			if v.Get("turnId").Exists() && v.Get("turnId").String() != id {
 				return errPair
 			}
+			if msg.Get("id").Exists() && method != "item/tool/call" {
+				if t.native == nil || id == "" || v.Get("turnId").String() != id || v.Get("threadId").String() != thread || (msg.Get("id").Type != gjson.Number && msg.Get("id").Type != gjson.String) {
+					return errIsolation
+				}
+				// A parallel tool may still be running while the user reviews an
+				// approval. Snapshot the proposal; only this loop may write replies.
+				rpc, item := msg.Get("id").Raw, v.Get("itemId").String()
+				if approving[rpc] != nil || items.finished[item] {
+					return errPair
+				}
+				ctx, stop := context.WithCancel(wait)
+				reply := &codexApprovalReply{rpc: rpc, item: item, patch: items.patches[item], stop: stop}
+				approving[rpc] = reply
+				approvals.Go(func() {
+					defer stop()
+					snapshot := codexItems{t: t, patches: map[string]json.RawMessage{item: reply.patch}}
+					reply.result, reply.err = snapshot.approval(ctx, method, v)
+					select {
+					case approvalReplies <- reply:
+					case <-ctx.Done():
+					}
+				})
+				continue
+			}
+			if t.native != nil && (strings.HasPrefix(method, "item/") || method == "turn/plan/updated" || method == "turn/diff/updated" || method == "thread/tokenUsage/updated") && (id == "" || v.Get("threadId").String() != thread || v.Get("turnId").String() != id) {
+				return errPair
+			}
+			if t.native != nil && method != "item/tool/call" && (strings.HasPrefix(method, "item/") || method == "turn/plan/updated" || method == "turn/diff/updated") {
+				if err := items.observe(method, v); err != nil {
+					return err
+				}
+				if method == "item/completed" && v.Get("item.type").String() == "commandExecution" {
+					// Terminating a command can also retire a pending request (e.g.
+					// network access). Never forward a late approval to a reused RPC ID.
+					for rpc, request := range approving {
+						if request.item == v.Get("item.id").String() {
+							delete(approving, rpc)
+							request.stop()
+						}
+					}
+				}
+				continue
+			}
 			switch method {
 			case "account/updated":
+				if v.Get("reason").String() == "workspaceRoutingReady" {
+					continue
+				}
 				return errSource
 			case "item/tool/call":
 				rpc := json.RawMessage(msg.Get("id").Raw)
@@ -231,22 +469,53 @@ func (t *turn) codexEvents(p *process, thread, id string) error {
 			case "item/agentMessage/delta", "item/reasoning/summaryTextDelta":
 				t.emitText(v.Get("delta").String(), method != "item/agentMessage/delta")
 			case "thread/tokenUsage/updated":
+				if t.native != nil {
+					if err := t.native.account(v.Get("tokenUsage")); err != nil {
+						return err
+					}
+					continue
+				}
 				if u := v.Get("tokenUsage.total"); u.IsObject() {
 					usage = reportedUsage(u.Get("inputTokens"), u.Get("outputTokens"), u.Get("totalTokens"))
 				}
 			case "error":
 				if !v.Get("willRetry").Bool() {
-					return errors.New("Codex 请求失败，请检查模型权限、网络、地址或剩余额度")
+					return codexFailure("回合执行", v.Get("error").Raw)
 				}
 			case "turn/completed":
-				if len(pending) != 0 || v.Get("turn.id").String() != id || v.Get("turn.status").String() != "completed" {
+				if manual && !items.compacted {
+					return errors.New("Codex 尚未确认压缩完成")
+				}
+				if steerPending {
+					return errors.New("Codex 回合结束前未确认引导输入，请检查会话后重新发送")
+				}
+				if v.Get("turn.status").String() == "failed" {
+					return codexFailure("回合执行", v.Get("turn.error").Raw)
+				}
+				if len(pending) != 0 || len(approving) != 0 || v.Get("turn.id").String() != id || v.Get("turn.status").String() != "completed" {
 					return errors.New("Codex 未正常结束本轮请求")
 				}
+				if manual && !manualAck {
+					manualFinished = true
+					continue
+				}
 				t.finish(usage)
+				if items.terminals != nil {
+					turnEnded, cancels = true, nil
+					continue
+				}
 				return nil
 			}
 		}
 	}
+}
+
+type codexApprovalReply struct {
+	rpc, item string
+	patch     json.RawMessage
+	stop      context.CancelFunc
+	result    fields
+	err       error
 }
 
 type codexReply struct {
@@ -266,11 +535,15 @@ func (c *invocation) waitCodex(ctx context.Context, rpc json.RawMessage, out cha
 		}
 	}
 }
-func (img image) url() string { return "data:" + img.mime + ";base64," + img.data }
+func (img image) url() string   { return "data:" + img.mime + ";base64," + img.data }
+func (a audioPart) url() string { return "data:" + a.mime + ";base64," + a.data }
 func (r result) codex() fields {
 	items := []fields{{"type": "inputText", "text": r.text}}
 	for _, img := range r.images {
 		items = append(items, fields{"type": "inputImage", "imageUrl": img.url()})
+	}
+	for _, audio := range r.audio {
+		items = append(items, fields{"type": "inputAudio", "audioUrl": audio.url()})
 	}
 	return fields{"success": !r.failed, "contentItems": items}
 }

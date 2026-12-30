@@ -16,6 +16,7 @@ import (
 	claudemodel "github.com/cloudwego/eino-ext/components/model/claude"
 	"github.com/cloudwego/eino-ext/components/model/openai"
 	"github.com/cloudwego/eino/components/model"
+	"github.com/cloudwego/eino/schema"
 	openaisdk "github.com/openai/openai-go/v4"
 
 	"lathe/internal/cli"
@@ -38,11 +39,15 @@ const anthropicAPIVersion = "2023-06-01"
 // Credentials 是构造模型所需的连接信息。
 type Credentials struct {
 	Comparisons *CacheComparisons
+	Sockets     *ResponseSockets // 仅对话链共享，独立任务使用自己的连接。
 	// Clock 仅绑定到本轮对话客户端，不能传给摘要、子代理或媒体请求。
 	Clock        PersistentClock
 	OutputSchema *OutputSchema // 仅用于要求原生结构化输出的独立请求。
 	Responses    config.ResponsesOptions
 	ProviderName string
+	CommandShell string           `json:"-"` // configured host shell for local CLI clients
+	CLIDataDir   string           `json:"-"`
+	CodexProfile cli.CodexProfile `json:"-"`
 	BaseURL      string
 	APIKey       string
 	ModelName    string
@@ -81,7 +86,7 @@ func (c *Credentials) SetNativeTools(tools config.NativeTools) {
 // OutputBudget 返回实际请求采用的输出上限，0 表示未指定。
 func (c Credentials) OutputBudget() int {
 	protocol := config.Protocol(c.Protocol)
-	limit := max(0, c.MaxOutputTokens)
+	limit := max(0, config.MaxOutputTokensFor(protocol, c.MaxOutputTokens))
 	if limit == 0 && (protocol == config.ProtocolAnthropic || protocol == config.ProtocolGemini) {
 		limit = defaultOutputBudget
 	}
@@ -104,7 +109,7 @@ func FromStore(p store.Provider, m store.Model, reasoning string) Credentials {
 		ModelName:       m.Name,
 		Reasoning:       reasoning,
 		ContextWindow:   m.ContextWindow,
-		MaxOutputTokens: m.MaxOutputTokens,
+		MaxOutputTokens: config.MaxOutputTokensFor(p.Protocol, m.MaxOutputTokens),
 		Protocol:        config.Protocol(p.Protocol),
 	}
 }
@@ -130,7 +135,7 @@ func NewChatModel(ctx context.Context, creds Credentials) (model.ToolCallingChat
 	if !creds.usesUserInstructions() {
 		return cm, nil
 	}
-	return &instructionModel{ToolCallingChatModel: cm, prefix: creds.UserInstructionPrefix()}, nil
+	return &instructionModel{ToolCallingChatModel: cm, firstRole: schema.User, prefix: creds.UserInstructionPrefix()}, nil
 }
 
 // CloseModel 在主控限步、审批中断等尚未走到 CLI 终态的路径也要回收进程。
@@ -138,6 +143,15 @@ func CloseModel(cm model.ToolCallingChatModel) {
 	if client := cliClient(cm); client != nil {
 		client.Close()
 	}
+}
+
+// BindCodex configures the chat run before ADK binds its dynamic tools.
+func BindCodex(cm model.ToolCallingChatModel, session *cli.CodexSession) error {
+	client := cliClient(cm)
+	if client == nil {
+		return errors.New("当前客户端不支持 Codex 原生会话")
+	}
+	return client.BindCodex(session)
 }
 
 // MarkToolFailed forwards actual host outcomes, not heuristics based on output text.
@@ -161,19 +175,20 @@ func cliClient(cm model.ToolCallingChatModel) *cli.Model {
 
 func (c Credentials) CLIOptions() cli.Options {
 	return cli.Options{Protocol: config.Protocol(c.Protocol), Source: c.Responses.CLIAuth,
-		Model: c.ModelName, Effort: strings.TrimSpace(c.Reasoning), BaseURL: c.BaseURL, APIKey: c.APIKey}
+		CodexAccountID: c.Responses.CodexAccountID, CodexProfile: c.CodexProfile, DataDir: c.CLIDataDir,
+		Model: c.ModelName, Effort: strings.TrimSpace(c.Reasoning), BaseURL: c.BaseURL, APIKey: c.APIKey, CommandShell: c.CommandShell}
 }
 
 func newProtocolModel(ctx context.Context, creds Credentials) (model.ToolCallingChatModel, error) {
 	if config.IsCLI(creds.Protocol) {
-		if !config.DesktopCLI || creds.ProviderName == MockProviderName {
-			return nil, errors.New("CLI 仅支持桌面端的非 Mock 供应商")
+		if creds.ProviderName == MockProviderName {
+			return nil, errors.New("离线 Mock 供应商不支持 CLI 协议")
 		}
 		if creds.SingleUpload {
 			return nil, errors.New("CLI 无法保证附件仅上传一次，请移除附件或切换到 HTTP 模型")
 		}
-		if creds.WebSearch || creds.ReadURL || creds.OutputSchema != nil {
-			return nil, errors.New("CLI 隔离模式不支持原生联网工具或结构化输出，请切换到 HTTP 模型")
+		if creds.ReadURL || creds.OutputSchema != nil || (creds.WebSearch && (creds.Protocol != config.ProtocolCodexCLI || creds.PromptPurpose != "chat")) {
+			return nil, errors.New("CLI 仅在 Codex 主会话中支持原生搜索，不支持独立读取链接或结构化输出")
 		}
 		if err := cli.ValidateModel(creds.ModelName, creds.MaxOutputTokens); err != nil {
 			return nil, err
@@ -191,6 +206,11 @@ func newProtocolModel(ctx context.Context, creds Credentials) (model.ToolCalling
 	}
 
 	protocol := config.Protocol(creds.Protocol)
+	opts, err := creds.Responses.ForProtocol(protocol)
+	if err != nil {
+		return nil, err
+	}
+	creds.Responses = opts
 	target := config.NativeToolsFor(protocol, creds.BaseURL)
 	if creds.ReadURL && target.Supported(creds.ModelName)&config.NativeReadURL == 0 {
 		return nil, fmt.Errorf("provider: 当前协议或模型不支持读取链接")
@@ -212,11 +232,6 @@ func newProtocolModel(ctx context.Context, creds Credentials) (model.ToolCalling
 		if err := config.ValidateResponsesURL(creds.BaseURL); err != nil {
 			return nil, err
 		}
-		opts, err := creds.Responses.ForProtocol(protocol)
-		if err != nil {
-			return nil, err
-		}
-		creds.Responses = opts
 		return newResponsesModel(creds), nil
 	case config.ProtocolAnthropic:
 		return newAnthropicModel(ctx, creds)
@@ -268,7 +283,11 @@ func newOpenAIChatModel(ctx context.Context, creds Credentials) (model.ToolCalli
 	if err != nil {
 		return nil, fmt.Errorf("provider: create chat model for %s: %w", creds.ProviderName, err)
 	}
-	return &cacheUsageModel{cm}, nil
+	wrapped := &cacheUsageModel{cm}
+	if creds.Responses.InstructionMode == config.InstructionDeveloper {
+		return &instructionModel{ToolCallingChatModel: wrapped, firstRole: RoleDeveloper}, nil
+	}
+	return wrapped, nil
 }
 
 // newAnthropicModel 构造 Anthropic Messages 模型。

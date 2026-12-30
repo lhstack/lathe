@@ -159,6 +159,11 @@ func exerciseCLI(t *testing.T, protocol string) {
 		{"read", cliJSON{}, "1:attachment-value"},
 		{"run_command_background", cliJSON{"command": "echo cli-background"}, "id"},
 	}
+	if cx {
+		// Native tools execute inside the CLI and have no host call IDs. Keep
+		// the host cancellation, question, MCP, subagent and background probes.
+		steps = []cliStep{steps[7], steps[8], steps[12], steps[14], steps[15], steps[17]}
+	}
 	var mu sync.Mutex
 	step := 0
 	id := func(n int) string { return fmt.Sprintf("call_lathe_%d", n) }
@@ -237,7 +242,9 @@ func exerciseCLI(t *testing.T, protocol string) {
 				w.WriteHeader(400)
 				return
 			}
-			steps[len(steps)-2].args["path"] = string(match[1])
+			if !cx {
+				steps[len(steps)-2].args["path"] = string(match[1])
+			}
 		}
 		if n > 0 {
 			last := steps[n-1]
@@ -250,7 +257,7 @@ func exerciseCLI(t *testing.T, protocol string) {
 					t.Error("missing Claude failure flag", id(n-1))
 				}
 			}
-			if n == 2 {
+			if !cx && n == 2 {
 				tag := regexp.MustCompile(`probe\.txt#([0-9A-Fa-f]{4})`).FindStringSubmatch(output)
 				if len(tag) != 2 {
 					t.Error("missing read tag")
@@ -276,6 +283,13 @@ func exerciseCLI(t *testing.T, protocol string) {
 			wire := tool.Get("name").String()
 			if wire == name {
 				found = true
+			}
+			if cx {
+				switch wire {
+				case "read", "write", "edit", "glob", "grep", "bash", "todo_write", "skill_list", "read_skill", "read_img", "read_audio", "read_video", "request_user_input", "spawn_agent", "image_generation":
+					t.Errorf("unexpected duplicate tool %q", wire)
+				}
+				continue
 			}
 			switch strings.TrimPrefix(wire, "mcp__lathe__") {
 			case "read_attachment", "read_audio", "read_video", "Bash", "Read", "shell", "apply_patch":
@@ -342,7 +356,7 @@ func exerciseCLI(t *testing.T, protocol string) {
 				t.Error(err)
 			}
 		case events.Ask:
-			if v.CallID == id(7) {
+			if (!cx && v.CallID == id(7)) || (cx && v.CallID == id(0)) {
 				if err := s.CancelTool(session.ID, v.CallID); err != nil {
 					t.Error(err)
 				}
@@ -370,7 +384,7 @@ func exerciseCLI(t *testing.T, protocol string) {
 		if n == 6 {
 			want = events.ToolStatusDenied
 		}
-		if n == 7 {
+		if (!cx && n == 7) || (cx && n == 0) {
 			want = events.ToolStatusCancelled
 		}
 		if status[id(n)] != want {
@@ -380,13 +394,19 @@ func exerciseCLI(t *testing.T, protocol string) {
 	if _, err = os.Stat(filepath.Join(work, "denied.txt")); !os.IsNotExist(err) {
 		t.Fatal("denied write reached filesystem")
 	}
-	if b, err := os.ReadFile(filepath.Join(work, "probe.txt")); err != nil || strings.TrimSpace(string(b)) != "two" {
-		t.Fatal("edit not applied")
+	if !cx {
+		if b, err := os.ReadFile(filepath.Join(work, "probe.txt")); err != nil || strings.TrimSpace(string(b)) != "two" {
+			t.Fatal("edit not applied")
+		}
+		if todos, err := s.SessionTodos(ctx, session.ID); err != nil || len(todos) != 1 {
+			t.Fatal("missing todo", err)
+		}
 	}
-	if todos, err := s.SessionTodos(ctx, session.ID); err != nil || len(todos) != 1 {
-		t.Fatal("missing todo", err)
+	minAudits := 4
+	if cx {
+		minAudits = 1
 	}
-	if audits, err := s.ListApprovals(ctx, session.ID, 20); err != nil || len(audits) < 4 {
+	if audits, err := s.ListApprovals(ctx, session.ID, 20); err != nil || len(audits) < minAudits {
 		t.Fatal("missing approval log", err)
 	}
 	rows, err := s.ListMessages(ctx, session.ID)

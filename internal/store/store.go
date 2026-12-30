@@ -62,8 +62,19 @@ CREATE TABLE IF NOT EXISTS providers (
 	responses_diagnostics INTEGER NOT NULL DEFAULT 0,
 	instruction_mode TEXT NOT NULL DEFAULT '',
 	cli_auth   TEXT NOT NULL DEFAULT '',
+	codex_account_id TEXT NOT NULL DEFAULT '',
 	created_at INTEGER NOT NULL,
 	updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS codex_accounts (
+	id TEXT PRIMARY KEY,
+	profile TEXT NOT NULL UNIQUE,
+	owner TEXT NOT NULL,
+	masked_email TEXT NOT NULL,
+	plan TEXT NOT NULL,
+	workspace TEXT NOT NULL,
+	created_at INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS models (
@@ -261,6 +272,7 @@ var columnAdditions = []columnAddition{
 	{table: "providers", column: "responses_diagnostics", def: "INTEGER NOT NULL DEFAULT 0"},
 	{table: "providers", column: "instruction_mode", def: "TEXT NOT NULL DEFAULT ''"},
 	{table: "providers", column: "cli_auth", def: "TEXT NOT NULL DEFAULT ''"},
+	{table: "providers", column: "codex_account_id", def: "TEXT NOT NULL DEFAULT ''"},
 	{table: "sessions", column: "todo_json", def: "TEXT NOT NULL DEFAULT '[]'"},
 	{table: "sessions", column: "pending_asks", def: "TEXT NOT NULL DEFAULT '[]'"},
 	{table: "sessions", column: "prompt_id", def: "TEXT NOT NULL DEFAULT ''"},
@@ -722,6 +734,8 @@ type Message struct {
 	Attachments []Attachment `json:"attachments"`
 	// Searches 只供界面查看，不参与模型历史回放。
 	Searches []events.SearchRecord `json:"searches,omitempty"`
+	// Codex 原生执行已完成，不能合成可回放的 tool_calls。
+	NativeItems []events.Tool `json:"nativeItems,omitempty"`
 	// Task 仅用于 role=task。输出放在 Content，元数据区分任务结局与后续模型回合的结局。
 	Task *events.TaskNotice `json:"task,omitempty"`
 	// Stopped 标记这条助手消息所属的回合是被用户主动停止的。
@@ -761,9 +775,16 @@ type Attachment struct {
 
 // CreateProvider 新建供应商。
 func (s *Store) CreateProvider(ctx context.Context, p Provider) (Provider, error) {
+	// 仅新建且未指定模式时默认 Developer。读取和更新旧库的空值仍表示原生。
+	if p.Responses.InstructionMode == "" && config.SupportsDeveloperInstructions(p.Protocol) {
+		p.Responses.InstructionMode = config.InstructionDeveloper
+	}
 	var err error
 	p.Responses, err = p.Responses.ForProtocol(p.Protocol)
 	if err != nil {
+		return Provider{}, err
+	}
+	if err := s.validateCodexAccount(ctx, p.Responses.CodexAccountID); err != nil {
 		return Provider{}, err
 	}
 	if config.IsCLI(p.Protocol) && p.Responses.CLIAuth != config.CLIAuthKey {
@@ -773,9 +794,9 @@ func (s *Store) CreateProvider(ctx context.Context, p Provider) (Provider, error
 	p.CreatedAt = now
 	p.UpdatedAt = now
 	if _, err := s.db.ExecContext(ctx,
-		`INSERT INTO providers (id, name, base_url, api_key, protocol, responses_transport, responses_cache_ttl, responses_diagnostics, instruction_mode, cli_auth, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		p.ID, p.Name, p.BaseURL, p.APIKey, p.Protocol, p.Responses.Transport, p.Responses.CacheTTL, p.Responses.Diagnostics, p.Responses.InstructionMode, p.Responses.CLIAuth, p.CreatedAt, p.UpdatedAt); err != nil {
+		`INSERT INTO providers (id, name, base_url, api_key, protocol, responses_transport, responses_cache_ttl, responses_diagnostics, instruction_mode, cli_auth, codex_account_id, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		p.ID, p.Name, p.BaseURL, p.APIKey, p.Protocol, p.Responses.Transport, p.Responses.CacheTTL, p.Responses.Diagnostics, p.Responses.InstructionMode, p.Responses.CLIAuth, p.Responses.CodexAccountID, p.CreatedAt, p.UpdatedAt); err != nil {
 		return Provider{}, fmt.Errorf("store: create provider: %w", err)
 	}
 	return p, nil
@@ -789,17 +810,20 @@ func (s *Store) UpdateProvider(ctx context.Context, p Provider) error {
 	if err != nil {
 		return err
 	}
+	if err := s.validateCodexAccount(ctx, opts.CodexAccountID); err != nil {
+		return err
+	}
 	clear := config.IsCLI(p.Protocol) && opts.CLIAuth != config.CLIAuthKey
 	if clear {
 		p.BaseURL, p.APIKey = "", ""
 	}
 	_, err = s.db.ExecContext(ctx, `UPDATE providers SET name = ?, base_url = ?, protocol = ?,
-	 responses_transport = ?, responses_cache_ttl = ?, responses_diagnostics = ?, instruction_mode = ?, cli_auth = ?,
+	 responses_transport = ?, responses_cache_ttl = ?, responses_diagnostics = ?, instruction_mode = ?, cli_auth = ?, codex_account_id = ?,
 	 api_key = CASE WHEN ? THEN '' WHEN ? <> '' THEN ?
 	   WHEN cli_auth = '' AND ? = '' THEN api_key
 	   WHEN cli_auth = ? AND protocol = ? AND base_url = ? THEN api_key ELSE '' END,
 	 updated_at = ? WHERE id = ?`,
-		p.Name, p.BaseURL, p.Protocol, opts.Transport, opts.CacheTTL, opts.Diagnostics, opts.InstructionMode, opts.CLIAuth,
+		p.Name, p.BaseURL, p.Protocol, opts.Transport, opts.CacheTTL, opts.Diagnostics, opts.InstructionMode, opts.CLIAuth, opts.CodexAccountID,
 		clear, p.APIKey, p.APIKey, opts.CLIAuth, opts.CLIAuth, p.Protocol, p.BaseURL, time.Now().UnixMilli(), p.ID)
 	if err != nil {
 		return fmt.Errorf("store: update provider: %w", err)
@@ -857,8 +881,8 @@ func (s *Store) DeleteProvider(ctx context.Context, providerID string) error {
 func (s *Store) GetProvider(ctx context.Context, providerID string) (Provider, error) {
 	var p Provider
 	err := s.db.QueryRowContext(ctx,
-		`SELECT id, name, base_url, api_key, protocol, responses_transport, responses_cache_ttl, responses_diagnostics, instruction_mode, cli_auth, created_at, updated_at FROM providers WHERE id = ?`,
-		providerID).Scan(&p.ID, &p.Name, &p.BaseURL, &p.APIKey, &p.Protocol, &p.Responses.Transport, &p.Responses.CacheTTL, &p.Responses.Diagnostics, &p.Responses.InstructionMode, &p.Responses.CLIAuth, &p.CreatedAt, &p.UpdatedAt)
+		`SELECT id, name, base_url, api_key, protocol, responses_transport, responses_cache_ttl, responses_diagnostics, instruction_mode, cli_auth, codex_account_id, created_at, updated_at FROM providers WHERE id = ?`,
+		providerID).Scan(&p.ID, &p.Name, &p.BaseURL, &p.APIKey, &p.Protocol, &p.Responses.Transport, &p.Responses.CacheTTL, &p.Responses.Diagnostics, &p.Responses.InstructionMode, &p.Responses.CLIAuth, &p.Responses.CodexAccountID, &p.CreatedAt, &p.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Provider{}, fmt.Errorf("store: provider %q: %w", providerID, ErrNotFound)
 	}
@@ -871,7 +895,7 @@ func (s *Store) GetProvider(ctx context.Context, providerID string) (Provider, e
 // ListProviders 按创建时间正序返回供应商。
 func (s *Store) ListProviders(ctx context.Context) ([]Provider, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, name, base_url, api_key, protocol, responses_transport, responses_cache_ttl, responses_diagnostics, instruction_mode, cli_auth, created_at, updated_at FROM providers ORDER BY created_at ASC`)
+		`SELECT id, name, base_url, api_key, protocol, responses_transport, responses_cache_ttl, responses_diagnostics, instruction_mode, cli_auth, codex_account_id, created_at, updated_at FROM providers ORDER BY created_at ASC`)
 	if err != nil {
 		return nil, fmt.Errorf("store: list providers: %w", err)
 	}
@@ -880,7 +904,7 @@ func (s *Store) ListProviders(ctx context.Context) ([]Provider, error) {
 	var out []Provider
 	for rows.Next() {
 		var p Provider
-		if err := rows.Scan(&p.ID, &p.Name, &p.BaseURL, &p.APIKey, &p.Protocol, &p.Responses.Transport, &p.Responses.CacheTTL, &p.Responses.Diagnostics, &p.Responses.InstructionMode, &p.Responses.CLIAuth, &p.CreatedAt, &p.UpdatedAt); err != nil {
+		if err := rows.Scan(&p.ID, &p.Name, &p.BaseURL, &p.APIKey, &p.Protocol, &p.Responses.Transport, &p.Responses.CacheTTL, &p.Responses.Diagnostics, &p.Responses.InstructionMode, &p.Responses.CLIAuth, &p.Responses.CodexAccountID, &p.CreatedAt, &p.UpdatedAt); err != nil {
 			return nil, fmt.Errorf("store: scan provider: %w", err)
 		}
 		out = append(out, p)
@@ -1324,7 +1348,7 @@ func (s *Store) ClearMessages(ctx context.Context, sessionID string) (int, error
 	if err != nil {
 		return 0, fmt.Errorf("store: clear messages: %w", err)
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM session_extras WHERE session_id=? AND kind='breakdown'`, sessionID); err != nil {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM session_extras WHERE session_id=? AND (kind='breakdown' OR kind GLOB 'codex:*')`, sessionID); err != nil {
 		return 0, fmt.Errorf("store: clear context breakdown: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx,
@@ -1749,7 +1773,8 @@ func (s *Store) ListMessagesPage(ctx context.Context, sessionID string, beforeSe
 const messageColumns = `id, session_id, seq, role, content, reasoning, tool_name, tool_call_id, tool_calls,
  attachments, searches, task_notice, feedback, stopped, continued, error, prompt_tokens, completion_tokens, context_tokens, cached_tokens,
  cache_write_tokens, cache_write_30m, cache_write_12h, web_search_requests, web_fetch_requests, image_search_requests,
- cache_diagnostic, usage_inherited, response_tail, created_at`
+ cache_diagnostic, usage_inherited, response_tail, created_at,
+ CASE WHEN role IN ('user','task') THEN (SELECT payload FROM session_extras WHERE session_id=messages.session_id AND kind='codex:items:'||messages.id) END`
 
 func scanMessageRows(rows *sql.Rows) ([]Message, error) {
 	var out []Message
@@ -1760,16 +1785,22 @@ func scanMessageRows(rows *sql.Rows) ([]Message, error) {
 			attachments, searches, notice string
 		)
 		var cached sql.NullInt64
+		var native sql.NullString
 		var diagnosis, tail string
 		if err := rows.Scan(&msg.ID, &msg.SessionID, &msg.Seq, &msg.Role, &msg.Content,
 			&msg.Reasoning, &msg.ToolName, &msg.ToolCallID, &toolCall, &attachments, &searches, &notice, &msg.Feedback,
 			&msg.Stopped, &msg.Continued, &msg.Error, &msg.PromptTokens, &msg.CompletionTokens, &msg.ContextTokens, &cached,
 			&msg.CacheWriteTokens, &msg.CacheWrite30m, &msg.CacheWrite12h, &msg.WebSearchRequests, &msg.WebFetchRequests, &msg.ImageSearchRequests,
-			&diagnosis, &msg.inheritedUsage, &tail, &msg.CreatedAt); err != nil {
+			&diagnosis, &msg.inheritedUsage, &tail, &msg.CreatedAt, &native); err != nil {
 			return nil, fmt.Errorf("store: scan message: %w", err)
 		}
 		msg.CachedTokens, msg.cacheUnknown = cached.Int64, !cached.Valid
 		msg.CacheDiagnostic = decodeDiagnostic(diagnosis)
+		if native.Valid {
+			if err := json.Unmarshal([]byte(native.String), &msg.NativeItems); err != nil {
+				return nil, fmt.Errorf("store: decode Codex items: %w", err)
+			}
+		}
 		if tail != "" {
 			if err := json.Unmarshal([]byte(tail), &msg.ResponseTail); err != nil {
 				return nil, fmt.Errorf("store: decode response tail: %w", err)
@@ -1938,6 +1969,9 @@ func deleteTurnTx(
 	sessionID, messageID string,
 	start, end int64,
 ) (int, error) {
+	if err := cutCodexTx(ctx, tx, sessionID, start, end, 0); err != nil {
+		return 0, err
+	}
 	var (
 		res sql.Result
 		err error
@@ -1998,6 +2032,9 @@ func (s *Store) truncateMessages(ctx context.Context, sessionID string, seq, res
 		}
 	}
 	if err := discardPendingAsks(ctx, tx, sessionID); err != nil {
+		return err
+	}
+	if err := cutCodexTx(ctx, tx, sessionID, seq+1, 0, resetTurnSeq); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM messages WHERE session_id = ? AND seq > ?`, sessionID, seq); err != nil {
@@ -2068,8 +2105,13 @@ func (s *Store) BranchSession(ctx context.Context, sourceID, newID, title string
 		return Session{}, err
 	}
 	inputIDs := make(map[string]string)
+	var lastSeq int64
+	if len(copies) > 0 {
+		lastSeq = copies[len(copies)-1].Seq
+	}
 	for i := range copies {
 		msg := &copies[i]
+		original := *msg
 		msg.SessionID = newID
 		msg.inheritedUsage = true
 		msg.Seq = int64(i + 1)
@@ -2080,6 +2122,9 @@ func (s *Store) BranchSession(ctx context.Context, sourceID, newID, title string
 		msg.ID = uuid.NewString()
 		if msg.Role == "user" || msg.Role == RoleTask {
 			inputIDs[oldID] = msg.ID
+			if err := copyCodexTx(ctx, tx, sourceID, original, *msg, lastSeq); err != nil {
+				return Session{}, err
+			}
 		}
 	}
 	for _, msg := range copies {

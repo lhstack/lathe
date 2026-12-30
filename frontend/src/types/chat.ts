@@ -16,6 +16,7 @@ export interface ToolCallView {
    * 空串表示后端未提供，此时只能退回 index。
    */
   callId: string
+  codex?: ToolPayload['codex']
   /** 同一轮内的分配序号，仅用于排序与兜底配对。 */
   index: number
   name: string
@@ -30,6 +31,7 @@ export function toolCallView(payload: ToolPayload): ToolCallView {
   const status = payload.status
   return {
     callId: payload.callId ?? '', index: payload.index, name: payload.toolName,
+    codex: payload.codex,
     arguments: payload.arguments ?? '', content: payload.content ?? '',
     status: status === 'ok' || status === 'denied' || status === 'error' || status === 'interrupted' || status === 'cancelled'
       ? status : 'running',
@@ -261,6 +263,14 @@ export const GENERATION_TOOLS: Record<string, string> = {
 
 /** 工具名到中文动词的映射，未知工具直接显示原名。 */
 const TOOL_LABELS: Record<string, string> = {
+  codex_command: 'Codex · 前台命令',
+  codex_patch: 'Codex · 文件修改',
+  codex_diff: 'Codex · 本轮变更',
+  codex_view_image: 'Codex · 查看图片',
+  codex_plan: 'Codex · 执行计划',
+  codex_compact: 'Codex · 压缩上下文',
+  codex_wait: 'Codex · 等待',
+  codex_permissions: 'Codex · 临时权限',
   ...GENERATION_TOOLS,
   read: '读取文件',
   write: '写入文件',
@@ -368,6 +378,9 @@ export interface ChatContextState {
    * 与累计值分开：累计值是历史总和，用它算占比会让压缩看起来没生效。
    */
   contextUsed: number
+  modelContextWindow?: number
+  cachedTokens?: number
+  reasoningTokens?: number
 }
 
 /** 把字节数格式化为便于阅读的形式。 */

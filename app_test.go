@@ -46,6 +46,9 @@ func TestCreateMockProviderRegistersBuiltinModels(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create mock provider: %v", err)
 	}
+	if view.Responses.InstructionMode != config.InstructionNative {
+		t.Fatal("offline mock must keep native instructions")
+	}
 	if view.HasAPIKey {
 		t.Fatal("mock provider should not report an API key")
 	}

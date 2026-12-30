@@ -141,7 +141,7 @@ function CompactionStatus({ progress }: { progress: CompactingPayload }) {
   }, [])
   const seconds = Math.max(0, Math.floor((now - (progress.attemptStartedAt || progress.startedAt)) / 1000))
   const attempt = progress.attempt ?? 1
-  let detail = '等待模型返回'
+  let detail = progress.native ? 'Codex 正在整理上下文' : '等待模型返回'
   if (progress.waitingRetry) {
     detail = `等待第 ${attempt} 次重试`
     if (progress.runes > 0) detail += ` · 上次正文 ${progress.runes.toLocaleString()} 字`
@@ -174,7 +174,7 @@ function mergeToolSnapshots(stored: ToolCallView[], incoming: ToolCallView[], se
       const tool = tools[index]
       if (next.callId ? tool.callId === next.callId : tool.index === next.index && tool.name === next.name) break
     }
-    if (index < 0 || (index < segmentStart && next.status === 'running' && tools[index].status !== 'running')) {
+    if (index < 0 || (index < segmentStart && next.status === 'running' && tools[index].status !== 'running' && !next.callId.startsWith('codex:'))) {
       tools.push(next)
       continue
     }
@@ -187,7 +187,15 @@ function mergeToolSnapshots(stored: ToolCallView[], incoming: ToolCallView[], se
 
 // 已结束的轮次不再有可取消的调用。与历史中缺少配对结果的状态一致。
 function settleTools(tools: ToolCallView[]): ToolCallView[] {
-  return tools.map(tool => tool.status === 'running' ? { ...tool, status: 'interrupted' } : tool)
+  return tools.map(tool => tool.status === 'running' ? { ...tool, codex: undefined, status: 'interrupted' } : tool)
+}
+
+function streamItem(id: string, userSeq: number, tools: ToolCallView[] = []): ChatItem {
+  return {
+    id, seq: 0, role: 'assistant', turnUserSeq: userSeq > 0 ? userSeq : undefined,
+    content: '', reasoning: '', tools, attachments: [], pending: true, error: '', createdAt: Date.now(),
+    promptTokens: 0, completionTokens: 0, feedback: '', durationMs: 0, stopped: false, continued: false,
+  }
 }
 
 interface Completion {
@@ -202,10 +210,12 @@ function settleTurn(items: ChatItem[], { payload, id, elapsed, at }: Completion)
   const stopped = Boolean(payload.stopped)
   const error = payload.error ? humanizeError(payload.error, '这一轮执行失败了') : ''
   if (!payload.messageId && payload.userSeq) {
-    // 断流预览已被撤回，最后一次尝试在首字前失败。结局属于提问。
-    return items.filter((item) => !(item.id === id && item.id.startsWith('stream-')))
-      .map((item) => isTurnInput(item.role) && item.seq === payload.userSeq
-        ? { ...item, error, stopped, pending: false, searches: payload.searches } : item)
+    // 首字前结束时没有助手行。保留原生卡片并归还轮首，与重新加载的历史一致。
+    const native = items.find(item => item.role === 'assistant' && item.turnUserSeq === payload.userSeq && item.id.startsWith('stream-'))
+    const tools = settleTools(native?.tools.filter(tool => tool.callId.startsWith('codex:')) ?? [])
+    return items.filter(item => item !== native && !(item.id === id && item.id.startsWith('stream-')))
+      .map(item => isTurnInput(item.role) && item.seq === payload.userSeq
+        ? { ...item, tools: mergeToolSnapshots(settleTools(item.tools), tools), error, stopped, pending: false, searches: payload.searches } : item)
   }
   const existing = items.find((item) => item.id === id || item.id === payload.messageId)
     ?? items.find((item) => item.role === 'assistant' && payload.userSeq && item.turnUserSeq === payload.userSeq)
@@ -478,12 +488,15 @@ export default function ChatPanel({
       const liveId = streamIdsByUserSeqRef.current.get(activeUserSeq)
       if (liveId) flushTypewriter(liveId)
       const completedIds = new Set(completions.map(({ payload }) => payload.messageId))
+      const completedInputs = new Set(completions.filter(({ payload }) => !payload.messageId).map(({ payload }) => payload.userSeq))
       const lastSeq = history[history.length - 1]?.seq ?? 0
       setHistoryState((previous) => {
         // done 带整轮正文但不带工具结果。合回这次读取期间已经结算的工具，
         // 否则旧快照中的未配对调用会把刚收到的结果覆盖成「已中断」。
         let reconciled = completedIds.size ? loaded.map((item) => {
-          if (item.role !== 'assistant' || !completedIds.has(item.id)) return item
+          const completed = item.role === 'assistant' ? completedIds.has(item.id)
+            : isTurnInput(item.role) && completedInputs.has(item.seq)
+          if (!completed) return item
           const live = previous.items.find((it) => it.id === item.id)
           if (!live?.tools.length) return item
           const results = live.tools.filter((tool) => tool.status !== 'running')
@@ -598,6 +611,7 @@ export default function ChatPanel({
         completionTokens: 0,
         totalPromptTokens: totals.promptTokens,
         totalCompletionTokens: totals.completionTokens,
+        totalCachedTokens: totals.cachedTokens,
         contextUsed: state.contextUsed,
       })
     } catch {
@@ -643,25 +657,7 @@ export default function ChatPanel({
       streamIdRef.current = id
       activeTurnUserSeqRef.current = userSeq
     }
-    setItems((prev) => insertBySeq(prev, {
-      id,
-      seq: 0,
-      role: 'assistant',
-      turnUserSeq: userSeq > 0 ? userSeq : undefined,
-      content: '',
-      reasoning: '',
-      tools: [],
-      attachments: [],
-      pending: true,
-      error: '',
-      createdAt: Date.now(),
-      promptTokens: 0,
-      completionTokens: 0,
-      feedback: '',
-      durationMs: 0,
-      stopped: false,
-      continued: false,
-    }))
+    setItems((prev) => insertBySeq(prev, streamItem(id, userSeq)))
     return id
   }, [isLeadingTurn, setItems])
 
@@ -990,7 +986,8 @@ export default function ChatPanel({
       if (lateEvent(payload.userSeq)) {
         // 终态可以补全同轮已经存在的未配对结果，但不能重新创建气泡或撤掉新轮交互。
         if (!payload.userSeq || !next.callId || next.status === 'running') return
-        setItems(prev => prev.map(item => item.role === 'assistant' && item.turnUserSeq === payload.userSeq
+        setItems(prev => prev.map(item => ((item.role === 'assistant' && item.turnUserSeq === payload.userSeq)
+          || (next.callId.startsWith('codex:') && isTurnInput(item.role) && item.seq === payload.userSeq))
           && item.tools.some(tool => tool.callId === next.callId && (tool.status === 'interrupted' || tool.status === 'running'))
           ? { ...item, tools: mergeToolSnapshots(item.tools, [next]) } : item))
         return
@@ -1473,17 +1470,62 @@ export default function ChatPanel({
    * 取消一次正在执行的工具调用。
    *
    * 与 handleStop 的区别：整轮停止会丢掉模型后面要说的话，
-   * 这里只止住那个卡住的调用，模型拿到「用户手动取消」后自己继续。
-   * 因此这里不改 running 与 streamId，只等后端推回 cancelled 快照。
+   * 这里只取消单次调用，不修改 running 与 streamId。Codex 仍由原生终端返回真实结果，
+   * 以协议确认后的工具快照为准。
    */
   const handleCancelTool = useCallback(
-    (tool: ToolCallView) => {
-      void backend.cancelToolCall(sessionId, tool.callId).catch((err: unknown) => {
+    async (tool: ToolCallView) => {
+      try {
+        await backend.cancelToolCall(sessionId, tool.callId)
+        return true
+      } catch (err) {
         message.error(actionError('取消失败', err))
-      })
+        return false
+      }
     },
     [sessionId, message],
   )
+
+  const stopCodexDialog = useRef<{ destroy: () => void } | null>(null)
+  useLayoutEffect(() => () => {
+    stopCodexDialog.current?.destroy()
+    stopCodexDialog.current = null
+  }, [sessionId])
+
+  const handleStopCodexTurn = useCallback((turnId: string, callId: string) => {
+    const seq = activeTurnUserSeqRef.current
+    const stillActive = () => seq > 0 && seq === activeTurnUserSeqRef.current && !runEndedRef.current &&
+      historyRef.current.items.some(item => item.role === 'assistant' && item.turnUserSeq === seq && (
+        item.tools.some(tool => tool.callId === callId && tool.status === 'running' &&
+          tool.codex?.turnId === turnId && tool.codex.action === 'stopTurn') ||
+        item.searches?.some(record => record.id === callId && record.status === 'running' &&
+          record.codex?.turnId === turnId && record.codex.action === 'stopTurn')
+      ))
+    if (!stillActive()) return
+    stopCodexDialog.current?.destroy()
+    const dialog = modal.confirm({
+      title: '停止本轮对话？',
+      content: '这项 Codex 操作不能单独取消。停止本轮会中断当前回复和本轮其他正在执行的工具，已完成的操作不会撤销。',
+      okText: '停止本轮',
+      okButtonProps: { danger: true },
+      cancelText: '继续执行',
+      onOk: async () => {
+        if (stopCodexDialog.current !== dialog || !stillActive()) {
+          message.warning('调用已结束或状态已变化，未停止当前回合')
+          return
+        }
+        try {
+          await backend.stopCodexTurn(sessionId, turnId, callId)
+        } catch (err) {
+          message.error(actionError('停止失败', err))
+        }
+      },
+      afterClose: () => {
+        if (stopCodexDialog.current === dialog) stopCodexDialog.current = null
+      },
+    })
+    stopCodexDialog.current = dialog
+  }, [sessionId, modal, message])
 
   const handleStop = useCallback(() => {
     // 停止请求本身不是终态：后端仍需终止工具、保存已生成内容并发布
@@ -1512,14 +1554,18 @@ export default function ChatPanel({
     }
     // 本地先亮起：后端事件要等连接建好才到，中间会有一段完全无反馈的空白。
     liveRunRef.current = true
-    const provisional = { sessionId, manual: true, sync: session.compactionSync, model: '', startedAt: Date.now(), runes: 0, finished: false }
+    const native = activeProvider?.protocol === 'codex-cli'
+    const provisional = { sessionId, manual: true, native, sync: !native && session.compactionSync, model: '', startedAt: Date.now(), runes: 0, finished: false }
     setCompacting(provisional)
     try {
       const result = await backend.compactSession(sessionId)
       setRetries([])
-      message.success(
-        `已压缩到第 ${result.summarizedUntil} 条消息，摘要 ${result.summaryRunes} 字`,
-      )
+      if (result.native) {
+        message.success('Codex 已压缩上下文，聊天记录已保留')
+        void loadHistory()
+      } else {
+        message.success(`已压缩到第 ${result.summarizedUntil} 条消息，摘要 ${result.summaryRunes} 字`)
+      }
       // 摘要事件负责回读。这里再覆盖一次会冲掉刚起跑的排队消息。
       setTurnCursor(0)
       onSessionChanged()
@@ -1530,7 +1576,7 @@ export default function ChatPanel({
       // RPC 已结束时即使桥丢了一条 finished，也不能卡在「执行中」。
       setCompacting((current) => current?.manual ? null : current)
     }
-  }, [running, sessionId, session.compactionSync, message, onSessionChanged])
+  }, [running, sessionId, session.compactionSync, activeProvider?.protocol, loadHistory, message, onSessionChanged])
 
   /** 清空会话的聊天记录与摘要，保留标题、工作目录与模型设置。 */
   const handleClear = useCallback(() => {
@@ -1854,6 +1900,9 @@ export default function ChatPanel({
       running,
       promptTokens: usage?.totalPromptTokens ?? 0,
       completionTokens: usage?.totalCompletionTokens ?? 0,
+      modelContextWindow: usage?.modelContextWindow,
+      cachedTokens: usage?.totalCachedTokens,
+      reasoningTokens: usage?.reasoningTokens,
       contextUsed: streamContext ?? usage?.contextUsed ?? session.contextUsed,
     })
   }, [onContext, subagentLinks, openSubagent, todos, running, persistentMode, persistent, usage, streamContext, session.contextUsed, sessionId])
@@ -2021,6 +2070,7 @@ export default function ChatPanel({
               onBranch={handleBranchRow}
               onDelete={handleDeleteMessage}
               onCancelTool={handleCancelTool}
+              onStopCodexTurn={handleStopCodexTurn}
               onOpenPath={handleOpenPath}
               sessionId={sessionId}
               onScrollReady={handleScrollReady}
@@ -2334,7 +2384,8 @@ function groupHistory(history: Message[], activeUserSeq = 0): ChatItem[] {
         task: msg.task,
         content: msg.content,
         reasoning: '',
-        tools: [],
+        tools: (msg.nativeItems ?? []).map(toolCallView).map(tool =>
+          tool.status === 'running' && msg.seq !== activeUserSeq ? { ...tool, codex: undefined, status: 'interrupted' } : tool),
         attachments: (msg.attachments ?? []).map((item) => ({
           id: item.id,
           name: item.name,
@@ -2345,8 +2396,8 @@ function groupHistory(history: Message[], activeUserSeq = 0): ChatItem[] {
         pending: false,
         error: msg.error ? humanizeError(msg.error, '这一轮执行失败了') : '',
         createdAt: msg.createdAt,
-        promptTokens: 0,
-        completionTokens: 0,
+        promptTokens: msg.promptTokens,
+        completionTokens: msg.completionTokens,
         feedback: '',
         durationMs: 0,
         stopped: Boolean(msg.stopped),
@@ -2417,7 +2468,11 @@ function groupHistory(history: Message[], activeUserSeq = 0): ChatItem[] {
     }
 
     // assistant
-    const baseIndex = bubbleIndex >= 0 ? items[bubbleIndex].tools.length : 0
+    // Native items live on the input even if the turn stopped before producing
+    // text. Move them once to the grouped reply, never into the tool-call map.
+    const owner = bubbleIndex < 0 ? items[inputIndex] : undefined
+    const native = owner?.tools ?? []
+    const baseIndex = bubbleIndex >= 0 ? items[bubbleIndex].tools.length : native.length
     const tools: ToolCallView[] = (msg.toolCalls ?? []).map((call, offset) => {
       const index = baseIndex + offset
       pending.set(call.id, { itemIndex: bubbleIndex >= 0 ? bubbleIndex : items.length, toolIndex: index })
@@ -2469,12 +2524,12 @@ function groupHistory(history: Message[], activeUserSeq = 0): ChatItem[] {
       content: msg.content,
       reasoning: msg.reasoning || '',
       searches: msg.searches,
-      tools,
+      tools: [...native, ...tools],
       attachments: [],
       pending: false,
       createdAt: msg.createdAt,
-      promptTokens: msg.promptTokens,
-      completionTokens: msg.completionTokens,
+      promptTokens: msg.promptTokens + (owner?.promptTokens ?? 0),
+      completionTokens: msg.completionTokens + (owner?.completionTokens ?? 0),
       feedback: normalizeFeedback(msg.feedback),
       // 历史消息没有 recorded 耗时：从相邻时间戳推算会引入噪声，直接置 0。
       durationMs: 0,
@@ -2486,8 +2541,18 @@ function groupHistory(history: Message[], activeUserSeq = 0): ChatItem[] {
       error: msg.error ? humanizeError(msg.error, '这一轮执行失败了') : '',
       continued: msg.continued || false,
     })
+    if (owner) {
+      owner.tools = []
+      owner.promptTokens = owner.completionTokens = 0
+    }
   }
 
+  // Codex 先于助手文字发出工具卡。切回来时即使还没有助手行，也要接回同一个流气泡。
+  const owner = items[inputIndex]
+  if (activeUserSeq > 0 && owner?.seq === activeUserSeq && bubbleIndex < 0 && owner.tools.length > 0) {
+    items.push(streamItem(`stream-native-${owner.id}`, activeUserSeq, owner.tools))
+    owner.tools = []
+  }
   return items
 }
 

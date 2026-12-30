@@ -35,8 +35,15 @@ export interface SearchLink {
   refIds?: string[]
 }
 
+/** 原生操作能力由本轮 Codex 协议确认；不含终端进程标识。 */
+export interface CodexControl {
+  turnId: string
+  action: 'cancel' | 'cancelling' | 'stopTurn'
+}
+
 export interface SearchRecord {
   id: string
+  codex?: CodexControl
   /** 检索发起时本轮已有的引导数；更新与最终快照沿用。 */
   segment?: number
   revision: number
@@ -158,6 +165,7 @@ export interface ToolPayload {
    * 空串表示后端未提供（自建调用），只能按 index 兜底展示。
    */
   callId?: string
+  codex?: CodexControl
   /** 本轮内的工具调用分配序号，仅用于排序与兜底。 */
   index: number
   toolName: string
@@ -165,7 +173,7 @@ export interface ToolPayload {
   arguments?: string
   /** 回传给模型的文本结果；running 阶段缺省。 */
   content?: string
-  /** running | ok | denied | error。 */
+  /** running | ok | denied | error | interrupted | cancelled。 */
   status: string
   durationMs?: number
   error?: string
@@ -239,6 +247,9 @@ export interface ApprovalPayload {
 }
 
 export interface UsagePayload {
+  modelContextWindow?: number
+  totalCachedTokens?: number
+  reasoningTokens?: number
   totalCacheWriteTokens?: number
   totalWebSearchRequests?: number
   totalWebFetchRequests?: number
@@ -267,6 +278,7 @@ export interface AskPayload {
 
 /** 压缩进度快照，startedAt 为开始时的毫秒时间戳。 */
 export interface CompactingPayload {
+  native?: boolean
   attempt?: number
   attemptStartedAt?: number
   waitingRetry?: boolean

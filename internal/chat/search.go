@@ -101,6 +101,7 @@ func (t *searchTurn) finish(status string) []events.SearchRecord {
 	for i, r := range t.records {
 		if r.Status == "running" {
 			r.Status = status
+			r.Codex = nil
 			r.Revision++
 			t.records[i] = r
 			updates = append(updates, t.event(r))

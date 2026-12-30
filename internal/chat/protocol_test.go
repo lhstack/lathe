@@ -20,7 +20,7 @@ import (
 
 // 直接检查 SDK 发到本地网关的 JSON，覆盖主对话与 run_subagent 两条调用路径。
 func TestChatAndSubagentSystemInstructions(t *testing.T) {
-	for _, mode := range []string{config.InstructionNative, config.InstructionCompat} {
+	for _, mode := range []string{config.InstructionNative, config.InstructionDeveloper, config.InstructionCompat} {
 		t.Run(mode, func(t *testing.T) { checkSystemInstructions(t, mode) })
 	}
 }
@@ -34,6 +34,9 @@ func checkSystemInstructions(t *testing.T, mode string) {
 		{config.ProtocolAnthropic, "system.0.text", "messages", "content.0.text"},
 		{config.ProtocolGemini, "systemInstruction.parts.0.text", "contents", "parts.0.text"},
 	} {
+		if mode == config.InstructionDeveloper && !config.SupportsDeveloperInstructions(tc.protocol) {
+			continue
+		}
 		t.Run(tc.protocol, func(t *testing.T) {
 			ctx := t.Context()
 			var requests atomic.Int32
@@ -49,7 +52,11 @@ func checkSystemInstructions(t *testing.T, mode string) {
 					want, prompt = childInstruction, "检查变更"
 				}
 				messages := body.Get(tc.messages).Array()
-				if mode == config.InstructionCompat {
+				if mode == config.InstructionDeveloper {
+					if body.Get("instructions").Exists() || len(messages) != 2 || messages[0].Get("role").Str != "developer" || messages[0].Get(tc.content).Str != want {
+						t.Error("expected one developer message before the original user input")
+					}
+				} else if mode == config.InstructionCompat {
 					for _, key := range []string{"instructions", "system", "systemInstruction", "system_instruction"} {
 						if body.Get(key).Exists() {
 							t.Errorf("compatibility request retained %s", key)
@@ -86,6 +93,20 @@ func checkSystemInstructions(t *testing.T, mode string) {
 				t.Fatal(err)
 			}
 			checkContextDone(t, s, id)
+			history, err := s.store.ListMessages(ctx, id)
+			if err != nil || len(history) != 2 || history[0].Role != "user" || history[0].Content != "主对话问题" || history[1].Role != "assistant" {
+				t.Fatal("instruction must not be persisted as a chat message", err)
+			}
+			if tc.protocol == config.ProtocolOpenAIChat && mode == config.InstructionDeveloper {
+				breakdown, err := s.ContextBreakdown(ctx, id)
+				if err != nil || breakdown.System == 0 || breakdown.PromptSnapshotID == "" {
+					t.Fatal("developer instruction missing from system token counts or snapshot", err)
+				}
+				preview, err := s.SystemPromptPreview(ctx, id)
+				if err != nil || promptSections(preview.Snapshot).text() != Instruction {
+					t.Fatal("developer prompt preview differs from the request", err)
+				}
+			}
 			def, err := s.SaveSubAgent(ctx, store.SubAgent{Name: "review", ProviderID: "p1", ModelID: "m1", Instruction: childInstruction})
 			if err != nil {
 				t.Fatal(err)

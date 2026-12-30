@@ -18,8 +18,8 @@ func (s *Service) SyncModels(ctx context.Context, providerID string, modelNames 
 	if err != nil {
 		return nil, err
 	}
-	if config.IsCLI(p.Protocol) {
-		return nil, errors.New("CLI 不提供远端模型导入，请手动添加模型 ID")
+	if p.Protocol == config.ProtocolClaudeCLI {
+		return nil, errors.New("Claude Code 不提供远端模型导入，请手动添加模型 ID")
 	}
 	presets, err := s.store.ListModelCapabilityPresets(ctx)
 	if err != nil {
@@ -48,7 +48,7 @@ func (s *Service) SyncModels(ctx context.Context, providerID string, modelNames 
 		preset := matchModelPreset(name, presets)
 		if preset != nil {
 			m.ContextWindow = preset.ContextWindow
-			m.MaxOutputTokens = preset.MaxOutputTokens
+			m.MaxOutputTokens = config.MaxOutputTokensFor(target.Protocol, preset.MaxOutputTokens)
 			m.Capabilities = importModalities(*preset, target)
 		}
 		// 保存当前协议的声明，不将端点或工具开关造成的临时过滤写回声明。
@@ -63,6 +63,9 @@ func (s *Service) SyncModels(ctx context.Context, providerID string, modelNames 
 		if tools := declared & target.Supported(name); tools != 0 {
 			m.Capabilities += "," + strings.Join(tools.Names(), ",")
 		}
+		if err := ValidateCLIModel(target.Protocol, name, m.MaxOutputTokens, m.Capabilities); err != nil {
+			return nil, err
+		}
 		models = append(models, m)
 	}
 	if err := s.store.AddMissingModels(ctx, providerID, models); err != nil {
@@ -73,6 +76,7 @@ func (s *Service) SyncModels(ctx context.Context, providerID string, modelNames 
 		return nil, err
 	}
 	for i := range stored {
+		stored[i].MaxOutputTokens = config.MaxOutputTokensFor(target.Protocol, stored[i].MaxOutputTokens)
 		stored[i].Capabilities, err = ModelCapabilities(target, stored[i], presets)
 		if err != nil {
 			return nil, err
@@ -112,6 +116,9 @@ func importModalities(preset store.ModelCapabilityPreset, target config.NativeTo
 	caps := []string{config.CapabilityText}
 	if config.HasCapability(preset.Capabilities, config.CapabilityImage) {
 		caps = append(caps, config.CapabilityImage)
+	}
+	if target.Protocol == config.ProtocolCodexCLI && config.HasCapability(preset.Capabilities, config.CapabilityAudio) {
+		caps = append(caps, config.CapabilityAudio)
 	}
 	if target.Protocol == config.ProtocolOpenAIResponses {
 		for _, kind := range []string{config.CapabilityVideo, config.CapabilityAudio} {

@@ -8,36 +8,56 @@ import (
 )
 
 // ResponsesOptions 沿用供应商选项的 RPC 契约。只保留当前协议使用的字段。
+// 指令模式跨协议使用，传输和缓存选项仅用于 OpenAI Responses。
 type ResponsesOptions struct {
 	Transport       string `json:"transport"`
 	CacheTTL        string `json:"cacheTTL"`
 	Diagnostics     bool   `json:"diagnostics"`
 	InstructionMode string `json:"instructionMode,omitempty"`
 	CLIAuth         string `json:"cliAuth,omitempty"`
+	CodexAccountID  string `json:"codexAccountId,omitempty"` // empty follows the host CLI
 }
 
 const (
-	TransportSSE      = "sse"
-	TransportWS       = "ws"
-	InstructionNative = "native"
-	InstructionCompat = "compat"
+	TransportSSE         = "sse"
+	TransportWS          = "ws"
+	InstructionNative    = "native"
+	InstructionDeveloper = "developer"
+	InstructionCompat    = "compat"
 
 	CLIAuthOfficial = "official"
 	CLIAuthKey      = "key"
 	CLIAuthLocal    = "local"
 )
 
-// IsCLI 即使在 Web 宿主也识别桌面库里的协议，防止误走 HTTP 或开放执行权限。
+// IsCLI 在桌面与 Web 宿主上均将 CLI 协议与 HTTP 供应商分开。
 func IsCLI(protocol string) bool {
 	p := Protocol(protocol)
 	return p == ProtocolCodexCLI || p == ProtocolClaudeCLI
 }
 
+// MaxOutputTokensFor 返回当前协议可用的模型配置值。CLI 自管预算，切换协议不改写 HTTP 配置。
+func MaxOutputTokensFor(protocol string, configured int) int {
+	if IsCLI(protocol) {
+		return 0
+	}
+	return configured
+}
+
+// SupportsDeveloperInstructions 只判断指令角色，不改变协议的端点或传输方式。
+func SupportsDeveloperInstructions(protocol string) bool {
+	return Protocol(protocol) == ProtocolOpenAIChat || IsResponsesProtocol(protocol)
+}
+
 func (o ResponsesOptions) ForProtocol(protocol string) (ResponsesOptions, error) {
 	switch o.InstructionMode {
 	case "", InstructionNative, InstructionCompat:
+	case InstructionDeveloper:
+		if !SupportsDeveloperInstructions(protocol) {
+			return ResponsesOptions{}, errors.New("Developer 指令模式仅适用于 OpenAI Chat Completions、OpenAI Responses 和 DeepSeek Responses")
+		}
 	default:
-		return ResponsesOptions{}, errors.New("系统指令模式必须是原生或兼容")
+		return ResponsesOptions{}, errors.New("不支持的系统指令模式")
 	}
 	if IsCLI(protocol) {
 		switch o.CLIAuth {
@@ -47,9 +67,14 @@ func (o ResponsesOptions) ForProtocol(protocol string) (ResponsesOptions, error)
 		default:
 			return ResponsesOptions{}, errors.New("不支持的 CLI 授权来源")
 		}
-		return ResponsesOptions{Transport: TransportSSE, InstructionMode: o.InstructionMode, CLIAuth: o.CLIAuth}, nil
+		result := ResponsesOptions{Transport: TransportSSE, InstructionMode: o.InstructionMode, CLIAuth: o.CLIAuth}
+		if Protocol(protocol) == ProtocolCodexCLI && o.CLIAuth == CLIAuthOfficial {
+			result.CodexAccountID = o.CodexAccountID
+		}
+		return result, nil
 	}
 	o.CLIAuth = ""
+	o.CodexAccountID = ""
 	if Protocol(protocol) != ProtocolOpenAIResponses {
 		return ResponsesOptions{Transport: TransportSSE, InstructionMode: o.InstructionMode}, nil
 	}

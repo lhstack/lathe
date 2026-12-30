@@ -102,7 +102,7 @@ func (s *Service) chatInstructions(ctx context.Context, id, work string, prefs s
 			parts = append(parts, PromptSection{Label: "DeepSeek 联网规则", Separator: "\n", Text: "如果用户要求多次搜索或读取多个链接，请在本轮先完成所需的联网操作，再按要求分段给出各阶段结论和总结。不要把下一步计划当成最终答复；无法继续时说明实际完成的部分和原因。"})
 		}
 	}
-	if text := skillInstruction(items, prefs); text != "" {
+	if text := skillInstruction(items, prefs); creds.Protocol != config.ProtocolCodexCLI && text != "" {
 		label := "技能清单"
 		if prefs.SkillsOnDemand {
 			label = "技能按需读取说明"

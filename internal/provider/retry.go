@@ -65,9 +65,9 @@ func WithRetry(inner model.ToolCallingChatModel, policy RetryPolicy) model.ToolC
 	if inner == nil {
 		return inner
 	}
-	// 兼容转换应在重试外层只执行一次，确保每次诊断与协议收到同一份输入。
+	// 指令转换应在重试外层只执行一次，确保每次诊断与协议收到同一份输入。
 	if m, ok := inner.(*instructionModel); ok {
-		return &instructionModel{ToolCallingChatModel: WithRetry(m.ToolCallingChatModel, policy), prefix: m.prefix}
+		return m.withModel(WithRetry(m.ToolCallingChatModel, policy))
 	}
 	if _, ok := inner.(*cli.Model); ok {
 		// 后续请求会交付不可重放的工具结果，客户端也可能已经消费了本次输入。

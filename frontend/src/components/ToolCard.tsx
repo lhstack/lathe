@@ -63,7 +63,8 @@ interface Props {
    *
    * 只在 running 时生效：已结束的调用无法取消，留着按钮只会误导。
    */
-  onCancel?: (tool: ToolCallView) => void
+  onCancel?: (tool: ToolCallView) => Promise<boolean>
+  onStopCodexTurn?: (turnId: string, callId: string) => void
 }
 
 /**
@@ -72,7 +73,8 @@ interface Props {
  * 运行中就展示参数摘要，结束时展示输出、耗时与结局，
  * 与 Codex 一致：先让人看出「在做什么」，再决定是否展开细节。
  */
-export default function ToolCard({ tool, onCancel }: Props) {
+export default function ToolCard({ tool, onCancel, onStopCodexTurn }: Props) {
+  const [requested, setRequested] = useState(false)
   // 失败、被拒、已中断与已取消默认展开：这是用户最需要马上看到的信息。
   const [open, setOpen] = useState(
     tool.status === 'error' ||
@@ -89,7 +91,17 @@ export default function ToolCard({ tool, onCancel }: Props) {
     Boolean(tool.arguments || tool.content || tool.error) || tool.status === 'interrupted'
   // 取消按钮只在运行中出现，而且后端必须给了 callId：
   // 没有 callId 就指名不了要取消哪一次，按钮只能是装饰。
-  const cancellable = Boolean(onCancel) && tool.status === 'running' && Boolean(tool.callId)
+  const native = tool.callId.startsWith('codex:')
+  const running = tool.status === 'running' && Boolean(tool.callId)
+  const control = native && running ? tool.codex : undefined
+  const action = control?.action
+  const cancellable = running && onCancel && (!native || action === 'cancel' || action === 'cancelling')
+  const cancelling = cancellable && (action === 'cancelling' || (action === 'cancel' && requested))
+  const cancel = async () => {
+    if (!onCancel || cancelling) return
+    if (native) setRequested(true)
+    if (!await onCancel(tool)) setRequested(false)
+  }
 
   return (
     <div className={`tool-card ${tool.status}`}>
@@ -100,24 +112,29 @@ export default function ToolCard({ tool, onCancel }: Props) {
       <div className="tool-head-row">
         <button type="button" className="tool-head" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
           {open ? <CaretDownOutlined style={{ fontSize: 10 }} /> : <CaretRightOutlined style={{ fontSize: 10 }} />}
-          <span className="tool-name">{tool.name}</span>
+          <span className="tool-name">{native ? toolLabel(tool.name) : tool.name}</span>
           <span className="tool-arg">
-            {editOps ? `· ${editOps}` : summary ? `· ${summary}` : toolLabel(tool.name)}
+            {editOps ? `· ${editOps}` : summary ? `· ${summary}` : native ? '' : toolLabel(tool.name)}
           </span>
           {duration ? <span className="tool-duration">{duration}</span> : null}
-          <span className={`tool-badge ${tool.status}`}>
+          {!cancelling && <span className={`tool-badge ${tool.status}`}>
             <StatusIcon status={tool.status} /> {STATUS_TEXT[tool.status]}
-          </span>
+          </span>}
         </button>
         {cancellable ? (
           <button
             type="button"
             className="tool-cancel"
             title="只取消这一次工具调用，本回合继续"
-            onClick={() => onCancel?.(tool)}
+            disabled={cancelling}
+            onClick={() => void cancel()}
           >
-            <StopOutlined style={{ fontSize: 10 }} /> 取消
+            {cancelling ? <><StatusIcon status="running" /> 正在取消</> : <><StopOutlined style={{ fontSize: 10 }} /> 取消</>}
           </button>
+        ) : null}
+        {control?.action === 'stopTurn' && onStopCodexTurn ? (
+          <button type="button" className="tool-stop-turn" title="这项 Codex 操作不能单独取消，需确认停止整个回合"
+            onClick={() => onStopCodexTurn(control.turnId, tool.callId)}>停止本轮</button>
         ) : null}
       </div>
 
@@ -146,7 +163,7 @@ export default function ToolCard({ tool, onCancel }: Props) {
             </div>
           ) : null}
           {tool.status === 'running' ? (
-            <div style={{ color: 'var(--text-muted)' }}>执行中…</div>
+            <div style={{ color: 'var(--text-muted)' }}>{cancelling ? '正在等待 Codex 确认命令终止…' : '执行中…'}</div>
           ) : null}
           {/*
             已中断（整轮被停止）与已取消（单次取消）在实时事件里往往没有正文：

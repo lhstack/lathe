@@ -48,13 +48,13 @@ func (s *Service) StopControlReasoning(runID string) error {
 
 func (s *Service) controlTurnContext(parent context.Context, runID string, creds *provider.Credentials, bash bool) (context.Context, context.CancelFunc, error) {
 	if !usesClientClock(*creds) {
-		if creds.Reasoning == config.ReasoningPersistent {
+		if creds.Reasoning == config.ReasoningPersistent && creds.Protocol != config.ProtocolCodexCLI {
 			return nil, nil, errors.New("该主控供应商不支持持久化推理，请重新选择推理级别")
 		}
 		if runID != "" {
 			return nil, nil, errors.New("主控模型或推理档位已变更，请重新选择")
 		}
-		if bash {
+		if bash || (creds.Protocol == config.ProtocolCodexCLI && creds.Reasoning == config.ReasoningPersistent) {
 			// 模型请求仍单独限时，执行时间由普通 bash 的 timeout_seconds 决定。
 			ctx, cancel := context.WithCancel(parent)
 			return ctx, cancel, nil

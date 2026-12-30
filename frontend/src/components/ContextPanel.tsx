@@ -75,7 +75,9 @@ export default function ContextPanel({
   const tokens = context.promptTokens + context.completionTokens
   // 水位由后端按压缩计数口径推送，流式估算会在拿到真实用量时校准。
   const used = context.contextUsed
-  const limit = runtime?.contextTokens ?? 0
+  const nativeCodex = providers.find(p => p.id === session?.providerId)?.protocol === 'codex-cli'
+  const limit = (nativeCodex && context.modelContextWindow) || runtime?.contextTokens || 0
+  const reasoning = context.reasoningTokens ?? (context.modelContextWindow == null ? runtime?.reasoningTokens : 0) ?? 0
   const ratio = limit > 0 ? Math.min(used / limit, 1) : 0
 
   return (
@@ -111,14 +113,14 @@ export default function ContextPanel({
           </span>
         </div>
         <div className="context-kv">
-          <span>上下文占用{session && <TokenDetails key={session.id} id={session.id} used={used} />}</span>
+          <span>上下文占用{session && !nativeCodex && <TokenDetails key={session.id} id={session.id} used={used} />}</span>
           <span className="context-value">
             {used ? formatTokens(used) : '—'}
             {limit > 0 ? ` / ${formatTokens(limit)}` : ''}
           </span>
         </div>
         {limit > 0 ? (
-          <div className="context-meter" title={`当前占用约 ${used.toLocaleString()} tokens，达到 ${runtime?.compactionThreshold?.toLocaleString()} tokens（95%）自动压缩`}>
+          <div className="context-meter" title={nativeCodex ? '最近一次请求的上下文占用，由 Codex 报告并自动压缩' : `当前占用约 ${used.toLocaleString()} tokens，达到 ${runtime?.compactionThreshold?.toLocaleString()} tokens（95%）自动压缩`}>
             <span
               className={`context-meter-fill${ratio > 0.85 ? ' warn' : ''}`}
               style={{ width: `${Math.max(ratio * 100, used > 0 ? 2 : 0)}%` }}
@@ -129,6 +131,12 @@ export default function ContextPanel({
           <span>累计 token</span>
           <span className="context-value">{tokens ? formatTokens(tokens) : '—'}</span>
         </div>
+        {nativeCodex && context.cachedTokens != null && <div className="context-kv">
+          <span>累计缓存命中</span><span className="context-value">{formatTokens(context.cachedTokens)}</span>
+        </div>}
+        {nativeCodex && reasoning > 0 && <div className="context-kv">
+          <span>本轮推理（含在输出中）</span><span className="context-value">{formatTokens(reasoning)}</span>
+        </div>}
         <div className="context-kv">
           <span>审批模式</span>
           <span className="context-value">
@@ -179,7 +187,7 @@ export default function ContextPanel({
           <span className="context-value">{workDirSourceLabel(runtime?.workDirSource)}</span>
         </div>
         {session && <SessionPromptPicker key={`prompt:${session.id}`} session={session} onChanged={onPromptChanged} />}
-        {session && runtime?.preferences ? <SessionExtras key={session.id} id={session.id} providers={providers} info={runtime} preferences={preferences} /> : (
+        {session && runtime?.preferences ? <SessionExtras key={`${session.id}:${nativeCodex}`} nativeCodex={nativeCodex} id={session.id} providers={providers} info={runtime} preferences={preferences} /> : (
         <div className="context-kv">
           <span>AGENTS.md</span>
           <span className="context-value">

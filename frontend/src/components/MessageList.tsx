@@ -67,7 +67,8 @@ interface Props {
    *
    * 不传时工具卡不显示取消按钮（例如轨迹面板等只读场景）。
    */
-  onCancelTool?: (tool: ToolCallView) => void
+  onCancelTool?: (tool: ToolCallView) => Promise<boolean>
+  onStopCodexTurn?: (turnId: string, callId: string) => void
   /**
    * 会话 id：正文里的图片与路径引用要靠它读取工作区文件。
    *
@@ -125,16 +126,17 @@ function restoreTogglePosition(head: HTMLButtonElement, top: number, thread: HTM
   }
 }
 
-export function AssistantActivity({ reasoning, searches, tools = [], onCancelTool }: {
+export function AssistantActivity({ reasoning, searches, tools = [], onCancelTool, onStopCodexTurn }: {
   reasoning?: string
   searches?: ChatItem['searches']
   tools?: ToolCallView[]
   onCancelTool?: Props['onCancelTool']
+  onStopCodexTurn?: Props['onStopCodexTurn']
 }) {
   return <>
     {reasoning ? <Reasoning text={reasoning} /> : null}
-    <SearchGroup records={searches} />
-    {tools.length > 0 ? <ToolGroup item={{ tools }} onCancelTool={onCancelTool} /> : null}
+    <SearchGroup records={searches} onStopCodexTurn={onStopCodexTurn} />
+    {tools.length > 0 ? <ToolGroup item={{ tools }} onCancelTool={onCancelTool} onStopCodexTurn={onStopCodexTurn} /> : null}
   </>
 }
 
@@ -380,9 +382,11 @@ const TOOL_STATUS_TEXT: Record<ToolStatus, string> = {
 function ToolGroup({
   item,
   onCancelTool,
+  onStopCodexTurn,
 }: {
   item: Pick<ChatItem, 'tools'>
   onCancelTool?: Props['onCancelTool']
+  onStopCodexTurn?: Props['onStopCodexTurn']
 }) {
   const [open, setOpen] = useState(false)
 
@@ -421,7 +425,7 @@ function ToolGroup({
           <span className="tool-group-preview">
             <span className="tool-group-preview-name">{last.name}</span>
             <span className="tool-group-preview-status">
-              {TOOL_STATUS_TEXT[last.status]}
+              {last.status === 'running' && last.codex?.action === 'cancelling' ? '正在取消' : TOOL_STATUS_TEXT[last.status]}
             </span>
           </span>
         )}
@@ -433,6 +437,7 @@ function ToolGroup({
               key={tool.callId ? `call-${tool.callId}` : `index-${tool.index}`}
               tool={tool}
               onCancel={onCancelTool}
+              onStopCodexTurn={onStopCodexTurn}
             />
           ))}
         </div>
@@ -456,7 +461,10 @@ function ActivityHeader({ label, summary, open, onToggle }: {
   )
 }
 
-function SearchGroup({ records }: { records: ChatItem['searches'] }) {
+function SearchGroup({ records, onStopCodexTurn }: {
+  records: ChatItem['searches']
+  onStopCodexTurn?: Props['onStopCodexTurn']
+}) {
   if (!records?.length) return null
   // 按首次出现的顺序展示两类操作。旧版合并记录无法反推调用次数，保留原卡片。
   const groups = new Map<string, typeof records>()
@@ -466,12 +474,18 @@ function SearchGroup({ records }: { records: ChatItem['searches'] }) {
     if (group) group.push(record)
     else groups.set(label, [record])
   }
-  return <>{Array.from(groups, ([label, items]) => <SearchCards key={label} label={label} records={items} />)}</>
+  return <>{Array.from(groups, ([label, items]) => (
+    <SearchCards key={label} label={label} records={items} onStopCodexTurn={onStopCodexTurn} />
+  ))}</>
 }
 
-function SearchCards({ label, records }: { label: string; records: NonNullable<ChatItem['searches']> }) {
+function SearchCards({ label, records, onStopCodexTurn }: {
+  label: string
+  records: NonNullable<ChatItem['searches']>
+  onStopCodexTurn?: Props['onStopCodexTurn']
+}) {
   const [open, setOpen] = useState(false)
-  if (records.length === 1) return <SearchCard key={records[0].id} record={records[0]} />
+  if (records.length === 1) return <SearchCard key={records[0].id} record={records[0]} onStopCodexTurn={onStopCodexTurn} />
   const citations = records.reduce((sum, record) => sum + (record.citations?.length ?? 0), 0)
   const summary: string[] = []
   if (citations) summary.push(`${citations} 条引用`)
@@ -486,7 +500,7 @@ function SearchCards({ label, records }: { label: string; records: NonNullable<C
     <div className="tool-group search-group">
       <ActivityHeader label={`${records.length} 次${label}`} summary={summary.join(' · ')} open={open} onToggle={() => setOpen(!open)} />
       {open && <div className="msg-tools activity-items">
-        {records.map(record => <SearchCard key={record.id} record={record} />)}
+        {records.map(record => <SearchCard key={record.id} record={record} onStopCodexTurn={onStopCodexTurn} />)}
       </div>}
     </div>
   )
@@ -546,6 +560,7 @@ const AssistantMessage = memo(function AssistantMessage(props: {
   onBranch?: Props['onBranch']
   onDelete?: Props['onDelete']
   onCancelTool?: Props['onCancelTool']
+  onStopCodexTurn?: Props['onStopCodexTurn']
   onOpenPath?: Props['onOpenPath']
   sessionId?: string
 }) {
@@ -579,7 +594,8 @@ const AssistantMessage = memo(function AssistantMessage(props: {
           {part === first ? header : hasActivity(part) ? (
             <div className="msg-role-line"><span className="msg-role">助手</span></div>
           ) : null}
-          <AssistantActivity reasoning={part.reasoning} searches={part.searches} tools={part.tools} onCancelTool={onCancelTool} />
+          <AssistantActivity reasoning={part.reasoning} searches={part.searches} tools={part.tools}
+            onCancelTool={onCancelTool} onStopCodexTurn={props.onStopCodexTurn} />
           {sessionId && part.tools.length > 0 && <GeneratedFiles sessionId={sessionId} tools={part.tools} onOpenPath={onOpenPath} />}
           {part.cards && props.renderTasks?.(part.cards)}
           {part.content ? <Markdown content={part.content} searches={part.searches} sessionId={sessionId} onOpenPath={onOpenPath} /> : null}
@@ -703,6 +719,7 @@ function TaskMessage({ task, run, item, output, index, onDelete, sessionId, onOp
         </div>
       ) : null}
       <SearchGroup records={item?.searches} />
+      {item && item.tools.length > 0 && <ToolGroup item={item} />}
       {item?.error ? <div className="msg-error">处理通知失败：{item.error}</div> : null}
       {item?.stopped ? <div className="msg-task-meta">已停止处理通知</div> : null}
     </section>
@@ -730,6 +747,7 @@ const UserMessage = memo(function UserMessage({ item, index, time, continuesWith
       <div className="msg-user-stack">
         <UserContent sessionId={sessionId} item={item} />
         <SearchGroup records={item.searches} />
+        {item.tools.length > 0 && <ToolGroup item={item} />}
         {item.error ? <div className="msg-error">{item.error}</div> : null}
         {item.error || item.stopped || item.continued ? (
           <span className={`turn-status ${turnStatus(item)}`}>{statusText(item, continuesWithTask)}</span>
@@ -764,6 +782,7 @@ type ThreadPosition = { mode: 'bottom' } | { mode: 'reading'; anchor: ReadingAnc
 // 历史按轮分页。已加载的消息始终按实际高度排版，滚动途中不替换占位或补偿行高。
 function MessageList({
   items, commands, pendingTasks, subagents, subagentFocus, onRegenerate, onFeedback, onBranch, onDelete, onCancelTool, onOpenPath, sessionId,
+  onStopCodexTurn,
   onScrollReady, onCurrentTurnChange, onAtBottomChange, pinned = true, earlierTurns = 0,
   hasOlderMessages = false, loadingOlderMessages = false, onLoadOlder,
 }: Props) {
@@ -1022,6 +1041,7 @@ function MessageList({
       onBranch={onBranch}
       onDelete={onDelete}
       onCancelTool={onCancelTool}
+      onStopCodexTurn={onStopCodexTurn}
     />
   )
   return (

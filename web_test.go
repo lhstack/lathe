@@ -163,6 +163,30 @@ func TestWebRPCRejectsWrongArgumentCount(t *testing.T) {
 	}
 }
 
+func TestWebRPCStopCodexTurn(t *testing.T) {
+	app := NewApp(nil, nil)
+	app.AttachService(&chat.Service{}) // no session: a valid call must reach the stale-card guard
+	handler := webRPC(app)
+	for _, tc := range []struct {
+		body    string
+		status  int
+		message string
+	}{
+		{`["s","turn","codex:lookup"]`, 400, "未停止当前回合"},
+		{`["s","turn"]`, 400, "参数"},
+		{`["s","turn","codex:lookup",true]`, 400, "参数"},
+		{strings.Repeat(" ", (8<<10)+1), 413, "8 KiB"},
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/api/call/StopCodexTurn", strings.NewReader(tc.body))
+		req.SetPathValue("method", "StopCodexTurn")
+		response := httptest.NewRecorder()
+		handler(response, req)
+		if response.Code != tc.status || !strings.Contains(response.Body.String(), tc.message) {
+			t.Fatalf("status=%d body=%q", response.Code, response.Body.String())
+		}
+	}
+}
+
 func TestWebRPCRejectsDesktopAttachmentActions(t *testing.T) {
 	handler := webRPC(NewApp(nil, nil))
 	for _, method := range []string{"CopyAttachmentFile", "RevealAttachment"} {

@@ -9,6 +9,7 @@ export const SEARCH_STATUS = {
 }
 
 export function searchLabel(record: SearchRecord) {
+  if (record.id.startsWith('codex:')) return 'Codex 原生联网搜索'
   const steps = record.steps ?? []
   if (!steps.some(step => step.kind === 'read_link')) return '联网搜索'
   return steps.some(step => step.kind !== 'read_link') ? '搜索与读取链接' : '读取链接'
@@ -60,24 +61,38 @@ export function SearchDetail({ record }: { record: SearchRecord }) {
       )}
       <Sources label="候选页面" links={record.pages} />
       <Sources label="引用来源" links={record.citations} />
+      {record.id.startsWith('codex:') && record.status === 'ok' && !record.pages?.length && !record.citations?.length && (
+        <span>Codex 已结束这次调用，未提供可核对的来源。请以实际返回的搜索结果为准。</span>
+      )}
       {record.error && <div className="msg-error">{humanizeError(record.error, '联网工具调用失败')}</div>}
     </div>
   )
 }
 
-export default memo(function SearchCard({ record }: { record: SearchRecord }) {
+export default memo(function SearchCard({ record, onStopCodexTurn }: {
+  record: SearchRecord
+  onStopCodexTurn?: (turnId: string, callId: string) => void
+}) {
+  const control = record.codex
   const [open, setOpen] = useState(false)
   return (
     <div className="search-card">
-      <button type="button" className="tool-group-head" aria-expanded={open} onClick={() => setOpen(!open)}>
-        {open ? <CaretDownOutlined /> : <CaretRightOutlined />}
-        <GlobalOutlined />
-        <span className="tool-group-title">{searchLabel(record)}</span>
-        <span className="search-summary">{searchSummary(record)}</span>
-        <span className={`tool-badge ${record.status}`}>
-          {record.status === 'running' && record.steps?.some(s => s.kind === 'search') ? '搜索中' : SEARCH_STATUS[record.status]}
-        </span>
-      </button>
+      <div className="tool-head-row">
+        <button type="button" className="tool-group-head" aria-expanded={open} onClick={() => setOpen(!open)}>
+          {open ? <CaretDownOutlined /> : <CaretRightOutlined />}
+          <GlobalOutlined />
+          <span className="tool-group-title">{searchLabel(record)}</span>
+          <span className="search-summary">{searchSummary(record)}</span>
+          <span className={`tool-badge ${record.status}`}>
+            {record.status === 'running' && record.steps?.some(s => s.kind === 'search') ? '搜索中'
+              : record.status === 'ok' && record.id.startsWith('codex:') ? '调用结束' : SEARCH_STATUS[record.status]}
+          </span>
+        </button>
+        {record.status === 'running' && record.id.startsWith('codex:') && control?.action === 'stopTurn' && onStopCodexTurn && (
+          <button type="button" className="tool-stop-turn" title="Codex 原生联网搜索不能单独取消，需确认停止整个回合"
+            onClick={() => onStopCodexTurn(control.turnId, record.id)}>停止本轮</button>
+        )}
+      </div>
       {open && <SearchDetail record={record} />}
     </div>
   )

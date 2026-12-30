@@ -48,11 +48,7 @@ const (
 
 // Protocols 返回当前支持的协议。
 func Protocols() []string {
-	protocols := []string{ProtocolOpenAIChat, ProtocolOpenAIResponses, ProtocolDeepSeekResponses, ProtocolAnthropic, ProtocolGemini}
-	if DesktopCLI {
-		protocols = append(protocols, ProtocolCodexCLI, ProtocolClaudeCLI)
-	}
-	return protocols
+	return []string{ProtocolOpenAIChat, ProtocolOpenAIResponses, ProtocolDeepSeekResponses, ProtocolAnthropic, ProtocolGemini, ProtocolCodexCLI, ProtocolClaudeCLI}
 }
 
 // Protocol 把空值归一为默认协议。
@@ -153,7 +149,7 @@ func ReasoningLevelsFor(protocol string) []string {
 	case ProtocolAnthropic:
 		return anthropicReasoningLevels()
 	case ProtocolCodexCLI:
-		return []string{ReasoningLow, ReasoningMedium, ReasoningHigh, ReasoningXHigh}
+		return []string{ReasoningLow, ReasoningMedium, ReasoningHigh, ReasoningXHigh, ReasoningMax, ReasoningPersistent}
 	case ProtocolClaudeCLI:
 		return []string{ReasoningLow, ReasoningMedium, ReasoningHigh, ReasoningXHigh, ReasoningMax}
 	}

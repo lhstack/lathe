@@ -21,12 +21,18 @@ import (
 // Options is private to the backend. Never serialize resolved credentials to RPC or diagnostics.
 type Options struct {
 	Protocol, Source, Model, Effort string
-	BaseURL                         string `json:"-"`
-	APIKey                          string `json:"-"`
+	CommandShell                    string       `json:"-"`
+	DataDir                         string       `json:"-"`
+	CatalogURL                      string       `json:"-"`
+	CodexAccountID                  string       `json:"-"`
+	CodexProfile                    CodexProfile `json:"-"`
+	BaseURL                         string       `json:"-"`
+	APIKey                          string       `json:"-"`
+	// Only the selected local TOML provider can explicitly opt out of web.run.
+	standaloneWebSearch *bool
 }
 
 var (
-	errDesktop    = errors.New("本地 CLI 只能在 Lathe 桌面端使用")
 	errSource     = errors.New("CLI 授权来源无效，请检查供应商配置")
 	errModel      = errors.New("请填写合法的 CLI 模型 ID 和对应推理档位")
 	errIsolation  = errors.New("客户端未确认工具隔离，已中止。请检查 CLI 版本、插件和受管理配置")
@@ -49,8 +55,8 @@ func Check(ctx context.Context, options Options) error {
 // ValidateProvider validates the saved source only. A blank key may be retained
 // by the store only for an unchanged explicit-key protocol and endpoint.
 func ValidateProvider(o Options, retainKey bool) error {
-	if !config.DesktopCLI {
-		return errDesktop
+	if o.CodexAccountID != "" && (o.Protocol != config.ProtocolCodexCLI || o.Source != config.CLIAuthOfficial || o.CodexProfile.ID != o.CodexAccountID || o.CodexProfile.owner == "" || o.CodexProfile.home == "") {
+		return errSource
 	}
 	switch o.Source {
 	case config.CLIAuthOfficial, config.CLIAuthLocal:
@@ -75,24 +81,30 @@ func ValidateModel(name string, maxOutput int) error {
 }
 
 func prepare(ctx context.Context, options Options) (Options, executable, error) {
-	if !config.DesktopCLI {
-		return Options{}, executable{}, errDesktop
-	}
 	if !config.IsCLI(options.Protocol) {
 		return Options{}, executable{}, errSource
 	}
 	if err := ValidateProvider(options, false); err != nil {
 		return Options{}, executable{}, err
 	}
-	client, err := locate(program(options.Protocol))
+	env, err := clientEnvironment(ctx, options.CommandShell, options.DataDir)
+	if err != nil {
+		return Options{}, executable{}, err
+	}
+	client, err := env.locate(program(options.Protocol))
 	if err != nil {
 		return Options{}, executable{}, err
 	}
 	switch options.Source {
 	case config.CLIAuthOfficial:
-		err = checkLogin(ctx, client, options.Protocol)
+		if options.CodexAccountID == "" {
+			if _, err := env.configDir(options.Protocol); err != nil {
+				return Options{}, executable{}, err
+			}
+		}
+		err = checkLogin(ctx, client, options)
 	case config.CLIAuthLocal:
-		options, err = localConfig(options)
+		options, err = env.localConfig(ctx, options)
 	}
 	if err != nil {
 		return Options{}, executable{}, err
@@ -107,7 +119,8 @@ func validateEndpoint(o Options, retainKey bool) error {
 	return nil
 }
 
-func checkLogin(parent context.Context, client executable, protocol string) error {
+func checkLogin(parent context.Context, client executable, options Options) error {
+	protocol := options.Protocol
 	ctx, cancel := context.WithTimeout(parent, 12*time.Second)
 	defer cancel()
 	dir, err := os.MkdirTemp("", "lathe-cli-check-*")
@@ -116,7 +129,7 @@ func checkLogin(parent context.Context, client executable, protocol string) erro
 	}
 	defer os.RemoveAll(dir)
 	if protocol == config.ProtocolCodexCLI {
-		p, _, err := codexProcess(ctx, Options{Protocol: protocol, Source: config.CLIAuthOfficial}, client, dir)
+		p, _, err := codexProcess(ctx, options, client, dir)
 		if err != nil {
 			return err
 		}
@@ -124,7 +137,7 @@ func checkLogin(parent context.Context, client executable, protocol string) erro
 		return codexInit(ctx, p, true)
 	}
 	args := []string{"--restricted", "--setting-sources", "", "auth", "status", "--json"}
-	text, err := capture(ctx, client.command(dir, clientEnv(protocol, true, dir), args...))
+	text, err := capture(ctx, client.command(dir, client.clientEnv(protocol, true, dir), args...))
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -135,15 +148,15 @@ func checkLogin(parent context.Context, client executable, protocol string) erro
 	if err == nil && json.Unmarshal([]byte(text), &status) == nil && status.LoggedIn && status.AuthMethod == "claude.ai" && status.APIProvider == "firstParty" {
 		return nil
 	}
-	return errors.New("未确认 Claude 账号登录，请在本机运行 claude auth login；不会自动切到 API Key")
+	return errors.New("未确认 Claude 账号登录，请以 Lathe 运行账号执行 claude auth login；不会自动切到 API Key")
 }
 
-func configDir(protocol string) (string, error) {
+func (env commandEnv) configDir(protocol string) (string, error) {
 	key, sub := "CODEX_HOME", ".codex"
 	if protocol == config.ProtocolClaudeCLI {
 		key, sub = "CLAUDE_CONFIG_DIR", ".claude"
 	}
-	if dir := os.Getenv(key); dir != "" {
+	if dir := env.profiles[key]; dir != "" {
 		if !filepath.IsAbs(dir) {
 			return "", errSource
 		}
@@ -158,8 +171,8 @@ func configDir(protocol string) (string, error) {
 
 // Read only the explicitly selected static configuration. Do not inspect auth.json,
 // keychains, project settings, token sources, shell commands or credential helpers.
-func localConfig(o Options) (Options, error) {
-	dir, err := configDir(o.Protocol)
+func (env commandEnv) localConfig(ctx context.Context, o Options) (Options, error) {
+	dir, err := env.configDir(o.Protocol)
 	if err != nil {
 		return Options{}, err
 	}
@@ -195,10 +208,13 @@ func localConfig(o Options) (Options, error) {
 		o.APIKey, o.BaseURL = s.Env.Key, s.Env.URL
 	} else {
 		type entry struct {
-			Key  string `toml:"api_key"`
-			Env  string `toml:"env_key"`
-			URL  string `toml:"base_url"`
-			Wire string `toml:"wire_api"`
+			Key                 string `toml:"api_key"`
+			Env                 string `toml:"env_key"`
+			URL                 string `toml:"base_url"`
+			Wire                string `toml:"wire_api"`
+			Catalog             string `toml:"model_catalog_url"`
+			RequiresAuth        bool   `toml:"requires_openai_auth"`
+			StandaloneWebSearch *bool  `toml:"supports_standalone_web_search"`
 		}
 		var s struct {
 			Provider  string           `toml:"model_provider"`
@@ -220,11 +236,19 @@ func localConfig(o Options) (Options, error) {
 		if e.Wire != "" && e.Wire != "responses" {
 			return Options{}, invalid
 		}
+		if e.RequiresAuth && e.Env == "" && e.Key == "" {
+			return Options{}, errors.New(`本地 Codex 提供商未指定 API 密钥来源。确认地址可信后请显式设置 env_key = "OPENAI_API_KEY"，或在 Lathe 选择 API Key 模式`)
+		}
+		o.CatalogURL = e.Catalog
+		o.standaloneWebSearch = e.StandaloneWebSearch
 		if e.Env != "" {
-			if e.Key != "" || !envKeyPattern.MatchString(e.Env) {
+			if e.Key != "" {
 				return Options{}, invalid
 			}
-			e.Key = os.Getenv(e.Env)
+			e.Key, err = env.localKey(ctx, e.Env)
+			if err != nil {
+				return Options{}, err
+			}
 		}
 		o.APIKey, o.BaseURL = e.Key, e.URL
 	}

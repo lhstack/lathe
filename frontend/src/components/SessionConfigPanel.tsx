@@ -110,6 +110,7 @@ export default function SessionConfigPanel({ session, commands, providers, onCha
     }
   }
 
+  const nativeCodex = providers.find(p => p.id === session?.providerId)?.protocol === 'codex-cli'
   const currentProvider = providers.find((p) => p.id === session?.compactionProviderId)
   const compactionModels = currentProvider?.models ?? []
 
@@ -216,7 +217,7 @@ export default function SessionConfigPanel({ session, commands, providers, onCha
           </ul>
         </section>
       ) : null}
-      <section className="context-section">
+      {!nativeCodex && <section className="context-section">
         <div className="context-head">
           <ScissorOutlined /> 压缩摘要
           <div className="compaction-mode" role="radiogroup" aria-label="摘要请求模式">
@@ -270,7 +271,7 @@ export default function SessionConfigPanel({ session, commands, providers, onCha
             label: m.label && m.label !== m.name ? `${m.label} (${m.name})` : m.name,
           }))}
         />
-      </section>
+      </section>}
 
       <section className="context-section" aria-label="子代理">
         <div className="context-head">
