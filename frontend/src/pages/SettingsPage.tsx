@@ -123,6 +123,10 @@ export default function SettingsPage({ onChanged }: Props) {
       ])
       setSettings(stored)
       setRuntime(info)
+      if (!isWeb && shells?.effective?.id !== shellList.effective?.id) {
+        // Replace the backend snapshot before remounting CLISettings for the new shell.
+        await backend.refreshCLILocal().catch(err => message.error(actionError('刷新本机 CLI 失败', err)))
+      }
       setShells(shellList)
       onChanged()
       message.success('设置已生效')
@@ -248,7 +252,7 @@ export default function SettingsPage({ onChanged }: Props) {
             </div>
           </section>
 
-          {!isWeb && <CLISettings />}
+          {!isWeb && shells && <CLISettings key={shells.effective?.id} />}
 
           <section className="settings-card" aria-labelledby="default-session-model-heading">
             <div id="default-session-model-heading" className="settings-card-head">新建会话的默认模型</div>

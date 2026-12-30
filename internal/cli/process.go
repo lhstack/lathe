@@ -43,7 +43,7 @@ func locate(name string) (executable, error) {
 		return executable{path: path}, nil
 	}
 	dir := filepath.Dir(path)
-	entry := map[string]string{"codex": "@openai/codex/bin/codex.js", "claude": "@anthropic-ai/claude-code/bin/claude.exe", "npm": "npm/bin/npm-cli.js", "pnpm": "pnpm/bin/pnpm.cjs"}[name]
+	entry := map[string]string{"codex": "@openai/codex/bin/codex.js", "claude": "@anthropic-ai/claude-code/bin/claude.exe"}[name]
 	file := filepath.Join(dir, "node_modules", filepath.FromSlash(entry))
 	if st, e := os.Stat(file); entry != "" && e == nil && st.Mode().IsRegular() {
 		if strings.HasSuffix(file, ".exe") {
@@ -126,6 +126,12 @@ func capture(ctx context.Context, cmd *exec.Cmd) (string, error) {
 	}
 	return strings.TrimSpace(out.String()), nil
 }
+
+type commandExit int
+
+func (code commandExit) Error() string { return fmt.Sprintf("命令退出码 %d", code) }
+func (code commandExit) Unwrap() error { return errProcess }
+
 func runCommand(ctx context.Context, cmd *exec.Cmd, out io.Writer) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -145,6 +151,9 @@ func runCommand(ctx context.Context, cmd *exec.Cmd, out io.Writer) error {
 	closeErr := p.Close()
 	if ctx.Err() != nil {
 		return ctx.Err()
+	}
+	if exit.Err != nil && exit.Code > 0 {
+		return commandExit(exit.Code)
 	}
 	if exit.Err != nil || closeErr != nil {
 		return errProcess

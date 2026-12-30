@@ -141,8 +141,8 @@ func TestCLIResultsByIDAndHistory(t *testing.T) {
 }
 
 func TestCLIReservedNamesAndManagedSettings(t *testing.T) {
-	cat, err := makeCatalog(&model.Options{Tools: []*schema.ToolInfo{{Name: "mcp"}, {Name: "mcp__server__echo"}, {Name: "read"}}}, config.ProtocolCodexCLI)
-	if err != nil || len(cat.specs) != 3 || cat.names["mcp"] != "" || cat.names["mcp__server__echo"] != "" || cat.names["read"] != "read" {
+	cat, err := makeCatalog(&model.Options{Tools: []*schema.ToolInfo{{Name: "mcp"}, {Name: "mcp__server__echo"}, {Name: "read"}, {Name: "web_search"}}}, config.ProtocolCodexCLI)
+	if err != nil || len(cat.specs) != 4 || cat.names["web_search"] != "" || cat.names["mcp"] != "" || cat.names["mcp__server__echo"] != "" || cat.names["read"] != "read" {
 		t.Fatal("reserved dynamic tool name", err)
 	}
 	for _, s := range cat.specs {
@@ -186,7 +186,7 @@ func TestCLIClaudeAccountSources(t *testing.T) {
 }
 
 func TestCLICodexReadOnlyLoginCheck(t *testing.T) {
-	args := strings.Join(codexArgs(true), " ")
+	args := strings.Join(codexArgs(true, false), " ")
 	if strings.Contains(args, "forced-login-method") || strings.Contains(args, "forced_login_method") {
 		t.Fatal("a login policy could sign out an existing user")
 	}
@@ -235,6 +235,46 @@ func TestCLICodexReadOnlyLoginCheck(t *testing.T) {
 			if err := turn.codexEvents(p, "thread", "turn"); !errors.Is(err, errSource) {
 				t.Fatal("account change did not abort the turn", err)
 			}
+		}
+	}
+}
+
+func TestCLICodexAudioRequiresMatchingTool(t *testing.T) {
+	for _, tt := range []struct {
+		protocol, name, mime, data string
+		failed, want               bool
+	}{
+		{config.ProtocolCodexCLI, "read_audio", "audio/x-wav", "AQI=", false, true},
+		{config.ProtocolCodexCLI, "read_audio", "audio/wav", "AQI=", true, false},
+		{config.ProtocolCodexCLI, "read_img", "audio/wav", "AQI=", false, false},
+		{config.ProtocolClaudeCLI, "read_audio", "audio/wav", "AQI=", false, false},
+		{config.ProtocolCodexCLI, "read_audio", "video/mp4", "AQI=", false, false},
+		{config.ProtocolCodexCLI, "read_audio", "audio/wav", "!", false, false},
+	} {
+		cat, err := makeCatalog(&model.Options{Tools: []*schema.ToolInfo{{Name: tt.name}}}, tt.protocol)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := &invocation{id: "a", name: tt.name, answer: make(chan result, 1)}
+		live := &turn{ctx: t.Context(), catalog: cat, waiting: []*invocation{c}}
+		if tt.failed {
+			live.failed.Store(c.id, struct{}{})
+		}
+		m := schema.ToolMessage("ok", c.id, schema.WithToolName(c.name))
+		m.UserInputMultiContent = []schema.MessageInputPart{{Type: schema.ChatMessagePartTypeAudioURL, Audio: &schema.MessageInputAudio{MessagePartCommon: schema.MessagePartCommon{Base64Data: &tt.data, MIMEType: tt.mime}}}}
+		if _, err := parts(m); !errors.Is(err, errMedia) {
+			t.Fatal("raw audio accepted")
+		}
+		if err := live.resume([]*schema.Message{m}, cat); (err == nil) != tt.want {
+			t.Fatalf("%+v: %v", tt, err)
+		}
+		if tt.want {
+			out := (<-c.answer).codex()["contentItems"].([]fields)
+			if len(out) != 2 || out[1]["type"] != "inputAudio" || out[1]["audioUrl"] != "data:audio/wav;base64,AQI=" {
+				t.Fatal("wrong Codex audio result")
+			}
+		} else if len(c.answer) != 0 {
+			t.Fatal("unauthorized media sent")
 		}
 	}
 }

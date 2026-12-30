@@ -31,16 +31,17 @@ import (
 
 // App 是 Wails 绑定层：这里导出的方法即前端可调用的 API。
 type App struct {
-	ctx        context.Context
-	cfg        *config.Config
-	store      *store.Store
-	service    *chat.Service
-	webEvents  chat.Emitter
-	downloads  fileops.DownloadSaver
-	media      mediaPreviews
-	terminalMu sync.Mutex
-	terminals  *terminal.Manager
-	clients    cliClients
+	ctx               context.Context
+	cfg               *config.Config
+	store             *store.Store
+	service           *chat.Service
+	webEvents         chat.Emitter
+	downloads         fileops.DownloadSaver
+	closeWebDownloads func()
+	media             mediaPreviews
+	terminalMu        sync.Mutex
+	terminals         *terminal.Manager
+	clients           cliClients
 	// quit 是宿主注册的「真正退出」入口。
 	//
 	// 不能让这里直接调 runtime.Quit：那样会绕过托盘把 quitting 置位，
@@ -139,6 +140,9 @@ func (a *App) startup(ctx context.Context) {
 func (a *App) shutdown(_ context.Context) {
 	a.clients.close()
 	a.media.close()
+	if a.closeWebDownloads != nil {
+		a.closeWebDownloads()
+	}
 	// 终端是宿主级交互进程，退出时必须先结束，不能遗留 shell。
 	a.terminalMu.Lock()
 	if a.terminals != nil {
@@ -184,6 +188,7 @@ type ProviderModelView struct {
 	store.Model
 	ReasoningLevels      []string           `json:"reasoningLevels"`
 	SupportedNativeTools config.NativeTools `json:"supportedNativeTools"`
+	CodexAudio           bool               `json:"codexAudio,omitempty"`
 }
 
 // ListProviders 返回供应商及其模型列表。
@@ -205,7 +210,7 @@ func (a *App) ListProviders() ([]ProviderView, error) {
 		if !config.DesktopCLI && config.IsCLI(p.Protocol) {
 			continue
 		}
-		view, err := providerView(p, models, presets)
+		view, err := a.providerView(p, models, presets)
 		if err != nil {
 			return nil, err
 		}
@@ -214,7 +219,7 @@ func (a *App) ListProviders() ([]ProviderView, error) {
 	return views, nil
 }
 
-func providerView(p store.Provider, models []store.Model, presets []store.ModelCapabilityPreset) (ProviderView, error) {
+func (a *App) providerView(p store.Provider, models []store.Model, presets []store.ModelCapabilityPreset) (ProviderView, error) {
 	target := config.NativeToolsFor(p.Protocol, p.BaseURL)
 	view := ProviderView{
 		ID:                p.ID,
@@ -236,9 +241,11 @@ func providerView(p store.Provider, models []store.Model, presets []store.ModelC
 				return ProviderView{}, fmt.Errorf("读取模型「%s」的联网工具：%w", m.Name, err)
 			}
 			m.Capabilities = caps
+			levels, codexAudio := a.service.ModelOptions(p, m.Name, presets)
 			view.Models = append(view.Models, ProviderModelView{
 				Model:                m,
-				ReasoningLevels:      chat.ModelReasoningLevels(view.Protocol, m.Name, presets),
+				ReasoningLevels:      levels,
+				CodexAudio:           codexAudio,
 				SupportedNativeTools: target.Supported(m.Name),
 			})
 		}
@@ -359,7 +366,7 @@ func (a *App) CreateProviderWithOptions(name, baseURL, apiKey, modelName, protoc
 		created = append(created, model)
 	}
 
-	return providerView(p, created, presets)
+	return a.providerView(p, created, presets)
 }
 
 // UpdateProvider 更新供应商。apiKey 为空表示保留原凭据。
@@ -402,7 +409,7 @@ func (a *App) UpdateProviderWithOptions(providerID, name, baseURL, apiKey, proto
 			return err
 		}
 	}
-	return a.store.UpdateProvider(a.ctx, store.Provider{
+	err = a.store.UpdateProvider(a.ctx, store.Provider{
 		Responses: opts,
 		ID:        providerID,
 		Name:      name,
@@ -410,11 +417,19 @@ func (a *App) UpdateProviderWithOptions(providerID, name, baseURL, apiKey, proto
 		APIKey:    strings.TrimSpace(apiKey),
 		Protocol:  config.Protocol(protocol),
 	})
+	if err == nil && (previous.Protocol != config.Protocol(protocol) || previous.Responses.CLIAuth != opts.CLIAuth) {
+		a.service.ForgetCodexCatalog(providerID)
+	}
+	return err
 }
 
 // DeleteProvider 删除供应商及其模型。
 func (a *App) DeleteProvider(providerID string) error {
-	return a.store.DeleteProvider(a.ctx, providerID)
+	if err := a.store.DeleteProvider(a.ctx, providerID); err != nil {
+		return err
+	}
+	a.service.ForgetCodexCatalog(providerID)
+	return nil
 }
 
 // ClearProviderKey 清除供应商的 API 密钥（清除后该供应商失去认证）。
@@ -517,7 +532,7 @@ func (a *App) CreateModel(
 	if err != nil {
 		return store.Model{}, err
 	}
-	if err := chat.ValidateCLIModel(p.Protocol, modelName, maxOutputTokens, normalized); err != nil {
+	if err := a.service.ValidateCLIModel(a.ctx, p, modelName, maxOutputTokens, normalized); err != nil {
 		return store.Model{}, err
 	}
 	tools := config.DeclaredNativeTools(normalized)

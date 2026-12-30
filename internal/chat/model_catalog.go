@@ -26,8 +26,20 @@ func InitialModelReasoning(protocol, modelName string, presets []store.ModelCapa
 // ModelReasoningLevels 在选择时匹配远端模型 ID，不把档位列表复制到 models。
 // 未收录的模型沿用协议档位；命中空预设或没有交集时返回 []，只允许跟随默认。
 func ModelReasoningLevels(protocol, modelName string, presets []store.ModelCapabilityPreset) []string {
+	return modelReasoningLevels(protocol, modelName, presets, cli.CodexModel{})
+}
+
+func modelReasoningLevels(protocol, modelName string, presets []store.ModelCapabilityPreset, client cli.CodexModel) []string {
 	levels := config.ReasoningLevelsFor(protocol)
 	preset := matchModelPreset(strings.TrimSpace(modelName), presets)
+	if protocol == config.ProtocolCodexCLI {
+		if client.Efforts != nil {
+			levels = slices.DeleteFunc(levels, func(level string) bool { return !slices.Contains(client.Efforts, level) })
+		} else if preset == nil {
+			// Do not infer advanced modes for an unknown gateway ID.
+			levels = slices.DeleteFunc(levels, func(level string) bool { return level == config.ReasoningMax || level == config.ReasoningPersistent })
+		}
+	}
 	if preset == nil {
 		return levels
 	}
@@ -48,7 +60,7 @@ func (s *Service) UpdateModel(ctx context.Context, model store.Model) error {
 	if err != nil {
 		return fmt.Errorf("读取模型所属供应商的协议：%w", err)
 	}
-	if err := ValidateCLIModel(p.Protocol, current.Name, model.MaxOutputTokens, model.Capabilities); err != nil {
+	if err := s.ValidateCLIModel(ctx, p, current.Name, model.MaxOutputTokens, model.Capabilities); err != nil {
 		return err
 	}
 	target := config.NativeToolsFor(p.Protocol, p.BaseURL)
@@ -60,7 +72,7 @@ func (s *Service) UpdateModel(ctx context.Context, model store.Model) error {
 	if err != nil {
 		return err
 	}
-	if err := s.validateModelReasoning(ctx, target.Protocol, current.Name, model.Reasoning); err != nil {
+	if err := s.validateModelReasoning(ctx, target.Protocol, current, model.Reasoning); err != nil {
 		return err
 	}
 	return s.store.UpdateModel(ctx, model)
@@ -76,15 +88,18 @@ func ValidateCLIModel(protocol, name string, maxOutput int, capabilities string)
 		return errors.New("请在桌面端管理 CLI 模型")
 	}
 	for _, cap := range config.SplitCapabilities(capabilities) {
+		if protocol == config.ProtocolCodexCLI && (cap == config.CapabilityWebSearch || cap == config.CapabilityAudio) {
+			continue
+		}
 		if cap != config.CapabilityText && cap != config.CapabilityImage {
-			return errors.New("CLI 只支持文本和图片，请取消音视频与原生联网能力")
+			return errors.New("当前 CLI 不支持所选输入模态或原生联网工具，请检查模型能力")
 		}
 	}
 	return cli.ValidateModel(name, maxOutput)
 }
 
 // 重新读取预设，防止旧页面在预设变更后提交已经不支持的档位。空串不是显式档位。
-func (s *Service) validateModelReasoning(ctx context.Context, protocol, modelName, level string) error {
+func (s *Service) validateModelReasoning(ctx context.Context, protocol string, model store.Model, level string) error {
 	if level == "" {
 		return nil
 	}
@@ -92,8 +107,16 @@ func (s *Service) validateModelReasoning(ctx context.Context, protocol, modelNam
 	if err != nil {
 		return fmt.Errorf("读取模型推理档位：%w", err)
 	}
-	if !slices.Contains(ModelReasoningLevels(protocol, modelName, presets), level) {
-		return fmt.Errorf("推理级别%s不适用于当前模型%s，请重新选择推理级别或在「供应商」中修改模型默认值", quoteValue(level), quoteValue(modelName))
+	var client cli.CodexModel
+	if protocol == config.ProtocolCodexCLI {
+		p, err := s.store.GetProvider(ctx, model.ProviderID)
+		if err != nil {
+			return fmt.Errorf("读取 Codex 模型配置：%w", err)
+		}
+		client = s.codexModel(p, model.Name)
+	}
+	if !slices.Contains(modelReasoningLevels(protocol, model.Name, presets, client), level) {
+		return fmt.Errorf("推理级别%s不适用于当前模型%s，请重新选择推理级别或在「供应商」中修改模型默认值", quoteValue(level), quoteValue(model.Name))
 	}
 	return nil
 }

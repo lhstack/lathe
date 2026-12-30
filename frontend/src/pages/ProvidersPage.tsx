@@ -49,7 +49,8 @@ import { GenerationPage, GenerationTabs } from './GenerationPage'
 const { Text } = Typography
 
 // confirm 的 content 是静态节点。ID 和工具必须由同一个子组件维护，避免改 ID 后仍提交隐藏的权限。
-function NewModelFields({ protocol, gateway, rules, onChange, children }: {
+function NewModelFields({ providerId, protocol, gateway, rules, onChange, children }: {
+  providerId: string
   gateway: boolean
   protocol: string
   rules: NativeToolRule[]
@@ -58,8 +59,24 @@ function NewModelFields({ protocol, gateway, rules, onChange, children }: {
 }) {
   const [ids, setIds] = useState<string[]>([])
   const [caps, setCaps] = useState(['text'])
+  const [codexAudio, setCodexAudio] = useState(false)
+  const { message } = AntApp.useApp()
+  useEffect(() => {
+    if (protocol !== 'codex-cli' || !ids.length) return
+    let current = true
+    const timer = window.setTimeout(() => {
+      void backend.codexAudioSupported(providerId, ids).then(enabled => {
+        if (current) setCodexAudio(enabled)
+      }).catch(err => {
+        if (current) message.error(actionError('读取 Codex 音频能力失败', err))
+      })
+    }, 180)
+    return () => { current = false; window.clearTimeout(timer) }
+  }, [providerId, protocol, ids, message])
   const update = (names: string[], values: string[]) => {
-    const next = supportedCapabilities(values, matchingTools(rules, protocol, names, gateway))
+    const changed = protocol === 'codex-cli' && names !== ids
+    if (changed) setCodexAudio(false)
+    const next = supportedCapabilities(changed ? values.filter(v => v !== 'audio') : values, matchingTools(rules, protocol, names, gateway))
     setIds(names)
     setCaps(next)
     onChange(names, next)
@@ -71,7 +88,7 @@ function NewModelFields({ protocol, gateway, rules, onChange, children }: {
     {children}
     {ids.length > 1 && <Text type="secondary">仅列出所有输入模型都支持的原生工具。</Text>}
     {gateway && <Text type="secondary">自定义 ID 使用 DeepSeek Flash 工具格式，请仅勾选网关支持的工具。</Text>}
-    <CapabilityPicker cli={isCLI(protocol)} value={caps} tools={matchingTools(rules, protocol, ids, gateway)} onChange={next => update(ids, next)} />
+    <CapabilityPicker protocol={protocol} codexAudio={codexAudio} value={caps} tools={matchingTools(rules, protocol, ids, gateway)} onChange={next => update(ids, next)} />
   </Space>
 }
 
@@ -94,6 +111,60 @@ const providerHost = (p: ProviderView) => needsKey(p) ? hostOf(p.baseURL) : sour
 
 // 表单不是警告确认，标题和输入区使用完整宽度。
 const providerFormDialog = { className: 'provider-form-dialog', icon: null, centered: true }
+
+function CodexLogin() {
+  const { message } = AntApp.useApp()
+  const current = useRef<string | null>(null)
+  const cancelling = useRef<string | null>(null)
+  const [state, setState] = useState<'idle' | 'waiting' | 'cancelling' | 'success'>('idle')
+  const pending = state === 'waiting' || state === 'cancelling'
+
+  useEffect(() => () => {
+    const id = current.current
+    current.current = null
+    if (id) void backend.cancelCodexLogin(id).catch(err => message.error(actionError('停止授权失败', err)))
+  }, [message])
+
+  async function login() {
+    if (current.current) return
+    const id = crypto.randomUUID()
+    current.current = id
+    setState('waiting')
+    try {
+      await backend.loginCodex(id)
+      if (current.current === id) setState(cancelling.current === id ? 'idle' : 'success')
+    } catch (err) {
+      if (current.current !== id) return
+      setState('idle')
+      if (cancelling.current !== id) message.error(actionError('ChatGPT 授权失败', err))
+    } finally {
+      if (current.current === id) current.current = null
+    }
+  }
+
+  async function cancel() {
+    const id = current.current
+    if (!id || cancelling.current === id) return
+    cancelling.current = id
+    setState('cancelling')
+    try {
+      await backend.cancelCodexLogin(id)
+      // Keep the attempt locked until the original RPC reaps its process.
+    } catch (err) {
+      if (current.current !== id) return
+      cancelling.current = null
+      setState('waiting')
+      message.error(actionError('停止授权失败', err))
+    }
+  }
+
+  return <Space wrap>
+    <Button icon={<KeyOutlined />} disabled={pending} loading={pending} onClick={() => void login()}>使用 ChatGPT 授权</Button>
+    {pending && <Button disabled={state === 'cancelling'} onClick={() => void cancel()}>取消授权</Button>}
+    <Text type="secondary" role="status">{state === 'success' ? '已确认 Codex 登录，供应商尚未保存' :
+      pending ? '请在系统浏览器中完成授权' : '登录状态由本机 Codex 保存，与供应商表单的保存无关。'}</Text>
+  </Space>
+}
 
 // 静态 confirm 弹窗不会随外层变量变化重绘，协议说明和地址提示由表单自己维护。
 function ProtocolFields({ initial, url, hasKey, onKey, onProtocol, onURL, responses, onResponses }: {
@@ -146,9 +217,10 @@ function ProtocolFields({ initial, url, hasKey, onKey, onProtocol, onURL, respon
         <Segmented<NonNullable<ResponsesOptions['cliAuth']>> block aria-label="CLI 授权来源" value={source}
           options={(Object.keys(cliSources) as (keyof typeof cliSources)[]).map(value => ({ value, label: cliSources[value] }))}
           onChange={cliAuth => { resetCredentials(); changeOptions({ cliAuth }) }} />
+        {!isWeb && source === 'official' && protocol === 'codex-cli' && <CodexLogin />}
         <Text type="secondary" style={{ fontSize: 12 }}>
-          {source === 'official' ? `请先在终端运行 ${protocol === 'codex-cli' ? 'codex login' : 'claude auth login'} 登录官方账号。权益和额度由客户端决定，不回退到 API Key。`
-            : source === 'local' ? `仅在检查和调用时读取${protocol === 'codex-cli' ? ' config.toml 的提供商 base_url 和 api_key / env_key' : ' settings.json 的 env.ANTHROPIC_BASE_URL 与 ANTHROPIC_API_KEY'}，按 API 计费，不导入登录凭据。`
+          {source === 'official' ? `${protocol === 'codex-cli' ? '已有登录可直接使用，也可在终端运行 codex login。' : '请先在终端运行 claude auth login 登录官方账号。'}权益和额度由客户端决定，不回退到 API Key。`
+            : source === 'local' ? `仅在检查、获取模型列表和调用时读取${protocol === 'codex-cli' ? ' config.toml 中所选提供商的 base_url 和唯一静态来源（推荐 env_key，也支持 experimental_bearer_token 或 api_key）' : ' settings.json 的 env.ANTHROPIC_BASE_URL 与 ANTHROPIC_API_KEY'}，按 API 计费，不读取登录凭据或运行凭据助手。`
               : '使用 API Key 计费，不使用官方账号权益。切换协议、地址或授权来源需重新填写密钥。'}
           {hasKey && source !== 'key' && '保存将清除原密钥和地址。'}
         </Text>
@@ -170,7 +242,7 @@ function ProtocolFields({ initial, url, hasKey, onKey, onProtocol, onURL, respon
         />
       </div>
       <Text type="secondary" style={{ fontSize: 11.5 }}>
-        {cli ? '原生模式交给客户端处理系统指令，兼容模式作为会话历史传入。客户端可能补充提示并重复发送图片。' : '原生模式使用协议的系统指令字段。兼容模式不发送系统字段，只把指令作为独立的首条用户消息发送，不修改对话记录。'}
+        {cli ? `原生模式交给客户端处理系统指令，兼容模式作为会话历史传入。客户端可能补充提示并重复发送图片${protocol === 'codex-cli' ? '或音频' : ''}。` : '原生模式使用协议的系统指令字段。兼容模式不发送系统字段，只把指令作为独立的首条用户消息发送，不修改对话记录。'}
       </Text>
       {protocol === 'openai-responses' && (
         <>
@@ -244,6 +316,7 @@ export default function ProvidersPage({ onChanged }: Props) {
   const initialExpandDone = useRef(false)
   // 远端模型导入弹窗。
   const [remote, setRemote] = useState<{ provider: ProviderView; models: ModelChoice[] } | null>(null)
+  const [probe, setProbe] = useState<{ id: string; action: 'check' | 'models' }>()
   const { message, modal } = AntApp.useApp()
 
   const refresh = useCallback(async () => {
@@ -303,7 +376,7 @@ export default function ProvidersPage({ onChanged }: Props) {
           />
           <ProtocolFields initial={protocol} responses={responses} onResponses={v => { responses = v }} onProtocol={v => { protocol = v }} onURL={v => { baseURL = v }} onKey={v => { apiKey = v }} />
           <Text style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-            创建后请手动添加模型 ID；HTTP 供应商还可获取远端模型。
+            创建后可获取模型列表并选择导入，或手动添加模型 ID。
           </Text>
         </Space>
       ),
@@ -575,7 +648,7 @@ export default function ProvidersPage({ onChanged }: Props) {
       title: `为「${provider.name}」添加模型`,
       width: 540,
       content: (
-        <NewModelFields protocol={provider.protocol} gateway={!!provider.nativeToolGateway} rules={rules} onChange={(ids, next) => {
+        <NewModelFields providerId={provider.id} protocol={provider.protocol} gateway={!!provider.nativeToolGateway} rules={rules} onChange={(ids, next) => {
           names = ids
           capabilities = next
         }}>
@@ -700,7 +773,8 @@ export default function ProvidersPage({ onChanged }: Props) {
           {provider.nativeToolGateway && <Text type="secondary">自定义 ID 使用 DeepSeek Flash 工具格式，请仅勾选网关支持的工具。</Text>}
           {!isCLI(provider.protocol) && <Text type="secondary">联网工具的勾选只对当前协议生效，切换协议后可分别配置。</Text>}
           <CapabilityField
-            cli={isCLI(provider.protocol)}
+            protocol={provider.protocol}
+            codexAudio={model.codexAudio}
             tools={modelTools(model)}
             initialValue={capabilities}
             onChange={(next) => {
@@ -818,6 +892,20 @@ export default function ProvidersPage({ onChanged }: Props) {
 
   // ---------- 远端导入 ----------
 
+  const checkClient = async (provider: ProviderView) => {
+    setProbe({ id: provider.id, action: 'check' })
+    setBusy(true)
+    try {
+      await backend.testProvider(provider.id)
+      message.success('已检查本机客户端与授权来源，未请求模型。')
+    } catch (err) {
+      message.error(actionError('检查客户端失败', err))
+    } finally {
+      setProbe(undefined)
+      setBusy(false)
+    }
+  }
+
   /**
    * 探测远端模型后让用户挑选要导入的条目。
    *
@@ -825,12 +913,15 @@ export default function ProvidersPage({ onChanged }: Props) {
    * 全导进来会把模型选择器变成垃圾场。
    */
   const handleProbeRemote = async (provider: ProviderView) => {
+    setProbe({ id: provider.id, action: 'models' })
     setBusy(true)
     try {
-      const names = await backend.testProvider(provider.id)
-      if (isCLI(provider.protocol)) {
-        message.success('已检查本机客户端与授权来源，未请求模型。请手动添加模型 ID。')
-        return
+      const names = isCLI(provider.protocol)
+        ? await backend.listCLIModels(provider.id)
+        : await backend.testProvider(provider.id)
+      if (provider.protocol === 'codex-cli' && provider.responses?.cliAuth === 'official') {
+        // A successful directory refresh can change options even without an import.
+        onChanged(await refresh())
       }
       const ids = new Set(names.map((name) => name.trim()).filter(Boolean))
       if (ids.size === 0) {
@@ -840,14 +931,14 @@ export default function ProvidersPage({ onChanged }: Props) {
       const local = new Set((provider.models ?? []).map((m) => m.name))
       const models = Array.from(ids, (name) => ({ id: name, name, disabled: local.has(name) }))
       if (models.every((m) => m.disabled)) {
-        message.info(`远端返回 ${models.length} 个模型，全部已在本地`)
+        message.info(`返回 ${models.length} 个模型，全部已在本地`)
         return
       }
       setRemote({ provider, models })
     } catch (err) {
-      // 探测失败必须把服务端错误原文报出，不做静默回退。
-      message.error(actionError(isCLI(provider.protocol) ? '检查客户端失败' : '获取远端模型失败', err))
+      message.error(actionError(isCLI(provider.protocol) ? '获取模型列表失败' : '获取远端模型失败', err))
     } finally {
+      setProbe(undefined)
       setBusy(false)
     }
   }
@@ -1062,15 +1153,22 @@ export default function ProvidersPage({ onChanged }: Props) {
                         </Space>
                         )}
                         <div className="provider-model-add-actions">
+                          {isCLI(provider.protocol) && (
+                            <Button size="small" type="text" loading={probe?.id === provider.id && probe.action === 'check'}
+                              disabled={busy} onClick={() => void checkClient(provider)}>
+                              检查客户端
+                            </Button>
+                          )}
                           <Button
                             size="small"
                             type="text"
                             className="provider-remote-models"
                             icon={<CloudDownloadOutlined />}
-                            loading={busy}
+                            disabled={busy}
+                            loading={probe?.id === provider.id && probe.action === 'models'}
                             onClick={() => void handleProbeRemote(provider)}
                           >
-                            {isCLI(provider.protocol) ? '检查客户端' : '获取远端模型'}
+                            {isCLI(provider.protocol) ? '获取模型列表' : '获取远端模型'}
                           </Button>
                           <Button
                             size="small"
@@ -1087,7 +1185,7 @@ export default function ProvidersPage({ onChanged }: Props) {
 
                       {models.length === 0 ? (
                         <div className="model-empty">
-                          {isCLI(provider.protocol) ? '检查客户端无需发起推理，请手动添加当前账号或 API 支持的模型 ID。' : '这个供应商还没有模型。点「获取远端模型」按端点声明导入，或「手动添加」逐个填。'}
+                          {isCLI(provider.protocol) ? '按当前授权来源获取候选模型，或手动添加模型 ID。检查和获取列表都不会发起推理。' : '这个供应商还没有模型。点「获取远端模型」按端点声明导入，或「手动添加」逐个填。'}
                         </div>
                       ) : (
                         <ProviderModelTable
@@ -1110,6 +1208,7 @@ export default function ProvidersPage({ onChanged }: Props) {
       {remote && (
         <RemoteModelModal
           providerName={remote.provider.name}
+          cli={isCLI(remote.provider.protocol)}
           models={remote.models}
           busy={busy}
           onCancel={() => setRemote(null)}

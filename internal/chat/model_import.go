@@ -18,8 +18,9 @@ func (s *Service) SyncModels(ctx context.Context, providerID string, modelNames 
 	if err != nil {
 		return nil, err
 	}
-	if config.IsCLI(p.Protocol) {
-		return nil, errors.New("CLI 不提供远端模型导入，请手动添加模型 ID")
+	isCLI := config.IsCLI(p.Protocol)
+	if isCLI && !config.DesktopCLI {
+		return nil, errors.New("请在桌面端管理 CLI 模型")
 	}
 	presets, err := s.store.ListModelCapabilityPresets(ctx)
 	if err != nil {
@@ -50,6 +51,18 @@ func (s *Service) SyncModels(ctx context.Context, providerID string, modelNames 
 			m.ContextWindow = preset.ContextWindow
 			m.MaxOutputTokens = preset.MaxOutputTokens
 			m.Capabilities = importModalities(*preset, target)
+		}
+		if isCLI {
+			// The client owns its output budget and never inherits native tools.
+			m.MaxOutputTokens = 0
+			if p.Protocol == config.ProtocolCodexCLI && supportsCodexAudio(s.codexModel(p, name), preset) {
+				m.Capabilities += "," + config.CapabilityAudio
+			}
+			if err := ValidateCLIModel(p.Protocol, m.Name, m.MaxOutputTokens, m.Capabilities); err != nil {
+				return nil, err
+			}
+			models = append(models, m)
+			continue
 		}
 		// 保存当前协议的声明，不将端点或工具开关造成的临时过滤写回声明。
 		declared, err := presetNativeTools(name, target.Protocol, preset)

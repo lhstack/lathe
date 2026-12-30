@@ -7,13 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
-
-	"github.com/pelletier/go-toml/v2"
 
 	"lathe/internal/config"
 )
@@ -21,19 +20,27 @@ import (
 // Options is private to the backend. Never serialize resolved credentials to RPC or diagnostics.
 type Options struct {
 	Protocol, Source, Model, Effort string
-	BaseURL                         string `json:"-"`
-	APIKey                          string `json:"-"`
+	WebSearch                       bool               `json:"-"`
+	BaseURL                         string             `json:"-"`
+	APIKey                          string             `json:"-"`
+	Clock                           TurnClock          `json:"-"`
+	OnCodexCatalog                  func(CodexCatalog) `json:"-"`
+}
+
+// TurnClock belongs to one persistent run, never to the provider or process pool.
+type TurnClock interface {
+	Deadline() (time.Time, error)
+	Complete(hasTools bool)
 }
 
 var (
-	errDesktop    = errors.New("本地 CLI 只能在 Lathe 桌面端使用")
-	errSource     = errors.New("CLI 授权来源无效，请检查供应商配置")
-	errModel      = errors.New("请填写合法的 CLI 模型 ID 和对应推理档位")
-	errIsolation  = errors.New("客户端未确认工具隔离，已中止。请检查 CLI 版本、插件和受管理配置")
-	errProtocol   = errors.New("CLI 返回了无效的协议事件，已停止本轮")
-	errProcess    = errors.New("CLI 意外退出，请检查客户端版本、登录和服务地址")
-	modelPattern  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/@+\[\]-]{0,191}$`)
-	envKeyPattern = regexp.MustCompile(`^[A-Z][A-Z0-9_]{0,95}_API_KEY$`)
+	errDesktop   = errors.New("本地 CLI 只能在 Lathe 桌面端使用")
+	errSource    = errors.New("CLI 授权来源无效，请检查供应商配置")
+	errModel     = errors.New("请填写合法的 CLI 模型 ID 和对应推理档位")
+	errIsolation = errors.New("客户端未确认工具隔离，已中止。请检查 CLI 版本、插件和受管理配置")
+	errProtocol  = errors.New("CLI 返回了无效的协议事件，已停止本轮")
+	errProcess   = errors.New("CLI 意外退出，请检查客户端版本、登录和服务地址")
+	modelPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/@+\[\]-]{0,191}$`)
 )
 
 // Check only probes the installed executable and local auth source. It never bills a model request.
@@ -104,6 +111,16 @@ func validateEndpoint(o Options, retainKey bool) error {
 	if strings.TrimSpace(o.BaseURL) == "" || o.BaseURL != strings.TrimSpace(o.BaseURL) || strings.ContainsAny(o.BaseURL, "?#\\") || config.ValidateResponsesURL(o.BaseURL) != nil || (!retainKey && strings.TrimSpace(o.APIKey) == "") || strings.ContainsAny(o.APIKey, "\x00\r\n") {
 		return errors.New("CLI 需要配对的 API Key 和不含凭据、参数的 HTTPS 地址（本机回环允许 HTTP）")
 	}
+	if o.Protocol == config.ProtocolCodexCLI {
+		u, err := url.Parse(o.BaseURL)
+		if err != nil {
+			return errSource
+		}
+		path := strings.TrimRight(strings.ToLower(u.Path), "/")
+		if strings.HasSuffix(path, "/responses") || strings.HasSuffix(path, "/chat/completions") {
+			return errors.New("Codex 请填写 Base URL（例如 https://域名/v1），不要填写完整的 /responses 或 /chat/completions 接口路径")
+		}
+	}
 	return nil
 }
 
@@ -112,7 +129,7 @@ func checkLogin(parent context.Context, client executable, protocol string) erro
 	defer cancel()
 	dir, err := os.MkdirTemp("", "lathe-cli-check-*")
 	if err != nil {
-		return err
+		return errors.New("无法创建 CLI 授权检查临时目录，请检查目录权限")
 	}
 	defer os.RemoveAll(dir)
 	if protocol == config.ProtocolCodexCLI {
@@ -161,6 +178,9 @@ func configDir(protocol string) (string, error) {
 func localConfig(o Options) (Options, error) {
 	dir, err := configDir(o.Protocol)
 	if err != nil {
+		if o.Protocol == config.ProtocolCodexCLI {
+			return Options{}, errors.New("无法定位 config.toml，请将 CODEX_HOME 设为绝对目录或检查用户主目录")
+		}
 		return Options{}, err
 	}
 	file := "config.toml"
@@ -168,66 +188,54 @@ func localConfig(o Options) (Options, error) {
 		file = "settings.json"
 	}
 	invalid := fmt.Errorf("无法从 %s 读取静态 API Key 和地址，请检查配置或改为手动填写；不支持凭据助手", file)
+	if o.Protocol == config.ProtocolCodexCLI {
+		info, err := os.Lstat(filepath.Join(dir, file))
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return Options{}, errors.New("无法检查 config.toml，请检查配置目录和权限")
+		}
+		if err == nil && !info.Mode().IsRegular() {
+			return Options{}, errors.New("config.toml 必须为普通文件，不读取符号链接")
+		}
+	}
 	f, err := os.OpenInRoot(dir, file)
+	if o.Protocol == config.ProtocolCodexCLI && err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return Options{}, errors.New("找不到 config.toml，请检查 CODEX_HOME 或用户主目录下的 .codex 目录")
+		}
+		return Options{}, errors.New("无法打开 config.toml，请检查配置目录与读取权限")
+	}
 	if err != nil {
 		return Options{}, invalid
 	}
 	defer f.Close()
 	info, err := f.Stat()
 	if err != nil || !info.Mode().IsRegular() || info.Size() > 1<<20 {
+		if o.Protocol == config.ProtocolCodexCLI {
+			return Options{}, errors.New("config.toml 不可读或不是 1 MiB 以内的普通文件")
+		}
 		return Options{}, invalid
 	}
 	data, err := io.ReadAll(io.LimitReader(f, 1<<20+1))
 	if err != nil || len(data) > 1<<20 {
+		if o.Protocol == config.ProtocolCodexCLI {
+			return Options{}, errors.New("读取 config.toml 失败或超过 1 MiB 限制")
+		}
 		return Options{}, invalid
 	}
 	defer clear(data)
-	if o.Protocol == config.ProtocolClaudeCLI {
-		var s struct {
-			Env struct {
-				Key string `json:"ANTHROPIC_API_KEY"`
-				URL string `json:"ANTHROPIC_BASE_URL"`
-			} `json:"env"`
-		}
-		if json.Unmarshal(data, &s) != nil {
-			return Options{}, invalid
-		}
-		o.APIKey, o.BaseURL = s.Env.Key, s.Env.URL
-	} else {
-		type entry struct {
-			Key  string `toml:"api_key"`
-			Env  string `toml:"env_key"`
-			URL  string `toml:"base_url"`
-			Wire string `toml:"wire_api"`
-		}
-		var s struct {
-			Provider  string           `toml:"model_provider"`
-			Providers map[string]entry `toml:"model_providers"`
-			Key       string           `toml:"api_key"`
-			BaseURL   string           `toml:"base_url"`
-			OpenAIURL string           `toml:"openai_base_url"`
-			Env       string           `toml:"env_key"`
-		}
-		if toml.Unmarshal(data, &s) != nil {
-			return Options{}, invalid
-		}
-		e := entry{Key: s.Key, Env: s.Env, URL: s.BaseURL}
-		if s.Provider != "" && s.Provider != "openai" {
-			e = s.Providers[s.Provider]
-		} else if e.URL == "" {
-			e.URL = s.OpenAIURL
-		}
-		if e.Wire != "" && e.Wire != "responses" {
-			return Options{}, invalid
-		}
-		if e.Env != "" {
-			if e.Key != "" || !envKeyPattern.MatchString(e.Env) {
-				return Options{}, invalid
-			}
-			e.Key = os.Getenv(e.Env)
-		}
-		o.APIKey, o.BaseURL = e.Key, e.URL
+	if o.Protocol == config.ProtocolCodexCLI {
+		return codexStaticConfig(o, data)
 	}
+	var s struct {
+		Env struct {
+			Key string `json:"ANTHROPIC_API_KEY"`
+			URL string `json:"ANTHROPIC_BASE_URL"`
+		} `json:"env"`
+	}
+	if json.Unmarshal(data, &s) != nil {
+		return Options{}, invalid
+	}
+	o.APIKey, o.BaseURL = s.Env.Key, s.Env.URL
 	o.APIKey, o.BaseURL = strings.TrimSpace(o.APIKey), strings.TrimSpace(o.BaseURL)
 	if validateEndpoint(o, false) != nil {
 		return Options{}, invalid

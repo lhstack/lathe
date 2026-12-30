@@ -1,6 +1,6 @@
 import { App as AntApp, Button, Input, Modal, Space, Table, Typography } from 'antd'
 import { ArrowLeftOutlined, DeleteOutlined, DownloadOutlined, FolderOutlined, ReloadOutlined, EditOutlined, ScissorOutlined, EyeOutlined, FileAddOutlined, FolderAddOutlined, FileOutlined, MoreOutlined } from '@ant-design/icons'
-import { useCallback, useEffect, useMemo, useState, type DragEvent, type MouseEvent as ReactMouseEvent } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type MouseEvent as ReactMouseEvent } from 'react'
 import type { ColumnsType } from 'antd/es/table'
 import { backend, type FileSystemEntry, type FileSystemListing, type FileSystemPreview, type MediaPreview } from '../api/backend'
 import { isStreamingMedia } from '../lib/previewKind'
@@ -37,6 +37,7 @@ export default function FileSystemPage({ compact }: { compact: boolean }) {
   const [selected, setSelected] = useState<string[]>([])
   const [loading, setLoading] = useState(false)
   const [preview, setPreview] = useState<FileSystemPreview | (MediaPreview & { name: string }) | null>(null)
+  const previewRequest = useRef(0)
   const [editingFile, setEditingFile] = useState<EditableTextFile | null>(null)
   const [moveOpen, setMoveOpen] = useState(false)
   const [moveTargets, setMoveTargets] = useState<string[]>([])
@@ -77,15 +78,21 @@ export default function FileSystemPage({ compact }: { compact: boolean }) {
     }
   }, [contextMenu])
 
+  const closePreview = () => {
+    previewRequest.current++
+    setPreview(null)
+  }
+  useEffect(() => () => { previewRequest.current++ }, [])
   const openPreview = async (entry: FileSystemEntry) => {
+    const id = ++previewRequest.current
     try {
-      if (isStreamingMedia(entry.path)) {
-        const media = await backend.openMediaPreview({ scope: 'filesystem', path: entry.path })
-        setPreview({ ...media, name: entry.name })
-      } else {
-        setPreview(await backend.fileSystemPreview(entry.path))
-      }
-    } catch (err) { message.error(actionError('打开预览失败', err)) }
+      const next = isStreamingMedia(entry.path)
+        ? { ...await backend.openMediaPreview({ scope: 'filesystem', path: entry.path }), name: entry.name }
+        : await backend.fileSystemPreview(entry.path)
+      if (id === previewRequest.current) setPreview(next)
+    } catch (err) {
+      if (id === previewRequest.current) message.error(actionError('打开预览失败', err))
+    }
   }
 
   const beginTextEdit = async (entry: FileSystemEntry) => {
@@ -215,7 +222,7 @@ export default function FileSystemPage({ compact }: { compact: boolean }) {
     const paths = entry
       ? selected.includes(entry.path) && selected.length > 1 ? selected : [entry.path]
       : selected
-    if (entry && !paths.includes(entry.path)) setSelected([entry.path])
+    if (entry && !selected.includes(entry.path)) setSelected([entry.path])
     setContextMenu({ x: Math.min(event.clientX, window.innerWidth - 230), y: Math.min(event.clientY, window.innerHeight - 300), paths, entry })
   }
 
@@ -240,6 +247,7 @@ export default function FileSystemPage({ compact }: { compact: boolean }) {
     columnWidth: 42,
   }
 
+  const archiveSelected = selected.length > 1 || listing?.entries.some(entry => entry.path === selected[0] && entry.isDir)
   const contextActions = contextMenu?.entry ? (() => {
     const item = contextMenu.entry!
     const paths = contextMenu.paths
@@ -256,7 +264,7 @@ export default function FileSystemPage({ compact }: { compact: boolean }) {
     { label: '新建文件夹', icon: <FolderAddOutlined />, run: () => { setCreateKind('directory'); setCreateName(''); setContextMenu(null) } },
     ...(selected.length ? [
       { label: `移动所选项目（${selected.length}）…`, icon: <ScissorOutlined />, run: () => startMove(selected) },
-      { label: '压缩并下载所选项目', icon: <DownloadOutlined />, run: () => void download(selected) },
+      { label: archiveSelected ? '压缩并下载所选项目' : '下载', icon: <DownloadOutlined />, run: () => void download(selected) },
       { label: `删除所选项目（${selected.length}）…`, icon: <DeleteOutlined />, run: () => deleteEntries(selected) },
     ] : []),
   ]
@@ -284,7 +292,7 @@ export default function FileSystemPage({ compact }: { compact: boolean }) {
       <span className="fs-selection-count">{selected.length ? `已选择 ${selected.length} 项` : '项目'}</span>
       <span className="fs-toolbar-spacer" />
       <Button icon={<ScissorOutlined />} disabled={!selected.length} onClick={() => startMove(selected)}>移动</Button>
-      <Button icon={<DownloadOutlined />} disabled={!selected.length} onClick={() => void download(selected)}>压缩下载</Button>
+      <Button icon={<DownloadOutlined />} disabled={!selected.length} onClick={() => download(selected)}>{archiveSelected ? '压缩下载' : '下载'}</Button>
       <Button icon={<FolderAddOutlined />} onClick={() => { setCreateKind('directory'); setCreateName('') }}>新建文件夹</Button>
       <Button icon={<FileAddOutlined />} onClick={() => { setCreateKind('file'); setCreateName('') }}>新建文件</Button>
     </div>
@@ -349,12 +357,12 @@ export default function FileSystemPage({ compact }: { compact: boolean }) {
     <Modal title={createKind === 'directory' ? '新建文件夹' : '新建文件'} open={createKind !== null} onCancel={() => setCreateKind(null)} onOk={() => void createEntry()} okText="创建" cancelText="取消">
       <Input autoFocus value={createName} onChange={(event) => setCreateName(event.target.value)} onPressEnter={() => void createEntry()} placeholder={createKind === 'directory' ? '文件夹名称' : '文件名（可包含扩展名）'} />
     </Modal>
-    <Modal className="filesystem-preview-modal" title={preview && <Space>
+    {preview && <Modal className="filesystem-preview-modal" title={<Space>
       <span>{preview.name}</span>
       <Button size="small" icon={<DownloadOutlined />} onClick={() => download([preview.path])}>下载</Button>
-    </Space>} open={preview !== null} footer={null} width={900} onCancel={() => setPreview(null)} destroyOnClose>
-      {preview ? <div className="filesystem-preview"><FileSystemPreviewView item={preview} onSaveText={(path, content, revision) => backend.fileSystemSaveText(path, content, revision)} /></div> : null}
-    </Modal>
+    </Space>} open footer={null} width={900} onCancel={closePreview}>
+      <div className="filesystem-preview"><FileSystemPreviewView key={preview.path} item={preview} onSaveText={(path, content, revision) => backend.fileSystemSaveText(path, content, revision)} /></div>
+    </Modal>}
     <TextFileEditor
       file={editingFile}
       onClose={() => setEditingFile(null)}

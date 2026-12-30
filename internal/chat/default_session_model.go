@@ -41,7 +41,7 @@ func (s *Service) resolveDefaultSessionModel(ctx context.Context, in store.Defau
 		}
 		return store.Session{}, err
 	}
-	if err := s.validateModelReasoning(ctx, protocol, model.Name, in.Reasoning); err != nil {
+	if err := s.validateModelReasoning(ctx, protocol, model, in.Reasoning); err != nil {
 		return store.Session{}, fmt.Errorf("请在「设置 → 新建会话的默认模型」检查推理级别：%w", err)
 	}
 	return store.Session{ProviderID: model.ProviderID, ModelID: model.ID, Reasoning: in.Reasoning}, nil

@@ -28,6 +28,8 @@ type RetryPolicy struct {
 	Observe   ObserveAttempt
 	// OnRetry 在等待前调用，用于上报「即将第 attempt 次重试」。
 	OnRetry func(attempt, max int, err error, wait time.Duration)
+	// OnCodexRetry 只记录客户端自身的重连，不触发宿主重发或重试倒计时。
+	OnCodexRetry func(error)
 	// RetryInput 可在等待结束后为下一次尝试调整输入。默认原样重发，不能修改原消息。
 	RetryInput func(input []*schema.Message, cause error) []*schema.Message
 	// OnRecovered 在「曾失败过、这次成功了」时调用，用于销毁重试抽屉。
@@ -69,9 +71,12 @@ func WithRetry(inner model.ToolCallingChatModel, policy RetryPolicy) model.ToolC
 	if m, ok := inner.(*instructionModel); ok {
 		return &instructionModel{ToolCallingChatModel: WithRetry(m.ToolCallingChatModel, policy), prefix: m.prefix}
 	}
-	if _, ok := inner.(*cli.Model); ok {
+	if client, ok := inner.(*cli.Model); ok {
 		// 后续请求会交付不可重放的工具结果，客户端也可能已经消费了本次输入。
 		policy.Max = 0
+		if policy.OnCodexRetry != nil {
+			inner = client.WithCodexRetry(policy.OnCodexRetry)
+		}
 	}
 	return &retryableModel{inner: inner, policy: policy}
 }

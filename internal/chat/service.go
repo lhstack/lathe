@@ -70,6 +70,7 @@ type Service struct {
 	controlClocks    map[string]*controlClock    // 主控持久化推理按本轮随机标识隔离，受 mu 保护。
 	controlProgress  map[string]*controlProgress // 仅本轮存活，不进入会话或公共事件。
 	draftLocks       sync.Map                    // sessionID -> *sync.Mutex, serializes draft file replacement and cleanup
+	codexCatalogs    sync.Map                    // provider ID -> *atomic.Pointer[cli.CodexCatalog], memory only
 	cacheComparisons provider.CacheComparisons
 	promptSnapshots  promptSnapshotCache
 	store            *store.Store
@@ -3257,7 +3258,7 @@ func (s *Service) buildAgent(ctx context.Context, session store.Session, reasoni
 	steering.files = &turnAttachments{files: s.files, items: input.Attachments}
 	mediaOptions.Attachments = steering.files
 	agentTools = enabledSystemTools(agentTools, prefs)
-	agentTools = append(agentTools, modelMediaTools(creds, model.Capabilities, mediaOptions, &prepared.videoUsage)...)
+	agentTools = append(agentTools, modelMediaTools(creds, model.Capabilities, mediaOptions, prepared)...)
 	if input.Role == "user" {
 		generated, err := s.generationTools(ctx, session.ID, workDir, steering.files)
 		if err != nil {
@@ -3329,13 +3330,15 @@ func (s *Service) buildAgent(ctx context.Context, session store.Session, reasoni
 }
 
 // 普通会话与调试共用协议限制。只有普通会话会把视频子请求的用量随工具消息落库。
-func modelMediaTools(creds provider.Credentials, capabilities string, opts media.Options, usage *sync.Map) []agent.Tool {
-	if creds.Protocol == config.ProtocolOpenAIResponses {
+func modelMediaTools(creds provider.Credentials, capabilities string, opts media.Options, main *turnModel) []agent.Tool {
+	if creds.Protocol == config.ProtocolOpenAIResponses || creds.Protocol == config.ProtocolCodexCLI {
 		opts.ValidateAudio = provider.ValidateResponseAudio
+	}
+	if creds.Protocol == config.ProtocolOpenAIResponses {
 		opts.InspectVideo = func(ctx context.Context, callID, mime, focus string, data []byte) (string, error) {
 			video, err := provider.ReadResponseVideo(ctx, creds, mime, focus, data)
-			if video != nil && usage != nil {
-				usage.Store(callID, &schema.Message{ResponseMeta: video.ResponseMeta, Extra: video.Extra})
+			if video != nil && main != nil {
+				main.videoUsage.Store(callID, &schema.Message{ResponseMeta: video.ResponseMeta, Extra: video.Extra})
 			}
 			if err != nil {
 				return "", err
@@ -3343,7 +3346,11 @@ func modelMediaTools(creds provider.Credentials, capabilities string, opts media
 			return video.Content, nil
 		}
 	}
-	return media.Tools(narrowCapabilities(creds.Protocol, capabilities), opts)
+	caps := narrowCapabilities(creds.Protocol, capabilities)
+	if creds.Protocol == config.ProtocolCodexCLI && main == nil {
+		caps = slices.DeleteFunc(caps, func(c string) bool { return c == config.CapabilityAudio })
+	}
+	return media.Tools(caps, opts)
 }
 
 // narrowCapabilities 按协议去掉该适配器不支持的输入模态。
@@ -3358,7 +3365,7 @@ func narrowCapabilities(protocol, capabilities string) []string {
 	}
 	out := make([]string, 0, len(supported))
 	for _, name := range supported {
-		if name == config.CapabilityVideo || name == config.CapabilityAudio {
+		if name == config.CapabilityVideo || (name == config.CapabilityAudio && protocol != config.ProtocolCodexCLI) {
 			continue
 		}
 		out = append(out, name)
@@ -3570,7 +3577,7 @@ func (s *Service) verifySelection(ctx context.Context, providerID, modelID, reas
 	if err != nil {
 		return err
 	}
-	return s.validateModelReasoning(ctx, creds.Protocol, m.Name, reasoning)
+	return s.validateModelReasoning(ctx, creds.Protocol, m, reasoning)
 }
 
 // 普通发送不按模态或扩展名拒收；排队、引导和编辑都要在改变队列前检查数据和大小。

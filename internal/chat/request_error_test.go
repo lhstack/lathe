@@ -19,6 +19,7 @@ import (
 	"github.com/openai/openai-go/v4/responses"
 	"github.com/tidwall/gjson"
 
+	"lathe/internal/cli"
 	"lathe/internal/config"
 	"lathe/internal/process"
 	"lathe/internal/provider"
@@ -341,5 +342,31 @@ func TestResponsesRejectionDiagnostics(t *testing.T) {
 		if hint := modelErrorHint(tc.err); (tc.hint == "") != (hint == "") || !strings.Contains(hint, tc.hint) || strings.Contains(hint, "PRIVATE") {
 			t.Errorf("wrong hint %q for %s", hint, tc.code)
 		}
+	}
+}
+
+func TestCodexRetryDiagnosticIsNotAHostRetry(t *testing.T) {
+	s, _, _, _ := newTestService(t)
+	defer s.Close()
+	var trace requestTrace
+	trace.Kind, trace.Detail = reqlog.KindRun, "chat"
+	policy := provider.RetryPolicy{OnRetry: func(int, int, error, time.Duration) { t.Fatal("replayed CLI request") }}
+	s.trackRequests(&policy, &trace, "p1", provider.Credentials{Protocol: config.ProtocolCodexCLI, ModelName: "gpt-6.1-sol", APIKey: "synthetic-private"})
+	policy.OnAttempt(1)
+	if policy.OnCodexRetry == nil {
+		t.Fatal("missing CLI observer")
+	}
+	policy.OnCodexRetry(&cli.CodexError{Event: "error", Type: "responseStreamDisconnected", Code: "connection_failed"})
+	entries := requestLogEntries(t, s)
+	if len(entries) != 2 || entries[1].Phase != "retry" || entries[1].Attempt != 1 || entries[1].RequestID == "" || entries[1].RequestID != entries[0].RequestID || entries[1].Err != "connection_failed" || entries[1].ErrorDetail == nil || !strings.Contains(entries[1].ErrorDetail.Message, "连接失败") {
+		t.Fatalf("missing client retry: %+v", entries)
+	}
+	if next := trace.withError(nil); next.ErrorDetail != nil || next.Err != "" {
+		t.Fatal("recovered retry persisted on success")
+	}
+	err := fmt.Errorf("wrapped: %w", &cli.CodexError{Status: 403, Event: "turn/completed", Type: "httpConnectionFailed", RequestID: "req_abc"})
+	failed := trace.withError(err)
+	if failed.Err != "http_403" || failed.ErrorDetail == nil || failed.ErrorDetail.Status != 403 || failed.ErrorDetail.RequestID != "req_abc" || !strings.Contains(errorText(err), "权限") {
+		t.Fatal(failed)
 	}
 }

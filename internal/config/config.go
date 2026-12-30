@@ -153,7 +153,8 @@ func ReasoningLevelsFor(protocol string) []string {
 	case ProtocolAnthropic:
 		return anthropicReasoningLevels()
 	case ProtocolCodexCLI:
-		return []string{ReasoningLow, ReasoningMedium, ReasoningHigh, ReasoningXHigh}
+		// Ultra delegates automatically and is not a standalone effort in an isolated thread.
+		return []string{ReasoningLow, ReasoningMedium, ReasoningHigh, ReasoningXHigh, ReasoningMax, ReasoningPersistent}
 	case ProtocolClaudeCLI:
 		return []string{ReasoningLow, ReasoningMedium, ReasoningHigh, ReasoningXHigh, ReasoningMax}
 	}
@@ -329,6 +330,24 @@ const (
 	MaxVideoBytes = 32 << 20
 	MaxAudioBytes = 16 << 20
 )
+
+// ResponseAudioMIME normalizes inline audio for both Responses and Codex.
+func ResponseAudioMIME(raw string) (string, error) {
+	mime, _, _ := strings.Cut(raw, ";")
+	mime = strings.ToLower(strings.TrimSpace(mime))
+	switch mime {
+	case "audio/x-wav":
+		mime = "audio/wav"
+	case "audio/m4a", "audio/x-m4a":
+		mime = "audio/mp4"
+	case "audio/mp3":
+		mime = "audio/mpeg"
+	case "audio/mpeg", "audio/wav", "audio/mp4", "audio/ogg", "audio/webm":
+	default:
+		return "", fmt.Errorf("Responses 不支持音频格式 %q，请使用 MP3、WAV、M4A、Ogg 或 WebM", mime)
+	}
+	return mime, nil
+}
 
 // ModelMediaLimit 返回单个媒体文件读入模型时的大小上限。
 func ModelMediaLimit(kind string) int64 {

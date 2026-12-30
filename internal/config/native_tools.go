@@ -75,7 +75,7 @@ const (
 )
 
 func NativeToolRules() []NativeToolRule {
-	return []NativeToolRule{
+	rules := []NativeToolRule{
 		{Protocol: ProtocolOpenAIChat, Tools: NativeSearch},
 		{Protocol: ProtocolOpenAIResponses, Tools: NativeSearch},
 		{Protocol: ProtocolAnthropic, Tools: NativeSearch},
@@ -84,6 +84,10 @@ func NativeToolRules() []NativeToolRule {
 		{Protocol: ProtocolDeepSeekResponses, Models: []string{DeepSeekPro}, Tools: NativeSearch},
 		{Protocol: ProtocolDeepSeekResponses, GatewayOnly: true, Tools: NativeSearch | NativeReadURL},
 	}
+	if DesktopCLI {
+		rules = append(rules, NativeToolRule{Protocol: ProtocolCodexCLI, Tools: NativeSearch})
+	}
+	return rules
 }
 
 // NativeToolTarget 区分官方端点与用户指定的兼容网关，不根据名称子串猜测远端模型。

@@ -129,6 +129,23 @@ for (const transport of ['wails', 'web'] as const) {
   })
 }
 
+test('Codex: search requires a model declaration and an explicit session toggle', async ({ page }) => {
+  const errors = await openChat(page, 'wails', 'codexOff')
+  const search = page.getByRole('button', { name: '联网搜索', exact: true })
+  await expect(search).toHaveCount(0)
+  await openChat(page, 'wails', 'codex')
+  await expect(search).toHaveAttribute('aria-pressed', 'false')
+  await search.click()
+  await expect(search).toHaveAttribute('aria-pressed', 'true')
+  expect(await saves(page)).toEqual([['e2e-session', ['web_search']]])
+  const input = page.locator('.composer textarea')
+  await input.fill('使用本轮授权')
+  await input.press('Enter')
+  await expect.poll(() => page.evaluate(() => window.__e2eCalls.find(c => c.method === 'SendTrackedMessageWithOptions')?.args[5]))
+    .toEqual({ nativeTools: ['web_search'] })
+  expect(errors).toEqual([])
+})
+
 test('native tools: unavailable tools stay hidden and failed saves roll back', async ({ page }) => {
   const errors = await openChat(page, 'wails', 'none')
   await expect(page.locator('.composer .anticon-global')).toHaveCount(0)

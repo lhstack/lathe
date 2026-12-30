@@ -10,6 +10,7 @@ import (
 	"github.com/openai/openai-go/v4/responses"
 	"github.com/tidwall/gjson"
 
+	"lathe/internal/cli"
 	"lathe/internal/events"
 )
 
@@ -17,7 +18,38 @@ type searchObserverKey struct{}
 
 // WithSearchObserver 只在实际收到原生搜索元数据时通知本轮观察者。
 func WithSearchObserver(ctx context.Context, observe func(events.SearchRecord)) context.Context {
+	ctx = cli.WithCodexSearchObserver(ctx, codexSearchObserver(observe))
 	return context.WithValue(ctx, searchObserverKey{}, observe)
+}
+
+func codexSearchObserver(observe func(events.SearchRecord)) func(cli.CodexSearch) {
+	if observe == nil {
+		return nil
+	}
+	active := map[string]*webSources{}
+	return func(e cli.CodexSearch) {
+		s := active[e.ID]
+		if s == nil {
+			s = &webSources{observe: observe, searched: true}
+			active[e.ID] = s
+		}
+		switch e.Action {
+		case "openPage":
+			s.step("open_page", "", e.URL)
+		case "findInPage":
+			s.step("find_in_page", e.Pattern, e.URL)
+		default:
+			for _, q := range e.Queries {
+				s.step("search", q, "")
+			}
+		}
+		if e.Completed {
+			s.publish("ok")
+			delete(active, e.ID)
+			return
+		}
+		s.publish("running")
+	}
 }
 
 func newWebSources(ctx context.Context) webSources {

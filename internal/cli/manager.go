@@ -6,11 +6,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -49,21 +49,37 @@ type versionCache struct {
 }
 
 type Manager struct {
-	ctx     context.Context
-	cancel  context.CancelFunc
-	done    chan struct{}
-	mu      sync.Mutex // serialize detection, installs and the daily check
-	file    string
-	cache   versionCache
-	latest  func(context.Context, string) (string, error)
-	detect  func(context.Context, string) (string, error)
-	install func(context.Context, string, []string) error
-	checked func()
+	ctx    context.Context
+	cancel context.CancelFunc
+	done   chan struct{}
+	mu     sync.Mutex // serialize detection, installs and the daily check
+	login  codexLogin
+	// Writers hold mu; snapshot readers never queue behind network or installation I/O.
+	stateMu      sync.RWMutex
+	ready        chan struct{}
+	clients      []Status
+	chain        Toolchain
+	chainErr     error
+	file         string
+	cache        versionCache
+	latest       func(context.Context, string) (string, error)
+	detect       func(context.Context, string) (string, error)
+	install      func(context.Context, string, string, []string) error
+	packageShell func() (packageShell, error)
+	checked      func()
 }
 
-func NewManager(parent context.Context, dataDir string, checked func()) *Manager {
+func NewManager(parent context.Context, dataDir string, checked func(), commandShell func() (string, error)) *Manager {
 	ctx, cancel := context.WithCancel(parent)
-	m := &Manager{ctx: ctx, cancel: cancel, done: make(chan struct{}), file: filepath.Join(dataDir, "cli-versions.json"), latest: latestVersion, detect: detectVersion, install: installPackage}
+	m := &Manager{ctx: ctx, cancel: cancel, done: make(chan struct{}), file: filepath.Join(dataDir, "cli-versions.json"), latest: latestVersion, detect: detectVersion}
+	m.packageShell = func() (packageShell, error) {
+		id, err := commandShell()
+		if err != nil {
+			return packageShell{}, err
+		}
+		return resolvePackageShell(id)
+	}
+	m.install = m.installPackage
 	m.checked = checked
 	if data, err := os.ReadFile(m.file); err == nil {
 		var cached versionCache
@@ -71,25 +87,31 @@ func NewManager(parent context.Context, dataDir string, checked func()) *Manager
 			m.cache = cached
 		}
 	}
-	go m.schedule()
+	m.ready = make(chan struct{})
+	go m.start()
 	return m
 }
 
 func (m *Manager) Close() {
 	m.cancel()
+	m.login.wait()
 	<-m.done
 	m.mu.Lock() // also wait for a manual command and its process tree
 	m.mu.Unlock()
 }
 
-// Status(false) refreshes local executables, never the registry.
+// Status merges the in-memory local snapshot with the last registry results.
+// Even a manual registry check never launches a local shell or CLI.
 func (m *Manager) Status(refresh bool) ([]Status, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if err := m.ctx.Err(); err != nil {
+	if err := m.waitReady(); err != nil {
 		return nil, err
 	}
 	if refresh {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if err := m.ctx.Err(); err != nil {
+			return nil, err
+		}
 		if err := m.check(time.Now()); err != nil {
 			return nil, err
 		}
@@ -97,12 +119,23 @@ func (m *Manager) Status(refresh bool) ([]Status, error) {
 	return m.status()
 }
 
-func (m *Manager) Install(protocol, manager, action string) ([]Status, error) {
+// RefreshLocal explicitly replaces both local snapshots, never the registry cache.
+func (m *Manager) RefreshLocal() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := m.ctx.Err(); err != nil {
+		return err
+	}
+	m.refreshLocal()
+	return m.ctx.Err()
+}
+
+func (m *Manager) Install(protocol, manager, action, shellID string) ([]Status, error) {
 	args, err := installArgs(protocol, manager, action)
 	if err != nil {
 		return nil, err
 	}
-	if !m.mu.TryLock() {
+	if !m.tryInstallLock() {
 		return nil, errors.New("正在检查或安装 CLI，请稍后再试")
 	}
 	defer m.mu.Unlock()
@@ -116,9 +149,10 @@ func (m *Manager) Install(protocol, manager, action string) ([]Status, error) {
 	if action == "install" && before != "" {
 		return nil, errors.New("客户端已安装，请重新检查版本")
 	}
-	if err := m.install(m.ctx, manager, args); err != nil {
+	if err := m.install(m.ctx, manager, shellID, args); err != nil {
 		return nil, err
 	}
+	m.refreshClients()
 	list, err := m.status()
 	if err != nil {
 		return nil, err
@@ -131,26 +165,86 @@ func (m *Manager) Install(protocol, manager, action string) ([]Status, error) {
 	return list, nil
 }
 
-func (m *Manager) status() ([]Status, error) {
+// An install cannot have a valid confirmation before the initial snapshot.
+// In particular, never hold mu while waiting for start to acquire it.
+func (m *Manager) tryInstallLock() bool {
+	if m.ready != nil {
+		select {
+		case <-m.ready:
+		default:
+			return false
+		}
+	}
+	return m.mu.TryLock()
+}
+
+func (m *Manager) start() {
+	m.mu.Lock()
+	m.refreshLocal()
+	close(m.ready)
+	m.mu.Unlock()
+	m.schedule()
+}
+
+func (m *Manager) waitReady() error {
+	if m.ready != nil {
+		select {
+		case <-m.ready:
+		case <-m.ctx.Done():
+		}
+	}
+	return m.ctx.Err()
+}
+
+func (m *Manager) refreshLocal() {
+	var wg sync.WaitGroup
+	wg.Go(m.refreshClients)
+	s, err := m.packageShell()
+	var chain Toolchain
+	if err == nil {
+		chain, err = s.detect(m.ctx)
+	}
+	wg.Wait()
+	m.setToolchain(chain, err)
+}
+
+func (m *Manager) refreshClients() {
 	out := make([]Status, 0, len(clientProtocols))
 	for _, p := range clientProtocols {
-		s := Status{Protocol: p, CheckedAt: m.cache.CheckedAt}
+		s := Status{Protocol: p}
 		v, err := m.detect(m.ctx, p)
 		if m.ctx.Err() != nil {
-			return nil, m.ctx.Err()
+			return
 		}
 		if err != nil {
 			s.Problem = err.Error()
 		} else {
 			s.Installed = v
 		}
+		out = append(out, s)
+	}
+	m.stateMu.Lock()
+	m.clients = out
+	m.stateMu.Unlock()
+}
+
+func (m *Manager) status() ([]Status, error) {
+	m.stateMu.RLock()
+	defer m.stateMu.RUnlock()
+	if err := m.ctx.Err(); err != nil {
+		return nil, err
+	}
+	out := slices.Clone(m.clients)
+	for i := range out {
+		s := &out[i]
+		s.CheckedAt = m.cache.CheckedAt
+		p := s.Protocol
 		if latest := m.cache.Latest[p]; releasePattern.MatchString(latest) && len(latest) <= 80 {
 			s.Latest = latest
-			s.Update = hasUpdate(v, latest)
+			s.Update = hasUpdate(s.Installed, latest)
 		} else if s.CheckedAt > 0 {
 			s.Problem = strings.TrimSpace(s.Problem + " 未获取到 npm 版本，请检查网络后重试")
 		}
-		out = append(out, s)
 	}
 	return out, nil
 }
@@ -163,7 +257,9 @@ func (m *Manager) schedule() {
 		check := due(now, m.cache.Date)
 		if check {
 			if err := m.check(now); err != nil && m.ctx.Err() == nil {
+				m.stateMu.Lock()
 				m.cache.Date = now.Format(time.DateOnly)
+				m.stateMu.Unlock()
 			}
 		}
 		m.mu.Unlock()
@@ -198,7 +294,9 @@ func (m *Manager) check(now time.Time) error {
 			return err
 		}
 	}
+	m.stateMu.Lock()
 	m.cache = cache
+	m.stateMu.Unlock()
 	b, err := json.Marshal(cache)
 	if err != nil {
 		return err
@@ -280,28 +378,4 @@ func installArgs(protocol, manager, action string) ([]string, error) {
 		return []string{"add", "-g", pkg + "@latest"}, nil
 	}
 	return nil, errors.New("请选择 npm、pnpm 或 bun")
-}
-
-func installPackage(parent context.Context, name string, args []string) error {
-	x, err := locate(name)
-	if err != nil {
-		return err
-	}
-	dir, err := os.MkdirTemp("", "lathe-install-*")
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(dir)
-	env := baseEnv()
-	for _, key := range []string{"PNPM_HOME", "BUN_INSTALL", "NPM_CONFIG_PREFIX"} {
-		if value := os.Getenv(key); value != "" {
-			env = append(env, key+"="+value)
-		}
-	}
-	ctx, cancel := context.WithTimeout(parent, 5*time.Minute)
-	defer cancel()
-	if err := runCommand(ctx, x.command(dir, env, args...), io.Discard); err != nil {
-		return fmt.Errorf("%s 安装失败，请检查网络、全局目录和写入权限：%w", name, err)
-	}
-	return nil
 }

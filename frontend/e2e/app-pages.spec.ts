@@ -1,4 +1,5 @@
 import { expect, test, type Locator, type Page } from '@playwright/test'
+import { serveWebDownloads } from './downloads'
 import type { ProviderView, RuntimeInfo } from '../src/api/backend'
 
 declare global {
@@ -1853,9 +1854,13 @@ for (const transport of ['wails', 'web'] as const) {
     const audio = page.locator('.files-view audio')
     await expect(audio).toHaveAttribute('src', '/api/media/clip')
     await expect(audio).toHaveJSProperty('duration', 2)
+    const playing = await audio.elementHandle()
+    await audio.evaluate(el => (el as HTMLAudioElement).play())
+    await expect.poll(() => audio.evaluate(el => (el as HTMLAudioElement).currentTime)).toBeGreaterThan(0)
     await page.locator('.files-row').filter({ hasText: 'large.mp4' }).click()
     await expect(page.locator('.files-view')).toContainText('超过 200 MB')
     await expect(audio).toHaveCount(0)
+    expect(await playing!.evaluate(el => (el as HTMLAudioElement).paused && !el.hasAttribute('src'))).toBe(true)
     expect(await page.evaluate(() => window.__e2eCalls.filter(c => ['ReadWorkspaceBinary', 'OpenMediaPreview'].includes(c.method))))
       .toEqual([{ method: 'OpenMediaPreview', args: [{ scope: 'workspace', sessionId: 'e2e-session', path: 'src/clip.wav' }] }])
   })
@@ -2424,9 +2429,11 @@ for (const transport of ['wails', 'web'] as const) {
     await expect(menu).toBeVisible()
     expect(await calls('ReadAttachment')).toEqual([])
     if (transport === 'web') {
+      await serveWebDownloads(page, { attachment: { name: files[2].name, body: 'notes' } })
       const [download] = await Promise.all([page.waitForEvent('download'), entry('下载').click()])
       expect(download.suggestedFilename()).toBe(files[2].name)
-      expect(await calls('ReadAttachment')).toEqual([[files[2].path, files[2].mimeType]])
+      expect(await calls('ReadAttachment')).toEqual([])
+      expect(await calls('PrepareWebDownload')).toEqual([[{ scope: 'attachment', name: files[2].name, paths: [files[2].path] }]])
       expect(await calls('SaveAttachmentDownload')).toEqual([])
     } else {
       await entry('另存为…').click()
@@ -2458,13 +2465,14 @@ for (const transport of ['wails', 'web'] as const) {
     const menu = page.locator('.ant-dropdown:visible [role=menu]')
     await expect(menu).toBeVisible()
     if (transport === 'web') await expect(menu.getByText('复制文件路径')).toHaveCount(0)
+    if (transport === 'web') await serveWebDownloads(page, { attachment: { error: 'no such file or directory' } })
     await menu.getByText(transport === 'web' ? '下载' : '复制文件', { exact: true }).click()
     await expect(page.locator('.ant-message-error')).toContainText(transport === 'web' ? '找不到这个文件' : '剪贴板正被占用')
     await expect(menu).toHaveCount(0)
     await expect(page.getByRole('dialog')).toHaveCount(0)
-    expect(await page.evaluate(() => window.__e2eCalls.filter(c => /^(CopyAttachmentFile|ReadAttachment|AttachmentPath)$/.test(c.method))))
+    expect(await page.evaluate(() => window.__e2eCalls.filter(c => /^(CopyAttachmentFile|ReadAttachment|AttachmentPath|PrepareWebDownload)$/.test(c.method))))
       .toEqual(transport === 'web'
-        ? [{ method: 'ReadAttachment', args: ['attachments/missing.bin', 'application/zip'] }]
+        ? [{ method: 'PrepareWebDownload', args: [{ scope: 'attachment', name: 'missing.zip', paths: ['attachments/missing.bin'] }] }]
         : [{ method: 'CopyAttachmentFile', args: ['attachments/missing.bin'] }])
   })
 
@@ -2513,11 +2521,13 @@ for (const transport of ['wails', 'web'] as const) {
     const errors: string[] = []
     page.on('pageerror', error => errors.push(error.message))
     await openApp(page, { width: transport === 'web' ? 390 : 1440, height: 850 }, transport)
-    // 两秒 8 kHz 单声道 PCM 静音，用真实解码和播放进度验证播放器。
+    // 使用 30 秒静音，防止等到自然播放结束才误判为关闭成功。
     const wav = Buffer.concat([
       Buffer.from('UklGRqQ+AABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YYA+AAA=', 'base64'),
-      Buffer.alloc(16000, 128),
+      Buffer.alloc(30 * 8000, 128),
     ])
+    wav.writeUInt32LE(wav.length - 8, 4)
+    wav.writeUInt32LE(wav.length - 44, 40)
     const url = '/api/media/test-clip'
     await page.route('**/api/media/test-clip', route => route.fulfill({ contentType: 'audio/wav', body: wav }))
     const file = { id: 'clip', name: '会议录音-2ba23eba-5b2e-489f-91a7-10b73bb9643e.wav', mimeType: 'audio/wav', path: 'attachments/clip.bin', bytes: wav.length }
@@ -2538,7 +2548,7 @@ for (const transport of ['wails', 'web'] as const) {
     await expect(dialog.locator('.preview-modal-path')).toHaveText(file.name)
     const player = dialog.locator('audio[controls]')
     await expect(player).toHaveAttribute('src', url)
-    await expect(player).toHaveJSProperty('duration', 2)
+    await expect(player).toHaveJSProperty('duration', 30)
     expect(await reads()).toEqual([{ method: 'OpenMediaPreview', args: [{ scope: 'attachment', path: file.path, mimeType: file.mimeType }] }])
     if (transport === 'wails') {
       await expect.poll(async () => Math.round((await dialog.boundingBox())?.width ?? 0)).toBe(540)
@@ -2550,8 +2560,65 @@ for (const transport of ['wails', 'web'] as const) {
     await expect.poll(() => player.evaluate(el => (el as HTMLAudioElement).currentTime)).toBeGreaterThan(0)
     await dialog.locator('.ant-modal-close').click()
     await expect(player).toHaveCount(0)
-    await expect.poll(() => audio!.evaluate(el => (el as HTMLAudioElement).paused)).toBe(true)
+    expect(await audio!.evaluate(el => (el as HTMLAudioElement).paused && !el.hasAttribute('src'))).toBe(true)
+    expect(await audio!.evaluate(async el => {
+      const audio = el as HTMLAudioElement
+      const position = audio.currentTime
+      await new Promise(resolve => setTimeout(resolve, 220))
+      return audio.paused && audio.currentTime === position && audio.readyState === HTMLMediaElement.HAVE_NOTHING
+    })).toBe(true)
     expect(errors).toEqual([])
+  })
+
+  test(`filesystem video releases its source on escape and mask close (${transport})`, async ({ page }) => {
+    await openApp(page, { width: 1440, height: 900 }, transport)
+    await page.evaluate(async () => {
+      const canvas = document.createElement('canvas')
+      canvas.width = 160; canvas.height = 90
+      const ctx = canvas.getContext('2d')!
+      const stream = canvas.captureStream(15)
+      const recorder = new MediaRecorder(stream, { mimeType: 'video/webm' })
+      const chunks: Blob[] = []
+      recorder.ondataavailable = e => chunks.push(e.data)
+      const finished = new Promise<void>(resolve => { recorder.onstop = () => resolve() })
+      recorder.start()
+      for (let i = 0; i < 12; i++) {
+        ctx.fillRect(10 * i, 10, 10, 10)
+        await new Promise(resolve => setTimeout(resolve, 80))
+      }
+      recorder.stop()
+      await finished
+      stream.getTracks().forEach(track => track.stop())
+      const clip = new Blob(chunks, { type: 'video/webm' })
+      const streamUrl = URL.createObjectURL(clip)
+      const path = '/workspace/sample.webm'
+      window.__e2eHandlers.FileSystemList = async () => ({ path: '/workspace', parent: '/', dirs: [], files: [], entries: [
+        { name: 'sample.webm', path, isDir: false, isSymlink: false, editable: false, size: clip.size, modTime: Date.now() },
+      ] })
+      window.__e2eHandlers.OpenMediaPreview = async () => ({ path, streamUrl, mimeType: 'video/webm', size: clip.size })
+    })
+    await page.getByRole('button', { name: '文件', exact: true }).click()
+    for (const close of ['escape', 'mask']) {
+      await page.getByText('sample.webm', { exact: true }).first().dblclick()
+      const video = page.locator('.filesystem-preview video')
+      await expect(video).toBeVisible()
+      const old = await video.elementHandle()
+      await video.evaluate(el => { const v = el as HTMLVideoElement; v.loop = true; return v.play() })
+      await expect.poll(() => video.evaluate(el => (el as HTMLVideoElement).currentTime)).toBeGreaterThan(0)
+      if (close === 'escape') {
+        await video.focus()
+        await page.keyboard.press('Escape')
+      }
+      else await page.locator('.ant-modal-wrap:visible').click({ position: { x: 8, y: 12 } })
+      await expect(video, `close using ${close}`).toHaveCount(0)
+      expect(await old!.evaluate(el => (el as HTMLVideoElement).paused && !el.hasAttribute('src'))).toBe(true)
+      expect(await old!.evaluate(async el => {
+        const video = el as HTMLVideoElement
+        const position = video.currentTime
+        await new Promise(resolve => setTimeout(resolve, 220))
+        return video.paused && video.currentTime === position && video.readyState === HTMLMediaElement.HAVE_NOTHING
+      })).toBe(true)
+    }
   })
 
   test(`attachment preview retries a failed read and downloads the original (${transport})`, async ({ page }) => {
@@ -2581,13 +2648,16 @@ for (const transport of ['wails', 'web'] as const) {
     await dialog.getByRole('button', { name: /重\s*试/ }).click()
     await expect(dialog.locator('.preview-code-text')).toHaveText(['line one', 'line two'])
     if (transport === 'web') {
+      await serveWebDownloads(page, { attachment: { name: 'notes.txt', body: 'line one\nline two\n' } })
       const [file] = await Promise.all([page.waitForEvent('download'), download.click()])
       expect(file.suggestedFilename()).toBe('notes.txt')
       const stream = await file.createReadStream()
       let contents = ''
       for await (const chunk of stream) contents += chunk
       expect(contents).toBe('line one\nline two\n')
-      expect(await page.evaluate(() => window.__e2eCalls.filter(c => /Download/.test(c.method)))).toEqual([])
+      expect(await page.evaluate(() => window.__e2eCalls.filter(c => /Download/.test(c.method)))).toEqual([
+        { method: 'PrepareWebDownload', args: [{ scope: 'attachment', name: 'notes.txt', paths: ['attachments/123.bin'] }] },
+      ])
     } else {
       await download.click()
       const picker = page.getByRole('dialog', { name: '选择下载目录' })
@@ -3471,6 +3541,72 @@ for (const transport of ['wails', 'web'] as const) {
   })
 }
 
+test('file page downloads the selected original, preview and multiple entries via the same ticket endpoint', async ({ page }) => {
+  await openApp(page, { width: 1440, height: 960 }, 'web')
+  const files = { filesystem: { name: 'README.md', body: 'original file, not preview text' } }
+  await serveWebDownloads(page, files)
+  await page.getByRole('button', { name: '文件', exact: true }).click()
+  const row = page.locator('tr[data-row-key="/workspace/README.md"]')
+  const folder = page.locator('tr[data-row-key="/workspace/src"]')
+  const toolbar = page.locator('.filesystem-toolbar')
+  const menu = page.locator('.filesystem-context-menu')
+  const download = async (button: Locator) => {
+    const [file] = await Promise.all([page.waitForEvent('download'), button.click()])
+    expect(new URL(file.url()).pathname).toMatch(/^\/api\/download\/[a-f0-9]{64}$/)
+    expect(file.suggestedFilename()).toBe(files.filesystem.name)
+    const chunks: Buffer[] = []
+    for await (const chunk of await file.createReadStream()) chunks.push(Buffer.from(chunk))
+    expect(Buffer.concat(chunks).toString()).toBe(files.filesystem.body)
+  }
+  await folder.click()
+  await row.click({ button: 'right' })
+  await expect(row.getByRole('checkbox')).toBeChecked()
+  await expect(folder.getByRole('checkbox')).not.toBeChecked()
+  await download(menu.getByRole('button', { name: /下载$/ }))
+  const single = toolbar.getByRole('button', { name: /下载$/ })
+  await expect(single).not.toContainText('压缩')
+  await download(single)
+  await row.dblclick()
+  const preview = page.locator('.filesystem-preview-modal')
+  await download(preview.getByRole('button', { name: /下载$/ }))
+  await preview.locator('.ant-modal-close').click()
+  await expect(preview).toBeHidden()
+  files.filesystem = { name: 'selected-items.zip', body: 'archive fixture' }
+  await folder.click({ modifiers: ['ControlOrMeta'] })
+  await expect(toolbar.getByRole('button', { name: '压缩下载' })).toBeEnabled()
+  await row.getByRole('button', { name: 'README.md 的操作' }).click()
+  await download(menu.getByRole('button', { name: '压缩并下载所选项目' }))
+  expect(await page.evaluate(() => window.__e2eCalls.filter(c => /Download/.test(c.method)))).toEqual([
+    ...Array(3).fill({ method: 'PrepareWebDownload', args: [{ scope: 'filesystem', paths: ['/workspace/README.md'] }] }),
+    { method: 'PrepareWebDownload', args: [{ scope: 'filesystem', paths: ['/workspace/README.md', '/workspace/src'] }] },
+  ])
+})
+
+test('web cancels download preparation before the browser takes over', async ({ page }) => {
+  await openApp(page, { width: 1440, height: 960 }, 'web')
+  await page.evaluate(() => {
+    const network = window.fetch
+    window.fetch = async (input, init) => {
+      if (input !== '/api/download') return network(input, init)
+      return new Promise<Response>((_, reject) => init?.signal?.addEventListener('abort', () => {
+        document.body.dataset.preparation = 'cancelled'
+        reject(new DOMException('cancelled', 'AbortError'))
+      }))
+    }
+  })
+  const downloads: string[] = []
+  page.on('download', file => downloads.push(file.url()))
+  await page.getByRole('button', { name: '文件', exact: true }).click()
+  await page.locator('tr[data-row-key="/workspace/src"]').click()
+  await page.getByRole('button', { name: '压缩下载' }).click()
+  const cancel = page.getByRole('button', { name: '取消下载' })
+  await cancel.click()
+  await expect(page.locator('body')).toHaveAttribute('data-preparation', 'cancelled')
+  await expect(cancel).toBeHidden()
+  await expect(page.getByText(/下载失败|已发起下载/)).toHaveCount(0)
+  expect(downloads).toEqual([])
+})
+
 for (const transport of ['wails', 'web'] as const) {
   test(`file downloads follow the desktop directory picker or browser (${transport})`, async ({ page }) => {
     const errors: string[] = []
@@ -3485,14 +3621,16 @@ for (const transport of ['wails', 'web'] as const) {
       api.ResolveDownloadConflict = async () => {}
       api.SaveWorkspaceDownload = async (_id, _paths, directory) => ({ path: `${directory}/selected-items.zip` })
       api.SavePreviewDownload = async (_id, path, directory) => ({ path: `${directory}/${path}` })
-      api.FileSystemDownload = async () => ({ name: 'src.zip', mimeType: 'application/zip', data: btoa('fixture') })
-      api.DownloadWorkspace = async () => ({ name: 'README.md', mimeType: 'text/plain', data: btoa('original workspace file') })
-      api.DownloadPreviewWorkspace = async () => ({ name: 'README.md', mimeType: 'text/plain', data: btoa('original Markdown resource') })
       const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/lNUAAAAASUVORK5CYII='
       api.ReadWorkspaceBinary = async (_session, path) => ({ path, dataUrl: `data:image/png;base64,${png}`, mimeType: 'image/png', size: 68, truncated: false })
       api.WorkspacePathInfo = async () => ({ exists: true, isDir: false, size: 68 })
     })
 
+    if (transport === 'web') await serveWebDownloads(page, {
+      filesystem: { name: 'src.zip', body: 'fixture' },
+      workspace: { name: 'selected-items.zip', body: 'workspace archive' },
+      preview: { name: 'README.md', body: 'original Markdown resource' },
+    })
     const singleDownload = /(?:^|\s)下载$/
     const picker = page.getByRole('dialog', { name: '选择下载目录' })
     const calls = () => page.evaluate(() => window.__e2eCalls.filter(c => /Download/.test(c.method)))
@@ -3535,16 +3673,14 @@ for (const transport of ['wails', 'web'] as const) {
     await page.getByRole('button', { name: '对话', exact: true }).click()
     await page.locator('.chat-head-actions .composer-icon-btn').first().click()
     const readme = page.locator('.files-row').filter({ hasText: 'README.md' })
-    if (transport === 'wails') {
-      await readme.click()
-      await page.locator('.files-row').filter({ hasText: 'src' }).click({ modifiers: ['ControlOrMeta'] })
-    }
+    await readme.click()
+    await page.locator('.files-row').filter({ hasText: 'src' }).click({ modifiers: ['ControlOrMeta'] })
     await readme.click({ button: 'right' })
-    const sessionBytes = await download(page.getByRole('menuitem', { name: transport === 'wails' ? /压缩并下载 2 项$/ : singleDownload }), 'README.md')
+    const sessionBytes = await download(page.getByRole('menuitem', { name: /下载 2 项$/ }), 'selected-items.zip')
     if (transport === 'wails') {
       await save()
       await expect(picker).toBeHidden()
-    } else expect(sessionBytes).toBe('original workspace file')
+    } else expect(sessionBytes).toBe('workspace archive')
     await page.locator('.ant-drawer-close').click()
     await page.evaluate(() => {
       const turn = { sessionId: 'e2e-session', userSeq: 9 }
@@ -3586,10 +3722,10 @@ for (const transport of ['wails', 'web'] as const) {
       expect(fullFile).toBe('original Markdown resource')
       await expect(picker).toHaveCount(0)
       expect(await calls()).toEqual([
-        { method: 'FileSystemDownload', args: [['/workspace/src']] },
-        { method: 'DownloadWorkspace', args: ['e2e-session', 'README.md'] },
-        { method: 'DownloadPreviewWorkspace', args: ['e2e-session', 'README.md'] },
-        { method: 'DownloadPreviewWorkspace', args: ['e2e-session', 'README.md'] },
+        { method: 'PrepareWebDownload', args: [{ scope: 'filesystem', paths: ['/workspace/src'] }] },
+        { method: 'PrepareWebDownload', args: [{ scope: 'workspace', sessionId: 'e2e-session', paths: ['README.md', 'src'] }] },
+        { method: 'PrepareWebDownload', args: [{ scope: 'preview', sessionId: 'e2e-session', paths: ['README.md'] }] },
+        { method: 'PrepareWebDownload', args: [{ scope: 'preview', sessionId: 'e2e-session', paths: ['README.md'] }] },
       ])
     }
     expect(errors).toEqual([])

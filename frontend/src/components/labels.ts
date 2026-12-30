@@ -38,7 +38,7 @@ export const PROTOCOL_HINTS: Record<string, string> = {
   'deepseek-responses': '官方或兼容网关的 /responses（SSE）。第三方自定义模型 ID 可按 Flash 格式配置联网工具，请先确认网关支持',
   gemini: '原生 Gemini API（默认 v1beta），使用 API Key，不是 OpenAI 兼容端点',
   anthropic: '官方 Anthropic 端点，推理是「thinking 开关 + output_config.effort」',
-  'codex-cli': '使用本机 Codex 客户端，工具由 Lathe 审批和执行；需要支持隔离式动态工具的版本和模型',
+  'codex-cli': '使用本机 Codex 客户端，本地工具由 Lathe 审批和执行。原生联网搜索需在模型中声明并在会话中开启。',
   'claude-cli': '使用本机 Claude Code，工具通过专用 MCP 交给 Lathe；客户端会补充系统指令',
 }
 
@@ -65,7 +65,7 @@ export const REASONING_HINTS: Record<string, string> = {
   high: '充分推理，适合复杂重构与多步排查',
   xhigh: '比高更高的推理预算，仅部分模型支持',
   max: '最高推理预算，仅部分模型支持，耗时与费用最高',
-  persistent: '实验功能，仅限支持的 Responses 模型。客户端提供读时和等待工具，使用 24 小时滚动预算，满 12 小时后在下次请求前自动刷新。可在「会话状态」手动刷新或停止推理。可能增加费用。',
+  persistent: '仅限支持的 Responses 和 Codex CLI 模型。可读时和等待，使用 24 小时滚动预算，满 12 小时后在下次请求前自动刷新。可在「会话状态」手动刷新或停止推理。可能增加费用。',
 }
 
 /**

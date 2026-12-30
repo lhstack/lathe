@@ -12,15 +12,8 @@ import (
 )
 
 func TestCLIProviderBoundary(t *testing.T) {
-	dir := t.TempDir()
-	db, err := store.Open(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	a := NewApp(&config.Config{DataDir: dir}, db)
-	a.ctx = t.Context()
-	for _, method := range []string{"InstallCLI", "CLIStatus"} {
+	a, db := newTestApp(t)
+	for _, method := range []string{"InstallCLI", "CLIStatus", "CLIToolchain", "InstallCLITool", "ListCLIModels", "CodexAudioSupported", "RefreshCLILocal"} {
 		if _, ok := reflect.TypeOf(a).MethodByName(method); ok != config.DesktopCLI {
 			t.Fatalf("unexpected RPC surface: %s", method)
 		}
@@ -39,6 +32,9 @@ func TestCLIProviderBoundary(t *testing.T) {
 			}
 			if _, err := a.TestProvider(protocol); err == nil {
 				t.Fatal("CLI test available on Web")
+			}
+			if _, err := a.SyncModels(protocol, []string{"fixture"}); err == nil {
+				t.Fatal("CLI import available on Web")
 			}
 			stored, err := db.GetProvider(a.ctx, protocol)
 			if err != nil {
@@ -93,6 +89,51 @@ func TestCLIProviderBoundary(t *testing.T) {
 		}
 		if stored, err := db.GetProvider(a.ctx, p.ID); err != nil || stored.APIKey != "" || stored.BaseURL != "" || stored.Responses.CLIAuth != "local" {
 			t.Fatal("local mode retained credentials", err)
+		}
+	}
+}
+
+func TestCLIImportUsesRestrictedPresets(t *testing.T) {
+	if !config.DesktopCLI {
+		t.Skip("desktop import only")
+	}
+	a, db := newTestApp(t)
+	for _, protocol := range []string{config.ProtocolCodexCLI, config.ProtocolClaudeCLI} {
+		p, err := a.CreateProvider(protocol, "", "", "", protocol)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.SyncModels(p.ID, []string{"ok", "bad id"}); err == nil {
+			t.Fatal("invalid model accepted")
+		}
+		if rows, err := db.ListModels(a.ctx, p.ID); err != nil || len(rows) != 0 {
+			t.Fatal("partial import", err)
+		}
+		const id = "GW/GPT-6.3-ASTRA-20261221"
+		if _, err := a.CreateModel(p.ID, "existing", "keep", 90000, 0, nil); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.SyncModels(p.ID, []string{id, "other", id, "existing"}); err != nil {
+			t.Fatal(err)
+		}
+		rows, err := db.ListModels(a.ctx, p.ID)
+		if err != nil || len(rows) != 3 {
+			t.Fatal(rows, err)
+		}
+		for _, m := range rows {
+			if m.Name == "existing" {
+				if m.Label != "keep" || m.ContextWindow != 90000 {
+					t.Fatal("overwrote existing model")
+				}
+				continue
+			}
+			want := map[string]string{id: "text,image", "other": "text"}
+			if protocol == config.ProtocolCodexCLI {
+				want[id] = "text,image,audio"
+			}
+			if m.Capabilities != want[m.Name] || m.MaxOutputTokens != 0 || m.NativeTools != "" {
+				t.Fatalf("unexpected CLI model: %+v", m)
+			}
 		}
 	}
 }

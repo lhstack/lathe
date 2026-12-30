@@ -87,6 +87,7 @@ export function humanizeError(err: unknown, fallback = '操作失败'): string {
 
   const text = flatten(stripPrefix(raw))
   if (!text) return fallback
+  if (text === '等待 ChatGPT 授权超时，请重试') return text
 
   // 优先保留后端给出的实际压缩时限，避免被通用超时提示覆盖。
   const summaryTimeout = text.match(/压缩摘要超时（\d+ 分钟），已保留原始历史/)

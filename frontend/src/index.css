@@ -4844,6 +4844,59 @@ button.dir-picker-crumb:hover {
   color: var(--text-muted);
 }
 
+.cli-settings { container-type: inline-size; }
+
+.cli-toolbar,
+.cli-tool-picker,
+.cli-checks {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.cli-toolbar { flex-wrap: wrap; justify-content: flex-end; }
+.cli-tool-picker { flex: 1 1 174px; min-width: 0; }
+.cli-tool-picker .ant-select { flex: 1; min-width: 0; }
+
+.cli-settings .cli-action {
+  flex: none;
+  gap: 6px;
+  padding-inline: 10px;
+  transition-property: color, background-color, border-color, box-shadow;
+}
+
+.cli-tool-option {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.cli-tool-version {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+}
+
+.cli-client {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+/* 桌面双栏也可能很窄，按 CLI 卡片的内容宽度折叠按钮文字。 */
+@container (max-width: 500px) {
+  .cli-settings .cli-action-label { display: none; }
+  .cli-settings .cli-action { width: 36px; height: 36px; padding-inline: 0; }
+  .cli-tool-picker .ant-select { height: 36px; }
+}
+
 .settings-model-actions {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
@@ -6271,7 +6324,7 @@ code.detail-value {
   .providers-page .provider-touch-menu { width: 42px; height: 42px; font-size: 20px; }
   .provider-row-body { padding: 8px 9px 10px; }
   .provider-models-head { gap: 6px; align-items: center; justify-content: space-between; }
-  .provider-model-add-actions { gap: 5px; align-items: center; flex-wrap: nowrap; }
+  .provider-model-add-actions { gap: 5px; align-items: center; }
   .provider-model-add-actions .ant-btn, .model-table .model-selection-bar .model-batch-delete {
     min-height: 30px; height: 30px; width: auto; padding-inline: 8px; font-size: 12px; gap: 4px; border-radius: 7px;
   }

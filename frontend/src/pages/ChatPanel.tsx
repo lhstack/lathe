@@ -351,7 +351,7 @@ export default function ChatPanel({
   const activeProvider = providers.find((item) => item.id === session.providerId)
   const activeModel = activeProvider?.models?.find((item) => item.id === session.modelId)
   // 运行时按主回合的真实模式展示，空闲时才读取下一轮选择（含模型默认值）。
-  const persistentMode = running ? Boolean(persistent) : activeProvider?.protocol === 'openai-responses'
+  const persistentMode = running ? Boolean(persistent) : (activeProvider?.protocol === 'openai-responses' || activeProvider?.protocol === 'codex-cli')
     && activeModel?.reasoningLevels.includes('persistent')
     && (session.reasoning || activeModel?.reasoning) === 'persistent'
   const availableTools = useMemo(() => {

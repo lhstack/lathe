@@ -123,7 +123,7 @@ func (o *attemptObserver) add(msg *schema.Message) {
 		u.Cached = max(u.Cached, v.PromptTokenDetails.CachedTokens)
 		u.CacheWrite = max(u.CacheWrite, v.PromptTokenDetails.CacheWriteTokens)
 	}
-	if extra, ok := msg.Extra[responseUsageKey].(responseUsage); ok {
+	if extra, ok := messageUsage(msg); ok {
 		u.CachedReported = u.CachedReported || extra.cachedReported
 		if extra.counters.CacheWriteTokens != nil {
 			u.WriteReported = true

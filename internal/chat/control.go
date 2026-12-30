@@ -12,6 +12,7 @@ import (
 	"github.com/cloudwego/eino/schema"
 
 	"lathe/internal/agent"
+	"lathe/internal/cli"
 	"lathe/internal/config"
 	"lathe/internal/provider"
 )
@@ -75,7 +76,7 @@ func (s *Service) controlChat(ctx context.Context, in ControlRequest, bash *cont
 	if config.IsCLI(creds.Protocol) && (in.Audio != nil || len(in.Files) != 0) {
 		return ControlReply{}, errors.New("CLI 无法保证主控附件或录音仅上传一次，请移除附件、使用本机听写或切换到 HTTP 模型")
 	}
-	if err := s.validateModelReasoning(ctx, creds.Protocol, current.Name, creds.Reasoning); err != nil {
+	if err := s.validateModelReasoning(ctx, creds.Protocol, current, creds.Reasoning); err != nil {
 		return ControlReply{}, err
 	}
 	if bash != nil {
@@ -224,6 +225,11 @@ func (turn *controlDispatch) dispatchControl(ctx context.Context, in ControlRequ
 			}
 			if turn.files != nil {
 				return ControlReply{}, errors.New("主控附件请求失败，未自动重试。请检查格式、模型能力及供应商设置")
+			}
+			var codex *cli.CodexError
+			if creds.Protocol == config.ProtocolCodexCLI && errors.As(err, &codex) {
+				// Only the CLI's allowlisted projection, never the outer error or raw frame.
+				return ControlReply{}, codex
 			}
 			return ControlReply{}, errors.New("主控请求失败，请检查网络、供应商凭据和模型的工具调用能力")
 		}

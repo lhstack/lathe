@@ -32,6 +32,18 @@ func (t *turn) claude(o Options, exe executable, dir string, req request) error 
 	if err := os.WriteFile(prompt, []byte(req.system+"\n"+t.catalog.instructions(mcpPrefix)), 0600); err != nil {
 		return errors.New("无法创建 Claude Code 临时指令")
 	}
+	p, err := t.claudeProcess(o, exe, dir, mcp.file, prompt)
+	if err != nil {
+		return err
+	}
+	defer p.close()
+	if _, err := t.claudeInit(p, o.Source == config.CLIAuthOfficial); err != nil {
+		return err
+	}
+	return t.claudeRequest(p, mcp, req)
+}
+
+func (t *turn) claudeProcess(o Options, exe executable, dir, mcpFile, prompt string) (*process, error) {
 	official := o.Source == config.CLIAuthOfficial
 	env := clientEnv(o.Protocol, official, dir)
 	// The client has its own retry loop, independent of provider.WithRetry.
@@ -44,8 +56,10 @@ func (t *turn) claude(o Options, exe executable, dir string, req request) error 
 	}
 	args := []string{"-p", "--output-format", "stream-json", "--input-format", "stream-json", "--include-partial-messages", "--verbose",
 		"--restricted", "--settings", restrictedSettings, "--tools", "", "--permission-mode", "dontAsk",
-		"--strict-mcp-config", "--mcp-config", mcp.file, "--disable-slash-commands", "--setting-sources", "",
-		"--no-session-persistence", "--system-prompt-file", prompt, "--model", o.Model}
+		"--strict-mcp-config", "--mcp-config", mcpFile, "--disable-slash-commands", "--setting-sources", "", "--no-session-persistence"}
+	if prompt != "" {
+		args = append(args, "--system-prompt-file", prompt, "--model", o.Model)
+	}
 	if !official {
 		args = append(args, "--bare")
 	}
@@ -59,22 +73,18 @@ func (t *turn) claude(o Options, exe executable, dir string, req request) error 
 		}
 		args = append(args, "--allowedTools", strings.Join(names, ","))
 	}
-	p, err := start(t.ctx, exe.command(dir, env, args...))
-	if err != nil {
-		return err
-	}
-	defer p.close()
-	if err := t.claudeInit(p, official); err != nil {
-		return err
-	}
+	return start(t.ctx, exe.command(dir, env, args...))
+}
+
+func (t *turn) claudeRequest(p *process, mcp *mcpBridge, req request) error {
 	content := []fields{{"type": "text", "text": req.text}}
 	for _, img := range req.images {
 		content = append(content, img.claude())
 	}
-	if err = p.send(fields{"type": "user", "session_id": "", "parent_tool_use_id": nil, "message": fields{"role": "user", "content": content}}); err != nil {
+	if err := p.send(fields{"type": "user", "session_id": "", "parent_tool_use_id": nil, "message": fields{"role": "user", "content": content}}); err != nil {
 		return err
 	}
-	if err = p.in.Close(); err != nil {
+	if err := p.in.Close(); err != nil {
 		return errProcess
 	}
 	return t.claudeEvents(p, mcp)
@@ -82,22 +92,25 @@ func (t *turn) claude(o Options, exe executable, dir string, req request) error 
 
 // Check the live process as well as the separate auth status command. Do not
 // send any user content until the CLI has acknowledged its actual auth source.
-func (t *turn) claudeInit(p *process, official bool) error {
+func (t *turn) claudeInit(p *process, official bool) (gjson.Result, error) {
 	info, err := t.claudeControl(p, "initialize")
 	if err != nil {
-		return err
+		return gjson.Result{}, err
 	}
 	if info.Get("current_permission_mode").String() != "dontAsk" {
-		return errIsolation
+		return gjson.Result{}, errIsolation
 	}
 	if err := checkClaudeAccount(info.Get("account"), official); err != nil {
-		return err
+		return gjson.Result{}, err
 	}
 	settings, err := t.claudeControl(p, "get_settings")
 	if err != nil {
-		return err
+		return gjson.Result{}, err
 	}
-	return checkClaudeSettings(settings.Get("effective"))
+	if err := checkClaudeSettings(settings.Get("effective")); err != nil {
+		return gjson.Result{}, err
+	}
+	return info.Get("models"), nil
 }
 
 func checkClaudeAccount(account gjson.Result, official bool) error {
@@ -199,6 +212,7 @@ func (c catalog) validateInit(m gjson.Result) error {
 func (t *turn) claudeEvents(p *process, mcp *mcpBridge) error {
 	ready, hasText := false, false
 	pending := map[string]string{}
+	var usage claudeUsage
 	for {
 		// Tool/approval waits are governed by the host context, not a network timer.
 		frame, err := p.next(t.ctx, 24*time.Hour)
@@ -228,6 +242,9 @@ func (t *turn) claudeEvents(p *process, mcp *mcpBridge) error {
 				return errIsolation
 			}
 			v := m.Get("event")
+			if u := usage.stream(v); u != nil {
+				t.emit(event{usage: u})
+			}
 			switch v.Get("type").String() {
 			case "content_block_start":
 				if v.Get("content_block.type").String() == "tool_use" {
@@ -277,6 +294,9 @@ func (t *turn) claudeEvents(p *process, mcp *mcpBridge) error {
 				delete(pending, id)
 			}
 		case "result":
+			if u := usage.result(m.Get("usage")); ready && u != nil {
+				t.emit(event{usage: u})
+			}
 			if m.Get("subtype").String() != "success" || m.Get("is_error").Bool() || len(m.Get("permission_denials").Array()) > 0 {
 				return errors.New("Claude Code 请求失败或未获工具许可，请检查客户端授权、模型和 MCP 设置")
 			}
@@ -286,14 +306,6 @@ func (t *turn) claudeEvents(p *process, mcp *mcpBridge) error {
 			if !hasText {
 				t.emitText(m.Get("result").String(), false)
 			}
-			u := m.Get("usage")
-			usage := reportedUsage(u.Get("input_tokens"), u.Get("output_tokens"), gjson.Result{})
-			if usage != nil {
-				cached := int(u.Get("cache_creation_input_tokens").Int() + u.Get("cache_read_input_tokens").Int())
-				usage.PromptTokens += cached
-				usage.TotalTokens += cached
-			}
-			t.finish(usage)
 			return nil
 		case "control_request":
 			return errIsolation

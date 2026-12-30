@@ -83,6 +83,7 @@ interface StoredModel {
 export interface ProviderModel extends StoredModel {
   /** 供应商视图按模型预设和协议计算的可选档位；空数组表示只可跟随默认。 */
   reasoningLevels: string[]
+  codexAudio?: boolean
   supportedNativeTools?: NativeTool[]
 }
 
@@ -127,6 +128,19 @@ export interface AttachmentInput {
 
 export type CLIProtocol = 'codex-cli' | 'claude-cli'
 export type CLIManager = 'npm' | 'pnpm' | 'bun'
+export type CLITool = CLIManager | 'node'
+export interface CLIToolStatus {
+  name: CLITool
+  version: string
+  problem?: string
+  method?: string
+  plan?: string
+}
+export interface CLIToolchain {
+  shellId: string
+  shell: string
+  tools: CLIToolStatus[]
+}
 export type CLIAction = 'install' | 'update'
 export interface CLIStatus {
   protocol: CLIProtocol
@@ -757,7 +771,10 @@ declare global {
           // 供应商与模型
           ListProviders(): Promise<ProviderView[] | null>
           CLIStatus(refresh: boolean): Promise<CLIStatus[]>
-          InstallCLI(protocol: CLIProtocol, manager: CLIManager, action: CLIAction): Promise<CLIStatus[]>
+          CLIToolchain(): Promise<CLIToolchain>
+          RefreshCLILocal(): Promise<void>
+          InstallCLITool(name: CLITool, method: string, shellId: string): Promise<CLIToolchain>
+          InstallCLI(protocol: CLIProtocol, manager: CLIManager, action: CLIAction, shellId: string): Promise<CLIStatus[]>
           CreateProvider(
             name: string,
             baseURL: string,
@@ -777,6 +794,10 @@ declare global {
           DeleteProvider(providerId: string): Promise<void>
           ClearProviderKey(providerId: string): Promise<void>
           TestProvider(providerId: string): Promise<string[] | null>
+          LoginCodex(attempt: string): Promise<void>
+          CancelCodexLogin(attempt: string): Promise<void>
+          ListCLIModels(providerId: string): Promise<string[]>
+          CodexAudioSupported(providerId: string, names: string[]): Promise<boolean>
           SyncModels(providerId: string, modelNames: string[]): Promise<StoredModel[] | null>
           NativeToolRules(): Promise<NativeToolRule[]>
           ListModelCapabilityPresets(): Promise<ModelCapabilityPreset[] | null>
@@ -1162,9 +1183,21 @@ export const backend = {
     if (isWeb) throw new Error('CLI 仅在桌面端可用')
     return app().CLIStatus(refresh)
   },
-  installCLI: async (protocol: CLIProtocol, manager: CLIManager, action: CLIAction) => {
+  cliToolchain: async () => {
     if (isWeb) throw new Error('CLI 仅在桌面端可用')
-    return app().InstallCLI(protocol, manager, action)
+    return app().CLIToolchain()
+  },
+  refreshCLILocal: async () => {
+    if (isWeb) throw new Error('CLI 仅在桌面端可用')
+    return app().RefreshCLILocal()
+  },
+  installCLITool: async (name: CLITool, method: string, shellId: string) => {
+    if (isWeb) throw new Error('CLI 仅在桌面端可用')
+    return app().InstallCLITool(name, method, shellId)
+  },
+  installCLI: async (protocol: CLIProtocol, manager: CLIManager, action: CLIAction, shellId: string) => {
+    if (isWeb) throw new Error('CLI 仅在桌面端可用')
+    return app().InstallCLI(protocol, manager, action, shellId)
   },
   // 系统指令适用于所有协议。仅未提交选项的操作（如单独换密钥）使用旧接口。
   createProvider: (name: string, baseURL: string, apiKey: string, modelName: string, protocol: string, options?: ResponsesOptions) =>
@@ -1178,6 +1211,22 @@ export const backend = {
   deleteProvider: (providerId: string) => app().DeleteProvider(providerId),
   clearProviderKey: (providerId: string) => app().ClearProviderKey(providerId),
   testProvider: async (providerId: string) => (await app().TestProvider(providerId)) ?? [],
+  loginCodex: async (attempt: string) => {
+    if (isWeb) throw new Error('CLI 仅在桌面端可用')
+    return app().LoginCodex(attempt)
+  },
+  cancelCodexLogin: async (attempt: string) => {
+    if (isWeb) throw new Error('CLI 仅在桌面端可用')
+    return app().CancelCodexLogin(attempt)
+  },
+  listCLIModels: async (providerId: string) => {
+    if (isWeb) throw new Error('CLI 仅在桌面端可用')
+    return app().ListCLIModels(providerId)
+  },
+  codexAudioSupported: async (providerId: string, names: string[]) => {
+    if (isWeb) throw new Error('CLI 仅在桌面端可用')
+    return app().CodexAudioSupported(providerId, names)
+  },
   syncModels: async (providerId: string, modelNames: string[]) =>
     (await app().SyncModels(providerId, modelNames)) ?? [],
   nativeToolRules: async () => (await app().NativeToolRules()) ?? [],

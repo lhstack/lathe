@@ -7,10 +7,11 @@
 import { useState } from 'react'
 import { Checkbox, Space, Typography } from 'antd'
 import type { NativeTool } from '../api/backend'
-import { CAPABILITY_HINTS, CAPABILITY_LABELS } from './labels'
+import { CAPABILITY_HINTS, CAPABILITY_LABELS, isCLI } from './labels'
 
 interface Props {
-  cli?: boolean
+  protocol: string
+  codexAudio?: boolean
   value: string[]
   tools: NativeTool[]
   onChange: (next: string[]) => void
@@ -19,7 +20,11 @@ interface Props {
 const OPTIONS = ['image', 'video', 'audio'] as const
 
 /** 能力选择器：文本常开，其余可选。 */
-export default function CapabilityPicker({ value, tools, onChange, cli }: Props) {
+export default function CapabilityPicker({ value, tools, onChange, protocol, codexAudio }: Props) {
+  const cli = isCLI(protocol)
+  const codex = protocol === 'codex-cli'
+  const staleAudio = codex && !codexAudio && value.includes('audio')
+  const native = cli ? tools.filter(name => codex && name === 'web_search') : tools
   const toggle = (name: string, checked: boolean) => {
     if (checked) {
       onChange([...value, name])
@@ -46,10 +51,12 @@ export default function CapabilityPicker({ value, tools, onChange, cli }: Props)
       <Checkbox checked disabled>
         {CAPABILITY_LABELS.text}
       </Checkbox>
-      {OPTIONS.filter(name => !cli || name === 'image').map(option)}
-      {cli && <Typography.Text type="secondary">仅普通会话可读取图片，客户端可能在后续请求中重复发送。主控不接收私密附件或录音。</Typography.Text>}
-      {tools.length > 0 && <Typography.Text style={{ fontSize: 12.5 }}>供应商原生工具</Typography.Text>}
-      {tools.map(option)}
+      {OPTIONS.filter(name => !cli || name === 'image' || (codex && name === 'audio' && (codexAudio || staleAudio))).map(option)}
+      {staleAudio && <Typography.Text type="warning">已保存的音频声明与当前能力不符。请刷新模型列表，或取消勾选音频后保存。</Typography.Text>}
+      {cli && <Typography.Text type="secondary">仅普通会话可读取图片{codexAudio && '和音频'}，客户端可能在后续请求中重复发送。主控不接收私密附件或录音。</Typography.Text>}
+      {native.length > 0 && <Typography.Text style={{ fontSize: 12.5 }}>供应商原生工具</Typography.Text>}
+      {native.map(option)}
+      {codex && native.length > 0 && <Typography.Text type="secondary">使用 Codex 原生搜索。若客户端无法确认本地工具隔离，将在发送前停止，请关闭会话搜索后重试。</Typography.Text>}
     </Space>
   )
 }
@@ -62,20 +69,19 @@ export default function CapabilityPicker({ value, tools, onChange, cli }: Props)
  * 这里让选择器自己持有勾选状态，只把结果回传给调用方用于提交。
  */
 export function CapabilityField({
-  cli,
+  protocol,
+  codexAudio,
   initialValue,
   tools,
   onChange,
-}: {
-  cli?: boolean
+}: Omit<Props, 'value'> & {
   initialValue: string[]
-  tools: NativeTool[]
-  onChange: (next: string[]) => void
 }) {
   const [value, setValue] = useState<string[]>(initialValue)
   return (
     <CapabilityPicker
-      cli={cli}
+      protocol={protocol}
+      codexAudio={codexAudio}
       tools={tools}
       value={value}
       onChange={(next) => {

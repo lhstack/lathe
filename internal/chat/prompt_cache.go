@@ -38,8 +38,14 @@ func (s *Service) resolveTurnModel(ctx context.Context, session store.Session, r
 	if err != nil {
 		return nil, err
 	}
-	if err := s.validateModelReasoning(ctx, creds.Protocol, selected.Name, creds.Reasoning); err != nil {
+	if err := s.validateModelReasoning(ctx, creds.Protocol, selected, creds.Reasoning); err != nil {
 		return nil, err
+	}
+	if creds.Protocol == config.ProtocolCodexCLI && config.HasCapability(selected.Capabilities, config.CapabilityAudio) {
+		p := store.Provider{ID: selected.ProviderID, Protocol: creds.Protocol, Responses: creds.Responses}
+		if err := s.validateCodexAudio(ctx, p, selected.Name); err != nil {
+			return nil, err
+		}
 	}
 	if err := s.validateTurnTools(ctx, config.NativeToolsFor(creds.Protocol, creds.BaseURL), selected, tools); err != nil {
 		return nil, err
@@ -49,7 +55,8 @@ func (s *Service) resolveTurnModel(ctx context.Context, session store.Session, r
 }
 
 func usesClientClock(creds provider.Credentials) bool {
-	return creds.Protocol == config.ProtocolOpenAIResponses && creds.Reasoning == config.ReasoningPersistent && creds.ProviderName != provider.MockProviderName
+	return (creds.Protocol == config.ProtocolOpenAIResponses || creds.Protocol == config.ProtocolCodexCLI) &&
+		creds.Reasoning == config.ReasoningPersistent && creds.ProviderName != provider.MockProviderName
 }
 
 func (s *Service) initTurnModel(ctx context.Context, sessionID string, turn *turnModel) error {
@@ -70,6 +77,11 @@ func (s *Service) initTurnModel(ctx context.Context, sessionID string, turn *tur
 
 // newSessionModel 在绑定工具和重试之前确定缓存键。离线模型和其他协议不依赖设备文件。
 func (s *Service) newSessionModel(ctx context.Context, creds provider.Credentials, sessionID, purpose string) (model.ToolCallingChatModel, error) {
+	if purpose != "chat" && creds.Protocol == config.ProtocolCodexCLI {
+		creds.SetNativeTools(0)
+		// Independent calls keep their native effort, not the parent run's budget.
+		creds.Clock = nil
+	}
 	protocol := config.Protocol(creds.Protocol)
 	if strings.TrimSpace(creds.ProviderName) != provider.MockProviderName &&
 		(protocol == config.ProtocolOpenAIChat || protocol == config.ProtocolOpenAIResponses) {

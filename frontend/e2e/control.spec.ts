@@ -815,7 +815,7 @@ test('主控待办出错可重试，等待提交时禁止重复裁决，窄屏�
   await expect(home(page)).toBeVisible()
 })
 
-for (const transport of ['wails', 'web']) {
+for (const transport of ['wails', 'web', 'wails&codex']) {
   test(`${transport} 主控模型胶囊仅含模型与推理，独立持久化、真实传参和停止`, async ({ page }) => {
     await open(page, `persistent&transport=${transport}`)
     const trigger = page.locator('.cc-model')

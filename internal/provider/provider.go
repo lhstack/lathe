@@ -160,8 +160,20 @@ func cliClient(cm model.ToolCallingChatModel) *cli.Model {
 }
 
 func (c Credentials) CLIOptions() cli.Options {
-	return cli.Options{Protocol: config.Protocol(c.Protocol), Source: c.Responses.CLIAuth,
-		Model: c.ModelName, Effort: strings.TrimSpace(c.Reasoning), BaseURL: c.BaseURL, APIKey: c.APIKey}
+	o := cli.Options{Protocol: config.Protocol(c.Protocol), Source: c.Responses.CLIAuth,
+		WebSearch: c.Protocol == config.ProtocolCodexCLI && c.WebSearch,
+		Model:     c.ModelName, Effort: strings.TrimSpace(c.Reasoning), BaseURL: c.BaseURL, APIKey: c.APIKey}
+	if o.Protocol == config.ProtocolCodexCLI && o.Effort == config.ReasoningPersistent && c.Clock != nil {
+		o.Clock = cliTurnClock{c.Clock}
+	}
+	return o
+}
+
+type cliTurnClock struct{ PersistentClock }
+
+func (c cliTurnClock) Deadline() (time.Time, error) {
+	budget, err := c.Begin()
+	return budget.Deadline, err
 }
 
 func newProtocolModel(ctx context.Context, creds Credentials) (model.ToolCallingChatModel, error) {
@@ -172,8 +184,8 @@ func newProtocolModel(ctx context.Context, creds Credentials) (model.ToolCalling
 		if creds.SingleUpload {
 			return nil, errors.New("CLI 无法保证附件仅上传一次，请移除附件或切换到 HTTP 模型")
 		}
-		if creds.WebSearch || creds.ReadURL || creds.OutputSchema != nil {
-			return nil, errors.New("CLI 隔离模式不支持原生联网工具或结构化输出，请切换到 HTTP 模型")
+		if (creds.WebSearch && creds.Protocol != config.ProtocolCodexCLI) || creds.ReadURL || creds.OutputSchema != nil {
+			return nil, errors.New("当前 CLI 不支持所选原生工具或结构化输出，请检查模型设置")
 		}
 		if err := cli.ValidateModel(creds.ModelName, creds.MaxOutputTokens); err != nil {
 			return nil, err
@@ -368,7 +380,7 @@ func NewReasoningOption(level string) (*model.Option, error) {
 //   - anthropic：x-api-key + anthropic-version，GET {base}/v1/models。
 func ProbeModels(ctx context.Context, protocol, baseURL, apiKey string) ([]string, error) {
 	if config.IsCLI(protocol) {
-		return nil, errors.New("CLI 不使用 HTTP 模型列表，请检查客户端并手动添加模型")
+		return nil, errors.New("请在桌面端按 CLI 授权来源获取模型列表")
 	}
 	if strings.TrimSpace(apiKey) == "" {
 		return nil, errors.New("provider: api key is required to probe models")

@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test'
+import { serveWebDownloads } from './downloads'
 import type { GenerationModel, GenerationSelection, GenerationView } from '../src/api/backend'
 
 async function open(page: Page, mobile: boolean, viewport = { width: mobile ? 360 : 1360, height: 850 }) {
@@ -154,10 +155,12 @@ test('generated results: show persisted image outside folded tools, validate pat
   await expect(card.getByRole('img', { name: '生成图片' })).toBeVisible()
   await expect(page.locator('.tool-group-head')).toHaveAttribute('aria-expanded', 'false')
   await fits(page, '.gen-output')
-  await card.getByRole('button', { name: /下\s*载/ }).click()
-  const calls = await page.evaluate(() => window.__e2eCalls.filter(c => ['ReadWorkspaceBinary', 'DownloadWorkspace'].includes(c.method)))
-  expect(calls.some(c => c.method === 'DownloadWorkspace')).toBeTruthy()
-  expect(calls.every(c => c.args[1] === 'generated/01234567-aaaa-bbbb-cccc-0123456789ab-01.png')).toBeTruthy()
+  const path = 'generated/01234567-aaaa-bbbb-cccc-0123456789ab-01.png'
+  await serveWebDownloads(page, { workspace: { name: 'image.png', body: 'fixture' } })
+  await Promise.all([page.waitForEvent('download'), card.getByRole('button', { name: /下\s*载/ }).click()])
+  const calls = await page.evaluate(() => window.__e2eCalls.filter(c => ['ReadWorkspaceBinary', 'PrepareWebDownload'].includes(c.method)))
+  expect(calls.filter(c => c.method === 'ReadWorkspaceBinary').every(c => c.args[1] === path)).toBeTruthy()
+  expect(calls.find(c => c.method === 'PrepareWebDownload')?.args).toEqual([{ scope: 'workspace', sessionId: 'e2e-session', paths: [path] }])
 })
 
 for (const transport of ['wails', 'web']) {
@@ -358,8 +361,11 @@ test('SVG 历史预览只作为图片显示，可直接下载', async ({ page })
   await expect(page.locator('.ant-image-preview-img')).toHaveJSProperty('naturalWidth', 32)
   await expect(page.locator('.ant-image-preview-body svg')).toHaveCount(0)
   await page.locator('.ant-image-preview-close').click()
-  await card.getByRole('button', { name: /下\s*载/ }).click()
-  await expect.poll(() => page.evaluate(() => window.__e2eCalls.find(c => c.method === 'DownloadWorkspace')?.args[1])).toBe('.lathe/generated/images/01234567-aaaa-bbbb-cccc-0123456789ab-01.svg')
+  await serveWebDownloads(page, { workspace: { name: 'image.svg', body: '<svg/>' } })
+  await Promise.all([page.waitForEvent('download'), card.getByRole('button', { name: /下\s*载/ }).click()])
+  expect(await page.evaluate(() => window.__e2eCalls.find(c => c.method === 'PrepareWebDownload')?.args)).toEqual([
+    { scope: 'workspace', sessionId: 'e2e-session', paths: ['.lathe/generated/images/01234567-aaaa-bbbb-cccc-0123456789ab-01.svg'] },
+  ])
 })
 
 test('窗口缩放后保留生成预设编辑，删空预设可重新新增', async ({ page }) => {

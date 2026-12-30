@@ -168,7 +168,7 @@ func appendPolishFiles(ctx context.Context, msg *schema.Message, files []Attachm
 		}
 		limit := int64(2 << 20)
 		if kind != "" {
-			if !slices.Contains(caps, kind) {
+			if !slices.Contains(caps, kind) || (creds.Protocol == config.ProtocolCodexCLI && kind == config.CapabilityAudio) {
 				return fmt.Errorf("润色模型不支持附件「%s」的 %s 模态，请更换模型或移除附件", file.Name, kind)
 			}
 			limit = config.ModelMediaLimit(kind)

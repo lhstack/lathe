@@ -127,7 +127,8 @@ const ModelRow = memo(function ModelRow({ model, checked, choose, defaultOutputH
   )
 })
 
-export function RemoteModelModal({ providerName, models, busy, onCancel, onImport }: {
+export function RemoteModelModal({ providerName, models, cli, busy, onCancel, onImport }: {
+  cli: boolean
   providerName: string
   models: ModelChoice[]
   busy: boolean
@@ -156,7 +157,8 @@ export function RemoteModelModal({ providerName, models, busy, onCancel, onImpor
       onOk={() => onImport(selected.map((m) => m.name))}
     >
       <div className="remote-model-summary">
-        远端共返回 {models.length} 个模型。已在本地的模型不会重复导入。
+        {cli ? `共 ${models.length} 个候选模型。列表不代表当前账号有权使用全部模型。` : `远端共返回 ${models.length} 个模型。`}
+        已在本地的模型不会重复导入。
         匹配「模型能力库」的模型会自动填入预设参数。
       </div>
       <ModelSelectionBar selection={selection} remote disabled={busy} />

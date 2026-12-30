@@ -25,7 +25,7 @@ async function selectPersistent(page: Page) {
   await expect(page.locator('.model-trigger')).toContainText('持久化推理')
 }
 
-for (const [mode, width] of [['wails', 1440], ['web', 390]] as const) {
+for (const [mode, width] of [['wails', 1440], ['web', 390], ['wails&codex', 1440]] as const) {
   test(`${mode}: local budget follows the active run across refresh, local zero and stop`, async ({ page }, testInfo) => {
     const errors: string[] = []
     page.on('pageerror', e => errors.push(e.message))

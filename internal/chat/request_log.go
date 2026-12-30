@@ -14,6 +14,7 @@ import (
 	"github.com/openai/openai-go/v4/responses"
 
 	"lathe/internal/agent"
+	"lathe/internal/cli"
 	"lathe/internal/config"
 	"lathe/internal/provider"
 	"lathe/internal/reqlog"
@@ -64,6 +65,15 @@ func (s *Service) trackRequests(policy *provider.RetryPolicy, entry *requestTrac
 		entry.Attempt = attempt
 		s.recorder.Write(entry.Entry)
 		s.logRequestDiagnostic(entry.Entry, "model", "request", "started", nil, 0)
+	}
+	if creds.Protocol == config.ProtocolCodexCLI {
+		policy.OnCodexRetry = func(err error) {
+			// Same host attempt and request ID. The client owns the retry schedule.
+			retry := *entry
+			retry.Phase = "retry"
+			s.recorder.Write(retry.withError(err))
+			s.logRequestDiagnostic(retry.Entry, "model", "retry", "scheduled", err, 0)
+		}
 	}
 	onRetry := policy.OnRetry
 	policy.OnRetry = func(attempt, max int, err error, delay time.Duration) {
@@ -128,6 +138,10 @@ func modelErrorHint(err error) string {
 	if errors.Is(err, provider.ErrResponsesReasoningDeadline) {
 		return "上游报告推理期限已到。客户端的 24 小时预算不能延长服务端限制，请发送新消息开始下一轮。"
 	}
+	var codex *cli.CodexError
+	if errors.As(err, &codex) {
+		return codex.Error()
+	}
 	switch responsesRejection(err) {
 	case "unsupported_clock_tool":
 		return "上游拒绝了 clock 工具。请核对接口是否支持命名空间函数，或手动选择其他推理档位。"
@@ -176,6 +190,16 @@ func requestErrorCode(err error) string {
 		return "reasoning_deadline_exceeded"
 	case errors.Is(err, io.ErrUnexpectedEOF):
 		return "unexpected_eof"
+	}
+	var codex *cli.CodexError
+	if errors.As(err, &codex) {
+		if codex.Status != 0 {
+			return fmt.Sprintf("http_%d", codex.Status)
+		}
+		if codex.Code != "" {
+			return codex.Code
+		}
+		return "codex_" + codex.Type
 	}
 	var event *provider.ResponsesEventError
 	if errors.As(err, &event) {

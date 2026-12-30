@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,8 +25,9 @@ import (
 // Model is scoped to a single Lathe run. Copies returned by WithTools share
 // the live client, not a global or provider-wide session.
 type Model struct {
-	state *run
-	tools []*schema.ToolInfo
+	state        *run
+	tools        []*schema.ToolInfo
+	onCodexRetry func(error)
 }
 
 type run struct {
@@ -46,14 +48,20 @@ type turn struct {
 	waiting  []*invocation
 	seen     map[string]bool
 	failed   sync.Map // tool ID -> struct{}; host outcomes, never inferred from tool text
-	usage    *schema.TokenUsage
+	usage    usageLedger
+	clock    TurnClock
+	onSearch func(CodexSearch)
+	deadline string
 }
 
 type event struct {
-	chunk *schema.Message
-	call  *invocation
-	err   error
-	final bool
+	chunk  *schema.Message
+	usage  *usageSnapshot
+	search *CodexSearch
+	call   *invocation
+	err    error
+	retry  *CodexError
+	final  bool
 }
 
 type invocation struct {
@@ -66,6 +74,7 @@ type result struct {
 	failed bool
 	text   string
 	images []image
+	audio  string
 }
 type image struct{ mime, data string }
 type request struct {
@@ -81,13 +90,14 @@ type function struct {
 type catalog struct {
 	specs []function
 	names map[string]string // wire name -> original name, never inferred from the prefix
+	audio bool              // Only the registered Codex read_audio function can supply audio.
 }
 
 var (
 	_        model.ToolCallingChatModel = (*Model)(nil)
 	wireName                            = regexp.MustCompile(`^[A-Za-z_][a-zA-Z_0-9-]{0,47}$`)
 	errPair                             = errors.New("CLI 工具调用与结果不匹配，已阻止重复执行")
-	errMedia                            = errors.New("CLI 桥接仅支持普通会话的图片，不支持原始音视频或一次性私密输入")
+	errMedia                            = errors.New("CLI 不支持此媒体输入；音频仅可由支持音频的 Codex 普通会话通过 read_audio 读取")
 )
 
 func New(ctx context.Context, o Options) (*Model, error) {
@@ -102,7 +112,14 @@ func New(ctx context.Context, o Options) (*Model, error) {
 }
 
 func (m *Model) WithTools(tools []*schema.ToolInfo) (model.ToolCallingChatModel, error) {
-	return &Model{state: m.state, tools: slices.Clone(tools)}, nil
+	return &Model{state: m.state, tools: slices.Clone(tools), onCodexRetry: m.onCodexRetry}, nil
+}
+
+// WithCodexRetry observes client reconnects only. It must never replay a turn.
+func (m *Model) WithCodexRetry(observe func(error)) *Model {
+	copy := *m
+	copy.onCodexRetry = observe
+	return &copy
 }
 
 // MarkToolFailed records a real host outcome. ADK returns ordinary tool text
@@ -170,6 +187,12 @@ func (m *Model) Stream(ctx context.Context, input []*schema.Message, opts ...mod
 		}
 		life, cancel := context.WithCancel(r.parent)
 		t = &turn{ctx: life, cancel: cancel, finished: make(chan struct{}), events: make(chan event, 32), catalog: cat, seen: map[string]bool{}}
+		if r.options.WebSearch && r.options.Protocol == config.ProtocolCodexCLI {
+			t.onSearch, _ = ctx.Value(searchObserverKey{}).(func(CodexSearch))
+		}
+		if r.options.Protocol == config.ProtocolCodexCLI && r.options.Effort == config.ReasoningPersistent {
+			t.clock = r.options.Clock
+		}
 		r.live = t
 		go t.drive(r.options, r.client, req)
 	}
@@ -178,7 +201,7 @@ func (m *Model) Stream(ctx context.Context, input []*schema.Message, opts ...mod
 	go func() {
 		defer writer.Close()
 		stop := context.AfterFunc(ctx, t.cancel)
-		pending, err := t.step(ctx, input, cat, writer)
+		pending, err := t.step(ctx, input, cat, writer, m.onCodexRetry)
 		stop()
 		if !pending || err != nil {
 			t.stop()
@@ -218,7 +241,7 @@ func (t *turn) drive(o Options, exe executable, req request) {
 		return
 	}
 	m := schema.AssistantMessage("", nil)
-	m.ResponseMeta = &schema.ResponseMeta{FinishReason: "stop", Usage: t.usage}
+	m.ResponseMeta = &schema.ResponseMeta{FinishReason: "stop"}
 	t.emit(event{chunk: m, final: true})
 }
 
@@ -245,7 +268,7 @@ func (t *turn) emit(e event) bool {
 
 // A client blocks while Lathe runs its tool. End only the current Eino stream,
 // not the client. On the next model step reply by ID, not result order.
-func (t *turn) step(ctx context.Context, input []*schema.Message, cat catalog, w *schema.StreamWriter[*schema.Message]) (bool, error) {
+func (t *turn) step(ctx context.Context, input []*schema.Message, cat catalog, w *schema.StreamWriter[*schema.Message], onCodexRetry func(error)) (bool, error) {
 	if len(t.waiting) > 0 {
 		if err := t.resume(input, cat); err != nil {
 			return false, err
@@ -253,32 +276,76 @@ func (t *turn) step(ctx context.Context, input []*schema.Message, cat catalog, w
 	}
 	var calls []schema.ToolCall
 	var batch <-chan time.Time
-	timer := time.NewTimer(5 * time.Minute)
-	defer timer.Stop()
+	// A rolling budget is guidance, not an inactivity timeout. Its parent
+	// context still cancels the process, including during a silent generation.
+	var timer *time.Timer
+	var timeout <-chan time.Time
+	if t.clock == nil {
+		timer = time.NewTimer(5 * time.Minute)
+		defer timer.Stop()
+		timeout = timer.C
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return false, ctx.Err()
 		case <-t.ctx.Done():
 			return false, t.ctx.Err()
-		case <-timer.C:
+		case <-timeout:
 			return false, errors.New("等待 CLI 输出超时")
 		case <-batch:
-			if w.Send(schema.AssistantMessage("", calls), nil) {
+			if t.clock != nil {
+				t.clock.Complete(true)
+			}
+			msg := schema.AssistantMessage("", calls)
+			t.usage.attach(msg)
+			if w.Send(msg, nil) {
 				return false, context.Canceled
 			}
 			return true, nil
 		case e := <-t.events:
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+			if err := t.ctx.Err(); err != nil {
+				return false, err
+			}
+			if e.retry != nil {
+				if onCodexRetry != nil {
+					onCodexRetry(e.retry)
+				}
+				continue
+			}
 			if e.err != nil {
+				msg := schema.AssistantMessage("", nil)
+				t.usage.attach(msg)
+				if msg.ResponseMeta != nil {
+					w.Send(msg, nil)
+				}
 				return false, e.err
 			}
-			timer.Reset(5 * time.Minute)
+			if timer != nil {
+				timer.Reset(5 * time.Minute)
+			}
+			if e.search != nil {
+				t.onSearch(*e.search)
+				continue
+			}
+			if e.usage != nil {
+				t.usage.current = *e.usage
+			}
+			if e.final && e.chunk != nil {
+				t.usage.attach(e.chunk)
+			}
 			if e.chunk != nil && w.Send(e.chunk, nil) {
 				return false, context.Canceled
 			}
 			if e.final {
 				if len(calls) > 0 {
 					return false, errPair
+				}
+				if t.clock != nil {
+					t.clock.Complete(false)
 				}
 				return false, nil
 			}
@@ -299,6 +366,27 @@ func (t *turn) step(ctx context.Context, input []*schema.Message, cat catalog, w
 }
 
 func object(raw json.RawMessage) bool { return len(raw) > 0 && raw[0] == '{' && json.Valid(raw) }
+
+// Codex supplies the current time itself. Send the deadline once, then only
+// changed deadlines with the next tool reply, never in stored messages.
+func (t *turn) beginBudget() (string, error) {
+	if t.clock == nil {
+		return "", nil
+	}
+	deadline, err := t.clock.Deadline()
+	if err != nil {
+		return "", fmt.Errorf("读取 Codex 本轮时间预算失败：%w", err)
+	}
+	if deadline.IsZero() {
+		return "", errors.New("Codex 持续推理截止时间无效")
+	}
+	value := deadline.UTC().Format("2006-01-02 15:04:05 UTC")
+	if t.deadline == value {
+		return "", nil
+	}
+	t.deadline = value
+	return "\n\n[Lathe] The task deadline is " + value + ".", nil
+}
 
 func (t *turn) resume(input []*schema.Message, cat catalog) error {
 	if !slices.EqualFunc(t.catalog.specs, cat.specs, func(a, b function) bool {
@@ -340,7 +428,8 @@ func (t *turn) resume(input []*schema.Message, cat catalog) error {
 		if _, ok := results[c.id]; ok {
 			return errPair
 		}
-		r, err := parts(m)
+		_, failed := t.failed.Load(c.id)
+		r, err := messageParts(m, !failed && t.catalog.audio && c.name == "read_audio")
 		if err != nil {
 			return err
 		}
@@ -349,12 +438,19 @@ func (t *turn) resume(input []*schema.Message, cat catalog) error {
 	if len(results) != len(pending) {
 		return errPair
 	}
+	deadline, err := t.beginBudget()
+	if err != nil {
+		return err
+	}
 	for i, c := range t.waiting {
 		r := results[c.id]
 		_, r.failed = t.failed.LoadAndDelete(c.id)
 		if i == len(t.waiting)-1 && len(extra) > 0 {
 			slices.Reverse(extra)
 			r.text += "\n\n[Lathe：本轮新增输入]\n" + strings.Join(extra, "\n")
+		}
+		if i == len(t.waiting)-1 {
+			r.text += deadline
 		}
 		select {
 		case c.answer <- r:
@@ -367,6 +463,10 @@ func (t *turn) resume(input []*schema.Message, cat catalog) error {
 }
 
 func parts(m *schema.Message) (result, error) {
+	return messageParts(m, false)
+}
+
+func messageParts(m *schema.Message, allowAudio bool) (result, error) {
 	r := result{text: m.Content}
 	for _, p := range m.UserInputMultiContent {
 		switch p.Type {
@@ -377,6 +477,21 @@ func parts(m *schema.Message) (result, error) {
 				return result{}, errMedia
 			}
 			r.images = append(r.images, image{p.Image.MIMEType, *p.Image.Base64Data})
+		case schema.ChatMessagePartTypeAudioURL:
+			a := p.Audio
+			if !allowAudio || r.audio != "" || a == nil || a.URL != nil || a.Base64Data == nil {
+				return result{}, errMedia
+			}
+			mime, err := config.ResponseAudioMIME(a.MIMEType)
+			data := *a.Base64Data
+			if err != nil || len(data) == 0 || len(data) > base64.StdEncoding.EncodedLen(config.MaxAudioBytes) || strings.ContainsAny(data, "\r\n") {
+				return result{}, errMedia
+			}
+			n, err := io.Copy(io.Discard, base64.NewDecoder(base64.StdEncoding.Strict(), strings.NewReader(data)))
+			if err != nil || n == 0 || n > config.MaxAudioBytes {
+				return result{}, errMedia
+			}
+			r.audio = "data:" + mime + ";base64," + data
 		default:
 			return result{}, errMedia
 		}
@@ -442,7 +557,7 @@ func makeCatalog(opts *model.Options, protocol string) (catalog, error) {
 			continue
 		}
 		name := t.Name
-		reserved := protocol == config.ProtocolCodexCLI && (name == "mcp" || strings.HasPrefix(name, "mcp__"))
+		reserved := protocol == config.ProtocolCodexCLI && (name == "web_search" || name == "mcp" || strings.HasPrefix(name, "mcp__"))
 		if reserved || !wireName.MatchString(name) {
 			name = fmt.Sprintf("lathe_%x", sha256.Sum256([]byte(t.Name)))[:31]
 		}
@@ -461,6 +576,9 @@ func makeCatalog(opts *model.Options, protocol string) (catalog, error) {
 			}
 		}
 		cat.names[name] = t.Name
+		if protocol == config.ProtocolCodexCLI && name == "read_audio" {
+			cat.audio = true
+		}
 		cat.specs = append(cat.specs, function{name, t.Desc, input})
 	}
 	slices.SortFunc(cat.specs, func(a, b function) int { return strings.Compare(a.Name, b.Name) })

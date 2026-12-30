@@ -163,9 +163,9 @@ func TestWebRPCRejectsWrongArgumentCount(t *testing.T) {
 	}
 }
 
-func TestWebRPCRejectsDesktopAttachmentActions(t *testing.T) {
+func TestWebRPCRejectsDesktopAttachmentAndCLIActions(t *testing.T) {
 	handler := webRPC(NewApp(nil, nil))
-	for _, method := range []string{"CopyAttachmentFile", "RevealAttachment"} {
+	for _, method := range []string{"CopyAttachmentFile", "RevealAttachment", "CLIStatus", "InstallCLI", "CLIToolchain", "InstallCLITool", "ListCLIModels", "RefreshCLILocal", "LoginCodex", "CancelCodexLogin"} {
 		req := httptest.NewRequest(http.MethodPost, "/api/call/"+method, bytes.NewBufferString(`["attachments/test.bin"]`))
 		req.SetPathValue("method", method)
 		response := httptest.NewRecorder()
