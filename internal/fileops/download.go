@@ -22,7 +22,10 @@ type DownloadContent struct {
 type Download struct {
 	name, mimeType string
 	sources        []string
-	write          func(io.Writer, os.FileInfo) error
+	// 只有原件可直接分段读取；ZIP 即使只有一个来源也必须先生成快照。
+	directPath string
+	fileLimit  int64
+	write      func(io.Writer, os.FileInfo) error
 }
 
 func (d Download) Content() (DownloadContent, error) {
@@ -79,12 +82,12 @@ func FileDownload(path string, limit int64) Download {
 
 // NamedFileDownload 保留附件原名，而不是使用存储目录中的内部 ID。
 func NamedFileDownload(name, path string, limit int64) Download {
-	return Download{name: name, mimeType: "application/octet-stream", sources: []string{path}, write: func(out io.Writer, _ os.FileInfo) error {
+	return Download{name: name, mimeType: "application/octet-stream", sources: []string{path}, directPath: path, fileLimit: limit, write: func(out io.Writer, _ os.FileInfo) error {
 		return copyDownloadFile(out, path, limit)
 	}}
 }
 
-func copyDownloadFile(out io.Writer, path string, limit int64) error {
+func checkDownloadFile(path string, limit int64) error {
 	info, err := os.Stat(path)
 	if err != nil {
 		return err
@@ -94,6 +97,13 @@ func copyDownloadFile(out io.Writer, path string, limit int64) error {
 	}
 	if limit > 0 && info.Size() > limit {
 		return fmt.Errorf("文件超过 %d MiB 下载限制", limit>>20)
+	}
+	return nil
+}
+
+func copyDownloadFile(out io.Writer, path string, limit int64) error {
+	if err := checkDownloadFile(path, limit); err != nil {
+		return err
 	}
 	file, err := os.Open(path)
 	if err != nil {

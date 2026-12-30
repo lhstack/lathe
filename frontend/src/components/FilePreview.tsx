@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { App as AntApp, Button, Image, Modal, Spin } from 'antd'
 import { CopyOutlined, DownloadOutlined, EditOutlined, ReloadOutlined, ZoomInOutlined } from '@ant-design/icons'
 import ReactMarkdown from 'react-markdown'
@@ -121,6 +121,25 @@ function PreviewRequest({ sessionId, path, line, size, initial, allowEdit, onSav
     : <WorkspaceResourceContextMenu sessionId={sessionId} path={path}><TextBody file={result} line={line} allowEdit={allowEdit} onSaveText={onSaveText} /></WorkspaceResourceContextMenu>
 }
 
+// WebView 可能在节点离开 DOM 后仍然播放。ref 在卸载时同步释放本次预览，
+// 不依赖关闭动画、异步 effect 或全局查询，不干扰其它播放器。
+function PreviewPlayer({ kind, src, onError }: {
+  kind: 'audio' | 'video'; src: string; onError: () => void
+}) {
+  const current = useRef<HTMLMediaElement | null>(null)
+  const attach = useCallback((element: HTMLMediaElement | null) => {
+    const previous = current.current
+    if (previous && previous !== element) {
+      previous.pause()
+      previous.removeAttribute('src')
+      previous.load()
+    }
+    current.current = element
+  }, [])
+  const Player = kind
+  return <Player key={src} ref={attach} className={`preview-${kind}`} src={src} preload="metadata" controls onError={onError} />
+}
+
 /** 按 MIME 选择预览元素：图片、视频、音频、PDF，其余一律给说明。 */
 export function PreviewBody({ item, kind = binaryViewKind(item) }: {
   item: BinaryContent | MediaPreview
@@ -132,9 +151,8 @@ export function PreviewBody({ item, kind = binaryViewKind(item) }: {
   const fail = () => setFailed(true)
   if (failed) return <div className="preview-unsupported">无法解码此文件，文件可能已损坏或当前系统不支持该格式。</div>
   if (kind === 'video' || kind === 'audio') {
-    const Player = kind
     const src = 'streamUrl' in item ? item.streamUrl : item.dataUrl
-    return <Player className={`preview-${kind}`} src={src} preload="metadata" controls onError={fail} />
+    return <PreviewPlayer kind={kind} src={src} onError={fail} />
   }
   if ('streamUrl' in item) return <div className="preview-unsupported">不支持的音视频格式。</div>
   if (kind === 'image') {
@@ -389,9 +407,11 @@ export function PreviewModal({ path, onClose, onDownload, children, width = 860 
   children: React.ReactNode
   width?: number
 }) {
+  // 关闭后 Modal 可能保留上一帧子树；媒体不能留到动画结束才卸载。
+  if (!path) return null
   return (
     <Modal
-      open={Boolean(path)}
+      open
       centered
       width={width}
       title={

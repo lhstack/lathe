@@ -64,15 +64,34 @@ async function consumeEvents(body: ReadableStream<Uint8Array>) {
   }
 }
 
-async function post(path: string, args: unknown[], authToken = token) {
+async function post(path: string, args: unknown, authToken = token, signal?: AbortSignal) {
   const response = await fetch(`/api/${path}`, {
     method: 'POST',
     redirect: 'error',
+    signal,
     headers: { Authorization: `Bearer ${authToken}`, 'Content-Type': 'application/json' },
     body: JSON.stringify(args),
   })
   if (!response.ok) throw new Error((await response.text()).trim())
   return response
+}
+
+type WebDownloadRequest =
+  | { scope: 'filesystem'; paths: string[] }
+  | { scope: 'workspace' | 'preview'; sessionId: string; paths: string[] }
+  | { scope: 'attachment'; name: string; paths: string[] }
+  | { scope: 'markdown'; sessionId: string }
+  | { scope: 'prompts'; ids: string[] }
+  | { scope: 'model-template' }
+
+export async function prepareWebDownload(request: WebDownloadRequest, signal: AbortSignal) {
+  if (!connected) throw new Error('事件连接不可用，请刷新页面')
+  const response = await post('download', request, token, signal)
+  const link: { url: string; name: string } = await response.json()
+  if (typeof link?.url !== 'string' || !/^\/api\/download\/[a-f0-9]{64}$/.test(link.url) || typeof link.name !== 'string' || !link.name) {
+    throw new Error('下载链接无效，请重新下载')
+  }
+  return link
 }
 
 type AppBindings = NonNullable<Window['go']>['main']['App']

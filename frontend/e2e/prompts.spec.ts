@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test'
+import { serveWebDownloads } from './downloads'
 import type { Prompt } from '../src/api/backend'
 
 declare global {
@@ -60,11 +61,6 @@ for (const [kind, width, transport] of [['desktop', 1280, 'wails'], ['tablet', 8
         path: String(path || '/tmp'), parent: '', dirs: [], truncated: false,
         files: [{ name: 'prompts.json', path: '/tmp/prompts.json' }], filesTruncated: false,
       })
-      api.ExportPrompts = async () => {
-        const bytes = new TextEncoder().encode(JSON.stringify(rows))
-        const binary = Array.from(bytes, byte => String.fromCharCode(byte)).join('')
-        return { name: 'prompts.json', mimeType: 'application/json', data: btoa(binary) }
-      }
       api.SetSessionPrompt = async () => {}
     }, { seed: [first, second, ...olderPrompts] })
 
@@ -100,8 +96,10 @@ for (const [kind, width, transport] of [['desktop', 1280, 'wails'], ['tablet', 8
     await page.getByRole('checkbox', { name: '选择 翻译' }).check()
     await expect(page.getByText('已选 1 条')).toBeVisible()
     if (transport === 'web') {
-      await page.getByRole('button', { name: '批量导出' }).click()
-      await expect.poll(() => page.evaluate(() => window.__e2eCalls.filter(call => call.method === 'ExportPrompts').at(-1)?.args)).toEqual([['p2']])
+      await serveWebDownloads(page, { prompts: { name: 'prompts.json', body: JSON.stringify([second]) } })
+      const [download] = await Promise.all([page.waitForEvent('download'), page.getByRole('button', { name: '批量导出' }).click()])
+      expect(download.suggestedFilename()).toBe('prompts.json')
+      expect(await page.evaluate(() => window.__e2eCalls.filter(call => call.method === 'PrepareWebDownload').at(-1)?.args)).toEqual([{ scope: 'prompts', ids: ['p2'] }])
     }
     const confirmation = page.getByRole('dialog', { name: '删除选中的 1 条提示词？' })
     await page.getByRole('button', { name: '批量删除' }).click()

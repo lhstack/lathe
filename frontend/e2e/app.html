@@ -452,8 +452,13 @@
       const webMode = new URLSearchParams(window.location.search).get('transport') === 'web'
       window.__e2eHandlers = handlers
       if (webMode) {
+        const network = window.fetch.bind(window)
         window.fetch = async (input, init = {}) => {
           const pathname = new URL(input, window.location.href).pathname
+          if (pathname === '/api/download') {
+            window.__e2eCalls.push({ method: 'PrepareWebDownload', args: [JSON.parse(init.body)] })
+            return network(input, init)
+          }
           if (pathname === '/api/auth') return new Response(null, { status: 204 })
           if (pathname === '/api/events') return new Response(new ReadableStream({ start(controller) { eventStreamController = controller } }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } })
           const prefix = '/api/call/'

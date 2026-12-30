@@ -30,15 +30,16 @@ import (
 
 // App 是 Wails 绑定层：这里导出的方法即前端可调用的 API。
 type App struct {
-	media      mediaPreviews
-	ctx        context.Context
-	cfg        *config.Config
-	store      *store.Store
-	service    *chat.Service
-	webEvents  chat.Emitter
-	downloads  fileops.DownloadSaver
-	terminalMu sync.Mutex
-	terminals  *terminal.Manager
+	media             mediaPreviews
+	closeWebDownloads func()
+	ctx               context.Context
+	cfg               *config.Config
+	store             *store.Store
+	service           *chat.Service
+	webEvents         chat.Emitter
+	downloads         fileops.DownloadSaver
+	terminalMu        sync.Mutex
+	terminals         *terminal.Manager
 	// quit 是宿主注册的「真正退出」入口。
 	//
 	// 不能让这里直接调 runtime.Quit：那样会绕过托盘把 quitting 置位，
@@ -135,6 +136,9 @@ func (a *App) startup(ctx context.Context) {
 // shutdown 关闭数据库与日志。
 func (a *App) shutdown(_ context.Context) {
 	a.media.close()
+	if a.closeWebDownloads != nil {
+		a.closeWebDownloads()
+	}
 	// 终端是宿主级交互进程，退出时必须先结束，不能遗留 shell。
 	a.terminalMu.Lock()
 	if a.terminals != nil {
