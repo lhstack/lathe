@@ -37,6 +37,7 @@ const anthropicAPIVersion = "2023-06-01"
 // Credentials 是构造模型所需的连接信息。
 type Credentials struct {
 	Comparisons *CacheComparisons
+	Sockets     *ResponseSockets // 仅对话链共享，独立任务使用自己的连接。
 	// Clock 仅绑定到本轮对话客户端，不能传给摘要、子代理或媒体请求。
 	Clock        PersistentClock
 	OutputSchema *OutputSchema // 仅用于要求原生结构化输出的独立请求。

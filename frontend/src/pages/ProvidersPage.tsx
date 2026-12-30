@@ -83,11 +83,16 @@ const protocolURLs: Record<string, string> = {
 
 const defaultResponses: ResponsesOptions = { instructionMode: 'native', transport: 'sse', cacheTTL: '', diagnostics: false }
 
+function isResponsesProtocol(protocol: string) {
+  return protocol === 'openai-responses' || protocol === 'deepseek-responses'
+}
+
 // 表单不是警告确认，标题和输入区使用完整宽度。
 const providerFormDialog = { className: 'provider-form-dialog', icon: null, centered: true }
 
 // 静态 confirm 弹窗不会随外层变量变化重绘，协议说明和地址提示由表单自己维护。
-function ProtocolFields({ initial, url, onProtocol, onURL, responses, onResponses }: {
+function ProtocolFields({ initial, creating, url, onProtocol, onURL, responses, onResponses }: {
+  creating?: boolean
   responses: ResponsesOptions
   onResponses: (value: ResponsesOptions) => void
   initial: string
@@ -97,11 +102,13 @@ function ProtocolFields({ initial, url, onProtocol, onURL, responses, onResponse
 }) {
   const [protocol, setProtocol] = useState(initial)
   const [options, setOptions] = useState(responses)
-  const changeOptions = (patch: Partial<ResponsesOptions>) => {
-    const next = { ...options, ...patch }
+  const drafts = useRef(new Map<string, ResponsesOptions>())
+  const isResponses = isResponsesProtocol(protocol)
+  const updateOptions = (next: ResponsesOptions) => {
     setOptions(next)
     onResponses(next)
   }
+  const changeOptions = (patch: Partial<ResponsesOptions>) => updateOptions({ ...options, ...patch })
   return (
     <Space direction="vertical" style={{ width: '100%' }} size={6}>
       <Select
@@ -111,6 +118,11 @@ function ProtocolFields({ initial, url, onProtocol, onURL, responses, onResponse
         value={protocol}
         options={Object.entries(PROTOCOL_LABELS).map(([value, label]) => ({ value, label }))}
         onChange={(value) => {
+          // 仅在新建时默认 Developer。切回协议时恢复手选值，不提交其它协议的隐藏选项。
+          drafts.current.set(protocol, options)
+          const mode = creating && isResponsesProtocol(value) ? 'developer' : options.instructionMode
+          const instructionMode = mode === 'developer' && !isResponsesProtocol(value) ? 'native' : mode
+          updateOptions(drafts.current.get(value) ?? { ...defaultResponses, instructionMode })
           setProtocol(value)
           onProtocol(value)
         }}
@@ -128,12 +140,16 @@ function ProtocolFields({ initial, url, onProtocol, onURL, responses, onResponse
         <Text>系统指令</Text>
         <Segmented<NonNullable<ResponsesOptions['instructionMode']>>
           block aria-label="系统指令传递方式" value={options.instructionMode || 'native'}
-          options={[{ value: 'native', label: '原生' }, { value: 'compat', label: '兼容' }]}
+          options={isResponses
+            ? [{ value: 'native', label: '原生' }, { value: 'developer', label: 'Developer' }, { value: 'compat', label: '兼容' }]
+            : [{ value: 'native', label: '原生' }, { value: 'compat', label: '兼容' }]}
           onChange={instructionMode => changeOptions({ instructionMode })}
         />
       </div>
       <Text type="secondary" style={{ fontSize: 11.5 }}>
-        原生模式使用协议的系统指令字段。兼容模式不发送系统字段，只把指令作为独立的首条用户消息发送，不修改对话记录。
+        {isResponses
+          ? '原生使用 instructions 字段。Developer 和兼容分别将指令作为首条 developer 或 user 消息发送。'
+          : '原生模式使用协议的系统指令字段。兼容模式不发送系统字段，只把指令作为独立的首条用户消息发送，不修改对话记录。'}
       </Text>
       {protocol === 'openai-responses' && (
         <>
@@ -263,7 +279,7 @@ export default function ProvidersPage({ onChanged }: Props) {
               name = e.target.value
             }}
           />
-          <ProtocolFields initial={protocol} responses={responses} onResponses={(v) => { responses = v }} onProtocol={(v) => { protocol = v }} onURL={(v) => { baseURL = v }} />
+          <ProtocolFields creating initial={protocol} responses={responses} onResponses={(v) => { responses = v }} onProtocol={(v) => { protocol = v }} onURL={(v) => { baseURL = v }} />
           <Input.Password
             placeholder="API Key"
             onChange={(e) => {

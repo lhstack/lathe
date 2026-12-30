@@ -89,7 +89,7 @@ func TestResponsesV4UnknownReporting(t *testing.T) {
 }
 
 func TestResponsesVideoInstructionMode(t *testing.T) {
-	for _, mode := range []string{config.InstructionNative, config.InstructionCompat} {
+	for _, mode := range []string{config.InstructionNative, config.InstructionDeveloper, config.InstructionCompat} {
 		t.Run(mode, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
@@ -109,6 +109,10 @@ func TestResponsesVideoInstructionMode(t *testing.T) {
 					if mode == config.InstructionCompat {
 						if body.Get("instructions").Exists() || len(items) != 2 || items[0].Get("role").String() != "user" || !strings.Contains(items[0].Get("content.0.text").String(), "video_read") {
 							t.Error("expected separate video instruction without native field")
+						}
+					} else if mode == config.InstructionDeveloper {
+						if body.Get("instructions").Exists() || len(items) != 2 || items[0].Get("role").Str != "developer" || !strings.Contains(items[0].Get("content").Str, "video_read") {
+							t.Error("expected developer video instruction before video input")
 						}
 					} else if !strings.Contains(body.Get("instructions").String(), "video_read") || len(items) != 1 {
 						t.Error("expected native video instruction")

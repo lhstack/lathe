@@ -70,7 +70,7 @@ func (m *responsesModel) configureCache(req *responses.ResponseNewParams) {
 	}
 	req.PromptCacheOptions.Mode = "implicit"
 	req.PromptCacheOptions.Ttl = ttl
-	// instructions 是顶层字符串，不重复塞回 input。只给最新用户输入和工具结果标显式断点。
+	// 只给最新用户输入和工具结果标显式断点，不修改 developer 指令。
 	var user *responses.EasyInputMessageParam
 	var tool *responses.ResponseInputItemFunctionCallOutputParam
 	clockTimeCalls := make(map[string]bool)

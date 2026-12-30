@@ -19,13 +19,14 @@ import (
 	"lathe/internal/config"
 )
 
-// responsesModel 只在供应商边界转换消息。历史由宿主管理，不引用上次 response_id。
+// 宿主保留完整历史；仅在 WS 发送边界裁掉上次已确认的前缀。
 type responsesModel struct {
 	api            responses.ResponseService
 	options        config.ResponsesOptions
 	clock          PersistentClock
 	outputSchema   *OutputSchema
 	comparison     cacheComparison
+	socket         socketScope
 	name           string
 	effort         string
 	maxTokens      int
@@ -78,6 +79,7 @@ func newResponsesModel(creds Credentials) *responsesModel {
 		clock:          creds.Clock,
 		outputSchema:   creds.OutputSchema,
 		comparison:     newCacheComparison(creds),
+		socket:         newSocketScope(creds),
 		api:            responses.NewResponseService(opts...),
 		deepSeek:       config.Protocol(creds.Protocol) == config.ProtocolDeepSeekResponses,
 		nativeTarget:   config.NativeToolsFor(creds.Protocol, creds.BaseURL),
@@ -106,7 +108,7 @@ func (m *responsesModel) Generate(ctx context.Context, messages []*schema.Messag
 	return m.generate(ctx, req)
 }
 
-func (m *responsesModel) generate(ctx context.Context, req responses.ResponseNewParams) (*schema.Message, error) {
+func (m *responsesModel) generate(ctx context.Context, req responseRequest) (*schema.Message, error) {
 	if m.options.Transport == config.TransportWS {
 		reader, err := m.streamRequest(ctx, req)
 		if err != nil {
@@ -125,7 +127,7 @@ func (m *responsesModel) generate(ctx context.Context, req responses.ResponseNew
 			chunks = append(chunks, chunk)
 		}
 	}
-	result, err := m.api.New(ctx, req)
+	result, err := m.api.New(ctx, req.ResponseNewParams)
 	if err != nil {
 		return nil, fmt.Errorf("provider: Responses generate: %w", err)
 	}
@@ -151,9 +153,15 @@ func (m *responsesModel) generate(ctx context.Context, req responses.ResponseNew
 	return msg, err
 }
 
-func (m *responsesModel) request(messages []*schema.Message, opts []model.Option) (responses.ResponseNewParams, error) {
+type responseRequest struct {
+	responses.ResponseNewParams
+	history socketHistory
+}
+
+func (m *responsesModel) request(messages []*schema.Message, opts []model.Option) (responseRequest, error) {
 	options := model.GetCommonOptions(&model.Options{Model: &m.name, MaxTokens: &m.maxTokens, Tools: m.tools}, opts...)
-	req := responses.ResponseNewParams{Model: *options.Model}
+	var req responseRequest
+	req.Model = *options.Model
 	if format := m.outputSchema; format != nil {
 		definition, err := format.asMap()
 		if err != nil {
@@ -191,7 +199,7 @@ func (m *responsesModel) request(messages []*schema.Message, opts []model.Option
 	if options.TopP != nil {
 		req.TopP = param.NewOpt(float64(*options.TopP))
 	}
-	if err := setResponseTools(&req, options, m.clock != nil); err != nil {
+	if err := setResponseTools(&req.ResponseNewParams, options, m.clock != nil); err != nil {
 		return req, err
 	}
 	allowSearch := (m.webSearch || m.readURL) && len(options.AllowedToolNames) == 0 &&
@@ -220,10 +228,23 @@ func (m *responsesModel) request(messages []*schema.Message, opts []model.Option
 	}
 	var instructions []string
 	for _, msg := range messages {
+		if msg.Role == schema.System && strings.TrimSpace(msg.Content) != "" {
+			instructions = append(instructions, msg.Content)
+		}
+	}
+	if len(instructions) > 0 {
+		setResponseInstructions(&req.ResponseNewParams, m.options.InstructionMode, strings.Join(instructions, "\n\n"))
+	}
+	// developer 是历史的第一项：与普通输入一起比较、裁剪和重放。原生 instructions
+	// 则由连接单独校验，续接时仍要发送。动态时钟在指纹计算完成后才追加。
+	if m.socket.pool != nil {
+		req.history = make(socketHistory, 0, len(messages))
+		if err := req.history.appendItems(req.Input.OfMediaInputItemList); err != nil {
+			return req, fmt.Errorf("provider: Responses 指令指纹: %w", err)
+		}
+	}
+	for i, msg := range messages {
 		if msg.Role == schema.System {
-			if strings.TrimSpace(msg.Content) != "" {
-				instructions = append(instructions, msg.Content)
-			}
 			continue
 		}
 		if m.deepSeek && msg.Role == schema.Assistant {
@@ -235,20 +256,37 @@ func (m *responsesModel) request(messages []*schema.Message, opts []model.Option
 			return req, fmt.Errorf("provider: Responses input: %w", err)
 		}
 		req.Input.OfMediaInputItemList = append(req.Input.OfMediaInputItemList, items...)
-	}
-	if len(instructions) > 0 {
-		req.Instructions = param.NewOpt(strings.Join(instructions, "\n\n"))
+		// 在移动缓存断点、追加时钟提醒之前记录回放指纹，不改变实际请求顺序。
+		if m.socket.pool != nil {
+			if err := req.history.appendItems(items); err != nil {
+				return req, fmt.Errorf("provider: Responses 输入指纹: %w", err)
+			}
+			if msg.Role == schema.Tool && (i+1 == len(messages) || messages[i+1].Role != schema.Tool) {
+				req.history.alignToolResults(messages[:i+1])
+			}
+		}
 	}
 	// 兼容模式的时间提醒也是 user 消息，不能让它取代真实输入的缓存断点。
 	if !m.deepSeek {
-		m.configureCache(&req)
+		m.configureCache(&req.ResponseNewParams)
 	}
 	if m.clock != nil {
-		if err := m.addTimeBudget(&req); err != nil {
+		if err := m.addTimeBudget(&req.ResponseNewParams); err != nil {
 			return req, err
 		}
 	}
 	return req, nil
+}
+
+// 对话的兼容模式已由 instructionModel 转为 user。视频子请求没有该包装，单独处理兼容模式。
+func setResponseInstructions(req *responses.ResponseNewParams, mode, text string) {
+	if mode != config.InstructionDeveloper {
+		req.Instructions = param.NewOpt(text)
+		return
+	}
+	item := responses.ResponseInputItemParamOfMessage(text, responses.EasyInputMessageRoleDeveloper)
+	first := responses.ResponseMediaInputItemUnionParam{OfResponseInputItemUnion: &item}
+	req.Input.OfMediaInputItemList = slices.Insert(req.Input.OfMediaInputItemList, 0, first)
 }
 
 func setResponseTools(req *responses.ResponseNewParams, options *model.Options, persistent bool) error {

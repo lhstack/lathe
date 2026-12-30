@@ -10,8 +10,10 @@ import (
 	"github.com/cloudwego/eino/schema"
 
 	"lathe/internal/agent"
+	"lathe/internal/config"
 	"lathe/internal/events"
 	"lathe/internal/media"
+	"lathe/internal/provider"
 	"lathe/internal/store"
 	"lathe/internal/subagent"
 	"lathe/internal/tools"
@@ -321,6 +323,11 @@ func (s *Service) runSubAgentInput(ctx context.Context, def store.SubAgent, work
 	creds, model, err := s.credentials(ctx, def.ProviderID, def.ModelID, "")
 	if err != nil {
 		return "", err
+	}
+	// 同一主会话可以并发运行多个子任务，不能用主会话 ID 共享续接链。
+	if creds.Responses.Transport == config.TransportWS {
+		creds.Sockets = &provider.ResponseSockets{}
+		defer creds.Sockets.Close()
 	}
 	chatModel, err := s.newSessionModel(ctx, creds, progress.SessionID(), "subagent")
 	if err != nil {

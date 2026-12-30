@@ -80,6 +80,13 @@ func (s *Service) newSessionModel(ctx context.Context, creds provider.Credential
 		creds.PromptCacheKey = promptCacheKey(deviceID, sessionID, purpose)
 		creds.Comparisons = &s.cacheComparisons
 	}
+	if purpose == "chat" {
+		if protocol == config.ProtocolOpenAIResponses && creds.Responses.Transport == config.TransportWS {
+			creds.Sockets = &s.responseSockets
+		} else {
+			s.responseSockets.Drop(sessionID)
+		}
+	}
 	creds.PromptLogger = s.recorder
 	creds.PromptSessionID = sessionID
 	creds.PromptPurpose = purpose

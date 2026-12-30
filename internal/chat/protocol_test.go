@@ -20,7 +20,7 @@ import (
 
 // 直接检查 SDK 发到本地网关的 JSON，覆盖主对话与 run_subagent 两条调用路径。
 func TestChatAndSubagentSystemInstructions(t *testing.T) {
-	for _, mode := range []string{config.InstructionNative, config.InstructionCompat} {
+	for _, mode := range []string{config.InstructionNative, config.InstructionDeveloper, config.InstructionCompat} {
 		t.Run(mode, func(t *testing.T) { checkSystemInstructions(t, mode) })
 	}
 }
@@ -34,6 +34,9 @@ func checkSystemInstructions(t *testing.T, mode string) {
 		{config.ProtocolAnthropic, "system.0.text", "messages", "content.0.text"},
 		{config.ProtocolGemini, "systemInstruction.parts.0.text", "contents", "parts.0.text"},
 	} {
+		if mode == config.InstructionDeveloper && !config.IsResponsesProtocol(tc.protocol) {
+			continue
+		}
 		t.Run(tc.protocol, func(t *testing.T) {
 			ctx := t.Context()
 			var requests atomic.Int32
@@ -49,7 +52,11 @@ func checkSystemInstructions(t *testing.T, mode string) {
 					want, prompt = childInstruction, "检查变更"
 				}
 				messages := body.Get(tc.messages).Array()
-				if mode == config.InstructionCompat {
+				if mode == config.InstructionDeveloper {
+					if body.Get("instructions").Exists() || len(messages) != 2 || messages[0].Get("role").Str != "developer" || messages[0].Get(tc.content).Str != want {
+						t.Error("expected one developer message before the original user input")
+					}
+				} else if mode == config.InstructionCompat {
 					for _, key := range []string{"instructions", "system", "systemInstruction", "system_instruction"} {
 						if body.Get(key).Exists() {
 							t.Errorf("compatibility request retained %s", key)

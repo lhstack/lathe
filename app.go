@@ -355,6 +355,10 @@ func (a *App) UpdateProvider(providerID, name, baseURL, apiKey, protocol string)
 	if err != nil {
 		return err
 	}
+	// 旧绑定不能指定指令模式。切换到非 Responses 协议时不要带入其不支持的角色。
+	if p.Responses.InstructionMode == config.InstructionDeveloper && !config.IsResponsesProtocol(protocol) {
+		p.Responses.InstructionMode = config.InstructionNative
+	}
 	return a.UpdateProviderWithOptions(providerID, name, baseURL, apiKey, protocol, p.Responses)
 }
 

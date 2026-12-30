@@ -7,7 +7,7 @@ import (
 	"strings"
 )
 
-// ResponsesOptions 沿用供应商选项的 RPC 契约。指令模式适用全部协议，其他字段仅用于 OpenAI Responses。
+// ResponsesOptions 沿用供应商选项的 RPC 契约。Developer 仅适用于两种 Responses，传输和缓存选项仅用于 OpenAI Responses。
 type ResponsesOptions struct {
 	Transport       string `json:"transport"`
 	CacheTTL        string `json:"cacheTTL"`
@@ -16,17 +16,22 @@ type ResponsesOptions struct {
 }
 
 const (
-	TransportSSE      = "sse"
-	TransportWS       = "ws"
-	InstructionNative = "native"
-	InstructionCompat = "compat"
+	TransportSSE         = "sse"
+	TransportWS          = "ws"
+	InstructionNative    = "native"
+	InstructionDeveloper = "developer"
+	InstructionCompat    = "compat"
 )
 
 func (o ResponsesOptions) ForProtocol(protocol string) (ResponsesOptions, error) {
 	switch o.InstructionMode {
 	case "", InstructionNative, InstructionCompat:
+	case InstructionDeveloper:
+		if !IsResponsesProtocol(protocol) {
+			return ResponsesOptions{}, errors.New("Developer 指令模式仅适用于 OpenAI Responses 和 DeepSeek Responses")
+		}
 	default:
-		return ResponsesOptions{}, errors.New("系统指令模式必须是原生或兼容")
+		return ResponsesOptions{}, errors.New("不支持的系统指令模式")
 	}
 	if Protocol(protocol) != ProtocolOpenAIResponses {
 		return ResponsesOptions{Transport: TransportSSE, InstructionMode: o.InstructionMode}, nil

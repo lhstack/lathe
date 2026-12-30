@@ -107,7 +107,8 @@ data: {"type":"response.output_text.delta","delta":"结论"}
 	}))
 	t.Cleanup(server.Close)
 	t.Cleanup(app.service.Close)
-	parent, err := app.CreateProvider("parent-provider", server.URL, "test", "parent", config.ProtocolOpenAIResponses)
+	native := config.ResponsesOptions{InstructionMode: config.InstructionNative}
+	parent, err := app.CreateProviderWithOptions("parent-provider", server.URL, "test", "parent", config.ProtocolOpenAIResponses, native)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -115,7 +116,7 @@ data: {"type":"response.output_text.delta","delta":"结论"}
 	if err != nil || session.ProviderID != parent.ID {
 		t.Fatalf("parent session: %v", err)
 	}
-	child, err := app.CreateProvider("child-provider", server.URL, "test", "child", config.ProtocolOpenAIResponses)
+	child, err := app.CreateProviderWithOptions("child-provider", server.URL, "test", "child", config.ProtocolOpenAIResponses, native)
 	if err != nil {
 		t.Fatal(err)
 	}
