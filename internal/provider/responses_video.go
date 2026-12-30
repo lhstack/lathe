@@ -69,11 +69,11 @@ func ReadResponseVideo(ctx context.Context, creds Credentials, mime, focus strin
 		}}
 		req.Input.OfMediaInputItemList = append([]responses.ResponseMediaInputItemUnionParam{first}, req.Input.OfMediaInputItemList...)
 	} else {
-		req.Instructions = param.NewOpt(instruction)
+		setResponseInstructions(&req, creds.Responses.InstructionMode, instruction)
 	}
 	creds.SetNativeTools(0)
 	m := newResponsesModel(creds)
-	msg, err = m.generate(ctx, req)
+	msg, err = m.generate(ctx, responseRequest{ResponseNewParams: req})
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()

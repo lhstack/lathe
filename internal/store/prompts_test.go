@@ -14,7 +14,7 @@ func TestPromptMigrationAndSessionLifecycle(t *testing.T) {
 	if _, err := s.CreateSession(ctx, Session{ID: "old", Title: "keep"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.CreateProvider(ctx, Provider{ID: "p", Name: "p"}); err != nil {
+	if _, err := s.CreateProvider(ctx, Provider{ID: "p", Name: "p", Protocol: config.ProtocolOpenAIResponses}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.db.ExecContext(ctx, `DROP TABLE prompts; ALTER TABLE sessions DROP COLUMN prompt_id; ALTER TABLE providers DROP COLUMN instruction_mode`); err != nil {

@@ -153,7 +153,7 @@ export interface CLIStatus {
 
 export interface ResponsesOptions {
   cliAuth?: 'official' | 'key' | 'local'
-  instructionMode?: 'native' | 'compat'
+  instructionMode?: 'native' | 'developer' | 'compat'
   transport: 'sse' | 'ws'
   cacheTTL: '' | '30m' | '12h'
   diagnostics: boolean

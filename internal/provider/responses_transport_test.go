@@ -53,7 +53,7 @@ func socketTestCredentials(t *testing.T, serve func(context.Context, *websocket.
 }
 
 func TestResponsesSocketStreamAndGenerate(t *testing.T) {
-	for _, mode := range []string{config.InstructionNative, config.InstructionCompat} {
+	for _, mode := range []string{config.InstructionNative, config.InstructionDeveloper, config.InstructionCompat} {
 		t.Run(mode, func(t *testing.T) { checkResponsesSocketInstructions(t, mode) })
 	}
 }
@@ -69,8 +69,15 @@ func checkResponsesSocketInstructions(t *testing.T, mode string) {
 				body.Get("input.1.role").String() != "user" || body.Get("input.1.content").String() != "hello" {
 				t.Error("socket compatibility mode must use two user messages and omit instructions")
 			}
-		} else if body.Get("instructions").String() != "仅回复问候" || body.Get("input.#").Int() != 1 || body.Get("input.0.content").String() != "hello" {
-			t.Error("socket native mode lost system instructions or duplicated them in input")
+		} else if mode == config.InstructionNative {
+			if body.Get("instructions").Str != "仅回复问候" || body.Get("input.#").Int() != 1 ||
+				body.Get("input.0.role").Str != "user" || body.Get("input.0.content").Str != "hello" {
+				t.Error("socket native mode must use top-level instructions")
+			}
+		} else if body.Get("instructions").Exists() || body.Get("input.#").Int() != 2 ||
+			body.Get("input.0.role").Str != "developer" || body.Get("input.0.content").Str != "仅回复问候" ||
+			body.Get("input.1.role").Str != "user" || body.Get("input.1.content").Str != "hello" {
+			t.Error("socket developer mode must send a single leading developer message")
 		}
 		for _, event := range []string{
 			`{"type":"response.output_text.delta","delta":"hello"}`,
@@ -111,6 +118,60 @@ func checkResponsesSocketInstructions(t *testing.T, mode string) {
 	if _, err := stream.Recv(); err != io.EOF || calls.Load() != 2 {
 		t.Fatalf("end: %v calls=%d", err, calls.Load())
 	}
+}
+
+func TestResponsesSSEKeepsTopLevelInstructions(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		body := gjson.ParseBytes(raw)
+		n := calls.Add(1)
+		if !body.Get("stream").Bool() || body.Get("previous_response_id").Exists() || body.Get("instructions").Str != "内置\n\n会话规则" ||
+			body.Get("input.#").Int() != int64(2*n-1) || body.Get("input.0.role").Str != "user" || body.Get("input.0.content").Str != "hello" ||
+			body.Get(`input.#(role=="developer")`).Exists() {
+			t.Errorf("SSE request %d changed instructions or lost full history", n)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, `data: {"type":"response.completed","response":{"id":"resp_sse","status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}]}}`+"\n\n")
+	}))
+	defer server.Close()
+	m := newResponsesModel(Credentials{Protocol: config.ProtocolOpenAIResponses, BaseURL: server.URL, APIKey: "test", ModelName: "model",
+		Responses: config.ResponsesOptions{Transport: config.TransportSSE, InstructionMode: config.InstructionNative}})
+	history := []*schema.Message{schema.SystemMessage("内置"), schema.SystemMessage("会话规则"), schema.UserMessage("hello")}
+	for range 2 {
+		reader, err := m.Stream(t.Context(), history)
+		if err != nil {
+			t.Fatal(err)
+		}
+		msg, err := reader.Recv()
+		reader.Close()
+		if err != nil || msg.Content != "ok" {
+			t.Fatalf("SSE reply: %+v, %v", msg, err)
+		}
+		history = append(history, msg, schema.UserMessage("again"))
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("unexpected SSE requests: %d", calls.Load())
+	}
+}
+
+func TestResponsesSocketOneShotKeepsInstructions(t *testing.T) {
+	creds := socketTestCredentials(t, func(ctx context.Context, conn *websocket.Conn, data []byte) {
+		body := gjson.ParseBytes(data)
+		if body.Get("instructions").Str != "summary" || body.Get("input.#").Int() != 1 || body.Get("input.0.role").Str != "user" {
+			t.Error("one-shot request unexpectedly changed its instruction mode")
+		}
+		if err := conn.Write(ctx, websocket.MessageText, []byte(`{"type":"response.completed","response":{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}]}}`)); err != nil {
+			t.Error(err)
+		}
+		_, _, _ = conn.Read(ctx)
+	})
+	creds.Compaction = true
+	socketTurn(t, creds, []*schema.Message{schema.SystemMessage("summary"), schema.UserMessage("hello")})
 }
 
 func TestResponsesSocketCancel(t *testing.T) {

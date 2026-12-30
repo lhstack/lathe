@@ -49,7 +49,11 @@ func TestWebResponsesOptionsRoundTrip(t *testing.T) {
 			if err := json.Unmarshal(call("CreateProviderWithOptions", "provider", "", "fixture-never-return-key", "", protocol, opts), &p); err != nil || p.Responses != opts {
 				t.Fatalf("create: %+v %v", p, err)
 			}
-			for _, mode := range []string{config.InstructionNative, config.InstructionCompat} {
+			modes := []string{config.InstructionNative, config.InstructionCompat}
+			if config.IsResponsesProtocol(protocol) {
+				modes = append(modes, config.InstructionDeveloper)
+			}
+			for _, mode := range modes {
 				opts.Transport, opts.InstructionMode = "sse", mode
 				call("UpdateProviderWithOptions", p.ID, p.Name, p.BaseURL, "", p.Protocol, opts)
 				var views []ProviderView

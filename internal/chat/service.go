@@ -72,6 +72,7 @@ type Service struct {
 	draftLocks       sync.Map                    // sessionID -> *sync.Mutex, serializes draft file replacement and cleanup
 	codexCatalogs    sync.Map                    // provider ID -> *atomic.Pointer[cli.CodexCatalog], memory only
 	cacheComparisons provider.CacheComparisons
+	responseSockets  provider.ResponseSockets
 	promptSnapshots  promptSnapshotCache
 	store            *store.Store
 	emitter          Emitter
@@ -230,6 +231,7 @@ func (s *Service) Close() {
 		case <-timeout.Done():
 		}
 	}
+	s.responseSockets.Close()
 	s.promptSnapshots.clear()
 	if s.subagents != nil {
 		s.subagents.StopAll()
@@ -398,6 +400,7 @@ func (s *Service) DeleteSession(ctx context.Context, sessionID string) error {
 	s.approver.forgetSession(sessionID)
 	s.asker.forgetSession(sessionID)
 	s.clearTodos(sessionID)
+	s.responseSockets.Drop(sessionID)
 	s.promptSnapshots.drop(sessionID)
 	// 快照跟着会话走：删了会话就该忘了它看过哪些文件，
 	// 否则会话 ID 被复用时旧 tag 会神奇地对上。
@@ -550,6 +553,7 @@ func (s *Service) DeleteMessage(ctx context.Context, sessionID, messageID string
 		return fmt.Errorf("要删除的消息已不存在，刷新后重试")
 	}
 	s.pruneSubagentRuns(context.WithoutCancel(ctx), sessionID)
+	s.responseSockets.Drop(sessionID)
 	s.promptSnapshots.drop(sessionID)
 	return nil
 }
@@ -575,6 +579,7 @@ func (s *Service) ClearMessages(ctx context.Context, sessionID string) error {
 		return err
 	}
 	s.clearTodos(sessionID)
+	s.responseSockets.Drop(sessionID)
 	s.promptSnapshots.drop(sessionID)
 	s.clearRetries(sessionID)
 	s.clearTaskRuns(sessionID)
@@ -987,6 +992,7 @@ func (s *Service) compactHistory(runCtx context.Context, session store.Session, 
 
 	// 完整回合压缩后只剩摘要，旧回复的用量锚点不再有效。
 	usage.context = int64(agent.EstimateMessageTokens(schema.SystemMessage(summary)))
+	s.responseSockets.Drop(sessionID)
 	s.promptSnapshots.drop(sessionID)
 	s.saveBreakdown(runCtx, sessionID, store.ContextBreakdown{System: int(usage.context), SnapshotUsed: usage.context, Source: "summary"})
 	s.publishUsage(context.WithoutCancel(runCtx), sessionID, *usage)
@@ -2024,6 +2030,7 @@ func (s *Service) RegenerateWithOptions(ctx context.Context, sessionID string, o
 		return err
 	}
 
+	s.responseSockets.Drop(sessionID)
 	s.promptSnapshots.drop(sessionID)
 	s.invalidateTaskOrigin(sessionID, question.ID)
 	s.setActiveInput(question)
@@ -2364,6 +2371,7 @@ func (s *Service) run(
 					prefix := store.SummaryPrefix{TurnSeq: userSeq, PendingSeq: max(userSeq, steering.batchStartSeq), ToolSeq: usage.lastToolSeq}
 					state, err := s.store.MarkAutoSummary(ctx, sessionID, commit.text, prefix)
 					if err == nil {
+						s.responseSockets.Drop(sessionID)
 						s.logContextRange(sessionID, "commit", "auto", state)
 					}
 					commit.reply <- err
