@@ -94,6 +94,8 @@ func codexReason(d CodexDetail, raw string) (string, bool) {
 		return "服务拒绝访问，请检查当前账号与模型权限", false
 	case d.Status == 404, strings.Contains(text, "model_not_found"):
 		return "未找到模型或接口，请检查模型 ID 和 Base URL", false
+	case strings.Contains(text, "does not support uploaded audio"):
+		return "当前 Codex 模型不支持上传的音频，请切换支持音频的模型或移除音频附件", false
 	case info == "badRequest", d.Status == 400, d.Status == 422:
 		return "服务不接受请求参数，请检查模型、输入类型和客户端配置", false
 	case info == "responseTooManyFailedAttempts" && d.Status != 429:

@@ -31,7 +31,7 @@ import {
 } from '@ant-design/icons'
 import { backend, type NativeToolRule, type ProviderModel, type ProviderView, type ResponsesOptions } from '../api/backend'
 import { isWeb } from '../api/web'
-import { matchingTools, modelCapabilities, modelTools, supportedCapabilities } from '../lib/nativeTools'
+import { displayedModelCapabilities, matchingTools, modelCapabilities, modelTools, supportedCapabilities } from '../lib/nativeTools'
 import { actionError } from '../lib/errors'
 import {
   REASONING_LABELS,
@@ -630,7 +630,7 @@ export default function ProvidersPage({ onChanged }: Props) {
     let contextWindow = 64000
     // 保留 0，由后端根据协议选择默认预算。
     let maxOutputTokens = 0
-    // 只支持文本：新建模型默认不声明图片能力，避免把图发给不支持的端点。
+    // 新建时仅保存基础文本能力，Codex 的实际输入能力由客户端判断。
     let capabilities: string[] = ['text']
     modal.confirm({
       ...providerFormDialog,
@@ -805,6 +805,8 @@ export default function ProvidersPage({ onChanged }: Props) {
 
   /** 模型详情：只读展示，含落库时间。 */
   const handleModelDetail = (model: ProviderModel, provider: ProviderView) => {
+    const codex = provider.protocol === 'codex-cli'
+    const displayed = displayedModelCapabilities(model, provider.protocol)
     modal.info({
       title: `模型 ${model.name}`,
       width: 520,
@@ -840,11 +842,11 @@ export default function ProvidersPage({ onChanged }: Props) {
             </span>
           </div>
           <div className="detail-row">
-            <span className="detail-key">模型能力</span>
+            <span className="detail-key">{codex ? '供应商原生工具' : '模型能力'}</span>
             <span className="detail-value">
-              {modelCapabilities(model)
+              {displayed
                 .map((item) => CAPABILITY_LABELS[item] ?? item)
-                .join(' · ') || '文本'}
+                .join(' · ') || (codex ? '未启用' : '文本')}
             </span>
           </div>
           <div className="detail-row">

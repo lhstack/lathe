@@ -39,15 +39,16 @@ func (s *CodexSession) account(raw gjson.Result) error {
 	return s.Usage(usage)
 }
 
-// Stop accepting new work immediately. Only the active turn's counters are
-// still authoritative while the server acknowledges cancellation.
-func (t *turn) interruptCodex(p *process, thread, id string, early <-chan []byte) error {
+// Stop accepting new work immediately. An already sent task can still receive
+// its matching receipt while the server acknowledges cancellation.
+func (t *turn) interruptCodex(p *process, thread, id string, early <-chan []byte, steer *codexSteerRequest) error {
 	deadline := time.Now().Add(1500 * time.Millisecond)
 	ctx, cancel := context.WithDeadline(context.WithoutCancel(t.ctx), deadline)
 	defer cancel()
 	if err := p.send(fields{"id": 10, "method": "turn/interrupt", "params": fields{"threadId": thread, "turnId": id}}); err != nil {
 		return errors.Join(t.ctx.Err(), err)
 	}
+	completed := false
 	for {
 		var frame []byte
 		if len(early) > 0 {
@@ -60,6 +61,16 @@ func (t *turn) interruptCodex(p *process, thread, id string, early <-chan []byte
 			}
 		}
 		m := gjson.ParseBytes(frame)
+		if steer.matches(m) && steer.resolveTask != nil {
+			if err := steer.resolve(m, id); err != nil {
+				return err
+			}
+			steer = nil
+			if completed {
+				return t.ctx.Err()
+			}
+			continue
+		}
 		v := m.Get("params")
 		if v.Get("threadId").String() != thread {
 			continue
@@ -73,6 +84,10 @@ func (t *turn) interruptCodex(p *process, thread, id string, early <-chan []byte
 			}
 		case "turn/completed":
 			if v.Get("turn.id").String() == id {
+				if steer != nil && steer.resolveTask != nil {
+					completed = true
+					continue
+				}
 				return t.ctx.Err()
 			}
 		}

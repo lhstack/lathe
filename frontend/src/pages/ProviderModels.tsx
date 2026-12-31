@@ -3,7 +3,7 @@ import { Button, Checkbox, Dropdown, Input, Modal, Tag, Tooltip } from 'antd'
 import { DeleteOutlined, EditOutlined, InfoCircleOutlined, MoreOutlined, SearchOutlined } from '@ant-design/icons'
 import type { ProviderModel } from '../api/backend'
 import { CAPABILITY_HINTS, CAPABILITY_LABELS, isCLI, REASONING_LABELS } from '../components/labels'
-import { modelCapabilities } from '../lib/nativeTools'
+import { displayedModelCapabilities } from '../lib/nativeTools'
 
 interface ModelActions {
   protocol: string
@@ -55,7 +55,7 @@ export function ProviderModelTable({ models, ...actions }: ModelActions & { mode
         <span>上下文</span>
         <span>输出</span>
         <span>推理</span>
-        <span>模态</span>
+        <span>{actions.protocol === 'codex-cli' ? '原生工具' : '模态'}</span>
         <span className="model-actions-head">操作</span>
       </div>
       {visible.length === 0 && <div className="model-empty">没有匹配的模型</div>}
@@ -78,10 +78,11 @@ const ModelRow = memo(function ModelRow({ model, checked, choose, protocol, onDe
   checked: boolean
   choose: (models: ModelChoice[], checked: boolean) => void
 }) {
-  const capabilities = modelCapabilities(model)
+  const codex = protocol === 'codex-cli'
+  const capabilities = displayedModelCapabilities(model, protocol)
   const capabilityTitle = capabilities
     .map((item) => `${CAPABILITY_LABELS[item] ?? item}：${CAPABILITY_HINTS[item] ?? ''}`)
-    .join('\n') || '未声明'
+    .join('\n') || (codex ? '未启用' : '未声明')
   const output = isCLI(protocol) ? '由客户端管理' : model.maxOutputTokens > 0 ? model.maxOutputTokens.toLocaleString() : '默认'
   return (
     <div className={`model-row${checked ? ' selected' : ''}`}>
@@ -106,8 +107,8 @@ const ModelRow = memo(function ModelRow({ model, checked, choose, protocol, onDe
         ) : '—'}
       </span>
       <span className="model-caps" title={capabilityTitle}>
-        <span className="model-field-label">模态</span>
-        {capabilities.filter((item) => item !== 'text').map((item) => CAPABILITY_LABELS[item] ?? item).join('·') || '文本'}
+        <span className="model-field-label">{codex ? '原生工具' : '模态'}</span>
+        {capabilities.filter((item) => item !== 'text').map((item) => CAPABILITY_LABELS[item] ?? item).join('·') || (codex ? '未启用' : '文本')}
       </span>
       <span className="model-actions">
         <span className="model-actions-inline providers-wide-only">

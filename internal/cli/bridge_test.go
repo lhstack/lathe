@@ -179,8 +179,25 @@ func TestCLIClaudeAccountSources(t *testing.T) {
 	}
 }
 
+func TestCodexContextWindowArgs(t *testing.T) {
+	for _, source := range []string{config.CLIAuthOfficial, config.CLIAuthKey, config.CLIAuthLocal} {
+		t.Run(source, func(t *testing.T) {
+			o := Options{Protocol: config.ProtocolCodexCLI, Source: source}
+			if strings.Contains(strings.Join(codexArgs(o), " "), "model_context_window") {
+				t.Fatal("an unset model window must not override Codex")
+			}
+			o.ContextWindow = 272000
+			args := " " + strings.Join(codexArgs(o), " ") + " "
+			if strings.Count(args, "model_context_window=") != 1 || !strings.Contains(args, " -c model_context_window=272000 ") ||
+				strings.Contains(args, "model_auto_compact_token_limit") {
+				t.Fatal("expected exactly the configured total without changing auto-compaction")
+			}
+		})
+	}
+}
+
 func TestCLICodexReadOnlyLoginCheck(t *testing.T) {
-	args := strings.Join(codexArgs(true), " ")
+	args := strings.Join(codexArgs(Options{Source: config.CLIAuthOfficial}), " ")
 	if strings.Contains(args, "forced-login-method") || strings.Contains(args, "forced_login_method") {
 		t.Fatal("a login policy could sign out an existing user")
 	}

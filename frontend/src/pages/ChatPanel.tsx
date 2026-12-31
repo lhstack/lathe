@@ -190,12 +190,43 @@ function settleTools(tools: ToolCallView[]): ToolCallView[] {
   return tools.map(tool => tool.status === 'running' ? { ...tool, codex: undefined, status: 'interrupted' } : tool)
 }
 
-function streamItem(id: string, userSeq: number, tools: ToolCallView[] = []): ChatItem {
-  return {
+// 轮首尚未确认时，未配对的历史调用暂按中断展示。真实终态不能被后到的 running 覆盖。
+type HistoryTool = ToolCallView & { pendingAtRead?: boolean }
+
+function historyTool(tool: ToolCallView, active: boolean): HistoryTool {
+  if (active || tool.status !== 'running') return tool
+  return { ...tool, status: 'interrupted', codex: undefined, pendingAtRead: true }
+}
+
+function resumeTool(tool: HistoryTool): ToolCallView {
+  if (!tool.pendingAtRead) return tool
+  // 只恢复展示状态，取消权限等下一条实时工具事件确认。
+  const { pendingAtRead: _, ...call } = tool
+  return { ...call, status: 'running' }
+}
+
+// 只接回历史末轮。普通工具跟随已落库的助手行；Codex 尚未落助手行时卡片在轮首。
+function streamTarget(items: ChatItem[], userSeq: number) {
+  const tail = items[items.length - 1]
+  if (!tail || userSeq <= 0 || tail.continued || tail.stopped || tail.error) return
+  if (tail.role === 'assistant' && tail.turnUserSeq === userSeq) return tail
+  if (isTurnInput(tail.role) && tail.seq === userSeq && tail.tools.length) return tail
+}
+
+// 快照、历史及首个实时事件抵达的次序不固定。用最新的列表接回，不能另开空气泡。
+function attachStream(items: ChatItem[], id: string, userSeq: number): ChatItem[] {
+  const target = streamTarget(items, userSeq)
+  const tools = target?.tools.map(resumeTool) ?? []
+  if (target?.role === 'assistant') {
+    return [...items.slice(0, -1), { ...target, id, tools, pending: true }]
+  }
+  const reply: ChatItem = {
     id, seq: 0, role: 'assistant', turnUserSeq: userSeq > 0 ? userSeq : undefined,
     content: '', reasoning: '', tools, attachments: [], pending: true, error: '', createdAt: Date.now(),
     promptTokens: 0, completionTokens: 0, feedback: '', durationMs: 0, stopped: false, continued: false,
   }
+  if (!target) return insertBySeq(items, reply)
+  return [...items.slice(0, -1), { ...target, tools: [] }, reply]
 }
 
 interface Completion {
@@ -480,16 +511,18 @@ export default function ChatPanel({
         history = [...page.messages, ...history]
       }
       if (!historyRequestRef.current.isCurrent(request)) return []
-      // 历史请求期间可能已经交接。只给仍与历史末轮匹配的执行恢复流式状态。
-      const currentSeq = runEndedRef.current ? 0 : activeTurnUserSeqRef.current
-      const activeUserSeq = currentSeq > 0 && [...history].reverse().find((msg) => isTurnInput(msg.role))?.seq === currentSeq
-        ? currentSeq : 0
+      // 交接时队列会短暂报告 0。已接回的流仍须与同一轮的历史合并，直到 done 解除绑定。
+      const lastInputSeq = [...history].reverse().find(msg => isTurnInput(msg.role))?.seq ?? 0
+      const currentSeq = activeTurnUserSeqRef.current
+      const liveId = streamIdsByUserSeqRef.current.get(lastInputSeq)
+      const bound = liveId && liveId === streamIdRef.current
+      const activeUserSeq = !runEndedRef.current && (currentSeq === lastInputSeq || (currentSeq === 0 && bound))
+        ? lastInputSeq : 0
       // 在途页面可能早于 done 取数。对同一快照重放收尾，保留工具并补齐整轮正文。
       const completions = historyCompletions.current
       const loaded = completions.reduce(settleTurn, groupHistory(history, activeUserSeq))
       // 待显示的尾部也可能已写进返回页，先补齐，再与数据库中的同段内容去重。
-      const liveId = streamIdsByUserSeqRef.current.get(activeUserSeq)
-      if (liveId) flushTypewriter(liveId)
+      if (activeUserSeq && liveId) flushTypewriter(liveId)
       const completedIds = new Set(completions.map(({ payload }) => payload.messageId))
       const completedInputs = new Set(completions.filter(({ payload }) => !payload.messageId).map(({ payload }) => payload.userSeq))
       const lastSeq = history[history.length - 1]?.seq ?? 0
@@ -647,22 +680,31 @@ export default function ChatPanel({
   ), [])
 
   /** 取得（必要时创建）与用户消息序号对应的助手流气泡。 */
-  const ensureStreamId = useCallback((userSeq = activeTurnUserSeqRef.current) => {
+  const ensureStreamId = useCallback((userSeq = activeTurnUserSeqRef.current, savedId?: string) => {
     const existing = userSeq > 0 ? streamIdsByUserSeqRef.current.get(userSeq) : ''
     if (existing) {
       if (isLeadingTurn(userSeq)) streamIdRef.current = existing
       return existing
     }
     if (userSeq <= 0 && streamIdRef.current) return streamIdRef.current
-    const id = `stream-${userSeq || Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+    const id = savedId ?? `stream-${userSeq || Date.now()}-${Math.random().toString(36).slice(2, 8)}`
     if (userSeq > 0) streamIdsByUserSeqRef.current.set(userSeq, id)
     if (isLeadingTurn(userSeq)) {
       streamIdRef.current = id
       activeTurnUserSeqRef.current = userSeq
     }
-    setItems((prev) => insertBySeq(prev, streamItem(id, userSeq)))
+    setItems((prev) => attachStream(prev, id, userSeq))
     return id
   }, [isLeadingTurn, setItems])
+
+  const reconnectHistory = useCallback((rows: ChatItem[], userSeq: number) => {
+    if (runEndedRef.current || streamIdRef.current || !isLeadingTurn(userSeq)) return
+    const target = streamTarget(rows, userSeq)
+    if (!target) return
+    ensureStreamId(userSeq, target.role === 'assistant' ? target.id : undefined)
+    turnStartedAtRef.current = Date.now()
+    turnStartedAtByUserSeqRef.current.set(userSeq, turnStartedAtRef.current)
+  }, [ensureStreamId, isLeadingTurn])
 
   const applySearch = useCallback(({ sessionId: target, userSeq, search }: SearchPayload) => {
     if (target !== sessionId || userSeq < activeTurnUserSeqRef.current) return
@@ -781,18 +823,7 @@ export default function ChatPanel({
       }
       if (!active) return
       const loaded = await loadHistory()
-      const activeUserSeq = activeTurnUserSeqRef.current
-      if (!active || activeUserSeq <= 0 || runEndedRef.current || streamIdRef.current) return
-      // 仅接回执行中的那条回复；下一轮还没落库时，历史末尾仍是已完成的上一轮。
-      const tail = loaded[loaded.length - 1]
-      if (tail?.role !== 'assistant' || tail.turnUserSeq !== activeUserSeq || tail.continued || tail.stopped || tail.error) return
-      streamIdRef.current = tail.id
-      streamIdsByUserSeqRef.current.set(activeUserSeq, tail.id)
-      turnStartedAtRef.current = Date.now()
-      turnStartedAtByUserSeqRef.current.set(activeUserSeq, turnStartedAtRef.current)
-      setItems((prev) =>
-        prev.map((it) => (it.id === tail.id ? { ...it, pending: true } : it)),
-      )
+      if (active) reconnectHistory(loaded, activeTurnUserSeqRef.current)
     })()
     void loadUsage()
     void loadTodos()
@@ -822,7 +853,7 @@ export default function ChatPanel({
       historyRequestRef.current.invalidate()
       todoRevision.current++
     }
-  }, [applySearch, ensureStreamId, loadHistory, loadUsage, loadTodos, message, receiveSubagent, resetTypewriter, sessionId, setItems])
+  }, [applySearch, ensureStreamId, loadHistory, loadUsage, loadTodos, message, receiveSubagent, reconnectHistory, resetTypewriter, sessionId, setItems])
 
   // 事件只在当前会话内生效。
   useEffect(() => {
@@ -1234,7 +1265,11 @@ export default function ChatPanel({
           activeTurnUserSeqRef.current = 0
           // 预检失败或事务操作也会释放执行槽，不能把未消费的恢复卡片一起丢掉。
           closeInteractions(undefined, true)
-        } else if (payload.activeUserSeq != null) activeTurnUserSeqRef.current = payload.activeUserSeq
+        } else if (payload.activeUserSeq != null) {
+          activeTurnUserSeqRef.current = payload.activeUserSeq
+          // 切回时可能正处于交接空窗，轮首确认晚于历史页。
+          reconnectHistory(historyRef.current.items, payload.activeUserSeq)
+        }
       }
     })
 
@@ -1290,7 +1325,7 @@ export default function ChatPanel({
       offUsage()
       offTodos()
     }
-  }, [sessionId, message, onFinished, resetTypewriter, startTypewriter, flushTypewriter, loadHistory, ensureStreamId, isLeadingTurn, applySearch])
+  }, [sessionId, message, onFinished, resetTypewriter, startTypewriter, flushTypewriter, loadHistory, ensureStreamId, isLeadingTurn, reconnectHistory, applySearch])
 
   const handleScrollReady = useCallback((scroll: (index: number, align?: 'start' | 'end') => void) => {
     messageScrollRef.current = scroll
@@ -1661,7 +1696,7 @@ export default function ChatPanel({
     resetTypewriter()
     setItems((prev) => [...prev.slice(0, lastInput), {
       ...prev[lastInput], steering: undefined, taskResults: prev[lastInput].taskResults?.filter(result => result.initial),
-      searches: undefined, stopped: false, continued: false, error: '',
+      tools: [], searches: undefined, stopped: false, continued: false, error: '',
     }])
     // 重跑是新一轮：耗时与停止标记都必须重置，否则会沿用上一轮的旧值。
     turnStartedAtRef.current = Date.now()
@@ -2400,8 +2435,7 @@ function groupHistory(history: Message[], activeUserSeq = 0): ChatItem[] {
         task: msg.task,
         content: msg.content,
         reasoning: '',
-        tools: (msg.nativeItems ?? []).map(toolCallView).map(tool =>
-          tool.status === 'running' && msg.seq !== activeUserSeq ? { ...tool, codex: undefined, status: 'interrupted' } : tool),
+        tools: (msg.nativeItems ?? []).map(tool => historyTool(toolCallView(tool), msg.seq === activeUserSeq)),
         attachments: (msg.attachments ?? []).map((item) => ({
           id: item.id,
           name: item.name,
@@ -2467,7 +2501,7 @@ function groupHistory(history: Message[], activeUserSeq = 0): ChatItem[] {
         if (i !== target.toolIndex) return tool
         const status = toolStatusOfResult(msg.content)
         return {
-          ...tool,
+          ...resumeTool(tool),
           content: status === 'error' ? '' : msg.content,
           error: status === 'error' ? msg.content : tool.error,
           // 后端为中止的回合补写了占位结果：它不是真实输出，
@@ -2492,20 +2526,16 @@ function groupHistory(history: Message[], activeUserSeq = 0): ChatItem[] {
     const tools: ToolCallView[] = (msg.toolCalls ?? []).map((call, offset) => {
       const index = baseIndex + offset
       pending.set(call.id, { itemIndex: bubbleIndex >= 0 ? bubbleIndex : items.length, toolIndex: index })
-      return {
+      return historyTool({
         callId: call.id,
         index,
         name: call.name,
         arguments: call.arguments,
         content: '',
-        // 历史里的 tool_call 只有在「回合已经结束」时才给定局：
-        // 未配对上就保持「已中断」。
-        // 回合仍在跑（重挂载撞上审批挂起）时它还没拿到结果，
-        // 必须显示「运行中」——否则用户会看到「失败」而误以为工具挂了。
-        status: (activeUserSeq > 0 && turnUserSeq === activeUserSeq ? 'running' : 'interrupted') as ToolStatus,
+        status: 'running',
         durationMs: 0,
         error: '',
-      }
+      }, activeUserSeq > 0 && turnUserSeq === activeUserSeq)
     })
 
     if (bubbleIndex >= 0) {
@@ -2566,8 +2596,7 @@ function groupHistory(history: Message[], activeUserSeq = 0): ChatItem[] {
   // Codex 先于助手文字发出工具卡。切回来时即使还没有助手行，也要接回同一个流气泡。
   const owner = items[inputIndex]
   if (activeUserSeq > 0 && owner?.seq === activeUserSeq && bubbleIndex < 0 && owner.tools.length > 0) {
-    items.push(streamItem(`stream-native-${owner.id}`, activeUserSeq, owner.tools))
-    owner.tools = []
+    return attachStream(items, `stream-native-${owner.id}`, activeUserSeq)
   }
   return items
 }

@@ -11,6 +11,7 @@ import (
 	"github.com/eino-contrib/jsonschema"
 
 	"lathe/internal/agent"
+	"lathe/internal/config"
 	"lathe/internal/provider"
 )
 
@@ -22,6 +23,8 @@ var errPolishWindow = errors.New("当前上下文超过润色模型窗口，请�
 
 func (s *Service) generatePolish(ctx context.Context, trace *polishTrace, creds provider.Credentials, policy provider.RetryPolicy, draft *schema.Message, useFunction bool) ([]string, error) {
 	format := polishSchema()
+	// Codex CLI 的隔离线程只支持动态工具。首次就用函数参数提交，不发送不支持的 OutputSchema。
+	useFunction = useFunction || creds.Protocol == config.ProtocolCodexCLI
 	if !useFunction {
 		creds.OutputSchema = &provider.OutputSchema{Name: "polish", Schema: format}
 		out, err := s.requestPolish(ctx, trace, creds, policy, draft, nil)
@@ -45,7 +48,7 @@ func (s *Service) generatePolish(ctx context.Context, trace *polishTrace, creds 
 		trace.record("fallback", "scheduled", err, 0)
 	}
 
-	// 主动重试和接口明确拒绝原生格式时共用此路径，不装配 Agent 或可执行工具。
+	// Codex、主动重试和接口明确拒绝原生格式时共用此路径，不装配 Agent 或可执行工具。
 	creds.OutputSchema = nil
 	tool := &schema.ToolInfo{Name: polishFunction, Desc: "提交五版完整改写", ParamsOneOf: schema.NewParamsOneOfByJSONSchema(format)}
 	out, err := s.requestPolish(ctx, trace, creds, policy, draft, tool)

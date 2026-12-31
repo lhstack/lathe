@@ -131,7 +131,7 @@ type runningSession struct {
 	deleting     bool
 	searches     *searchTurn
 	codexSteer   chan struct{}
-	codexMedia   codexMediaPolicy // 当前轮的输入能力，不随下一轮的模型选择改变
+	codexMedia   codexMediaPolicy // 当前轮的输入协议，不随下一轮的模型选择改变
 	codexCancels cli.CodexCancels
 	codexCards   map[string]events.CodexControl // 仅当前执行中的原生卡片，受 s.mu 保护
 	codexTools   []events.Tool                  // 本轮显示快照，不参与授权
@@ -149,7 +149,7 @@ type runningSession struct {
 	ended       bool
 	continueSeq int64
 	compacting  *events.Compacting
-	// 轮间通知准备失败时保留队头，但这次释放执行槽不能原地重试。
+	// 轮间准备失败或 Codex 尚未确认接收时保留队头，释放执行槽时不能原地重发。
 	deferredTask *events.TaskNotice
 }
 
@@ -1243,6 +1243,8 @@ func (s *Service) send(ctx context.Context, sessionID, content, reasoning, local
 // QueuedMessage 是一条已通过校验、等待执行的消息。
 type QueuedMessage struct {
 	continueSeq int64
+	// Codex 已尝试接收的通知：除非明确拒收，后续交接只能补记到原轮，不能重新发送。
+	codexTaskSeq int64
 	// task 是由后端提交的不可编辑通知，不占用用户草稿 ID。
 	task        *events.TaskNotice
 	originID    string
@@ -1304,7 +1306,7 @@ func (s *Service) enqueueOrClaim(ctx context.Context, sessionID string, message 
 	} else {
 		s.queue[sessionID] = append(s.queue[sessionID], message)
 		if message.task != nil && len(s.queue[sessionID]) == 1 {
-			s.wakeClockLocked(sessionID)
+			s.wakeInputLocked(sessionID)
 		}
 	}
 	s.queueRevision++
@@ -1342,7 +1344,7 @@ func (s *Service) queueSnapshotLocked(sessionID string) events.Queued {
 	}
 	return events.Queued{SessionID: sessionID, ActiveUserSeq: seq, SteeringTarget: target, Items: items, Tasks: tasks, Pending: len(items),
 		Persistent: s.clockSnapshotLocked(sessionID),
-		Running:    run != nil && (!run.ended || len(s.queue[sessionID]) > 0), QueueRevision: s.queueRevision}
+		Running:    run != nil && (!run.ended || run.canHandOff(s.queue[sessionID])), QueueRevision: s.queueRevision}
 }
 
 // RunSnapshot 避免跨交接点分两次读出上一轮的队列和下一轮的运行状态。
@@ -1567,7 +1569,7 @@ func (s *Service) finishRun(sessionID string, base context.Context) {
 		var runCtx context.Context
 		if queue := s.queue[sessionID]; s.closed.Load() || len(queue) == 0 {
 			delete(s.queue, sessionID)
-		} else if previous == nil || previous.deferredTask == nil || queue[0].task != previous.deferredTask {
+		} else if previous.canHandOff(queue) {
 			next = queue[0]
 			if previous != nil {
 				next.continueSeq = previous.continueSeq
@@ -1612,6 +1614,18 @@ func (s *Service) finishRun(sessionID string, base context.Context) {
 		}
 		s.emitter.Emit(events.NameAgentError, events.Error{SessionID: sessionID, LocalID: next.LocalID, Message: "排队中的消息无法发送：" + err.Error()})
 	}
+}
+
+func (run *runningSession) canHandOff(queue []QueuedMessage) bool {
+	if len(queue) == 0 {
+		return false
+	}
+	if run == nil || run.deferredTask == nil || queue[0].task != run.deferredTask {
+		return true
+	}
+	// 原轮只需补记本地结果时，不阻塞已经排好的后续输入。补记本身失败
+	// 时执行槽还没有轮首，不能在 finishRun 中循环重试。
+	return run.activeUserSeq != 0 && queue[0].codexTaskSeq == run.activeUserSeq && queue[len(queue)-1].codexTaskSeq == 0
 }
 
 // SteerQueued 将指定的等待项转为本轮引导，工具和审批继续执行。
@@ -1744,7 +1758,7 @@ func (s *Service) CancelQueued(ctx context.Context, sessionID, localID string) e
 	s.queue[sessionID] = rest
 	// 撤掉普通队首后，原先被它挡住的后台结果现在才能交给本轮。
 	if index == 0 && len(rest) > 0 && rest[0].task != nil {
-		s.wakeClockLocked(sessionID)
+		s.wakeInputLocked(sessionID)
 	}
 	s.mu.Unlock()
 
@@ -2334,7 +2348,7 @@ func (s *Service) run(
 			s.clearRetries(sessionID)
 		}
 		s.mu.Lock()
-		more := len(s.queue[sessionID]) > 0
+		more := s.sessions[sessionID].canHandOff(s.queue[sessionID])
 		s.queueRevision++
 		revision := s.queueRevision
 		persistent := s.finishClockLocked(sessionID, stopped, runErr)
@@ -3480,11 +3494,9 @@ func (s *Service) buildAgent(ctx context.Context, session store.Session, reasoni
 
 // 普通会话与调试共用协议限制。只有普通会话会把视频子请求的用量随工具消息落库。
 func modelMediaTools(creds provider.Credentials, capabilities string, opts media.Options, usage *sync.Map) []agent.Tool {
-	// 仅隔离调试会走这里：没有原生 view_image，但音频与主会话一样直接随用户输入发送。
+	// 仅隔离调试会走这里：没有原生 view_image，只给本次附件提供图片读取。
+	// 不查本地模态声明，音频与主会话一样直接随用户输入发送。
 	if creds.Protocol == config.ProtocolCodexCLI {
-		if !config.HasCapability(capabilities, config.CapabilityImage) {
-			return nil
-		}
 		return media.Tools([]string{config.CapabilityImage}, opts)
 	}
 	if creds.Protocol == config.ProtocolOpenAIResponses {
@@ -3939,7 +3951,8 @@ type RuntimeInfo struct {
 	RuleFiles     []RuleStatus             `json:"ruleFiles"`
 	SystemTools   []string                 `json:"systemTools"`
 	PolishModelID string                   `json:"polishModelId"`
-	// ContextTokens 是有效窗口；CompactionThreshold 是达到 95% 的触发点。
+	// Codex 的 ContextTokens 是传给客户端的配置总量；其余协议使用本地生效窗口。
+	// CompactionThreshold 仅适用于 Lathe 管理压缩的协议。
 	ContextTokens       int   `json:"contextTokens"`
 	ReasoningTokens     int64 `json:"reasoningTokens,omitempty"`
 	CompactionThreshold int   `json:"compactionThreshold"`
@@ -3967,8 +3980,7 @@ func (s *Service) RuntimeInfo(ctx context.Context, sessionID string) (RuntimeInf
 		WorkDirSource: source,
 		ContextTokens: effectiveContextTokens(settings.ContextTokens, 0),
 	}
-	// Native Codex owns its window and auto-compaction policy. A configured
-	// Lathe threshold must not be displayed as the server's context limit.
+	// Native Codex owns auto-compaction. Its reported usable window is not the configured total.
 	native := false
 	if sessionID != "" {
 		session, err := s.store.GetSession(ctx, sessionID)
@@ -3982,6 +3994,7 @@ func (s *Service) RuntimeInfo(ctx context.Context, sessionID string) (RuntimeInf
 			}
 			native = p.Protocol == config.ProtocolCodexCLI
 			if native {
+				info.ContextTokens = 0 // 未选模型时不使用 Lathe 的全局压缩设置。
 				enabled, err := s.store.CodexSandboxEnabled(ctx, session.ID, session.ProviderID)
 				if err != nil {
 					return RuntimeInfo{}, fmt.Errorf("读取 Codex 沙箱设置失败：%w", err)
@@ -4004,9 +4017,6 @@ func (s *Service) RuntimeInfo(ctx context.Context, sessionID string) (RuntimeInf
 					}
 					if b.ModelID == model.ID {
 						info.ReasoningTokens = b.Reasoning
-						if b.Window > 0 {
-							info.ContextTokens = int(b.Window)
-						}
 					}
 				}
 			} else {

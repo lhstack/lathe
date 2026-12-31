@@ -34,6 +34,7 @@ func TestCodexRetryClassification(t *testing.T) {
 		{`{"codexErrorInfo":"contextWindowExceeded"}`, "上下文", false},
 		{`{"codexErrorInfo":"unauthorized"}`, "鉴权", false},
 		{`{"codexErrorInfo":"modelNotFound"}`, "模型 ID", false},
+		{`{"codexErrorInfo":"badRequest","message":"The selected model does not support uploaded audio. private"}`, "不支持上传的音频", false},
 		{`{"codexErrorInfo":"sandboxError"}`, "沙箱", false},
 		{`{"codexErrorInfo":{"httpConnectionFailed":{"httpStatusCode":401}}}`, "鉴权", false},
 		{`{"codexErrorInfo":{"responseStreamConnectionFailed":{"httpStatusCode":403}}}`, "权限", false},

@@ -40,9 +40,17 @@ type CodexSession struct {
 	Warning                   func(error)
 	Reconnecting              func(attempt, limit int, reason error)
 	SteerReady                <-chan struct{}
-	NextSteer                 func() ([]*schema.Message, error)
+	NextSteer                 func() (CodexSteer, error)
 	Cancels                   CodexCancels
 	manual                    bool
+}
+
+// CodexSteer is one input for the current turn. Guides are already persisted.
+// Tasks stay reserved until a matching receipt says they were accepted or
+// definitively not submitted. An ambiguous transport failure is neither.
+type CodexSteer struct {
+	Messages    []*schema.Message
+	ResolveTask func(accepted bool) error
 }
 
 // Compaction uses a real thread, never a second Lathe summary request.

@@ -149,6 +149,15 @@ func (s *Service) startTaskTurn(ctx, runCtx context.Context, sessionID string, m
 	if !exists {
 		return false
 	}
+	// 上次交接时写入管道后丢失回执或本地落库失败。这里只修复本地记录，
+	// 不把上一轮可能已经处理的结果作为新一轮输入再次交给模型。
+	if message.codexTaskSeq != 0 {
+		batch := &taskBatch{rows: []store.Message{message.taskResultRow(sessionID)}}
+		if _, err := s.commitTaskBatch(runCtx, sessionID, message.codexTaskSeq, batch); err != nil {
+			s.deferTaskStart(sessionID, message, err)
+		}
+		return false
+	}
 	session, err := s.store.GetSession(ctx, sessionID)
 	if errors.Is(err, store.ErrNotFound) {
 		return false

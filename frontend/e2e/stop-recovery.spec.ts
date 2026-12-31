@@ -225,6 +225,118 @@ for (const transport of ['wails', 'web'] as const) {
       await expect(active).toContainText('最终输出')
     })
 
+    for (const scenario of ['late turn', 'failed snapshot', 'handoff'] as const) test(`Codex rejoins the whole tool group after switching: ${scenario}`, async ({ page }) => {
+      await page.goto(`${fixture}&nativeCodex`)
+      await expect(page.locator('.msg-assistant')).toHaveCount(4)
+      const mixed = scenario === 'failed snapshot'
+      const turn = { sessionId: 'e2e-session', userSeq: 9 }
+      const cmd = { ...turn, callId: 'codex:live:cmd', index: 0, toolName: 'codex_command', status: 'ok', content: '命令结果' }
+      const other = { ...turn, index: 1, callId: mixed ? 'ask' : 'codex:live:image',
+        toolName: mixed ? 'ask_user' : 'codex_view_image', status: 'ok', content: '第二个结果' }
+      await page.evaluate(({ turn, cmd, other, scenario }) => {
+        const api = window.__e2eHandlers, list = api.ListMessagePage, state = api.SessionRunState
+        const input = { sessionId: turn.sessionId, seq: turn.userSeq, messageId: 'u9', content: '切换前执行工具' }
+        window.__e2eEmit('agent:user', input)
+        window.__e2eEmit('agent:delta', { ...turn, revision: 1, content: '已有正文' })
+        window.__e2eEmit('agent:tool', cmd)
+        window.__e2eEmit('agent:tool', other)
+        api.SessionRunState = async id => {
+          if (id !== turn.sessionId) return state(id)
+          if (scenario === 'failed snapshot') throw new Error('运行快照暂不可用')
+          if (scenario === 'handoff') return { running: true, activeUserSeq: turn.userSeq, queueRevision: 3, pending: 0,
+            preview: { ...turn, revision: 1, content: '已有正文' }, codexTools: [cmd, other] }
+          return { running: true, activeUserSeq: 0, queueRevision: 3, pending: 0 }
+        }
+        api.ListMessagePage = async (...args) => {
+          const result = await list(...args) as { messages: Record<string, unknown>[] }
+          if (args[0] !== turn.sessionId) return result
+          const base = result.messages[0]
+          const mixed = scenario === 'failed snapshot'
+          if (scenario === 'handoff') window.__e2eEmit('agent:queued', {
+            sessionId: turn.sessionId, running: true, activeUserSeq: 0, queueRevision: 4, pending: 0,
+          })
+          result.messages.push({ ...base, ...input, id: input.messageId, nativeItems: mixed ? [cmd] : [cmd, other] })
+          if (mixed) result.messages.push(
+            { ...base, seq: 10, id: 'a10', role: 'assistant', content: '已有正文',
+              toolCalls: [{ id: other.callId, name: other.toolName, arguments: '{}' }] },
+            { ...base, seq: 11, id: 't11', role: 'tool', toolCallId: other.callId, toolName: other.toolName, content: other.content },
+          )
+          return result
+        }
+      }, { turn, cmd, other, scenario })
+      const group = reply(page).locator('.tool-group-head')
+      await expect(group).toContainText('2 次工具调用')
+      await page.locator('.session-row-title').filter({ hasText: '另一段长对话' }).click()
+      await expect(reply(page)).toHaveCount(0)
+      await page.locator('.session-row-title').filter({ hasText: 'E2E 会话' }).click()
+      const owner = page.locator('.msg-user').filter({ hasText: '切换前执行工具' })
+      await expect(owner).toBeVisible()
+      if (mixed) await expect(page.locator('.ant-message-error')).toContainText('运行快照暂不可用')
+      if (scenario === 'late turn') {
+        await page.evaluate(turn => window.__e2eEmit('agent:queued', {
+          sessionId: turn.sessionId, running: true, activeUserSeq: turn.userSeq, queueRevision: 4, pending: 0,
+        }), turn)
+        await expect(group).toContainText('2 次工具调用')
+      }
+      await page.evaluate(turn => {
+        window.__e2eEmit('agent:delta', { ...turn, revision: 2, replace: true, content: '已有正文，继续输出' })
+      }, turn)
+      await expect(reply(page).locator('.caret')).toBeVisible()
+      await expect(reply(page)).toHaveCount(1)
+      await expect(reply(page).locator('.md-body')).toHaveText('已有正文，继续输出')
+      await expect(group).toContainText('2 次工具调用')
+      await expect(owner.locator('.tool-group')).toHaveCount(0)
+      await group.click()
+      await expect(reply(page).locator('.tool-card.ok')).toHaveCount(2)
+      await reply(page).locator('.tool-head').first().click()
+      await expect(reply(page)).toContainText('命令结果')
+      await page.evaluate(({ turn, cmd }) => {
+        window.__e2eEmit('agent:tool', { ...cmd, index: 99, content: '更新后的结果' })
+        window.__e2eEmit('agent:done', { ...turn, messageId: 'final', seq: 12, content: '本轮已完成', queueRevision: 5 })
+      }, { turn, cmd })
+      await expect(reply(page)).toHaveCount(1)
+      await expect(reply(page)).toContainText('本轮已完成')
+      await expect(reply(page)).toContainText('更新后的结果')
+      await expect(reply(page).locator('.tool-card.ok')).toHaveCount(2)
+      await expect(reply(page).locator('.caret')).toHaveCount(0)
+    })
+
+    test('Codex only revives unpaired calls when the active turn arrives after history', async ({ page }) => {
+      await page.goto(`${fixture}&nativeCodex`)
+      await expect(page.locator('.msg-assistant')).toHaveCount(4)
+      const turn = { sessionId: 'second-session', userSeq: 7 }
+      const cmd = { ...turn, callId: 'codex:live:cmd', index: 0, toolName: 'codex_command', status: 'running',
+        codex: { turnId: 'live', action: 'cancel' } }
+      await page.evaluate(cmd => {
+        const api = window.__e2eHandlers, list = api.ListMessagePage
+        api.SessionRunState = async () => ({ running: true, activeUserSeq: 0, queueRevision: 2, pending: 0 })
+        api.ListMessagePage = async (...args) => {
+          const page = await list(...args) as { messages: Record<string, unknown>[] }
+          const calls = [cmd, { ...cmd, callId: 'codex:live:stopped', index: 1, codex: undefined, status: 'interrupted' }]
+          page.messages = page.messages.filter(m => m.seq !== 8).map(m => m.seq === 7 ? { ...m, nativeItems: calls } : m)
+          return page
+        }
+      }, cmd)
+      await page.locator('.session-row-title').filter({ hasText: '另一段长对话' }).click()
+      await expect(page.locator('.msg-user .tool-group-title')).toContainText('2 个已中断')
+      await page.evaluate(turn => window.__e2eEmit('agent:queued', {
+        sessionId: turn.sessionId, running: true, activeUserSeq: turn.userSeq, queueRevision: 3, pending: 0,
+      }), turn)
+      const current = page.locator('.msg-assistant[data-turn="4"]')
+      await expect(current.locator('.tool-group-title')).toHaveText('2 次工具调用 · 1 个运行中 · 1 个已中断')
+      await current.locator('.tool-group-head').click()
+      await expect(current.locator('.tool-cancel')).toHaveCount(0)
+      await page.evaluate(cmd => {
+        window.__e2eEmit('agent:tool', { ...cmd, callId: 'codex:live:stopped' })
+        window.__e2eEmit('agent:tool', { ...cmd, content: '最新输出' })
+      }, cmd)
+      await expect(current.locator('.tool-cancel')).toHaveCount(1)
+      await expect(current.locator('.tool-card.interrupted')).toHaveCount(1)
+      await page.evaluate(turn => window.__e2eEmit('agent:done', { ...turn, stopped: true, queueRevision: 4 }), turn)
+      await expect(current).toHaveCount(0)
+      await expect(page.locator('.msg-user .tool-group-title')).toContainText('2 个已中断')
+    })
+
     test('Codex restores pre-text controls, rejects a delayed search confirmation and displays history', async ({ page }) => {
       await page.goto(`${fixture}&nativeCodex`)
       await expect(page.locator('.msg-assistant')).toHaveCount(4)

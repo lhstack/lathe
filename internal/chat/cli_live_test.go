@@ -44,6 +44,124 @@ func TestLiveCLI(t *testing.T) {
 	}
 }
 
+// A real native sleep is not a Lathe dynamic tool. Release the background
+// command only after the CLI has started sleeping; never race a fixed delay.
+func TestLiveCodexTaskSleep(t *testing.T) {
+	if os.Getenv("LATHE_TEST_CLI") != "1" {
+		t.Skip("requires a local Codex CLI; set LATHE_TEST_CLI=1")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	const model = "gpt-6.3-astra"
+	command, err := json.Marshal(cliJSON{"command": gatedCommand()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 4<<20))
+		if err != nil || r.URL.Path != "/v1/responses" || !gjson.ValidBytes(body) {
+			t.Error("unexpected request to offline gateway")
+			w.WriteHeader(400)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		switch requests.Add(1) {
+		case 1:
+			cliSSE(w, true, model, "launch", "run_command_background", string(command))
+		case 2:
+			if !strings.Contains(cliOutput(gjson.ParseBytes(body), true, "launch"), "任务 id") {
+				t.Error("background tool did not start")
+			}
+			cliSSE(w, true, model, "pause", "clock.sleep", `{"duration_ms":60000}`)
+		case 3:
+			input := gjson.GetBytes(body, "input").Raw
+			if !strings.Contains(input, "Sleep interrupted by new input.") || strings.Count(input, "[后台任务通知") != 1 ||
+				strings.Count(input, "gated-report") != 1 {
+				t.Error("sleep returned without exactly one background result")
+			}
+			cliSSE(w, true, model, "finish", "", "received")
+		default:
+			t.Error("unexpected follow-up request")
+			w.WriteHeader(400)
+		}
+	}))
+	defer server.Close()
+	s, db, _, _ := newTestService(t)
+	defer s.Close()
+	if err := db.UpdateProvider(ctx, store.Provider{ID: "p1", Name: "offline", Protocol: config.ProtocolCodexCLI,
+		BaseURL: server.URL + "/v1", APIKey: "synthetic-local", Responses: config.ResponsesOptions{CLIAuth: config.CLIAuthKey}}); err != nil {
+		t.Fatal(err)
+	}
+	m, err := db.CreateModel(ctx, store.Model{ID: "clock", Name: model, ProviderID: "p1", ContextWindow: 200000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	work := t.TempDir()
+	session, err := db.CreateSession(ctx, store.Session{ID: "sleep", ProviderID: "p1", ModelID: m.ID, WorkDir: work,
+		Title: "sleep", Reasoning: config.ReasoningPersistent, Approval: config.ApprovalSuggest})
+	if err != nil {
+		t.Fatal(err)
+	}
+	queue := make(chan any, 64)
+	s.emitter = queueHook(func(_ string, v any) {
+		switch v.(type) {
+		case events.Tool, events.Task, events.Approval, events.Done:
+			queue <- v
+		}
+	})
+	s.approver = newApprovalRequester(s.emitter, db)
+	if err := s.Send(ctx, session.ID, "task-sleep", config.ReasoningPersistent, nil); err != nil {
+		t.Fatal(err)
+	}
+	var started time.Time
+	var notices int
+	for {
+		select {
+		case <-ctx.Done():
+			_ = s.Stop(session.ID)
+			t.Fatal(ctx.Err())
+		case event := <-queue:
+			switch v := event.(type) {
+			case events.Approval:
+				if v.ToolName != "run_command_background" || v.CallID != "launch" {
+					t.Fatal("unexpected approval")
+				}
+				if err := s.ResolveApproval(ctx, v.RequestID, true, false, ""); err != nil {
+					t.Fatal(err)
+				}
+			case events.Tool:
+				if v.ToolName != "codex_wait" {
+					continue
+				}
+				if v.Status == events.ToolStatusRunning {
+					started = time.Now()
+					if err := os.WriteFile(filepath.Join(work, "release"), []byte("gated-report"), 0600); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					t.Logf("native sleep: %s in %v", v.Status, time.Since(started))
+				}
+			case events.Task:
+				if v.InTurnSeq == 0 || v.SessionID != session.ID || !strings.Contains(v.Content, "gated-report") {
+					t.Fatal("background notification not delivered to the original turn")
+				}
+				notices++
+			case events.Done:
+				if v.Error != "" || v.Stopped || v.More || v.TaskTurn || notices != 1 || v.Content != "received" || requests.Load() != 3 {
+					t.Fatalf("wrong outcome: error=%q more=%v notices=%d requests=%d", v.Error, v.More, notices, requests.Load())
+				}
+				waitIdleSession(t, s, session.ID)
+				rows, err := db.ListMessages(ctx, session.ID)
+				if err != nil || len(rows) != 5 || rows[3].Role != store.RoleTaskResult || rows[4].Content != "received" {
+					t.Fatalf("unexpected history: rows=%d err=%v", len(rows), err)
+				}
+				return
+			}
+		}
+	}
+}
+
 // Exercise the zero-tool path used by non-agent requests. A 401 must end the
 // request even when the caller configured normal HTTP retries.
 func TestLiveCLIWithoutTools(t *testing.T) {
@@ -220,7 +338,7 @@ func exerciseCLI(t *testing.T, protocol string) {
 		n := step
 		step++
 		if n > len(steps) {
-			if !bytes.Contains(body, []byte("cli-background")) || !bytes.Contains(body, []byte("后台任务通知")) {
+			if n != len(steps)+1 || !bytes.Contains(body, []byte("cli-background")) || bytes.Count(body, []byte("[后台任务通知")) != 1 {
 				t.Error("missing background continuation")
 			}
 			cliSSE(w, cx, modelName, id(n), "", "task-done")
@@ -268,6 +386,13 @@ func exerciseCLI(t *testing.T, protocol string) {
 			}
 		}
 		if n == len(steps) {
+			if cx && bytes.Contains(body, []byte("[后台任务通知")) {
+				if bytes.Count(body, []byte("[后台任务通知")) != 1 {
+					t.Error("repeated in-turn notification")
+				}
+				cliSSE(w, cx, modelName, id(n), "", "task-done")
+				return
+			}
 			cliSSE(w, cx, modelName, id(n), "", "root-done")
 			return
 		}
@@ -332,7 +457,7 @@ func exerciseCLI(t *testing.T, protocol string) {
 	status := map[string]string{}
 	s.emitter = queueHook(func(name string, payload any) {
 		switch payload.(type) {
-		case events.Approval, events.Ask, events.Tool, events.Done:
+		case events.Approval, events.Ask, events.Tool, events.Task, events.Done:
 			queue <- payload
 		}
 	})
@@ -342,7 +467,10 @@ func exerciseCLI(t *testing.T, protocol string) {
 	if err := s.Send(ctx, session.ID, "root-request", "", []Attachment{fileInput}); err != nil {
 		t.Fatal(err)
 	}
-	for finished := 0; finished < 2; {
+	// A fast command may complete before the native turn closes. Only a
+	// genuine handoff should create a second turn.
+	wantTurns, notices := 2, 0
+	for finished := 0; finished < wantTurns; {
 		var payload any
 		select {
 		case <-ctx.Done():
@@ -370,6 +498,11 @@ func exerciseCLI(t *testing.T, protocol string) {
 				}
 				status[v.CallID] = v.Status
 				t.Log(v.ToolName, v.Status)
+			}
+		case events.Task:
+			notices++
+			if cx && v.InTurnSeq != 0 {
+				wantTurns = 1
 			}
 		case events.Done:
 			finished++
@@ -410,8 +543,15 @@ func exerciseCLI(t *testing.T, protocol string) {
 		t.Fatal("missing approval log", err)
 	}
 	rows, err := s.ListMessages(ctx, session.ID)
-	if err != nil || len(rows) < 3 || rows[len(rows)-1].Content != "task-done" || rows[len(rows)-2].Role != store.RoleTask || rows[len(rows)-3].Content != "root-done" {
+	if err != nil || notices != 1 || len(rows) < 3 || !strings.HasSuffix(rows[len(rows)-1].Content, "task-done") {
 		t.Fatal("wrong task history", err)
+	}
+	if wantTurns == 1 {
+		if rows[len(rows)-2].Role != store.RoleTaskResult {
+			t.Fatal("missing in-turn result")
+		}
+	} else if rows[len(rows)-2].Role != store.RoleTask || rows[len(rows)-3].Content != "root-done" {
+		t.Fatal("missing task handoff")
 	}
 	// Run the control center via a synthetic local config rather than an
 	// explicit key. The mock server checks both URL and credentials again.
@@ -511,6 +651,9 @@ func cliSSE(w http.ResponseWriter, cx bool, model, id, name, value string, extra
 	item := cliJSON{"type": "message", "role": "assistant", "content": []any{}, "id": "msg_" + id, "status": "in_progress"}
 	if name != "" {
 		item = cliJSON{"type": "function_call", "name": name, "call_id": id, "arguments": "", "id": "fc_" + id, "status": "in_progress"}
+		if name == "clock.sleep" {
+			item["name"], item["namespace"] = "sleep", "clock"
+		}
 	}
 	emit("response.output_item.added", cliJSON{"output_index": 0, "item": item})
 	if name != "" {

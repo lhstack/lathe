@@ -82,7 +82,11 @@ func (s *Service) hasReadyTask(id string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	q := s.queue[id]
-	return len(q) > 0 && q[0].task != nil
+	return len(q) > 0 && q[0].readyTask()
+}
+
+func (m *QueuedMessage) readyTask() bool {
+	return m.task != nil && m.codexTaskSeq == 0
 }
 
 // 同一会话只有一个消费执行槽。读取快照不出队，失败时原顺序不变；不跨过用户输入。
@@ -91,7 +95,7 @@ func (s *Service) taskPrefix(id string) []QueuedMessage {
 	defer s.mu.Unlock()
 	q := s.queue[id]
 	n := 0
-	for n < len(q) && q[n].task != nil {
+	for n < len(q) && q[n].readyTask() {
 		n++
 	}
 	return slices.Clone(q[:n])
@@ -103,8 +107,27 @@ func (s *Service) receiveTaskBoundary(ctx context.Context, id string, seq int64,
 	boundary.reply <- taskReceipt{input, err}
 }
 
-// 轮间首条已经由 enqueueOrClaim / finishRun 取走；轮内则全部来自仍在队列中的快照。
 func (s *Service) appendTaskResults(ctx context.Context, id string, seq int64, first *QueuedMessage, budget int) (store.Message, *schema.Message, error) {
+	batch, err := s.prepareTaskBatch(ctx, id, seq, first, budget)
+	if err != nil || batch == nil {
+		return store.Message{}, nil, err
+	}
+	row, err := s.commitTaskBatch(ctx, id, seq, batch)
+	if err != nil {
+		return store.Message{}, nil, err
+	}
+	return row, batch.input, nil
+}
+
+type taskBatch struct {
+	rows      []store.Message
+	input     *schema.Message
+	continued int64
+}
+
+// 轮间首条已经由 enqueueOrClaim / finishRun 取走；轮内则全部来自仍在队列中的快照。
+// 准备阶段不出队、不写库。Codex 要等对应的 turn/steer 回执才能提交同一份快照。
+func (s *Service) prepareTaskBatch(ctx context.Context, id string, seq int64, first *QueuedMessage, budget int) (*taskBatch, error) {
 	queue := s.taskPrefix(id)
 	var continued int64
 	if first != nil {
@@ -115,22 +138,22 @@ func (s *Service) appendTaskResults(ctx context.Context, id string, seq int64, f
 	var parts []string
 	for _, msg := range queue {
 		if err := ctx.Err(); err != nil {
-			return store.Message{}, nil, err
+			return nil, err
 		}
 		exists, err := s.store.HasMessage(ctx, id, msg.originID)
 		if err != nil {
-			return store.Message{}, nil, fmt.Errorf("检查后台任务来源失败：%w", err)
+			return nil, fmt.Errorf("检查后台任务来源失败：%w", err)
 		}
 		if !exists {
 			break // 无效来源仍由 finishRun 按原有规则跳过
 		}
-		row := store.Message{ID: uuid.NewString(), SessionID: id, Role: store.RoleTaskResult, Task: msg.task, Content: msg.Content}
+		row := msg.taskResultRow(id)
 		if first != nil && len(rows) == 0 {
 			row.Role = store.RoleTask
 		}
 		text, err := taskInput(row)
 		if err != nil {
-			return store.Message{}, nil, err
+			return nil, err
 		}
 		cost := agent.EstimateMessageTokens(schema.UserMessage(text)) + 1
 		if cost > budget && row.Role != store.RoleTask {
@@ -141,20 +164,28 @@ func (s *Service) appendTaskResults(ctx context.Context, id string, seq int64, f
 		parts = append(parts, text)
 	}
 	if len(rows) == 0 {
-		return store.Message{}, nil, nil
+		return nil, nil
 	}
 	if err := ctx.Err(); err != nil {
-		return store.Message{}, nil, err
+		return nil, err
 	}
 	if !s.taskBatchCurrent(id, seq, queue[:len(rows)]) {
-		return store.Message{}, nil, context.Canceled
+		return nil, context.Canceled
 	}
-	stored, err := s.store.AppendTurnBatch(context.WithoutCancel(ctx), rows, continued)
+	return &taskBatch{rows: rows, continued: continued, input: schema.UserMessage(strings.Join(parts, "\n\n"))}, nil
+}
+
+func (m *QueuedMessage) taskResultRow(id string) store.Message {
+	return store.Message{ID: uuid.NewString(), SessionID: id, Role: store.RoleTaskResult, Task: m.task, Content: m.Content}
+}
+
+func (s *Service) commitTaskBatch(ctx context.Context, id string, seq int64, batch *taskBatch) (store.Message, error) {
+	stored, err := s.store.AppendTurnBatch(context.WithoutCancel(ctx), batch.rows, batch.continued)
 	if err != nil {
-		return store.Message{}, nil, fmt.Errorf("保存后台任务结果失败：%w", err)
+		return store.Message{}, fmt.Errorf("保存后台任务结果失败：%w", err)
 	}
-	s.confirmTaskBatch(id, stored, seq, continued)
-	return stored[0], schema.UserMessage(strings.Join(parts, "\n\n")), nil
+	s.confirmTaskBatch(id, stored, seq, batch.continued)
+	return stored[0], nil
 }
 
 func (s *Service) taskBatchCurrent(id string, seq int64, batch []QueuedMessage) bool {
@@ -179,7 +210,12 @@ func (s *Service) confirmTaskBatch(id string, stored []store.Message, seq, conti
 	}
 	s.mu.Lock()
 	s.queue[id] = slices.DeleteFunc(s.queue[id], func(m QueuedMessage) bool { return accepted[m.task] })
+	if run := s.sessions[id]; run != nil && accepted[run.deferredTask] {
+		run.deferredTask = nil
+	}
 	s.queueRevision++
+	// 等待回执期间到达的新结果没有成为队首，必须在这里重新通知。
+	s.wakeCodexLocked(id)
 	s.mu.Unlock()
 	if seq == 0 {
 		s.setActiveInput(stored[0])

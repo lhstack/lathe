@@ -1,8 +1,5 @@
-// 模型输入模态多选。
-//
-// 取值直接决定注册哪些读取工具：勾了「图片」才存在 read_img。
-// 「文本」是基座能力，始终勾选且不可取消，避免出现一个什么都不支持的模型。
-// 声明能力不等于强制发图：附件始终只发元数据，内容由模型主动调用工具读取。
+// 输入模态与供应商原生工具分开显示。Codex 自行判断输入能力，
+// 编辑原生工具时保留原有模态数据，不把隐藏视作取消勾选。
 
 import { useState } from 'react'
 import { Checkbox, Space, Typography } from 'antd'
@@ -18,10 +15,10 @@ interface Props {
 
 const OPTIONS = ['image', 'video', 'audio'] as const
 
-/** 能力选择器：文本常开，其余可选。 */
 export default function CapabilityPicker({ value, tools, onChange, protocol }: Props) {
   const codex = protocol === 'codex-cli'
-  const cli = codex || protocol === 'claude-cli'
+  const claude = protocol === 'claude-cli'
+  if (codex && tools.length === 0) return null
   const toggle = (name: string, checked: boolean) => {
     if (checked) {
       onChange([...value, name])
@@ -44,12 +41,10 @@ export default function CapabilityPicker({ value, tools, onChange, protocol }: P
 
   return (
     <Space direction="vertical" size={4} style={{ width: '100%' }}>
-      <Typography.Text style={{ fontSize: 12.5 }}>输入模态</Typography.Text>
-      <Checkbox checked disabled>
-        {CAPABILITY_LABELS.text}
-      </Checkbox>
-      {OPTIONS.filter(name => !cli || name === 'image' || (codex && name === 'audio')).map(option)}
-      {cli && <Typography.Text type="secondary">仅为支持的模型勾选{codex ? '图片或音频' : '图片'}。普通会话中客户端可能重复发送媒体；主控不接收私密附件或录音。</Typography.Text>}
+      {!codex && <Typography.Text style={{ fontSize: 12.5 }}>输入模态</Typography.Text>}
+      {!codex && <Checkbox checked disabled>{CAPABILITY_LABELS.text}</Checkbox>}
+      {!codex && OPTIONS.filter(name => !claude || name === 'image').map(option)}
+      {claude && <Typography.Text type="secondary">仅为支持的模型勾选图片。普通会话中客户端可能重复发送媒体；主控不接收私密附件或录音。</Typography.Text>}
       {tools.length > 0 && <Typography.Text style={{ fontSize: 12.5 }}>供应商原生工具</Typography.Text>}
       {tools.map(option)}
     </Space>

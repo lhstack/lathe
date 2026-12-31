@@ -78,7 +78,8 @@ export default function ContextPanel({
   // 水位由后端按压缩计数口径推送，流式估算会在拿到真实用量时校准。
   const used = context.contextUsed
   const nativeCodex = providers.find(p => p.id === session?.providerId)?.protocol === 'codex-cli'
-  const limit = (nativeCodex && context.modelContextWindow) || runtime?.contextTokens || 0
+  // Codex 实时上报的是扣除预留后的可用量，不能覆盖传给它的模型配置总量。
+  const limit = runtime?.contextTokens ?? 0
   const reasoning = context.reasoningTokens ?? (context.modelContextWindow == null ? runtime?.reasoningTokens : 0) ?? 0
   const ratio = limit > 0 ? Math.min(used / limit, 1) : 0
 
@@ -122,7 +123,7 @@ export default function ContextPanel({
           </span>
         </div>
         {limit > 0 ? (
-          <div className="context-meter" title={nativeCodex ? '最近一次请求的上下文占用，由 Codex 报告并自动压缩' : `当前占用约 ${used.toLocaleString()} tokens，达到 ${runtime?.compactionThreshold?.toLocaleString()} tokens（95%）自动压缩`}>
+          <div className="context-meter" title={nativeCodex ? `最近一次请求占用 ${used.toLocaleString()} tokens，模型配置总量 ${limit.toLocaleString()} tokens。实际可用量和自动压缩由 Codex 管理。` : `当前占用约 ${used.toLocaleString()} tokens，达到 ${runtime?.compactionThreshold?.toLocaleString()} tokens（95%）自动压缩`}>
             <span
               className={`context-meter-fill${ratio > 0.85 ? ' warn' : ''}`}
               style={{ width: `${Math.max(ratio * 100, used > 0 ? 2 : 0)}%` }}

@@ -14,6 +14,13 @@ export function modelCapabilities(model: ProviderModel) {
   return supportedCapabilities(parseCapabilities(model.capabilities), modelTools(model))
 }
 
+// Codex 的输入模态不由本地声明决定。只过滤展示，保存仍使用完整值。
+export function displayedModelCapabilities(model: ProviderModel, protocol: string) {
+  const capabilities = modelCapabilities(model)
+  if (protocol !== 'codex-cli') return capabilities
+  return modelTools(model).filter(tool => capabilities.includes(tool))
+}
+
 export function presetTools(preset: ModelCapabilityPreset): NativeToolMap {
   return preset.nativeTools ?? (preset.webSearchProtocol ? { [preset.webSearchProtocol]: ['web_search'] } : {})
 }

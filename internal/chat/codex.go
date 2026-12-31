@@ -76,10 +76,7 @@ func (s *Service) bindCodex(ctx context.Context, session store.Session, input st
 	if run := s.sessions[session.ID]; run != nil {
 		run.codexSteer = wake
 		run.codexMedia = delivery.codexMedia
-		// 绑定前就已排队的引导也要由原生 turn/steer 处理。
-		if steeringCount(s.queue[session.ID]) > 0 {
-			wake <- struct{}{}
-		}
+		s.wakeCodexLocked(session.ID)
 		p.run = run
 		run.codexCancels = client.Cancels
 		run.codexCards = make(map[string]events.CodexControl)
@@ -87,17 +84,85 @@ func (s *Service) bindCodex(ctx context.Context, session store.Session, input st
 	}
 	s.mu.Unlock()
 	client.SteerReady = wake
-	client.NextSteer = func() ([]*schema.Message, error) {
+	client.NextSteer = func() (cli.CodexSteer, error) {
+		batch := s.takeSteering(session.ID, input.Seq, false, false)
+		if len(batch) == 0 {
+			// 与原生 taskDelivery 使用同一预算，原生线程自行管理历史压缩。
+			return p.nextTask(ctx, delivery.limit-1)
+		}
 		// Only invoked between dynamic calls. Use a separate delivery cursor:
 		// the ADK consumer owns its assistant buffers and batch offsets.
 		d := steeringDelivery{codexMedia: delivery.codexMedia, service: s, id: session.ID, searches: searches, files: delivery.files}
-		batch := s.takeSteering(session.ID, input.Seq, false, false)
-		return d.appendInputs(ctx, input.Seq, batch)
+		messages, err := d.appendInputs(ctx, input.Seq, batch)
+		return cli.CodexSteer{Messages: messages}, err
 	}
 	if err := provider.BindCodex(model.client, client); err != nil {
 		return nil, err
 	}
 	return p, nil
+}
+
+// Only the live CLI reader can reserve a batch, between dynamic tool calls.
+// A missing receipt must not let finishRun blindly repeat the input.
+func (p *codexProgress) nextTask(ctx context.Context, budget int) (cli.CodexSteer, error) {
+	s, id, seq := p.service, p.input.SessionID, p.input.Seq
+	batch, err := s.prepareTaskBatch(ctx, id, seq, nil, budget)
+	if err != nil || batch == nil {
+		return cli.CodexSteer{}, err
+	}
+	if !p.reserveTasks(batch.rows) {
+		return cli.CodexSteer{}, nil
+	}
+
+	return cli.CodexSteer{
+		Messages: []*schema.Message{batch.input},
+		ResolveTask: func(accepted bool) error {
+			if !accepted {
+				// Definitely not submitted: leave the original FIFO for the normal handoff.
+				p.releaseTasks()
+				return nil
+			}
+			// An acknowledgement can race Stop. It still belongs to this execution
+			// and must be committed before the model is closed and the slot released.
+			_, err := s.commitTaskBatch(ctx, id, seq, batch)
+			return err
+		},
+	}, nil
+}
+
+func (p *codexProgress) reserveTasks(rows []store.Message) bool {
+	s, id := p.service, p.input.SessionID
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	run, q := s.sessions[id], s.queue[id]
+	if run == nil || run != p.run || run.activeUserSeq != p.input.Seq || run.stopped || run.sealed || run.ended ||
+		run.finalizing || run.deferredTask != nil || len(q) < len(rows) {
+		return false
+	}
+	// A guide can take priority while the source checks are reading SQLite.
+	for i, row := range rows {
+		if q[i].task != row.Task || !q[i].readyTask() {
+			return false
+		}
+	}
+	for i := range rows {
+		q[i].codexTaskSeq = p.input.Seq
+	}
+	run.deferredTask = q[0].task
+	return true
+}
+
+func (p *codexProgress) releaseTasks() {
+	s := p.service
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	q := s.queue[p.input.SessionID]
+	for i := range q {
+		if q[i].codexTaskSeq == p.input.Seq {
+			q[i].codexTaskSeq = 0
+		}
+	}
+	p.run.deferredTask = nil
 }
 
 func (s *Service) compactCodex(ctx context.Context, session store.Session) (CompactResult, error) {
@@ -341,11 +406,16 @@ func (p *codexProgress) finish(u *turnUsage, failed bool) error {
 	u.prompt, u.completion, u.cached = p.charges.Input, p.charges.Output, p.charges.Cached
 	if !p.manual {
 		p.service.mu.Lock()
+		unresolved := p.run != nil && p.run.deferredTask != nil
 		if p.run != nil {
 			p.run.codexCards = nil
 			p.run.codexCancels = nil
 		}
 		p.service.mu.Unlock()
+		if unresolved {
+			p.service.emitter.Emit(events.NameGenerationWarning, events.Error{SessionID: p.input.SessionID,
+				Message: "Codex 后台结果交付未能完整确认。结果已保留，后续只补记到会话，不会自动重发。"})
+		}
 		p.service.finishCompaction(p.input.SessionID)
 	}
 	changed := false

@@ -176,7 +176,8 @@ func cliClient(cm model.ToolCallingChatModel) *cli.Model {
 func (c Credentials) CLIOptions() cli.Options {
 	return cli.Options{Protocol: config.Protocol(c.Protocol), Source: c.Responses.CLIAuth,
 		CodexAccountID: c.Responses.CodexAccountID, CodexProfile: c.CodexProfile, DataDir: c.CLIDataDir,
-		Model: c.ModelName, Effort: strings.TrimSpace(c.Reasoning), BaseURL: c.BaseURL, APIKey: c.APIKey, CommandShell: c.CommandShell}
+		Model: c.ModelName, ContextWindow: c.ContextWindow, Effort: strings.TrimSpace(c.Reasoning),
+		BaseURL: c.BaseURL, APIKey: c.APIKey, CommandShell: c.CommandShell}
 }
 
 func newProtocolModel(ctx context.Context, creds Credentials) (model.ToolCallingChatModel, error) {

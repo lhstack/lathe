@@ -99,6 +99,7 @@
       }
       if (new URLSearchParams(location.search).has('nativeCodex')) {
         providers[0].protocol = 'codex-cli'
+        model.contextWindow = 272000
         messages.at(-2).nativeItems = [{ sessionId: session.id, userSeq: messages.at(-2).seq,
           callId: 'codex:fixture:cmd', index: 0, toolName: 'codex_command', arguments: '{"command":"fixture"}',
           status: 'ok', content: 'fixture command output', durationMs: 12 }]
@@ -143,7 +144,7 @@
       const runtimeInfo = {
         dataDir: '/tmp/lathe-e2e', workDir: '/workspace/e2e', workDirSource: 'session',
         agentsMDInjected: true, agentsMDPath: '/workspace/e2e/AGENTS.md', agentsMDRunes: 1840,
-        contextTokens: 64000, compactionThreshold: 52000,
+        contextTokens: model.contextWindow, compactionThreshold: providers[0].protocol === 'codex-cli' ? 0 : 52000,
         reasoningTokens: providers[0].protocol === 'codex-cli' ? 17 : undefined,
       }
       // 旧的 80 行窗口会从同批 bash、grep 的结果开始，漏掉提问和两次调用。

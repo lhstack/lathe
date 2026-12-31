@@ -171,7 +171,7 @@ func appendPolishFiles(ctx context.Context, msg *schema.Message, files []Attachm
 		}
 		limit := int64(2 << 20)
 		if kind != "" {
-			if !slices.Contains(caps, kind) {
+			if !polishAcceptsMedia(creds.Protocol, kind, caps) {
 				return fmt.Errorf("润色模型不支持附件「%s」的 %s 模态，请更换模型或移除附件", file.Name, kind)
 			}
 			limit = config.ModelMediaLimit(kind)
@@ -231,4 +231,12 @@ func appendPolishFiles(ctx context.Context, msg *schema.Message, files []Attachm
 		msg.Content = ""
 	}
 	return nil
+}
+
+func polishAcceptsMedia(protocol, kind string, caps []string) bool {
+	if protocol == config.ProtocolCodexCLI {
+		// 只判断原生输入协议能否承载，不用旧的模型勾选值代替 Codex 判断。
+		return kind == config.CapabilityImage || kind == config.CapabilityAudio
+	}
+	return slices.Contains(caps, kind)
 }

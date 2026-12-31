@@ -67,7 +67,7 @@ func codexProcess(ctx context.Context, o Options, exe executable, dir string) (*
 func startCodex(ctx context.Context, o Options, exe executable, dir string, native *CodexSession, retries int) (*process, string, error) {
 	official := o.Source == config.CLIAuthOfficial
 	env := exe.clientEnv(o.Protocol, official, dir)
-	args := codexArgs(official)
+	args := codexArgs(o)
 	if official && o.CodexProfile.home != "" {
 		if !privateProfileDir(o.CodexProfile.home) {
 			return nil, "", errProfileMissing
@@ -128,9 +128,13 @@ stream_max_retries = 0
 	return p, provider, err
 }
 
-func codexArgs(official bool) []string {
+func codexArgs(o Options) []string {
 	args := []string{"app-server", "--listen", "stdio://", "--disable", "hooks", "-c", "check_for_update_on_startup=false", "-c", "analytics.enabled=false", "-c", `web_search="disabled"`}
-	if official {
+	// Pass the configured total only. Codex applies the model cap and reserves its own headroom.
+	if o.ContextWindow > 0 {
+		args = append(args, "-c", fmt.Sprintf("model_context_window=%d", o.ContextWindow))
+	}
+	if o.Source == config.CLIAuthOfficial {
 		// A forced login policy can sign out users with a different login method.
 		// Inspect account/read instead. Never replace a custom model endpoint.
 		args = append(args, "-c", `model_provider="openai"`, "-c", "notify=[]", "-c", `chatgpt_base_url="https://chatgpt.com/backend-api/"`)
@@ -246,7 +250,6 @@ func (t *turn) codexEvents(p *process, thread, id string) (err error) {
 	var usage *schema.TokenUsage
 	pending := map[string]bool{}
 	answers := make(chan codexReply)
-	frames := p.frames
 	var approvals sync.WaitGroup
 	approvalReplies := make(chan *codexApprovalReply)
 	approving := map[string]*codexApprovalReply{}
@@ -266,34 +269,31 @@ func (t *turn) codexEvents(p *process, thread, id string) (err error) {
 			}
 		}()
 	}
-	var steerPending bool
+	var steer *codexSteerRequest
+	var steerDeadline <-chan time.Time
 	var manualFinished bool
-	var steerID int
+	steerID := 100
 	var manualAck bool
 	var pendingFailure *CodexError
 	var failureDeadline <-chan time.Time
-	var early chan []byte
-	if len(p.early) > 0 {
-		early = make(chan []byte, len(p.early))
-		for _, data := range p.early {
-			early <- data
-		}
-		p.early = nil
-	}
+	early := codexEarlyFrames(p.early)
+	p.early = nil
 	for {
 		if turnEnded && !items.terminals.waitingForAck() {
 			return nil
 		}
 		var ready <-chan struct{}
-		if t.native != nil && !manual && !turnEnded && len(pending) == 0 && len(approving) == 0 && !steerPending {
+		if t.native != nil && !manual && !turnEnded && pendingFailure == nil && len(early) == 0 &&
+			len(pending) == 0 && len(approving) == 0 && steer == nil {
 			ready = t.native.SteerReady
 		}
+		var frames <-chan []byte = p.frames
 		if len(early) > 0 {
 			frames = early
-		} else {
-			frames = p.frames
 		}
 		select {
+		case <-steerDeadline:
+			return errors.New("等待 Codex 确认后台任务通知超时")
 		case <-failureDeadline:
 			// No failed-turn acknowledgement: the outcome is unknown, never replay.
 			return pendingFailure
@@ -302,7 +302,7 @@ func (t *turn) codexEvents(p *process, thread, id string) (err error) {
 				return nil
 			}
 			if t.native != nil && id != "" {
-				return t.interruptCodex(p, thread, id, early)
+				return t.interruptCodex(p, thread, id, early, steer)
 			}
 			return t.ctx.Err()
 		case req := <-cancels:
@@ -319,7 +319,7 @@ func (t *turn) codexEvents(p *process, thread, id string) (err error) {
 			}
 			delete(approving, reply.rpc)
 			if t.ctx.Err() != nil {
-				return t.interruptCodex(p, thread, id, early)
+				return t.interruptCodex(p, thread, id, early, steer)
 			}
 			if reply.err != nil {
 				return reply.err
@@ -331,23 +331,17 @@ func (t *turn) codexEvents(p *process, thread, id string) (err error) {
 				return err
 			}
 		case <-ready:
-			t.retry.blocked = true
-			messages, err := t.native.NextSteer()
-			if err != nil {
-				return err
-			}
-			if len(messages) == 0 {
-				continue
-			}
-			input, err := codexSteerInput(messages)
-			if err != nil {
-				return err
-			}
 			steerID++
-			if err := p.send(fields{"id": 100 + steerID, "method": "turn/steer", "params": fields{"threadId": thread, "expectedTurnId": id, "input": input}}); err != nil {
+			steer, err = t.sendCodexSteer(p, thread, id, steerID)
+			if t.ctx.Err() != nil {
+				return t.interruptCodex(p, thread, id, early, steer)
+			}
+			if err != nil {
 				return err
 			}
-			steerPending = true
+			if steer != nil && steer.resolveTask != nil {
+				steerDeadline = time.After(35 * time.Second)
+			}
 		case reply := <-answers:
 			delete(pending, reply.call)
 			if err := p.send(fields{"id": reply.rpc, "result": reply.result.codex()}); err != nil {
@@ -392,11 +386,25 @@ func (t *turn) codexEvents(p *process, thread, id string) (err error) {
 					}
 					continue
 				}
-				if steerPending && msg.Get("id").Int() == int64(100+steerID) && msg.Get("result.turnId").String() == id {
-					steerPending = false
+				if steer.matches(msg) {
+					if err := steer.resolve(msg, id); err != nil {
+						return err
+					}
+					early = codexEarlyFrames(steer.held)
+					steer, steerDeadline = nil, nil
 					continue
 				}
 				return errors.New("Codex 未确认压缩或引导请求")
+			}
+			// A new tool batch cannot overtake a task receipt in the ADK history.
+			// Completion can also precede a late rejection. Drain in wire order
+			// after the receipt, without blocking cancellation or terminal replies.
+			if steer != nil && steer.resolveTask != nil && (len(steer.held) != 0 || method == "item/tool/call" || method == "turn/completed") {
+				if len(steer.held) >= 128 {
+					return errProtocol
+				}
+				steer.held = append(steer.held, line)
+				continue
 			}
 			if v.Get("threadId").Exists() && v.Get("threadId").String() != thread {
 				return errPair
@@ -545,7 +553,7 @@ func (t *turn) codexEvents(p *process, thread, id string) (err error) {
 				if manual && !items.compacted {
 					return errors.New("Codex 尚未确认压缩完成")
 				}
-				if steerPending {
+				if steer != nil {
 					return errors.New("Codex 回合结束前未确认引导输入，请检查会话后重新发送")
 				}
 				if v.Get("turn.status").String() == "failed" {
@@ -574,6 +582,67 @@ func (t *turn) codexEvents(p *process, thread, id string) (err error) {
 			}
 		}
 	}
+}
+
+func codexEarlyFrames(frames [][]byte) <-chan []byte {
+	if len(frames) == 0 {
+		return nil
+	}
+	early := make(chan []byte, len(frames))
+	for _, frame := range frames {
+		early <- frame
+	}
+	return early
+}
+
+type codexSteerRequest struct {
+	rpc         int
+	resolveTask func(bool) error
+	held        [][]byte
+}
+
+func (t *turn) sendCodexSteer(p *process, thread, turnID string, rpc int) (*codexSteerRequest, error) {
+	if err := t.ctx.Err(); err != nil {
+		return nil, err
+	}
+	next, err := t.native.NextSteer()
+	if err != nil || len(next.Messages) == 0 {
+		return nil, err // a dynamic tool boundary may have consumed the whole queue
+	}
+	input, err := codexSteerInput(next.Messages)
+	if err == nil {
+		err = t.ctx.Err()
+	}
+	if err != nil {
+		if next.ResolveTask != nil {
+			err = errors.Join(err, next.ResolveTask(false))
+		}
+		return nil, err
+	}
+	t.retry.blocked = true
+	req := &codexSteerRequest{rpc: rpc, resolveTask: next.ResolveTask}
+	params := fields{"threadId": thread, "expectedTurnId": turnID, "input": input}
+	return req, p.send(fields{"id": rpc, "method": "turn/steer", "params": params})
+}
+
+func (r *codexSteerRequest) matches(msg gjson.Result) bool {
+	return r != nil && !msg.Get("method").Exists() && msg.Get("id").Raw == strconv.Itoa(r.rpc)
+}
+
+func (r *codexSteerRequest) resolve(msg gjson.Result, turnID string) error {
+	if !msg.Get("error").Exists() && msg.Get("result.turnId").Str == turnID {
+		if r.resolveTask != nil {
+			return r.resolveTask(true)
+		}
+		return nil
+	}
+	// The server rejected the input before submission. Do not turn a normal
+	// end-of-turn race into an error or submit to a different active turn.
+	if r.resolveTask != nil && !msg.Get("result").Exists() && msg.Get("error.code").Raw == "-32600" &&
+		msg.Get("error.message").Str == "no active turn to steer" {
+		return r.resolveTask(false)
+	}
+	return errors.New("Codex 未确认当前回合的追加输入")
 }
 
 type codexApprovalReply struct {

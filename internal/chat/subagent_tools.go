@@ -327,7 +327,7 @@ func (s *Service) runSubAgentInput(ctx context.Context, def store.SubAgent, work
 	inputMessage := schema.UserMessage(withAttachmentList(prompt, files))
 	if creds.Protocol == config.ProtocolCodexCLI && len(files) != 0 {
 		inputMessage.Content = attachmentList(prompt, files, codexIsolatedAttachments)
-		inputMessage.UserInputMultiContent, err = s.codexAudioParts(ctx, codexMediaFor(creds.Protocol, model.Capabilities), files)
+		inputMessage.UserInputMultiContent, err = s.codexAudioParts(ctx, codexMediaFor(creds.Protocol), files)
 		if err != nil {
 			return "", err
 		}

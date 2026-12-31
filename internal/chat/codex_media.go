@@ -16,21 +16,17 @@ import (
 	"lathe/internal/store"
 )
 
-// 引导跟随正在运行的模型；普通排队消息在实际发送时重新检查。
+// 引导跟随正在运行的协议。Lathe 校验附件格式和大小，模型是否支持由 Codex 判断。
 type codexMediaPolicy struct {
 	native bool
-	audio  bool
 }
 
-func codexMediaFor(protocol, capabilities string) codexMediaPolicy {
-	if protocol != config.ProtocolCodexCLI {
-		return codexMediaPolicy{}
-	}
-	return codexMediaPolicy{native: true, audio: config.HasCapability(capabilities, config.CapabilityAudio)}
+func codexMediaFor(protocol string) codexMediaPolicy {
+	return codexMediaPolicy{native: protocol == config.ProtocolCodexCLI}
 }
 
 func (m *turnModel) codexMedia() codexMediaPolicy {
-	return codexMediaFor(m.creds.Protocol, m.model.Capabilities)
+	return codexMediaFor(m.creds.Protocol)
 }
 
 // 第一条 agent:user 回执发出时客户端已可引导，不应等 CLI 握手后才校验。
@@ -54,7 +50,7 @@ func (s *Service) selectedCodexMedia(ctx context.Context, providerID, modelID st
 	if model.ProviderID != providerID {
 		return codexMediaPolicy{}, errors.New("请重新选择当前供应商的模型")
 	}
-	return codexMediaFor(protocol, model.Capabilities), nil
+	return codexMediaFor(protocol), nil
 }
 
 func (p codexMediaPolicy) validate(items []store.Attachment) error {
@@ -67,9 +63,6 @@ func (p codexMediaPolicy) validate(items []store.Attachment) error {
 		case config.CapabilityVideo:
 			return fmt.Errorf("Codex CLI 不支持视频输入，请移除「%s」或切换模型", item.Name)
 		case config.CapabilityAudio:
-			if !p.audio {
-				return fmt.Errorf("当前 Codex 模型不支持音频输入，请移除「%s」或切换模型", item.Name)
-			}
 			if _, err := codexAudioMIME(mime); err != nil {
 				return fmt.Errorf("附件「%s」：%w", item.Name, err)
 			}

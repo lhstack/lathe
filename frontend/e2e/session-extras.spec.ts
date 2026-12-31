@@ -9,6 +9,25 @@ async function open(page: Page, query: string, width = 1360) {
 const attachment = { name: 'notes.txt', mimeType: 'text/plain', buffer: Buffer.from('file notes') }
 
 for (const transport of ['web', 'wails']) {
+  test(`${transport} Codex uses the configured total even after a smaller live window is reported`, async ({ page }) => {
+    await open(page, `transport=${transport}&nativeCodex&switchSessions`)
+    await page.getByRole('button', { name: '展开会话状态栏' }).click()
+    const panel = page.locator('.context-panel')
+    const usage = panel.locator('.context-kv').filter({ hasText: '上下文占用' })
+    await expect(usage).toContainText('4.1k / 272k')
+    await page.evaluate(() => window.__e2eEmit('agent:usage', {
+      sessionId: 'e2e-session', contextUsed: 136000, modelContextWindow: 258400,
+      promptTokens: 100, completionTokens: 20, totalPromptTokens: 400, totalCompletionTokens: 21,
+    }))
+    await expect(usage).toContainText('136k / 272k')
+    await expect(panel).not.toContainText('258k')
+    await expect(panel.locator('.context-meter-fill')).toHaveAttribute('style', /width: 50%/)
+    await page.locator('.session-row-title').filter({ hasText: '另一段长对话' }).click()
+    await expect(usage).toContainText('4.1k / 272k')
+    await page.locator('.session-row-title').filter({ hasText: 'E2E 会话' }).click()
+    await expect(usage).toContainText('4.1k / 272k')
+  })
+
   test(`${transport} Codex accepts audio attachments but not video input`, async ({ page }) => {
     await open(page, `transport=${transport}&nativeCodex`)
     const composer = page.locator('.composer')
@@ -307,7 +326,7 @@ test('mobile: rule order, multiple resources, skills, system tools and token det
   expect(prefs).toMatchObject({ rules: [{ kind: 'project' }, { kind: 'global' }, { kind: 'custom' }], skillsOnDemand: true, disabledTools: ['write', 'bash', 'read_skill', 'skill_list'] })
 })
 
-test('Codex native chat uses server context, restores tool cards and hides only Lathe overrides', async ({ page }) => {
+test('Codex native chat uses reported usage, restores tool cards and hides only Lathe overrides', async ({ page }) => {
   await open(page, 'transport=wails&nativeCodex')
   await page.getByRole('button', { name: '展开会话状态栏' }).click()
   const panel = page.locator('.context-panel')
@@ -322,7 +341,7 @@ test('Codex native chat uses server context, restores tool cards and hides only 
   await page.evaluate(() => window.__e2eEmit('agent:usage', { sessionId: 'e2e-session', contextUsed: 321, modelContextWindow: 900,
     promptTokens: 100, completionTokens: 20, totalPromptTokens: 400, totalCompletionTokens: 21, totalCachedTokens: 87, reasoningTokens: 11 }))
   await expect(reasoning).toContainText('11')
-  await expect(panel).toContainText('321 / 900')
+  await expect(panel).toContainText('321 / 272k')
   await expect(panel).toContainText('421')
   await expect(panel).toContainText('87')
   const answer = page.locator('.msg-assistant').last()

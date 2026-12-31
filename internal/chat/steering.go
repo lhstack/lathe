@@ -47,14 +47,26 @@ func (s *Service) queueSteeringLocked(id string, msg QueuedMessage, index int) e
 	}
 	msg.Steer = true
 	s.queue[id] = slices.Insert(q, steeringCount(q), msg)
-	if run.codexSteer != nil {
-		select {
-		case run.codexSteer <- struct{}{}:
-		default:
-		}
-	}
-	s.wakeClockLocked(id)
+	s.wakeInputLocked(id)
 	return nil
+}
+
+// 调用者持有 s.mu。信号只提示重新检查队首，不认领输入；普通排队属于下一轮。
+func (s *Service) wakeInputLocked(id string) {
+	s.wakeClockLocked(id)
+	s.wakeCodexLocked(id)
+}
+
+func (s *Service) wakeCodexLocked(id string) {
+	run, q := s.sessions[id], s.queue[id]
+	if run == nil || run.codexSteer == nil || run.stopped || run.sealed || run.finalizing || run.ended ||
+		len(q) == 0 || (!q[0].Steer && !q[0].readyTask()) {
+		return
+	}
+	select {
+	case run.codexSteer <- struct{}{}:
+	default:
+	}
 }
 
 func steeringCount(q []QueuedMessage) int {
@@ -85,6 +97,7 @@ func (s *Service) takeSteering(id string, seq int64, ending, failed bool) []Queu
 	batch := slices.Clone(q[:n])
 	s.queue[id] = slices.Delete(q, 0, n)
 	s.queueRevision++
+	s.wakeCodexLocked(id)
 	return batch
 }
 

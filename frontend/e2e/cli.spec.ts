@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test'
+import type { ProviderView } from '../src/api/backend'
 
 async function open(page: Page, web = false) {
   await page.setViewportSize({ width: 1350, height: 940 })
@@ -187,13 +188,71 @@ for (const [label, protocol] of [['Codex CLI', 'codex-cli'], ['Claude Code', 'cl
       await expect(fetch).toHaveCount(0)
     }
     await row.getByRole('button', { name: '添加模型', exact: true }).click()
-    await expect(dialog.getByText(/重复发送/)).toBeVisible()
+    await expect(dialog.getByText('输入模态')).toHaveCount(protocol === 'codex-cli' ? 0 : 1)
+    await expect(dialog.getByText(/重复发送/)).toHaveCount(protocol === 'codex-cli' ? 0 : 1)
+    await expect(dialog.getByRole('checkbox', { name: /图片/ })).toHaveCount(protocol === 'codex-cli' ? 0 : 1)
     await expect(dialog.getByRole('checkbox', { name: /视频/ })).toHaveCount(0)
-    await expect(dialog.getByRole('checkbox', { name: /音频/ })).toHaveCount(protocol === 'codex-cli' ? 1 : 0)
+    await expect(dialog.getByRole('checkbox', { name: /音频/ })).toHaveCount(0)
     const output = dialog.getByRole('spinbutton', { name: '最大输出 tokens' })
     await expect(output).toBeDisabled()
     await expect(output).toHaveValue('')
     await expect(dialog).toContainText('输出预算由客户端管理')
+  })
+}
+
+for (const source of ['official', 'key', 'local'] as const) {
+  test(`Codex ${source}: only native tools are displayed and editing preserves stored modalities`, async ({ page }) => {
+    await open(page, source === 'key')
+    await page.evaluate(async cliAuth => {
+      const api = window.__e2eHandlers
+      const [base] = await api.ListProviders() as ProviderView[]
+      const model = {
+        ...base.models![0], name: 'gpt-6.3-astra', capabilities: 'text,image,audio,web_search',
+        supportedNativeTools: ['web_search'],
+      }
+      api.ListProviders = async () => [{
+        ...base, protocol: 'codex-cli', responses: { cliAuth }, models: [model],
+        baseURL: cliAuth === 'key' ? base.baseURL : '', hasAPIKey: cliAuth === 'key',
+      }]
+      api.NativeToolRules = async () => [{ protocol: 'codex-cli', models: ['gpt-5.4'], tools: ['web_search'] }]
+      api.UpdateModel = async (_id, _label, _context, _output, _reasoning, capabilities) => {
+        model.capabilities = (capabilities as string[]).join(',')
+      }
+    }, source)
+    await page.getByRole('button', { name: '供应商', exact: true }).click()
+    const row = page.locator('.model-row').filter({ hasText: 'gpt-6.3-astra' })
+    const caps = row.locator('.model-caps')
+    await expect(caps).toContainText('联网搜索')
+    await expect(caps).not.toContainText(/文本|图片|音频|模态/)
+    await expect(caps).not.toHaveAttribute('title', /read_img|read_audio/)
+    const dialog = page.getByRole('dialog')
+    await row.getByRole('button', { name: '模型详情' }).click()
+    await expect(dialog).toContainText('联网搜索')
+    await expect(dialog).not.toContainText(/文本|图片|音频/)
+    await dialog.getByRole('button', { name: /^关\s*闭$/ }).last().click()
+    await expect(dialog).toBeHidden()
+
+    await row.getByRole('button', { name: '编辑模型' }).click()
+    const search = dialog.getByRole('checkbox', { name: /联网搜索/ })
+    await expect(search).toBeChecked()
+    await expect(dialog.getByRole('checkbox')).toHaveCount(1)
+    await expect(dialog).not.toContainText(/输入模态|read_img|read_audio|重复发送/)
+    await search.uncheck()
+    await dialog.getByRole('button', { name: /^保\s*存$/ }).click()
+    await expect(dialog).toBeHidden()
+    await expect(caps).toContainText('未启用')
+    expect(await page.evaluate(() => window.__e2eCalls.find(c => c.method === 'UpdateModel')?.args[5]))
+      .toEqual(['text', 'image', 'audio'])
+
+    await page.getByRole('button', { name: '添加模型', exact: true }).click()
+    await dialog.getByRole('textbox', { name: '模型 ID', exact: true }).fill('gpt-5.4')
+    await expect(dialog.getByRole('checkbox')).toHaveCount(1)
+    await expect(dialog).not.toContainText(/输入模态|read_img|read_audio|重复发送/)
+    await search.check()
+    await dialog.getByRole('button', { name: /^添\s*加$/ }).click()
+    await expect(dialog).toBeHidden()
+    expect(await page.evaluate(() => window.__e2eCalls.find(c => c.method === 'CreateModel')?.args[5]))
+      .toEqual(['text', 'web_search'])
   })
 }
 

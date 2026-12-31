@@ -21,6 +21,7 @@ import (
 // Options is private to the backend. Never serialize resolved credentials to RPC or diagnostics.
 type Options struct {
 	Protocol, Source, Model, Effort string
+	ContextWindow                   int          `json:"-"`
 	CommandShell                    string       `json:"-"`
 	DataDir                         string       `json:"-"`
 	CatalogURL                      string       `json:"-"`

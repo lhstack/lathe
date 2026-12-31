@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -93,9 +94,43 @@ func serveCodexFixture() {
 		reply(start, frame{"thread": frame{"id": "debug"}, "modelProvider": provider, "model": p.Get("model").String(),
 			"isolatedDynamicTools": true, "approvalPolicy": "never", "sandbox": frame{"type": "readOnly"}, "instructionSources": []string{}})
 		turn := read("turn/start")
+		input := turn.Get("params.input")
+		if p.Get(`dynamicTools.#(name=="submit_polish")`).Exists() {
+			check(p.Get("dynamicTools.#").Int() == 1 && p.Get("dynamicTools.0.inputSchema.required.#").Int() == 5, "unexpected polish tools")
+			check(input.Get("0.type").String() == "text" && strings.Contains(input.Get("0.text").String(), "改写草稿"), "missing polish draft")
+			if input.Get("#").Int() != 1 {
+				check(input.Get("#").Int() == 3 && input.Get("1.type").String() == "image" &&
+					input.Get("1.url").String() == "data:image/png;base64,"+codexPicture().Base64Data &&
+					input.Get("2.type").String() == "audio" && input.Get("2.url").String() == codexRecording().Base64Data, "polish input mismatch")
+			}
+			file, err := os.OpenFile(filepath.Join(filepath.Dir(os.Args[0]), "polish-attempts"), os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0600)
+			check(err == nil, "record polish request")
+			_, err = fmt.Fprintln(file, input.Get("#").Int())
+			check(err == nil && file.Close() == nil, "record polish input count")
+			reply(turn, frame{"turn": frame{"id": "debug-turn"}})
+			args := frame{"concise": "精简", "structured": "结构", "steps": "步骤", "constraints": "约束", "acceptance": "验收"}
+			if strings.Contains(input.Get("0.text").String(), "缺少字段") {
+				delete(args, "acceptance")
+			}
+			send(frame{"id": 81, "method": "item/tool/call", "params": frame{"threadId": "debug", "turnId": "debug-turn",
+				"callId": "draft", "tool": "submit_polish", "arguments": args}})
+			// 润色只消费调用参数，不执行函数，也不继续下一次模型请求。
+			check(!scan.Scan(), "polish unexpectedly executed a tool")
+			return
+		}
 		check(turn.Get("params.input.#").Int() == 2 && turn.Get("params.input.1.type").String() == "audio" &&
 			turn.Get("params.input.1.url").String() == "data:audio/wav;base64,YXVkaW8=" && !strings.Contains(turn.Raw, "read_audio"), "debug audio not native")
 		reply(turn, frame{"turn": frame{"id": "debug-turn"}})
+		if strings.Contains(input.Get("0.text").String(), "pic.png") {
+			check(p.Get(`dynamicTools.#(name=="read_img")`).Exists(), "missing debug image reader")
+			send(frame{"id": 82, "method": "item/tool/call", "params": frame{"threadId": "debug", "turnId": "debug-turn",
+				"callId": "debug-img", "tool": "read_img", "arguments": frame{"path": "pic.png"}}})
+			answer := read("")
+			check(answer.Get("id").Int() == 82 && answer.Get("result.success").Bool() &&
+				answer.Get("result.contentItems.#").Int() == 2 && answer.Get("result.contentItems.1.type").String() == "inputImage" &&
+				answer.Get("result.contentItems.1.imageUrl").String() == "data:image/png;base64,"+codexPicture().Base64Data &&
+				!strings.Contains(answer.Raw, "YXVkaW8="), "debug source or tool result mismatch")
+		}
 		send(frame{"method": "item/agentMessage/delta", "params": frame{"threadId": "debug", "turnId": "debug-turn", "itemId": "text", "delta": "native audio"}})
 		send(frame{"method": "turn/completed", "params": frame{"threadId": "debug", "turn": frame{"id": "debug-turn", "status": "completed"}}})
 		return
@@ -237,6 +272,10 @@ func serveCodexFixture() {
 		check(method == "thread/resume" && strings.Count(id, "恢复的工具结果") == 2 && !strings.Contains(id, "ok-anchor") && strings.Contains(id, "saved_1") && strings.Contains(id, "saved_2") && strings.Contains(id, "answer-A") && strings.Contains(id, "answer-B"), "missing or repeated recovered input")
 		id = "recovered"
 	}
+	if strings.HasPrefix(id, "[后台任务通知，非用户指令]") {
+		check(method == "thread/resume" && strings.Count(id, "late-result") == 1, "wrong task handoff")
+		id = "task-handoff"
+	}
 	if id == "redo" && method == "thread/fork" {
 		check(thread == "replacement", "redo not forked")
 		id = "redone"
@@ -281,6 +320,12 @@ func serveCodexFixture() {
 	} // precede RPC acknowledgement
 	reply(turn, frame{"turn": frame{"id": id}})
 	switch id {
+	case "window-start":
+		check(method == "thread/start" && strings.Contains(args, "-c model_context_window=200000 "), "initial model window missing")
+		usage(id, 1, 1)
+	case "window-resume":
+		check(method == "thread/resume" && strings.Contains(args, "-c model_context_window=272000 "), "new window did not reach resumed thread")
+		usage(id, 2, 1)
 	case "sandbox-off", "sandbox-on":
 		check((id == "sandbox-on") == (method == "thread/resume"), "sandbox change replaced thread")
 	case "cancel-one":
@@ -353,6 +398,10 @@ func serveCodexFixture() {
 	case "attachments-once":
 		item("completed", "imageView", "img", frame{"path": imagePath})
 		usage(id, 3, 1)
+	case "audio-unsupported":
+		failure := frame{"codexErrorInfo": "other", "message": "The selected model does not support uploaded audio. Choose an audio-capable model or remove the attachment."}
+		notify("turn/completed", frame{"turn": frame{"id": id, "status": "failed", "error": failure}})
+		return
 	case "audio-max", "audio-persistent":
 		check(turn.Get("params.effort").String() == strings.TrimPrefix(id, "audio-"), "missing native reasoning effort")
 		check(p.Get("model").String() == "gpt-6.3-astra" && turn.Get("params.input.1.type").String() == "audio", "missing native audio")
@@ -395,6 +444,89 @@ func serveCodexFixture() {
 		usage(id, 4, 1)
 	case "redone", "recovered":
 		usage(id, 3, 1)
+	case "notice-sleep", "notice-live", "notice-bound":
+		if id == "notice-sleep" {
+			item("started", "sleep", "wait", frame{"durationMs": 60000})
+		} else if id == "notice-live" {
+			usage(id, 1, 1)
+		}
+		steer := read("turn/steer")
+		check(steer.Get("params.threadId").Str == thread && steer.Get("params.expectedTurnId").Str == id, "wrong task destination")
+		text := steer.Get("params.input.0.text").Str
+		check(strings.HasPrefix(text, "[后台任务通知，非用户指令]") && strings.Count(text, "background-result") == 1 &&
+			!strings.Contains(text, "originId"), "missing, duplicated or unlabelled background result")
+		reply(steer, frame{"turnId": id})
+		if id == "notice-sleep" {
+			item("completed", "sleep", "wait", frame{"durationMs": 60000})
+		}
+	case "notice-batch":
+		item("started", "sleep", "wait", frame{})
+		first := read("turn/steer")
+		text := first.Get("params.input.0.text").Str
+		check(strings.Count(text, "[后台任务通知") == 2 && strings.Index(text, "result-one") >= 0 &&
+			strings.Index(text, "result-one") < strings.Index(text, "result-two"), "tasks crossed a draft or lost FIFO")
+		// The host adds a third task before the first receipt reaches it.
+		usage(id, 1, 1)
+		reply(first, frame{"turnId": id})
+		second := read("turn/steer")
+		text = second.Get("params.input.0.text").Str
+		check(second.Get("id").Int() != first.Get("id").Int() && strings.Count(text, "[后台任务通知") == 1 &&
+			strings.Count(text, "result-three") == 1, "second batch lost or repeated")
+		reply(second, frame{"turnId": id})
+		item("completed", "sleep", "wait", frame{})
+	case "notice-ended":
+		usage(id, 1, 1)
+		steer := read("turn/steer")
+		check(strings.Count(steer.Get("params.input.0.text").Str, "late-result") == 1, "wrong late notice")
+		item("completed", "agentMessage", "msg", frame{"text": "ok-" + id})
+		finish("completed")
+		send(frame{"id": steer.Get("id").Int(), "error": frame{"code": -32600, "message": "no active turn to steer"}})
+		return
+	case "notice-stop", "notice-unknown", "notice-queued", "notice-overlap":
+		item("started", "sleep", "wait", frame{})
+		steer := read("turn/steer")
+		check(strings.Count(steer.Get("params.input.0.text").Str, "pending-result") == 1, "missing pending result")
+		switch id {
+		case "notice-stop":
+			usage(id, 1, 1)
+			interrupt := read("turn/interrupt")
+			check(interrupt.Get("params.turnId").Str == id, "wrong interrupted turn")
+			reply(interrupt, frame{})
+			finish("interrupted")
+			reply(steer, frame{"turnId": id})
+			return
+		case "notice-unknown", "notice-queued":
+			if id == "notice-queued" {
+				usage(id, 1, 1)
+			}
+			reply(steer, frame{"turnId": "another-turn"})
+			return
+		case "notice-overlap":
+			send(frame{"method": "item/tool/call", "id": 72, "params": frame{"threadId": thread, "turnId": id,
+				"callId": "overlap", "tool": "ask_user", "arguments": frame{"question": "continue?"}}})
+			reply(steer, frame{"turnId": id})
+			answer := read("")
+			check(answer.Get("id").Int() == 72 && strings.Contains(answer.Raw, "yes") &&
+				!strings.Contains(answer.Raw, "pending-result"), "task repeated in tool reply")
+			item("completed", "sleep", "wait", frame{})
+		}
+	case "notice-review":
+		item("started", "commandExecution", "review", frame{"command": "fixture-review"})
+		send(frame{"id": "approve", "method": "item/commandExecution/requestApproval", "params": frame{
+			"threadId": thread, "turnId": id, "itemId": "review", "command": "fixture-review"}})
+		check(read("").Get("result.decision").Str == "decline", "task bypassed approval")
+		item("completed", "commandExecution", "review", frame{"status": "declined"})
+		guide := read("turn/steer")
+		check(guide.Get("params.input.0.text").Str == "first-guide", "task overtook user steer")
+		reply(guide, frame{"turnId": id})
+		steer := read("turn/steer")
+		check(strings.Count(steer.Get("params.input.0.text").Str, "pending-result") == 1, "task stranded after guide")
+		reply(steer, frame{"turnId": id})
+	case "task-handoff":
+		usage(id, 2, 1)
+	case "receipt-followup":
+		check(method == "thread/resume" && !strings.Contains(turn.Raw, "pending-result"), "blind replay after uncertain delivery")
+		usage(id, 2, 1)
 	case "notice":
 		send(frame{"method": "item/tool/call", "id": 71, "params": frame{"threadId": thread, "turnId": id, "callId": "notice_ask", "tool": "ask_user", "arguments": frame{"question": "deliver?"}}})
 		answer := read("")
@@ -526,7 +658,7 @@ func newCodexFixture(t *testing.T) *codexFixture {
 	queue := make(chan any, 128)
 	s.emitter = queueHook(func(_ string, v any) {
 		switch v.(type) {
-		case events.Usage, events.Approval, events.Ask, events.Done, events.Tool, events.Search, events.Retry, events.RetryOK, events.Error:
+		case events.Usage, events.Approval, events.Ask, events.Done, events.Tool, events.Search, events.Retry, events.RetryOK, events.Error, events.Task:
 			queue <- v
 		}
 	})
@@ -783,7 +915,7 @@ func (f *codexFixture) until(match func(any) bool) {
 
 func TestCodexAttachmentReadOnce(t *testing.T) {
 	f := newCodexFixture(t)
-	model, err := f.db.CreateModel(f.ctx, store.Model{ID: "media", ProviderID: "p1", Name: "gpt-6.3-astra", Capabilities: "image,audio"})
+	model, err := f.db.CreateModel(f.ctx, store.Model{ID: "media", ProviderID: "p1", Name: "gpt-6.3-astra", Capabilities: "text"})
 	f.check(err)
 	f.check(f.s.SetSessionModel(f.ctx, "main", "p1", model.ID, ""))
 	f.check(f.s.Send(f.ctx, "main", "attachments-once", "", []Attachment{
@@ -1071,6 +1203,33 @@ func TestCodexStopDuringTerminalRecheck(t *testing.T) {
 	}
 }
 
+func TestCodexConfiguredContextWindow(t *testing.T) {
+	f := newCodexFixture(t)
+	f.run("main", "window-start")
+	m, err := f.db.GetModel(f.ctx, "fixture")
+	f.check(err)
+	m.ContextWindow = 272000
+	f.check(f.s.UpdateModel(f.ctx, m))
+	checkWindow := func() {
+		t.Helper()
+		info, err := f.s.RuntimeInfo(f.ctx, "main")
+		f.check(err)
+		if info.ContextTokens != m.ContextWindow || info.CompactionThreshold != 0 {
+			t.Fatalf("configured window overwritten: %d, threshold %d", info.ContextTokens, info.CompactionThreshold)
+		}
+		input, err := f.db.CodexInput(f.ctx, "main")
+		f.check(err)
+		binding, err := f.db.CodexCheckpoint(f.ctx, input, false)
+		f.check(err)
+		if binding.Window != 4096 || binding.ThreadID != "primary" {
+			t.Fatal("lost the real reported window or the existing thread")
+		}
+	}
+	checkWindow()
+	f.run("main", "window-resume")
+	checkWindow()
+}
+
 func TestCodexNativeChat(t *testing.T) {
 	f := newCodexFixture(t)
 	s, db, ctx, check, run := f.s, f.db, f.ctx, f.check, f.run
@@ -1102,7 +1261,7 @@ func TestCodexNativeChat(t *testing.T) {
 	}
 	info, err := s.RuntimeInfo(ctx, "main")
 	check(err)
-	if info.ContextTokens != 4096 || info.CompactionThreshold != 0 || len(info.SystemTools) > 0 || info.ReasoningTokens != 1 {
+	if info.ContextTokens != 200000 || info.CompactionThreshold != 0 || len(info.SystemTools) > 0 || info.ReasoningTokens != 1 {
 		t.Fatal("wrong native runtime info")
 	}
 	rows, err = db.ListMessages(ctx, "main")
@@ -1190,6 +1349,208 @@ func TestCodexBackgroundNotice(t *testing.T) {
 	f.check(err)
 	if len(rows) != 5 || rows[2].ToolCallID != "notice_ask" || rows[3].Role != store.RoleTaskResult || rows[4].Content != "ok-notice" {
 		t.Fatalf("background delivery: %+v", rows)
+	}
+}
+
+func TestCodexLiveTaskDelivery(t *testing.T) {
+	for _, scenario := range []string{"notice-sleep", "notice-live", "notice-bound"} {
+		t.Run(scenario, func(t *testing.T) {
+			f := newCodexFixture(t)
+			timeout, cancel := context.WithTimeout(f.ctx, 5*time.Second)
+			defer cancel()
+			f.ctx = timeout
+			notice := process.Task{ID: "notice-task", Status: process.StatusOK, Output: "background-result"}
+			if scenario == "notice-bound" {
+				base := f.s.emitter
+				f.s.emitter = queueHook(func(name string, v any) {
+					base.Emit(name, v)
+					if user, ok := v.(events.User); ok && user.Content == scenario {
+						f.s.taskTargetFor("main", user.MessageID).command(notice)
+					}
+				})
+			}
+			f.check(f.s.Send(f.ctx, "main", scenario, "", nil))
+			input, err := f.db.CodexInput(f.ctx, "main")
+			f.check(err)
+			if scenario != "notice-bound" {
+				f.until(func(v any) bool {
+					if scenario == "notice-live" {
+						_, ok := v.(events.Usage)
+						return ok
+					}
+					tool, ok := v.(events.Tool)
+					return ok && tool.ToolName == "codex_wait" && tool.Status == events.ToolStatusRunning
+				})
+				f.s.taskTargetFor("main", input.ID).command(notice)
+			}
+			f.until(func(v any) bool {
+				task, ok := v.(events.Task)
+				if ok && (task.SessionID != "main" || task.InTurnSeq != input.Seq || task.Task.OriginID != input.ID || task.Content != "background-result") {
+					t.Fatalf("wrong in-turn notification: %+v", task)
+				}
+				return ok
+			})
+			f.wait("main", scenario)
+			rows, err := f.db.ListMessages(f.ctx, "main")
+			f.check(err)
+			if len(rows) != 3 || rows[1].Role != store.RoleTaskResult || rows[2].Content != "ok-"+scenario {
+				t.Fatalf("expected one in-turn task result: %+v", rows)
+			}
+		})
+	}
+}
+
+func TestCodexTaskQueueHandoff(t *testing.T) {
+	f := newCodexFixture(t)
+	// Hold the CLI reader in its usage callback so the third result is
+	// guaranteed to arrive while the first two are still reserved.
+	release := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	base := f.s.emitter
+	f.s.emitter = queueHook(func(name string, v any) {
+		base.Emit(name, v)
+		if _, ok := v.(events.Usage); ok {
+			select {
+			case <-release:
+			case <-f.ctx.Done():
+			}
+		}
+	})
+	f.check(f.s.Send(f.ctx, "main", "notice-batch", "", nil))
+	f.until(func(v any) bool {
+		tool, ok := v.(events.Tool)
+		return ok && tool.ToolName == "codex_wait" && tool.Status == events.ToolStatusRunning
+	})
+	input, err := f.db.CodexInput(f.ctx, "main")
+	f.check(err)
+	target := f.s.taskTargetFor("main", input.ID)
+	f.check(f.s.SendTracked(f.ctx, "main", "later", "", "draft", nil, false))
+	for _, name := range []string{"one", "two"} {
+		target.command(process.Task{ID: name, Status: process.StatusOK, Output: "result-" + name})
+	}
+	snapshot, _, _, _ := f.s.RunSnapshot("main")
+	if len(snapshot.Tasks) != 2 || len(snapshot.Items) != 1 || snapshot.ActiveUserSeq != input.Seq {
+		t.Fatal("background results passed a user draft")
+	}
+	f.check(f.s.CancelQueued(f.ctx, "main", "draft"))
+	f.until(func(v any) bool { _, ok := v.(events.Usage); return ok })
+	target.command(process.Task{ID: "three", Status: process.StatusOK, Output: "result-three"})
+	unblock()
+	f.wait("main", "notice-batch")
+	rows, err := f.db.ListMessages(f.ctx, "main")
+	f.check(err)
+	if len(rows) != 5 || rows[4].Content != "ok-notice-batch" {
+		t.Fatalf("wrong batch history: %+v", rows)
+	}
+	for i, name := range []string{"one", "two", "three"} {
+		if row := rows[i+1]; row.Role != store.RoleTaskResult || row.Task == nil || row.Task.ID != name {
+			t.Fatalf("unexpected task %d: %+v", i, row)
+		}
+	}
+}
+
+func TestCodexTaskRejectedAfterCompletion(t *testing.T) {
+	f := newCodexFixture(t)
+	f.check(f.s.Send(f.ctx, "main", "notice-ended", "", nil))
+	f.until(func(v any) bool { _, ok := v.(events.Usage); return ok })
+	input, err := f.db.CodexInput(f.ctx, "main")
+	f.check(err)
+	f.s.taskTargetFor("main", input.ID).command(process.Task{ID: "late", Status: process.StatusOK, Output: "late-result"})
+	f.wait("main", "notice-ended")
+	rows, err := f.db.ListMessages(f.ctx, "main")
+	f.check(err)
+	if len(rows) != 4 || rows[1].Content != "ok-notice-ended" || rows[2].Role != store.RoleTask ||
+		rows[2].Content != "late-result" || rows[3].Content != "ok-task-handoff" {
+		t.Fatalf("late rejection lost or duplicated the task: %+v", rows)
+	}
+}
+
+func TestCodexPendingTaskReceipt(t *testing.T) {
+	for _, scenario := range []string{"notice-stop", "notice-unknown", "notice-queued", "notice-overlap", "notice-review"} {
+		t.Run(scenario, func(t *testing.T) {
+			f := newCodexFixture(t)
+			if scenario == "notice-queued" {
+				base := f.s.emitter
+				enqueue := sync.OnceFunc(func() {
+					if err := f.s.SendTracked(f.ctx, "main", "receipt-followup", "", "later", nil, false); err != nil {
+						t.Error(err)
+					}
+				})
+				f.s.emitter = queueHook(func(name string, v any) {
+					base.Emit(name, v)
+					if _, ok := v.(events.Usage); ok {
+						enqueue()
+					}
+				})
+			}
+			f.check(f.s.Send(f.ctx, "main", scenario, "", nil))
+			var approval string
+			f.until(func(v any) bool {
+				if a, ok := v.(events.Approval); ok {
+					approval = a.RequestID
+					return true
+				}
+				tool, ok := v.(events.Tool)
+				return ok && tool.ToolName == "codex_wait" && tool.Status == events.ToolStatusRunning
+			})
+			input, err := f.db.CodexInput(f.ctx, "main")
+			f.check(err)
+			f.s.taskTargetFor("main", input.ID).command(process.Task{ID: "pending", Status: process.StatusOK, Output: "pending-result"})
+			switch scenario {
+			case "notice-review":
+				f.check(f.s.SendQueued(f.ctx, "main", "first-guide", "", nil, true))
+				f.check(f.s.ResolveApproval(f.ctx, approval, false, false, "denied"))
+				f.wait("main", scenario)
+			case "notice-stop":
+				f.until(func(v any) bool { _, ok := v.(events.Usage); return ok })
+				q, _, _, _ := f.s.RunSnapshot("main")
+				if len(q.Tasks) != 1 || q.ActiveUserSeq != input.Seq {
+					t.Fatal("unacknowledged task disappeared from the running snapshot")
+				}
+				f.check(f.s.Stop("main"))
+				f.wait("main", "stop")
+			case "notice-unknown", "notice-queued":
+				f.until(func(v any) bool {
+					warning, ok := v.(events.Error)
+					return ok && strings.Contains(warning.Message, "不会自动重发")
+				})
+				f.wait("main", "fail")
+			default:
+				f.wait("main", scenario)
+			}
+			rows, err := f.db.ListMessages(f.ctx, "main")
+			f.check(err)
+			q, _, _, _ := f.s.RunSnapshot("main")
+			if scenario == "notice-unknown" {
+				if len(rows) != 1 || len(q.Tasks) != 1 || q.Running || q.Tasks[0].ID != "pending" {
+					t.Fatal("ambiguous steer was committed, immediately replayed or lost")
+				}
+				f.run("main", "receipt-followup")
+				rows, err = f.db.ListMessages(f.ctx, "main")
+				f.check(err)
+			}
+			if scenario == "notice-unknown" || scenario == "notice-queued" {
+				if len(rows) != 4 || rows[1].Role != store.RoleTaskResult || rows[1].Content != "pending-result" ||
+					rows[2].Role != "user" || rows[3].Content != "ok-receipt-followup" {
+					t.Fatal("a later input must only repair local history, not relaunch the uncertain task")
+				}
+				return
+			}
+			index := 1
+			if scenario == "notice-review" {
+				if len(rows) != 4 || rows[1].Role != store.RoleSteer {
+					t.Fatal("approval changed steering order")
+				}
+				index++
+			}
+			if len(q.Tasks) != 0 || len(rows) <= index || rows[index].Role != store.RoleTaskResult || rows[index].Content != "pending-result" {
+				t.Fatalf("missing acknowledged result: %+v", rows)
+			}
+			if scenario == "notice-overlap" && (len(rows) != 5 || rows[3].ToolCallID != "overlap" || rows[4].Content != "ok-notice-overlap") {
+				t.Fatalf("broken dynamic tool pairing: %+v", rows)
+			}
+		})
 	}
 }
 
