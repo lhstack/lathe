@@ -106,6 +106,49 @@ func TestWebCLIOutputBudgetRoundTrip(t *testing.T) {
 	}
 }
 
+func TestWebCodexSandboxRoundTrip(t *testing.T) {
+	call := responsesWebCaller(t)
+	var p ProviderView
+	opts := config.ResponsesOptions{CLIAuth: config.CLIAuthOfficial}
+	if err := json.Unmarshal(call("CreateProviderWithOptions", "sandbox", "", "", "", config.ProtocolCodexCLI, opts), &p); err != nil {
+		t.Fatal(err)
+	}
+	var model ProviderModelView
+	if err := json.Unmarshal(call("CreateModel", p.ID, "gpt-5.4", "fixture", 64000, 0, []string{"text"}), &model); err != nil {
+		t.Fatal(err)
+	}
+	var session struct{ ID string }
+	if err := json.Unmarshal(call("CreateSession", "沙箱测试", ""), &session); err != nil {
+		t.Fatal(err)
+	}
+	call("SetSessionModel", session.ID, p.ID, model.ID, "")
+	assertState := func(expected bool) {
+		t.Helper()
+		var info struct {
+			CodexSandbox *struct {
+				ProviderID string `json:"providerId"`
+				Enabled    *bool  `json:"enabled"`
+			} `json:"codexSandbox"`
+		}
+		if err := json.Unmarshal(call("RuntimeInfo", session.ID), &info); err != nil {
+			t.Fatal(err)
+		}
+		if s := info.CodexSandbox; s == nil || s.ProviderID != p.ID || s.Enabled == nil || *s.Enabled != expected {
+			t.Fatalf("expected sandbox enabled=%v, got %+v", expected, s)
+		}
+	}
+	assertState(true)
+	call("SetCodexSandbox", session.ID, p.ID, false)
+	call("SetSessionApproval", session.ID, config.ApprovalFullAuto)
+	assertState(false)
+	call("SetCodexSandbox", session.ID, p.ID, true)
+	assertState(true)
+	call("UpdateProviderWithOptions", p.ID, p.Name, "", "", config.ProtocolClaudeCLI, opts)
+	if strings.Contains(string(call("RuntimeInfo", session.ID)), "codexSandbox") {
+		t.Fatal("sandbox switch exposed to Claude Code")
+	}
+}
+
 func TestWebNativeToolsRoundTrip(t *testing.T) {
 	call := responsesWebCaller(t)
 	const protocol, model = config.ProtocolDeepSeekResponses, config.DeepSeekFlash

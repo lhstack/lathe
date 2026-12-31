@@ -23,6 +23,23 @@ import (
 	"lathe/internal/tools"
 )
 
+type CodexSandboxState struct {
+	ProviderID string `json:"providerId"`
+	Enabled    bool   `json:"enabled"`
+}
+
+// SetCodexSandbox changes the next native session binding, not a running process.
+func (s *Service) SetCodexSandbox(ctx context.Context, sessionID, providerID string, enabled bool) error {
+	if sessionID == "" || providerID == "" {
+		return errors.New("请选择使用 Codex CLI 的会话")
+	}
+	err := s.store.SetCodexSandbox(ctx, sessionID, providerID, enabled)
+	if errors.Is(err, store.ErrNotFound) {
+		return errors.New("当前会话未使用该 Codex CLI 供应商，请刷新后重试")
+	}
+	return err
+}
+
 // The protocol reader owns all fields except the atomic display watermark.
 // CloseModel joins it before the ADK consumer calls finish.
 type codexProgress struct {
@@ -44,6 +61,11 @@ func (s *Service) bindCodex(ctx context.Context, session store.Session, input st
 	if err != nil {
 		return nil, err
 	}
+	enabled, err := s.store.CodexSandboxEnabled(ctx, session.ID, session.ProviderID)
+	if err != nil {
+		return nil, fmt.Errorf("读取 Codex 沙箱设置失败：%w", err)
+	}
+	client.DisableSandbox = !enabled
 	client.SearchItem = func(record events.SearchRecord) {
 		p.trackControl(record.ID, record.Codex)
 		searches.observe(record)
@@ -53,26 +75,24 @@ func (s *Service) bindCodex(ctx context.Context, session store.Session, input st
 	s.mu.Lock()
 	if run := s.sessions[session.ID]; run != nil {
 		run.codexSteer = wake
+		run.codexMedia = delivery.codexMedia
+		// 绑定前就已排队的引导也要由原生 turn/steer 处理。
+		if steeringCount(s.queue[session.ID]) > 0 {
+			wake <- struct{}{}
+		}
 		p.run = run
 		run.codexCancels = client.Cancels
 		run.codexCards = make(map[string]events.CodexControl)
+		run.codexTools = []events.Tool{}
 	}
 	s.mu.Unlock()
 	client.SteerReady = wake
-	client.NextSteer = func() ([]string, error) {
+	client.NextSteer = func() ([]*schema.Message, error) {
 		// Only invoked between dynamic calls. Use a separate delivery cursor:
 		// the ADK consumer owns its assistant buffers and batch offsets.
-		d := steeringDelivery{native: true, service: s, id: session.ID, searches: searches, files: delivery.files}
+		d := steeringDelivery{codexMedia: delivery.codexMedia, service: s, id: session.ID, searches: searches, files: delivery.files}
 		batch := s.takeSteering(session.ID, input.Seq, false, false)
-		messages, err := d.appendInputs(ctx, input.Seq, batch)
-		if err != nil {
-			return nil, err
-		}
-		var texts []string
-		for _, m := range messages {
-			texts = append(texts, m.Content)
-		}
-		return texts, nil
+		return d.appendInputs(ctx, input.Seq, batch)
 	}
 	if err := provider.BindCodex(model.client, client); err != nil {
 		return nil, err
@@ -153,9 +173,13 @@ func (s *Service) codexSession(ctx context.Context, session store.Session, input
 	}
 	p := &codexProgress{service: s, ctx: context.WithoutCancel(ctx), input: input, binding: b, scope: scope, modelID: session.ModelID, manual: manual, cards: cards}
 	p.contextUsed.Store(b.Context)
+	warn := func(err error) {
+		// An unavailable extension does not terminate the live assistant bubble.
+		s.emitter.Emit(events.NameGenerationWarning, events.Error{SessionID: session.ID, Message: err.Error()})
+	}
 	items, errs := s.loadSkills(work, policy)
 	for _, err := range errs {
-		s.emitError(session.ID, err)
+		warn(err)
 	}
 	active := make(map[string]bool, len(items))
 	for _, item := range items {
@@ -168,7 +192,11 @@ func (s *Service) codexSession(ctx context.Context, session store.Session, input
 		Approval: session.Approval, Search: creds.WebSearch,
 		SkillRoots: []string{skills.ProjectDir(work), skills.GlobalDir(s.cfg.DataDir)}, ActiveSkills: active,
 		Bind: p.bind, Usage: p.account, Tool: p.tool, Plan: p.plan,
-		Warning: func(err error) { s.emitError(session.ID, err) },
+		Warning: warn,
+		Reconnecting: func(attempt, limit int, reason error) {
+			// Codex already owns this attempt. Do not resubmit or log the raw notification.
+			s.emitRetry(session.ID, attempt, limit, reason, 0)
+		},
 		Compaction: func(done bool) {
 			if done {
 				if !manual {
@@ -251,9 +279,27 @@ func (p *codexProgress) tool(card events.Tool) error {
 	// A manual compaction owns a separate execution slot. Its progress is
 	// reported by agent:compacting, not a new assistant stream.
 	if !p.manual {
-		p.service.emitter.Emit(events.NameAgentTool, card)
+		p.service.emitRunTool(card)
 	}
 	return nil
+}
+
+// Native commands and Lathe dynamic tools share the visible timeline. Retain
+// the latest emitted state while the turn runs, without writing every delta
+// to SQLite or granting controls from a replayed history row.
+func (s *Service) emitRunTool(card events.Tool) {
+	s.mu.Lock()
+	run := s.sessions[card.SessionID]
+	if run != nil && run.codexTools != nil && !run.ended && run.activeUserSeq == card.UserSeq && card.CallID != "" {
+		i := slices.IndexFunc(run.codexTools, func(t events.Tool) bool { return t.CallID == card.CallID })
+		if i < 0 {
+			run.codexTools = append(run.codexTools, card)
+		} else {
+			run.codexTools[i] = card
+		}
+	}
+	s.mu.Unlock()
+	s.emitter.Emit(events.NameAgentTool, card)
 }
 
 // 只从本轮协议回调登记操作，历史卡片不能授予取消或停止权限。
@@ -315,7 +361,7 @@ func (p *codexProgress) finish(u *turnUsage, failed bool) error {
 		}
 		p.cards[i] = card
 		if !p.manual {
-			p.service.emitter.Emit(events.NameAgentTool, card)
+			p.service.emitRunTool(card)
 		}
 		changed = true
 	}

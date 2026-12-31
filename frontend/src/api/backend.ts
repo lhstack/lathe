@@ -546,6 +546,7 @@ export interface SubagentDebugRequest { agentId: string; prompt: string; files: 
 /** 运行期生效状态，与 internal/chat.RuntimeInfo 一一对应。 */
 export interface RuntimeInfo {
   sessionId?: string
+  codexSandbox?: { providerId: string; enabled: boolean }
   polishModelId?: string
   preferences?: SessionPreferences
   ruleFiles?: (RuleFile & { exists: boolean; error?: string })[]
@@ -905,6 +906,7 @@ declare global {
           SessionRunState(sessionId: string): Promise<{
             activeUserSeq: number
             preview?: import('./events').DeltaPayload
+            codexTools?: ToolPayload[]
             steeringTarget?: SteeringTarget
             persistent?: PersistentReasoning
             queueRevision: number
@@ -954,6 +956,7 @@ declare global {
           ApprovalModes(): Promise<string[]>
           SetSessionWebSearch(sessionId: string, enabled: boolean): Promise<void>
           SetSessionNativeTools(sessionId: string, tools: NativeTool[]): Promise<void>
+          SetCodexSandbox(sessionId: string, providerId: string, enabled: boolean): Promise<void>
           SetSessionApproval(sessionId: string, approval: string): Promise<void>
           ResolveApproval(
             requestId: string,
@@ -1350,6 +1353,8 @@ export const backend = {
     app().SetSessionWebSearch(sessionId, enabled),
   setSessionNativeTools: (sessionId: string, tools: NativeTool[]) =>
     app().SetSessionNativeTools(sessionId, tools),
+  setCodexSandbox: (sessionId: string, providerId: string, enabled: boolean) =>
+    app().SetCodexSandbox(sessionId, providerId, enabled),
   setSessionApproval: (sessionId: string, approval: string) =>
     app().SetSessionApproval(sessionId, approval),
   resolveApproval: (

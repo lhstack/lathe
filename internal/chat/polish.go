@@ -161,6 +161,9 @@ func appendPolishFiles(ctx context.Context, msg *schema.Message, files []Attachm
 	var parts []schema.MessageInputPart
 	for _, file := range files {
 		mime := attachments.MimeType(file.Name, file.MimeType)
+		if creds.Protocol == config.ProtocolCodexCLI {
+			mime = codexAttachmentMIME(store.Attachment{Name: file.Name, MimeType: mime})
+		}
 		kind := attachments.KindOf(mime)
 		raw := strings.TrimSpace(file.Base64Data)
 		if strings.HasPrefix(raw, "data:") {
@@ -209,6 +212,13 @@ func appendPolishFiles(ctx context.Context, msg *schema.Message, files []Attachm
 			if err := provider.ValidateResponseAudio(mime); err != nil {
 				return err
 			}
+		}
+		if kind == config.CapabilityAudio && creds.Protocol == config.ProtocolCodexCLI {
+			normalized, err := codexAudioMIME(mime)
+			if err != nil {
+				return err
+			}
+			mime = normalized
 		}
 		part, err := media.DirectInput(media.Kind(kind), mime, raw)
 		if err != nil {

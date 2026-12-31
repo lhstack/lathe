@@ -131,8 +131,10 @@ type runningSession struct {
 	deleting     bool
 	searches     *searchTurn
 	codexSteer   chan struct{}
+	codexMedia   codexMediaPolicy // 当前轮的输入能力，不随下一轮的模型选择改变
 	codexCancels cli.CodexCancels
 	codexCards   map[string]events.CodexControl // 仅当前执行中的原生卡片，受 s.mu 保护
+	codexTools   []events.Tool                  // 本轮显示快照，不参与授权
 	cancel       context.CancelFunc
 	// cancels 记录本轮正在执行的工具调用，供界面按 callID 单独取消。
 	//
@@ -1114,8 +1116,7 @@ type Attachment struct {
 // Send 发起一轮对话。方法在后台执行，事件通过 Emitter 推送。
 //
 // 供应商与模型取自会话设置；reasoning 非空时覆盖会话级设置。
-// 普通对话只向模型发送附件清单，发送前校验数据和大小，不按 MIME 白名单或模型能力拒收。
-// 模型未声明某个模态时不注册对应的媒体读取工具。
+// 普通附件默认只发送清单。Codex 音频随新输入原生提交，视频在入队前拒绝。
 func (s *Service) Send(ctx context.Context, sessionID, content, reasoning string, files []Attachment) error {
 	return s.send(ctx, sessionID, content, reasoning, "", files, false, TurnOptions{})
 }
@@ -1191,7 +1192,8 @@ func (s *Service) send(ctx context.Context, sessionID, content, reasoning, local
 	if err != nil {
 		return err
 	}
-	if err := validateAttachments(files); err != nil {
+	metadata, err := inspectAttachments(files)
+	if err != nil {
 		return err
 	}
 	message := QueuedMessage{
@@ -1199,6 +1201,7 @@ func (s *Service) send(ctx context.Context, sessionID, content, reasoning, local
 		Content:   content,
 		Reasoning: strings.TrimSpace(reasoning),
 		Files:     files,
+		metadata:  metadata,
 		LocalID:   localID,
 		Steer:     steer,
 		CreatedAt: time.Now(),
@@ -1214,6 +1217,11 @@ func (s *Service) send(ctx context.Context, sessionID, content, reasoning, local
 	}
 	if err != nil {
 		return err
+	}
+	if selected != nil {
+		if err := selected.codexMedia().validate(metadata); err != nil {
+			return err
+		}
 	}
 	runCtx, err := s.enqueueOrClaim(ctx, sessionID, message)
 	if err != nil {
@@ -1243,6 +1251,7 @@ type QueuedMessage struct {
 	Content     string
 	Reasoning   string // 只保存显式覆盖；跟随默认时按实际开跑的会话和模型解析。
 	Files       []Attachment
+	metadata    []store.Attachment // 已校验的文件类型、大小，供等待项转为引导时检查
 	// LocalID 是前端为这条消息生成的占位 id，落库后原样回传。
 	// 引导插队会改变落库顺序，因此配对不能只依赖到达顺序。
 	// 同时它也是队列里这条消息的唯一身份（尚未落库，没有真实 id）。
@@ -1346,6 +1355,7 @@ func (s *Service) RunSnapshot(sessionID string) (events.Queued, *events.Compacti
 	if run := s.sessions[sessionID]; run != nil && !run.ended {
 		searches = run.searches.snapshot()
 		snapshot.Preview = run.preview.snapshot(sessionID, run.activeUserSeq)
+		snapshot.CodexTools = slices.Clone(run.codexTools)
 	}
 	return snapshot, progress, append([]events.Retry(nil), s.retries[sessionID]...), searches
 }
@@ -1415,6 +1425,11 @@ func (s *Service) persistAndStart(ctx, runCtx context.Context, session store.Ses
 			return err
 		}
 	}
+	policy := selected.codexMedia()
+	s.setTurnMedia(sessionID, policy)
+	if err := policy.validate(message.metadata); err != nil {
+		return err
+	}
 	batch := outgoingAttachments{service: s, sessionID: sessionID}
 	persisted := false
 	defer func() {
@@ -1423,6 +1438,10 @@ func (s *Service) persistAndStart(ctx, runCtx context.Context, session store.Ses
 		}
 	}()
 	saved, err := batch.save(ctx, message.Files)
+	if err != nil {
+		return err
+	}
+	audio, err := s.codexAudioParts(ctx, policy, saved)
 	if err != nil {
 		return err
 	}
@@ -1463,6 +1482,7 @@ func (s *Service) persistAndStart(ctx, runCtx context.Context, session store.Ses
 	if err != nil {
 		return err
 	}
+	userMessage.UserInputMultiContent = audio
 	history = append(history, userMessage)
 
 	// 首个用户消息是天然的会话标题：标题仍为默认值时自动改名，
@@ -1752,11 +1772,20 @@ func (s *Service) EditQueued(ctx context.Context, sessionID, localID, content st
 	if content == "" && len(files) == 0 {
 		return errors.New("消息内容不能为空")
 	}
-	if _, err := s.store.GetSession(ctx, sessionID); err != nil {
+	session, err := s.store.GetSession(ctx, sessionID)
+	if err != nil {
 		return err
 	}
-	if err := validateAttachments(files); err != nil {
+	metadata, err := inspectAttachments(files)
+	if err != nil {
 		return err
+	}
+	var policy codexMediaPolicy
+	if len(metadata) != 0 {
+		policy, err = s.selectedCodexMedia(ctx, session.ProviderID, session.ModelID)
+		if err != nil {
+			return err
+		}
 	}
 	s.mu.Lock()
 	queue := s.queue[sessionID]
@@ -1776,8 +1805,16 @@ func (s *Service) EditQueued(ctx context.Context, sessionID, localID, content st
 	// LocalID 是身份、CreatedAt 决定排队位置、Steer 是入队时的意图，
 	// 编辑正文不应顺手改掉这三样。
 	edited := queue[index]
+	if run := s.sessions[sessionID]; edited.Steer && run != nil && run.target.RunID != 0 {
+		policy = run.codexMedia
+	}
+	if err := policy.validate(metadata); err != nil {
+		s.mu.Unlock()
+		return err
+	}
 	edited.Content = content
 	edited.Files = files
+	edited.metadata = metadata
 	s.queueRevision++
 	s.queue[sessionID] = append(queue[:index], append([]QueuedMessage{edited}, queue[index+1:]...)...)
 	s.mu.Unlock()
@@ -1996,6 +2033,7 @@ func (s *Service) RegenerateWithOptions(ctx context.Context, sessionID string, o
 	if err != nil {
 		return err
 	}
+	s.setTurnMedia(sessionID, prepared.codexMedia())
 	messages, err := s.store.ListMessages(ctx, sessionID)
 	if err != nil {
 		return err
@@ -2041,6 +2079,16 @@ func (s *Service) RegenerateWithOptions(ctx context.Context, sessionID string, o
 	history, err := s.replayMessages(runCtx, sessionID, summary, messages[:inputEnd+1])
 	if err != nil {
 		return err
+	}
+	if prepared.creds.Protocol == config.ProtocolCodexCLI && question.Role == string(schema.User) {
+		audio, err := s.codexAudioParts(runCtx, prepared.codexMedia(), question.Attachments)
+		if err != nil {
+			return err
+		}
+		if len(history) == 0 || history[len(history)-1].Role != schema.User {
+			return errors.New("无法定位需要重做的 Codex 用户消息")
+		}
+		history[len(history)-1].UserInputMultiContent = audio
 	}
 	if err := s.initTurnModel(runCtx, sessionID, prepared); err != nil {
 		return err
@@ -2397,13 +2445,13 @@ func (s *Service) run(
 	usage.breakdown = &prepared.breakdown
 	if prepared.creds.Protocol == config.ProtocolCodexCLI {
 		markCodexInputs(history, 1)
+		steering.codexMedia = prepared.codexMedia()
 		native, err := s.bindCodex(ctx, session, input, workDir, policy, prepared, searches, steering)
 		if err != nil {
 			runErr = err
 			return
 		}
 		usage.native = native
-		steering.native = true
 	}
 	a, err := s.buildAgent(ctx, session, reasoning, workDir, mcpConnections, policy, input, prepared, searches, steering)
 	if err != nil {
@@ -3137,7 +3185,7 @@ func (s *Service) persistTool(ctx context.Context, sessionID string, msg *schema
 // CallID 必须原样带上：前端会用它把快照对回历史里的那次调用，
 // 重挂载后 Index 不再可靠。
 func (s *Service) emitToolStart(ctx context.Context, sessionID string, userSeq int64, call agent.ToolCallEvent) {
-	s.emitter.Emit(events.NameAgentTool, toolStartSnapshot(sessionID, userSeq, call))
+	s.emitRunTool(toolStartSnapshot(sessionID, userSeq, call))
 }
 
 func toolStartSnapshot(sessionID string, userSeq int64, call agent.ToolCallEvent) events.Tool {
@@ -3154,7 +3202,7 @@ func toolStartSnapshot(sessionID string, userSeq int64, call agent.ToolCallEvent
 
 // emitToolEnd 推送工具结束的快照，包含输出与结局。
 func (s *Service) emitToolEnd(ctx context.Context, sessionID string, userSeq int64, call agent.ToolCallEvent) {
-	s.emitter.Emit(events.NameAgentTool, toolEndSnapshot(sessionID, userSeq, call))
+	s.emitRunTool(toolEndSnapshot(sessionID, userSeq, call))
 }
 
 func toolEndSnapshot(sessionID string, userSeq int64, call agent.ToolCallEvent) events.Tool {
@@ -3349,15 +3397,12 @@ func (s *Service) buildAgent(ctx context.Context, session store.Session, reasoni
 	//
 	// 还要再按协议收窄：Anthropic 适配器只处理图片（ImageURL）部分，
 	// 视频与音频部分它不认识，注进去只会换来一个请求失败。
-	mediaOptions := media.Options{Loader: loader, Workspace: workspaceReader{workDir: workDir}}
+	mediaOptions := media.Options{Loader: loader, Workspace: workspaceReader{workDir: workDir}, DeduplicateAttachments: true}
 	steering.files = &turnAttachments{files: s.files, items: input.Attachments}
 	mediaOptions.Attachments = steering.files
 	if !native {
 		agentTools = enabledSystemTools(agentTools, prefs)
 		agentTools = append(agentTools, modelMediaTools(creds, model.Capabilities, mediaOptions, &prepared.videoUsage)...)
-	} else if config.HasCapability(model.Capabilities, config.CapabilityAudio) {
-		// Codex handles images itself; expose only the requested audio reader.
-		agentTools = append(agentTools, modelMediaTools(creds, config.CapabilityAudio, mediaOptions, nil)...)
 	}
 	if input.Role == "user" {
 		generated, err := s.generationTools(ctx, session.ID, workDir, steering.files)
@@ -3435,6 +3480,13 @@ func (s *Service) buildAgent(ctx context.Context, session store.Session, reasoni
 
 // 普通会话与调试共用协议限制。只有普通会话会把视频子请求的用量随工具消息落库。
 func modelMediaTools(creds provider.Credentials, capabilities string, opts media.Options, usage *sync.Map) []agent.Tool {
+	// 仅隔离调试会走这里：没有原生 view_image，但音频与主会话一样直接随用户输入发送。
+	if creds.Protocol == config.ProtocolCodexCLI {
+		if !config.HasCapability(capabilities, config.CapabilityImage) {
+			return nil
+		}
+		return media.Tools([]string{config.CapabilityImage}, opts)
+	}
 	if creds.Protocol == config.ProtocolOpenAIResponses {
 		opts.ValidateAudio = provider.ValidateResponseAudio
 		opts.InspectVideo = func(ctx context.Context, callID, mime, focus string, data []byte) (string, error) {
@@ -3703,14 +3755,26 @@ func (s *Service) verifySelection(ctx context.Context, providerID, modelID, reas
 	return s.validateModelReasoning(ctx, creds.Protocol, m.Name, reasoning)
 }
 
-// 普通发送不按模态或扩展名拒收；排队、引导和编辑都要在改变队列前检查数据和大小。
+// 排队、引导和编辑都要在改变队列前检查数据和大小。
 func validateAttachments(files []Attachment) error {
+	_, err := inspectAttachments(files)
+	return err
+}
+
+func inspectAttachments(files []Attachment) ([]store.Attachment, error) {
+	var metadata []store.Attachment
 	for _, item := range files {
-		if err := attachments.Validate(attachments.Input{Name: item.Name, MimeType: item.MimeType, Base64Data: item.Base64Data}); err != nil {
-			return err
+		size, err := attachments.ValidatedSize(attachments.Input(item))
+		if err != nil {
+			return nil, err
+		}
+		file := store.Attachment{Name: item.Name, MimeType: attachments.MimeType(item.Name, item.MimeType), Bytes: size}
+		switch attachments.KindOf(codexAttachmentMIME(file)) {
+		case config.CapabilityAudio, config.CapabilityVideo:
+			metadata = append(metadata, file)
 		}
 	}
-	return nil
+	return metadata, nil
 }
 
 // ReadAttachment 把一条已落库的附件读成 data URL，供界面回放缩略图。
@@ -3871,6 +3935,7 @@ type RuntimeInfo struct {
 	// AgentsMDRunes 是实际注入的规则正文的 Unicode 字符数（不含首尾空白）。
 	AgentsMDRunes int                      `json:"agentsMDRunes"`
 	Preferences   store.SessionPreferences `json:"preferences"`
+	CodexSandbox  *CodexSandboxState       `json:"codexSandbox,omitempty"`
 	RuleFiles     []RuleStatus             `json:"ruleFiles"`
 	SystemTools   []string                 `json:"systemTools"`
 	PolishModelID string                   `json:"polishModelId"`
@@ -3916,6 +3981,13 @@ func (s *Service) RuntimeInfo(ctx context.Context, sessionID string) (RuntimeInf
 				return RuntimeInfo{}, err
 			}
 			native = p.Protocol == config.ProtocolCodexCLI
+			if native {
+				enabled, err := s.store.CodexSandboxEnabled(ctx, session.ID, session.ProviderID)
+				if err != nil {
+					return RuntimeInfo{}, fmt.Errorf("读取 Codex 沙箱设置失败：%w", err)
+				}
+				info.CodexSandbox = &CodexSandboxState{ProviderID: session.ProviderID, Enabled: enabled}
+			}
 		}
 		model, err := s.store.GetModel(ctx, session.ModelID)
 		if err == nil {
@@ -4067,7 +4139,7 @@ func (s *Service) toSchemaMessage(msg store.Message) (*schema.Message, error) {
 	case schema.User, store.RoleSteer:
 		m := schema.UserMessage(withAttachmentList(msg.Content, msg.Attachments))
 		if len(msg.Attachments) > 0 {
-			m.Extra = map[string]any{"lathe.nativeAttachments": attachmentList(msg.Content, msg.Attachments, true)}
+			m.Extra = map[string]any{"lathe.nativeAttachments": attachmentList(msg.Content, msg.Attachments, codexNativeAttachments)}
 		}
 		return m, nil
 	case store.RoleTask, store.RoleTaskResult:
@@ -4101,10 +4173,23 @@ func (s *Service) toSchemaMessage(msg store.Message) (*schema.Message, error) {
 // 只写元数据：文件名、MIME、大小、路径，以及可调用的工具名。
 // 回放只从元数据还原路径，绝不内联附件内容或为旧消息虚构工作区路径。
 func withAttachmentList(content string, items []store.Attachment) string {
-	return attachmentList(content, items, false)
+	return attachmentList(content, items, toolAttachments)
 }
 
-func attachmentList(content string, items []store.Attachment, native bool) string {
+type attachmentMode int
+
+const (
+	toolAttachments attachmentMode = iota
+	codexNativeAttachments
+	codexIsolatedAttachments
+)
+
+func attachmentList(content string, items []store.Attachment, mode attachmentMode) string {
+	if mode != toolAttachments {
+		items = slices.DeleteFunc(slices.Clone(items), func(item store.Attachment) bool {
+			return attachments.KindOf(codexAttachmentMIME(item)) == config.CapabilityVideo
+		})
+	}
 	if len(items) == 0 {
 		return content
 	}
@@ -4114,9 +4199,12 @@ func attachmentList(content string, items []store.Attachment, native bool) strin
 	if strings.TrimSpace(content) != "" {
 		b.WriteString("\n\n")
 	}
-	if native {
-		b.WriteString("附件（路径相对会话工作目录；用原生文件工具读取文本、用 view_image 查看图片；仅在已提供 read_audio 时按需收听音频）：\n")
-	} else {
+	switch mode {
+	case codexNativeAttachments:
+		b.WriteString("附件（路径相对会话工作目录；文本用原生文件工具，图片用 view_image。音频随新消息直接提供，无需再读取文件）：\n")
+	case codexIsolatedAttachments:
+		b.WriteString("附件（图片和文本按提供的工具读取；音频随消息直接提供，无需再读取文件）：\n")
+	default:
 		b.WriteString("附件（普通文件仅提供元数据，文本可用 read 读取；.lathe/attachments/ 下的路径相对会话工作目录，后续轮次可复用；图片、音频和视频按当前模型能力用对应工具读取）：\n")
 	}
 	for _, item := range items {
@@ -4125,8 +4213,12 @@ func attachmentList(content string, items []store.Attachment, native bool) strin
 			name = filepath.Base(filepath.FromSlash(item.Path))
 		}
 		fmt.Fprintf(&b, "- %s（%s，%s）", name, item.MimeType, humanSize(item.Bytes))
+		if mode != toolAttachments && attachments.KindOf(codexAttachmentMIME(item)) == config.CapabilityAudio {
+			b.WriteByte('\n')
+			continue
+		}
 		tool := toolNameForMime(item.MimeType)
-		if native {
+		if mode == codexNativeAttachments {
 			tool = ""
 		}
 		if item.WorkspacePath != "" {

@@ -16,6 +16,9 @@ frontend/playwright-report/
 # IDE
 .idea/
 
+# macOS Finder
+.DS_Store
+
 # 临时排查、预览与参考目录
 # .tmp-preview 里是 Edge 无头 profile（数万个文件、上 GB），.tmp-ref 是参考项目浅克隆，
 # .tmp 放临时克隆（如 PI-Desktop），都不属于本项目源码，一律不入库。

@@ -324,6 +324,14 @@ func (s *Service) runSubAgentInput(ctx context.Context, def store.SubAgent, work
 	if err != nil {
 		return "", err
 	}
+	inputMessage := schema.UserMessage(withAttachmentList(prompt, files))
+	if creds.Protocol == config.ProtocolCodexCLI && len(files) != 0 {
+		inputMessage.Content = attachmentList(prompt, files, codexIsolatedAttachments)
+		inputMessage.UserInputMultiContent, err = s.codexAudioParts(ctx, codexMediaFor(creds.Protocol, model.Capabilities), files)
+		if err != nil {
+			return "", err
+		}
+	}
 	// 同一主会话可以并发运行多个子任务，不能用主会话 ID 共享续接链。
 	if creds.Responses.Transport == config.TransportWS {
 		creds.Sockets = &provider.ResponseSockets{}
@@ -386,7 +394,7 @@ func (s *Service) runSubAgentInput(ctx context.Context, def store.SubAgent, work
 	}
 
 	runner := adk.NewRunner(ctx, adk.RunnerConfig{Agent: a, EnableStreaming: true})
-	iter := runner.Run(ctx, []*schema.Message{schema.UserMessage(withAttachmentList(prompt, files))})
+	iter := runner.Run(ctx, []*schema.Message{inputMessage})
 
 	var answer strings.Builder
 	for {

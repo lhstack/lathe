@@ -11,6 +11,7 @@ import (
 	"github.com/openai/openai-go/v4/responses"
 	"github.com/tidwall/gjson"
 
+	"lathe/internal/cli"
 	"lathe/internal/provider"
 	"lathe/internal/reqlog"
 )
@@ -38,10 +39,15 @@ func (t requestTrace) withError(err error) reqlog.Entry {
 }
 
 func modelErrorDetail(err error) reqlog.ErrorDetail {
+	var codex *cli.CodexError
 	var api *responses.Error
 	var event *provider.ResponsesEventError
 	var anthropicErr *anthropic.Error
 	switch {
+	case errors.As(err, &codex):
+		d := codex.RequestDetail()
+		return reqlog.ErrorDetail{Status: d.Status, Type: d.Type, Code: d.Code, Param: d.Param,
+			RequestID: d.RequestID, Context: "Codex " + d.Method, Message: d.Message}
 	case errors.As(err, &api):
 		// SDK v4 的 Error() 只含 HTTP 状态；实际诊断在结构化字段中。
 		d := reqlog.ErrorDetail{Status: api.StatusCode, Type: api.Type, Code: api.Code, Param: api.Param, Message: api.Message}

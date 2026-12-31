@@ -98,6 +98,26 @@ func TestCodexNativePolicy(t *testing.T) {
 					t.Fatal("accepted unsafe sandbox", bad)
 				}
 			}
+			s.DisableSandbox = true
+			params, policy, sandbox = s.params(Options{Model: "model"}, "provider", "", fields{})
+			if params["sandbox"] != "danger-full-access" || sandbox != "dangerFullAccess" || policy != tc.policy || params["approvalPolicy"] != tc.policy {
+				t.Fatalf("sandbox opt-out changed approval: %v", params)
+			}
+			base["sandbox"] = fields{"type": "dangerFullAccess"}
+			if err := verify(base); err != nil {
+				t.Fatal(err)
+			}
+			for _, bad := range []fields{{"type": tc.kind, "networkAccess": false}, {"type": sandbox, "networkAccess": false}, {"type": sandbox, "writableRoots": []string{outside}}} {
+				base["sandbox"] = bad
+				if verify(base) == nil {
+					t.Fatal("accepted mismatched full-access response", bad)
+				}
+			}
+			s.manual = true
+			_, _, scoped := s.params(Options{}, "provider", "", fields{})
+			if scoped != tc.kind {
+				t.Fatal("manual compaction inherited full access")
+			}
 		})
 	}
 }

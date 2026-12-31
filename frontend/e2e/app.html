@@ -196,6 +196,7 @@
       const defaultPrefs = { skillsOnDemand: false, disabledTools: [], polishModelId: '', rules: [
         { path: '/data/AGENTS.md', kind: 'global', enabled: true }, { path: runtimeInfo.agentsMDPath, kind: 'project', enabled: true },
       ] }
+      const codexSandboxes = new Map()
       const handlers = {
         ControlStatus: async () => ({ tasks: [], approvals: [], asks: [], running: 0, queued: 0, queuedBySession: {} }),
         ControlMicrophoneInfo: async () => ({ platform: 'windows', native: false }),
@@ -234,9 +235,13 @@
         ProtocolReasoningLevels: async () => ({ 'openai-chat': ['none', 'minimal', 'low', 'medium', 'high'] }),
         RuntimeInfo: async id => {
           const preferences = prefStore.get(id) ?? defaultPrefs
-          return { ...runtimeInfo, preferences, ruleFiles: preferences.rules.map(r => ({ ...r, exists: r.kind !== 'global' })),
+          const providerId = sessions.find(item => item.id === id)?.providerId
+          const codexSandbox = providers.find(item => item.id === providerId)?.protocol === 'codex-cli'
+            ? { providerId, enabled: codexSandboxes.get(id + ':' + providerId) ?? true } : undefined
+          return { ...runtimeInfo, preferences, codexSandbox, ruleFiles: preferences.rules.map(r => ({ ...r, exists: r.kind !== 'global' })),
             systemTools: ['read', 'write', 'bash', 'read_skill', 'skill_list'], polishModelId: preferences.polishModelId || polishDefault }
         },
+        SetCodexSandbox: async (id, providerId, enabled) => { codexSandboxes.set(id + ':' + providerId, enabled) },
         SaveSessionPreferences: async (id, prefs) => { prefStore.set(id, prefs) },
         SaveDefaultPolishModel: async id => { polishDefault = id },
         BrowseRuleFiles: async path => ({ path, parent: '/', dirs: [], files: ['a.md', 'b.txt'].map(name => ({ name, path: `${path}/${name}` })) }),

@@ -64,8 +64,13 @@ type Input struct {
 
 // Validate 在入队或打断当前回合前执行与落盘一致的检查。
 func Validate(item Input) error {
-	_, err := decodeBase64To(io.Discard, item.Base64Data)
+	_, err := ValidatedSize(item)
 	return err
+}
+
+// ValidatedSize 返回校验时实际解码的字节数，不信任前端大小或 base64 长度估算。
+func ValidatedSize(item Input) (int64, error) {
+	return decodeBase64To(io.Discard, item.Base64Data)
 }
 
 // Save 校验附件后按原始字节保存。

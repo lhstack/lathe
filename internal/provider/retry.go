@@ -69,8 +69,12 @@ func WithRetry(inner model.ToolCallingChatModel, policy RetryPolicy) model.ToolC
 	if m, ok := inner.(*instructionModel); ok {
 		return m.withModel(WithRetry(m.ToolCallingChatModel, policy))
 	}
-	if _, ok := inner.(*cli.Model); ok {
-		// 后续请求会交付不可重放的工具结果，客户端也可能已经消费了本次输入。
+	if m, ok := inner.(*cli.Model); ok {
+		// CLI 只在协议层知道请求是否被接受；绝不重放 ADK 调用或工具结果。
+		inner = m.WithCodexRetry(cli.CodexRetryPolicy{
+			Max: policy.Max, Delay: policy.Delay, OnRetry: policy.OnRetry,
+			OnAttempt: policy.OnAttempt, OnRecovered: policy.OnRecovered,
+		})
 		policy.Max = 0
 	}
 	return &retryableModel{inner: inner, policy: policy}

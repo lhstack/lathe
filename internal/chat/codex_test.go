@@ -64,7 +64,7 @@ func serveCodexFixture() {
 		check(filepath.Base(filepath.Dir(os.Getenv("CODEX_HOME"))) == "codex-accounts", "wrong official account home")
 	}
 	native := strings.Contains(args, "features.image_generation=false")
-	if native || provider == "lathe" {
+	if native {
 		for _, arg := range []string{"features.image_generation=false", "features.multi_agent_v2=false", "agents.enabled=false", "tools.experimental_request_user_input.enabled=false", "shell_environment_policy.exclude", "features.plugins=false", "project_doc_max_bytes=0"} {
 			check(strings.Contains(args, arg), "missing "+arg)
 		}
@@ -85,6 +85,21 @@ func serveCodexFixture() {
 			return
 		}
 	}
+	if !native {
+		start := read("thread/start")
+		p := start.Get("params")
+		check(p.Get("isolatedDynamicTools").Bool() && p.Get("ephemeral").Bool(), "unisolated subagent")
+		check(!p.Get(`dynamicTools.#(name=="read_audio")`).Exists() && !p.Get(`dynamicTools.#(name=="read_video")`).Exists(), "debug registered media readers")
+		reply(start, frame{"thread": frame{"id": "debug"}, "modelProvider": provider, "model": p.Get("model").String(),
+			"isolatedDynamicTools": true, "approvalPolicy": "never", "sandbox": frame{"type": "readOnly"}, "instructionSources": []string{}})
+		turn := read("turn/start")
+		check(turn.Get("params.input.#").Int() == 2 && turn.Get("params.input.1.type").String() == "audio" &&
+			turn.Get("params.input.1.url").String() == "data:audio/wav;base64,YXVkaW8=" && !strings.Contains(turn.Raw, "read_audio"), "debug audio not native")
+		reply(turn, frame{"turn": frame{"id": "debug-turn"}})
+		send(frame{"method": "item/agentMessage/delta", "params": frame{"threadId": "debug", "turnId": "debug-turn", "itemId": "text", "delta": "native audio"}})
+		send(frame{"method": "turn/completed", "params": frame{"threadId": "debug", "turn": frame{"id": "debug-turn", "status": "completed"}}})
+		return
+	}
 	cfg := read("config/read")
 	work := cfg.Get("params.cwd").String()
 	reply(cfg, frame{"config": frame{"mcp_servers": frame{"unrelated": frame{"enabled": true}}}})
@@ -100,9 +115,22 @@ func serveCodexFixture() {
 	reply(read("skills/list"), frame{"data": []frame{{"cwd": work, "skills": entries, "errors": []string{}}}})
 	check(scan.Scan(), "missing thread request")
 	start := gjson.Parse(scan.Text())
+	_, lost := os.Stat(filepath.Join(work, "missing-rollout"))
+	if lost == nil && (start.Get("method").Str == "thread/resume" || start.Get("method").Str == "thread/fork") {
+		check(start.Get("params.threadId").Str == "primary", "missing rollout target")
+		send(frame{"id": start.Get("id").Value(), "error": frame{"code": -32600, "message": "no rollout found for thread id primary"}})
+		start = read("thread/start")
+		check(!start.Get("params.threadId").Exists() && !start.Get("params.beforeTurnId").Exists() && !start.Get("params.lastTurnId").Exists() && !start.Get("params.excludeTurns").Exists(), "stale resume parameters")
+	}
 	method := start.Get("method").String()
 	p := start.Get("params")
-	check(p.Get("cwd").String() == work && p.Get("sandbox").String() == "read-only" && p.Get("approvalPolicy").String() == "untrusted" && p.Get("approvalsReviewer").String() == "user", "thread policy")
+	sandbox := frame{"type": "readOnly", "networkAccess": false}
+	if p.Get("sandbox").String() == "danger-full-access" {
+		sandbox = frame{"type": "dangerFullAccess"}
+	} else {
+		check(p.Get("sandbox").String() == "read-only", "thread sandbox")
+	}
+	check(p.Get("cwd").String() == work && p.Get("approvalPolicy").String() == "untrusted" && p.Get("approvalsReviewer").String() == "user", "thread policy")
 	check(p.Get("config.projects").Map()[work].Get("trust_level").String() == "untrusted", "implicit trust not blocked")
 	check(!p.Get("isolatedDynamicTools").Bool() && !p.Get("ephemeral").Bool() && p.Get("modelProvider").String() == provider, "thread scope")
 	check(!p.Get("useSearchMcp").Bool(), "enabled search MCP")
@@ -112,12 +140,17 @@ func serveCodexFixture() {
 	rules := p.Get(`config.skills\.config`).Array()
 	check(len(rules) == 3 && rules[0].Get("enabled").Bool() && !rules[1].Get("enabled").Bool() && !rules[2].Get("enabled").Bool(), "skill precedence")
 	thread := "primary"
+	trace, _ := os.ReadFile(filepath.Join(work, "test-attempts"))
+	if method == "thread/start" && (lost == nil || len(trace) != 0) {
+		thread = fmt.Sprintf("fresh-%d", strings.Count(string(trace), "\n"))
+	}
 	echo := fmt.Sprintf("lathe_%x", sha256.Sum256([]byte("mcp__mini__echo")))[:31]
 	switch method {
 	case "thread/start":
 		check(p.Get("disableImplicitProjectTrust").Bool(), "project trust")
 		names := map[string]bool{}
 		for _, spec := range p.Get("dynamicTools").Array() {
+			check(!names[spec.Get("name").String()], "duplicate dynamic tool")
 			names[spec.Get("name").String()] = true
 			if spec.Get("name").String() == echo {
 				check(spec.Get("inputSchema.properties.text.type").String() == "string", "MCP schema lost")
@@ -128,9 +161,10 @@ func serveCodexFixture() {
 		for _, name := range []string{"ask_user", "run_command_background", "stop_background_task", "list_subagents", "run_subagent", "stop_subagent_task"} {
 			check(names[name], "missing "+name)
 		}
-		for _, name := range []string{"read", "write", "edit", "grep", "glob", "bash", "read_img", "todo_write", "skill_list", "read_skill"} {
+		for _, name := range []string{"read", "write", "edit", "grep", "glob", "bash", "todo_write", "skill_list", "read_skill", "view_image", "read_img"} {
 			check(!names[name], "duplicate tool "+name)
 		}
+		check(!names["read_video"] && !names["read_audio"], "Codex must not receive dynamic audio or video readers")
 	case "thread/fork":
 		check(p.Get("threadId").String() == thread && !p.Get("dynamicTools").Exists(), "fork boundary")
 		if p.Get("beforeTurnId").Exists() {
@@ -145,11 +179,52 @@ func serveCodexFixture() {
 	default:
 		check(false, "unknown thread method")
 	}
-	reply(start, frame{"thread": frame{"id": thread, "ephemeral": false}, "cwd": work, "model": p.Get("model").String(), "modelProvider": provider, "approvalPolicy": "untrusted", "approvalsReviewer": "user", "sandbox": frame{"type": "readOnly", "networkAccess": false}, "instructionSources": []string{}})
+	reply(start, frame{"thread": frame{"id": thread, "ephemeral": false}, "cwd": work, "model": p.Get("model").String(), "modelProvider": provider, "approvalPolicy": "untrusted", "approvalsReviewer": "user", "sandbox": sandbox, "instructionSources": []string{}})
 	reply(read("mcpServerStatus/list"), frame{"data": []frame{{"name": "unrelated", "runtimeStatus": "disabled", "tools": frame{}}}})
 	check(scan.Scan(), "missing turn")
 	turn := gjson.Parse(scan.Text())
 	id := turn.Get("params.input.0.text").String()
+	if history, current, ok := strings.Cut(id, "\n本轮输入：\n"); ok && (strings.HasPrefix(current, "test-retry-") || current == "rebuilt" || current == "redo" && lost == nil) {
+		check(method == "thread/start" && thread != "primary" && strings.Count(history, "ok-anchor") == 1 && !strings.Contains(history, current), "duplicate input or missing history")
+		id = current
+		if id == "redo" {
+			id = "rebuilt"
+		}
+	}
+	var imagePath string
+	if strings.HasPrefix(id, "附件（") {
+		check(turn.Get("params.input.#").Int() == 3 && turn.Get("params.input.1.url").String() == "data:audio/wav;base64,"+tinyWAV &&
+			turn.Get("params.input.2.url").String() == "data:audio/wav;base64,YXVkaW8=", "wrong audio-only input order")
+		check(!strings.Contains(id, "path=") && !strings.Contains(id, "read_audio"), "audio should not prompt a second read")
+		id = "audio-only"
+	}
+	if text, list, ok := strings.Cut(id, "\n\n附件"); ok && (text == "attachments-once" || strings.HasPrefix(text, "audio-")) {
+		check(!strings.Contains(list, "read_img") && !strings.Contains(list, "read_video") && !strings.Contains(list, "read_audio"), "nonexistent media hint")
+		check(!strings.Contains(id, "YXVkaW8=") && !strings.Contains(id, "data:audio/"), "inline audio in text")
+		check(turn.Get("params.input.#").Int() == 2 && turn.Get("params.input.1.type").String() == "audio" &&
+			turn.Get("params.input.1.url").String() == "data:audio/wav;base64,YXVkaW8=", "missing or duplicate native audio")
+		if text == "attachments-once" {
+			check(strings.Contains(list, "view_image"), "missing native image hint")
+			for _, line := range strings.Split(list, "\n") {
+				if strings.HasPrefix(line, "- image.png（") {
+					_, imagePath, _ = strings.Cut(line, "，path=")
+				}
+			}
+			check(filepath.IsLocal(imagePath), "missing workspace image path")
+			_, err := os.Stat(filepath.Join(work, filepath.FromSlash(imagePath)))
+			check(err == nil, "native image is not available in workspace")
+		}
+		id = text
+		if text == "audio-redo" {
+			id = "redo"
+		}
+	}
+	if strings.HasSuffix(id, "\n本轮输入：\nnew-model") {
+		check(method == "thread/start" && strings.Contains(id, "attachments-once"), "missing history on model change")
+		check(turn.Get("params.input.#").Int() == 1 && !strings.Contains(id, "YXVkaW8=") && !strings.Contains(id, "read_audio"), "audio leaked into thread rebuild")
+		id = "new-model"
+	}
+	check((id == "sandbox-off") == (sandbox["type"] == "dangerFullAccess"), "unexpected sandbox scope")
 	if strings.HasSuffix(id, "\n本轮输入：\nswitched") {
 		check(provider == "openai" && method == "thread/start" && strings.Contains(id, "ok-anchor"), "switched account reused an old thread or lost history")
 		id = "switched"
@@ -195,6 +270,10 @@ func serveCodexFixture() {
 		return
 	}
 	check(turn.Get("method").String() == "turn/start" && turn.Get("params.summary").String() == "auto", "turn params")
+	if strings.HasPrefix(id, "test-retry-") {
+		serveCodexRetryFixture(work, id, args, method, thread, turn, trace, send, read, check)
+		return
+	}
 	if id != "first" {
 		usage("old-turn", 99, 99)
 	} else {
@@ -202,6 +281,8 @@ func serveCodexFixture() {
 	} // precede RPC acknowledgement
 	reply(turn, frame{"turn": frame{"id": id}})
 	switch id {
+	case "sandbox-off", "sandbox-on":
+		check((id == "sandbox-on") == (method == "thread/resume"), "sandbox change replaced thread")
 	case "cancel-one":
 		// Same command and cwd, but independent handles. Approval must not
 		// prevent the reader from checking or terminating a parallel command.
@@ -269,16 +350,29 @@ func serveCodexFixture() {
 			}
 			item("completed", "webSearch", id, data)
 		}
+	case "attachments-once":
+		item("completed", "imageView", "img", frame{"path": imagePath})
+		usage(id, 3, 1)
 	case "audio-max", "audio-persistent":
 		check(turn.Get("params.effort").String() == strings.TrimPrefix(id, "audio-"), "missing native reasoning effort")
-		check(p.Get("model").String() == "gpt-6.3-astra" && p.Get(`dynamicTools.#(name=="read_audio").name`).String() == "read_audio", "audio tool not registered")
-		item("started", "dynamicToolCall", "call_audio", frame{})
-		send(frame{"method": "item/tool/call", "id": 71, "params": frame{"threadId": thread, "turnId": id, "callId": "call_audio", "tool": "read_audio", "arguments": frame{"path": "sound.wav"}}})
-		answer := read("")
-		data := answer.Get(`result.contentItems.#(type=="inputAudio").audioUrl`).String()
-		check(answer.Get("result.success").Bool() && strings.HasPrefix(data, "data:audio/") && strings.HasSuffix(data, ";base64,YXVkaW8="), "missing audio payload")
-		item("completed", "dynamicToolCall", "call_audio", frame{})
+		check(p.Get("model").String() == "gpt-6.3-astra" && turn.Get("params.input.1.type").String() == "audio", "missing native audio")
 		usage(id, 3, 1)
+	case "audio-resume":
+		check(method == "thread/resume" && turn.Get("params.input.#").Int() == 1, "resent historical recording")
+		usage(id, 3, 1)
+	case "audio-live", "audio-tool":
+		if id == "audio-tool" {
+			send(frame{"method": "item/tool/call", "id": 71, "params": frame{"threadId": thread, "turnId": id, "callId": "ask_audio", "tool": "ask_user", "arguments": frame{"question": "audio?"}}})
+			answer := read("")
+			check(answer.Get("id").Int() == 71 && answer.Get("result.success").Bool() && answer.Get("result.contentItems.#").Int() == 1 && !strings.Contains(answer.Raw, "补充录音"), "audio steering became a tool result")
+		} else {
+			usage(id, 3, 1)
+		}
+		steer := read("turn/steer")
+		check(steer.Get("params.expectedTurnId").String() == id && steer.Get("params.input.#").Int() == 2, "wrong audio steering envelope")
+		check(strings.HasPrefix(steer.Get("params.input.0.text").String(), "补充录音") && !strings.Contains(steer.Raw, "read_audio"), "wrong audio steering text")
+		check(steer.Get("params.input.1.type").String() == "audio" && steer.Get("params.input.1.url").String() == "data:audio/wav;base64,YXVkaW8=", "audio steering payload")
+		reply(steer, frame{"turnId": id})
 	case "mcp":
 		check(method == "thread/start" && thread == "with-mcp" && live, "missing Lathe MCP or native search")
 		item("started", "dynamicToolCall", "call_echo", frame{})
@@ -290,7 +384,10 @@ func serveCodexFixture() {
 	case "without-mcp":
 		check(method == "thread/start" && thread == "primary", "stale MCP thread")
 		usage(id, 1, 1)
-	case "anchor", "switched":
+	case "rebuilt":
+		check(method == "thread/start" && thread == "fresh-0", "missing rollout reused old thread")
+		usage(id, 2, 1)
+	case "anchor", "switched", "new-model", "audio-only":
 		check(method == "thread/start", "anchor was not fresh")
 		usage(id, 1, 1)
 	case "redo":
@@ -349,6 +446,20 @@ func serveCodexFixture() {
 	case "fail":
 		usage(id, 8, 1)
 		finish("failed")
+		return
+	case "gateway-denied":
+		notify("error", frame{"willRetry": true, "error": frame{"message": "HTTP 502 earlier attempt"}})
+		body := `{"error":{"type":"permission_error","code":"model_not_allowed","param":"model","message":"This model is disabled for this project. codex-stdio-fixture Bearer private-token https://gateway.invalid/private prompt: private-input"},"debug":"private-body"}`
+		notify("turn/completed", frame{"turn": frame{"id": id, "status": "failed", "error": frame{
+			"message":           "unexpected status 403 Forbidden: " + body + ", url: http://127.0.0.1:1/v1/responses, request id: req-denied",
+			"codexErrorInfo":    frame{"httpConnectionFailed": frame{"httpStatusCode": 403}},
+			"additionalDetails": "private-dump",
+		}}})
+		return
+	case "gateway-forbidden":
+		notify("error", frame{"willRetry": false, "error": frame{
+			"message": "Forbidden", "requestId": "req-403-abc", "additionalDetails": "private-dump",
+		}})
 		return
 	default:
 		check(false, "unexpected turn input; history was resent")
@@ -415,7 +526,7 @@ func newCodexFixture(t *testing.T) *codexFixture {
 	queue := make(chan any, 128)
 	s.emitter = queueHook(func(_ string, v any) {
 		switch v.(type) {
-		case events.Usage, events.Approval, events.Ask, events.Done, events.Tool, events.Search:
+		case events.Usage, events.Approval, events.Ask, events.Done, events.Tool, events.Search, events.Retry, events.RetryOK, events.Error:
 			queue <- v
 		}
 	})
@@ -467,6 +578,8 @@ func (f *codexFixture) wait(session, text string) {
 				if text == "stop" && v.TotalPromptTokens == 60 {
 					check(s.Stop(session))
 				}
+			case events.Error:
+				t.Fatalf("unexpected terminal error or warning in normal conversation: %s", v.Message)
 			case events.Done:
 				if text == "fail" {
 					if v.Error == "" {
@@ -483,6 +596,73 @@ func (f *codexFixture) wait(session, text string) {
 			}
 		}
 	}
+}
+
+func TestCodexRequestErrorLog(t *testing.T) {
+	for _, input := range []string{"gateway-denied", "gateway-forbidden"} {
+		t.Run(input, func(t *testing.T) { checkCodexRequestError(t, input) })
+	}
+}
+
+func checkCodexRequestError(t *testing.T, input string) {
+	f := newCodexFixture(t)
+	f.check(f.s.Send(f.ctx, "main", input, "", nil))
+	var done events.Done
+wait:
+	for {
+		select {
+		case <-f.ctx.Done():
+			f.check(f.ctx.Err())
+		case event := <-f.queue:
+			if v, ok := event.(events.Done); ok {
+				done = v
+				break wait
+			}
+		}
+	}
+	waitIdleSession(t, f.s, "main")
+	rows, err := f.db.ListMessages(f.ctx, "main")
+	f.check(err)
+	const public = "Codex 回合执行：服务拒绝访问，请检查当前账号与模型权限"
+	if done.Stopped || !strings.Contains(done.Error, public) || len(rows) != 1 || rows[0].Error != done.Error {
+		t.Fatalf("wrong public error: %+v, history: %+v", done, rows)
+	}
+	visible, err := json.Marshal([]any{done, rows})
+	f.check(err)
+	for _, marker := range []string{"model_not_allowed", "disabled for this project", "req-denied", "private-", "codex-stdio-fixture", "127.0.0.1"} {
+		if strings.Contains(string(visible), marker) {
+			t.Fatalf("upstream detail %q exposed outside the request log", marker)
+		}
+	}
+	entries := requestLogEntries(t, f.s)
+	logged, err := json.Marshal(entries)
+	f.check(err)
+	for _, marker := range []string{"private-", "codex-stdio-fixture", "127.0.0.1", "gateway.invalid", "earlier attempt"} {
+		if strings.Contains(string(logged), marker) {
+			t.Fatalf("unexpected value %q in request log", marker)
+		}
+	}
+	for _, entry := range entries {
+		if entry.Phase != "finish" {
+			continue
+		}
+		d := entry.ErrorDetail
+		if entry.Err != "request_failed" || d == nil || d.Context != "Codex 回合执行" {
+			t.Fatalf("missing Codex failure context: %s, %+v", entry.Err, d)
+		}
+		if input == "gateway-forbidden" {
+			if d.Status != 0 || d.Message != "Forbidden" || d.RequestID != "req-403-abc" {
+				t.Fatalf("unexpected status or missing metadata: %+v", d)
+			}
+			return
+		}
+		if d.Status != 403 || d.Type != "permission_error" || d.Code != "model_not_allowed" || d.Param != "model" ||
+			d.RequestID != "req-denied" || !strings.Contains(d.Message, "This model is disabled for this project.") {
+			t.Fatalf("missing Codex failure detail: %s, %+v", entry.Err, d)
+		}
+		return
+	}
+	t.Fatal("missing finish entry")
 }
 
 func TestCodexExistingHTTPOutputBudget(t *testing.T) {
@@ -578,8 +758,8 @@ func TestCodexModelImportAudioAndReasoning(t *testing.T) {
 				t.Fatal("accepted unsupported persistent effort")
 			}
 			f.check(f.s.SetSessionModel(f.ctx, "main", "p1", astra.ID, level))
-			f.check(os.WriteFile(filepath.Join(f.work, "sound.wav"), []byte("audio"), 0600))
-			f.run("main", "audio-"+level)
+			f.check(f.s.Send(f.ctx, "main", "audio-"+level, "", []Attachment{codexRecording()}))
+			f.wait("main", "audio-"+level)
 		})
 	}
 }
@@ -597,6 +777,147 @@ func (f *codexFixture) until(match func(any) bool) {
 			if match(event) {
 				return
 			}
+		}
+	}
+}
+
+func TestCodexAttachmentReadOnce(t *testing.T) {
+	f := newCodexFixture(t)
+	model, err := f.db.CreateModel(f.ctx, store.Model{ID: "media", ProviderID: "p1", Name: "gpt-6.3-astra", Capabilities: "image,audio"})
+	f.check(err)
+	f.check(f.s.SetSessionModel(f.ctx, "main", "p1", model.ID, ""))
+	f.check(f.s.Send(f.ctx, "main", "attachments-once", "", []Attachment{
+		{Name: "sound.wav", MimeType: "audio/wav", Base64Data: "YXVkaW8="},
+		{Name: "image.png", MimeType: "image/png", Base64Data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="},
+	}))
+	f.wait("main", "attachments-once")
+	rows, err := f.db.ListMessages(f.ctx, "main")
+	f.check(err)
+	if len(rows) == 0 || len(rows[0].NativeItems) != 1 || rows[0].NativeItems[0].ToolName != "codex_view_image" {
+		t.Fatal("expected one native image view")
+	}
+	if len(rows) != 2 || len(rows[0].Attachments) != 2 || rows[0].Content != "attachments-once" || len(rows[1].ToolCalls) != 0 {
+		t.Fatal("native attachments should only persist metadata, not synthetic tool calls")
+	}
+	f.run("main", "audio-resume")
+	f.check(f.s.SetSessionModel(f.ctx, "main", "p1", "fixture", ""))
+	f.run("main", "new-model")
+}
+
+func TestCodexToolSnapshotDuringOutput(t *testing.T) {
+	f := newCodexFixture(t)
+	input, err := f.db.AppendMessage(f.ctx, store.Message{SessionID: "main", Role: "user", Content: "test"})
+	f.check(err)
+	run := &runningSession{activeUserSeq: input.Seq, codexTools: []events.Tool{}, codexCards: map[string]events.CodexControl{}}
+	f.s.mu.Lock()
+	f.s.sessions["main"] = run
+	f.s.mu.Unlock()
+	defer func() {
+		f.s.mu.Lock()
+		delete(f.s.sessions, "main")
+		f.s.mu.Unlock()
+	}()
+	progress := &codexProgress{service: f.s, ctx: f.ctx, input: input, binding: store.CodexBinding{TurnID: "live"}, run: run}
+	card := events.Tool{CallID: "codex:cmd", ToolName: "codex_command", Status: events.ToolStatusRunning}
+	f.check(progress.tool(card))
+	card.Content = "latest output"
+	f.check(progress.tool(card))
+	f.s.emitRunTool(events.Tool{SessionID: "main", UserSeq: input.Seq, CallID: "audio", ToolName: "read_audio", Status: "ok"})
+	snap, _, _, _ := f.s.RunSnapshot("main")
+	if len(snap.CodexTools) != 2 || snap.CodexTools[0].Content != card.Content || snap.CodexTools[1].CallID != "audio" {
+		t.Fatalf("missing native delta or dynamic tool: %+v", snap.CodexTools)
+	}
+	page, err := f.s.ListMessagesPage(f.ctx, "main", 0, 10)
+	f.check(err)
+	if len(page.Messages) != 1 || len(page.Messages[0].NativeItems) != 1 || page.Messages[0].NativeItems[0].Content != "" {
+		t.Fatal("expected persisted start, not a SQLite write per output delta")
+	}
+	card.Status = events.ToolStatusOK
+	f.check(progress.tool(card))
+	page, err = f.s.ListMessagesPage(f.ctx, "main", 0, 10)
+	f.check(err)
+	if got := page.Messages[0].NativeItems[0]; got.Status != "ok" || got.Content != card.Content {
+		t.Fatal("terminal output not persisted")
+	}
+}
+
+func TestCodexSandboxSession(t *testing.T) {
+	f := newCodexFixture(t)
+	state := func(provider string, enabled bool) {
+		t.Helper()
+		info, err := f.s.RuntimeInfo(f.ctx, "main")
+		f.check(err)
+		if info.CodexSandbox == nil || *info.CodexSandbox != (CodexSandboxState{ProviderID: provider, Enabled: enabled}) {
+			t.Fatalf("wrong sandbox state: %+v", info.CodexSandbox)
+		}
+	}
+	state("p1", true)
+	f.check(f.s.SetCodexSandbox(f.ctx, "main", "p1", false))
+	f.run("main", "sandbox-off")
+	f.check(f.s.SetCodexSandbox(f.ctx, "main", "p1", true))
+	f.run("main", "sandbox-on")
+	f.check(f.s.SetCodexSandbox(f.ctx, "main", "p1", false))
+	for _, mode := range []string{config.ApprovalFullAuto, config.ApprovalAutoEdit, config.ApprovalSuggest} {
+		f.check(f.s.SetSessionApproval(f.ctx, "main", mode))
+		state("p1", false)
+	}
+	f.check(f.s.SetSessionModel(f.ctx, "main", "p1", "m1", ""))
+	state("p1", false)
+	provider, err := f.db.GetProvider(f.ctx, "p1")
+	f.check(err)
+	provider.ID, provider.Name = "other", "second"
+	_, err = f.db.CreateProvider(f.ctx, provider)
+	f.check(err)
+	model, err := f.db.CreateModel(f.ctx, store.Model{ID: "alt", ProviderID: provider.ID, Name: "gpt-5.4"})
+	f.check(err)
+	f.check(f.s.SetSessionModel(f.ctx, "main", provider.ID, model.ID, ""))
+	state("other", true)
+	if f.s.SetCodexSandbox(f.ctx, "main", "p1", true) == nil {
+		t.Fatal("stale confirmation accepted")
+	}
+	f.check(f.s.SetSessionModel(f.ctx, "main", "p1", "fixture", ""))
+	state("p1", false)
+	_, err = f.db.BranchSession(f.ctx, "main", "branch", "branch", 1)
+	f.check(err)
+	enabled, err := f.db.CodexSandboxEnabled(f.ctx, "branch", "p1")
+	f.check(err)
+	if !enabled {
+		t.Fatal("branch inherited sandbox opt-out")
+	}
+	f.check(f.s.ClearMessages(f.ctx, "main"))
+	state("p1", false)
+}
+
+func TestCodexSandboxReopen(t *testing.T) {
+	dir, ctx := t.TempDir(), t.Context()
+	for _, first := range []bool{true, false} {
+		db, err := store.Open(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if first {
+			if _, err = db.CreateProvider(ctx, store.Provider{ID: "p", Name: "test", Protocol: config.ProtocolCodexCLI}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err = db.CreateSession(ctx, store.Session{ID: "s", ProviderID: "p"}); err != nil {
+				t.Fatal(err)
+			}
+			if err = db.SetCodexSandbox(ctx, "s", "p", false); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			if enabled, err := db.CodexSandboxEnabled(ctx, "s", "p"); err != nil || enabled {
+				t.Fatalf("lost sandbox preference across restart: %v, %v", enabled, err)
+			}
+			if err = db.UpdateProvider(ctx, store.Provider{ID: "p", Name: "test", Protocol: config.ProtocolOpenAIChat}); err != nil {
+				t.Fatal(err)
+			}
+			if err = db.SetCodexSandbox(ctx, "s", "p", false); err == nil {
+				t.Fatal("non-Codex provider accepted opt-out")
+			}
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
 		}
 	}
 }
@@ -634,6 +955,14 @@ func TestCodexCancelOneParallelCommand(t *testing.T) {
 	if f.s.CancelTool("main", call) == nil {
 		t.Fatal("accepted duplicate cancellation")
 	}
+	snapshot, _, _, _ := f.s.RunSnapshot("main")
+	if len(snapshot.CodexTools) != 3 || snapshot.CodexTools[1].CallID != call ||
+		snapshot.CodexTools[1].Codex == nil || snapshot.CodexTools[1].Codex.Action != events.CodexCancelling {
+		t.Fatalf("missing active tool state: %+v", snapshot.CodexTools)
+	}
+	if other, _, _, _ := f.s.RunSnapshot("other"); len(other.CodexTools) != 0 {
+		t.Fatal("cross-session tool leak")
+	}
 	rows, err := f.db.ListMessages(f.ctx, "main")
 	f.check(err)
 	cards := rows[0].NativeItems
@@ -649,6 +978,9 @@ func TestCodexCancelOneParallelCommand(t *testing.T) {
 	f.check(f.s.ResolveApproval(f.ctx, approval, false, false, "denied"))
 	f.wait("main", "cancel-one")
 	f.check(<-result)
+	if done, _, _, _ := f.s.RunSnapshot("main"); len(done.CodexTools) != 0 || snapshot.CodexTools[1].Status != "running" {
+		t.Fatal("retained finished tools or mutated an outstanding snapshot")
+	}
 	rows, err = f.db.ListMessages(f.ctx, "main")
 	f.check(err)
 	cards = rows[0].NativeItems

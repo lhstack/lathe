@@ -9,6 +9,7 @@ import type { AttachmentDraft } from '../types/chat'
 
 interface Props {
   sessionId: string
+  codex: boolean
   /** 要编辑的队列项；null 表示关窗。 */
   item: QueuedItem | null
   onClose: () => void
@@ -34,7 +35,7 @@ interface Props {
  * 粘贴行为与 composer 完全一致（同一套 `pasteWithAttachments`
  * 与 `readAttachmentFile`），避免「这里能粘、那里不能」的割裂感。
  */
-export default function QueuedEditor({ sessionId, item, onClose, onSaved }: Props) {
+export default function QueuedEditor({ sessionId, codex, item, onClose, onSaved }: Props) {
   const [content, setContent] = useState('')
   const [drafts, setDrafts] = useState<AttachmentDraft[]>([])
   const [loading, setLoading] = useState(false)
@@ -91,7 +92,7 @@ export default function QueuedEditor({ sessionId, item, onClose, onSaved }: Prop
     }
   }, [item, localId, sessionId])
 
-  const { importFiles, readingAttachments, dropTarget } = useAttachmentInput(localId, setDrafts)
+  const { importFiles, readingAttachments, dropTarget } = useAttachmentInput(localId, setDrafts, undefined, codex)
 
   const removeDraft = (id: string) => {
     setDrafts((prev) => prev.filter((item) => item.id !== id))
@@ -152,7 +153,7 @@ export default function QueuedEditor({ sessionId, item, onClose, onSaved }: Prop
             }}
             value={content}
             onChange={(e) => setContent(e.target.value)}
-            placeholder="消息内容，可粘贴图片、音视频和其他文件"
+            placeholder={codex ? '消息内容，可粘贴图片、音频和其他文件' : '消息内容，可粘贴图片、音视频和其他文件'}
             autoSize={{ minRows: 3, maxRows: 10 }}
             onPaste={importFiles}
           />

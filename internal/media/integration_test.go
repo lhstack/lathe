@@ -2,7 +2,10 @@ package media
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/cloudwego/eino/components/tool"
@@ -10,6 +13,7 @@ import (
 	"github.com/cloudwego/eino/schema"
 
 	"lathe/internal/agent"
+	"lathe/internal/store"
 )
 
 // TestReadMediaRecordsUnderRealCallID 走真实 ToolsNode，验证整条链路：
@@ -63,6 +67,106 @@ func TestReadMediaRecordsUnderRealCallID(t *testing.T) {
 	if len(parts) != 1 || parts[0].Type != schema.ChatMessagePartTypeImageURL {
 		t.Fatalf("recorded parts = %+v, want one image part", parts)
 	}
+}
+
+type countedAttachments struct {
+	*fakeAttachments
+	reads     atomic.Int32
+	failFirst bool
+}
+
+func (f *countedAttachments) ReadAttachmentBytes(item store.Attachment) ([]byte, error) {
+	if f.reads.Add(1) == 1 && f.failFirst {
+		return nil, errors.New("fixture failure")
+	}
+	return f.fakeAttachments.ReadAttachmentBytes(item)
+}
+
+func TestAttachmentReadOncePerTurn(t *testing.T) {
+	for _, kind := range []Kind{KindImage, KindAudio, KindVideo} {
+		t.Run(string(kind), func(t *testing.T) {
+			items := &countedAttachments{fakeAttachments: newFakeAttachments(), failFirst: true}
+			loader := NewLoader()
+			opts := Options{Loader: loader, Attachments: items, DeduplicateAttachments: true}
+			switch kind {
+			case KindAudio:
+				items.item.MimeType = "audio/wav"
+			case KindVideo:
+				items.item.MimeType = "video/mp4"
+				opts.InspectVideo = func(_ context.Context, _, _, focus string, _ []byte) (string, error) {
+					return focus, nil
+				}
+			}
+			built := &testTool{item: Tools([]string{string(kind)}, opts)[0]}
+			node, err := compose.NewToolNode(t.Context(), &compose.ToolsNodeConfig{Tools: []tool.BaseTool{built}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			call := func(id, path, focus string) schema.ToolCall {
+				return schema.ToolCall{ID: id, Type: "function", Function: schema.FunctionCall{
+					Name: built.item.Name, Arguments: fmt.Sprintf(`{"path":%q,"focus":%q}`, path, focus),
+				}}
+			}
+			invoke := func(calls ...schema.ToolCall) []*schema.Message {
+				t.Helper()
+				results, err := node.Invoke(t.Context(), schema.AssistantMessage("", calls))
+				if err != nil || len(results) != len(calls) {
+					t.Fatalf("invoke: %v, results=%d", err, len(results))
+				}
+				return results
+			}
+			fail := invoke(call("failed", items.item.Name, "first"))
+			if !strings.Contains(fail[0].Content, "fixture failure") || len(loader.Peek("failed")) != 0 {
+				t.Fatal("failed read registered content")
+			}
+			batch := invoke(call("one", items.item.Name, "first"), call("two", items.item.Path, "first"))
+			again := invoke(call("three", items.item.Path, "first"))
+			if items.reads.Load() != 2 || len(loader.Peek("one"))+len(loader.Peek("two")) != 1 ||
+				len(loader.Peek("three")) != 0 || !strings.Contains(again[0].Content, "无需重复读取") {
+				t.Fatalf("unexpected repeated read, calls=%d: %+v", items.reads.Load(), again)
+			}
+			loader.Inject(batch)
+			if (len(batch[0].UserInputMultiContent) > 0) == (len(batch[1].UserInputMultiContent) > 0) {
+				t.Fatal("expected exactly one multimodal tool result")
+			}
+			if kind == KindVideo {
+				invoke(call("other-focus", items.item.Path, "second"))
+				if len(loader.Peek("other-focus")) != 1 {
+					t.Fatal("different question was silently skipped")
+				}
+			}
+			items.item.ID = "different"
+			invoke(call("same-name", items.item.Name, "first"))
+			if len(loader.Peek("same-name")) != 1 {
+				t.Fatal("file name used as identity")
+			}
+			loader.Reset()
+			invoke(call("next", items.item.Path, "first"))
+			if len(loader.Peek("next")) != 1 {
+				t.Fatal("read marker leaked to next turn")
+			}
+		})
+	}
+}
+
+func TestAttachmentReadCancellation(t *testing.T) {
+	l := NewLoader()
+	key := attachmentRead{id: "one"}
+	finish, err := l.beginRead(t.Context(), key)
+	if err != nil || finish == nil {
+		t.Fatal("first read did not acquire attachment")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := l.beginRead(ctx, key); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled read: %v", err)
+	}
+	finish(false)
+	retry, err := l.beginRead(t.Context(), key)
+	if err != nil || retry == nil {
+		t.Fatal("cancelled read blocked retry")
+	}
+	retry(true)
 }
 
 // testTool 是只保留「能被 ToolsNode 调用」这一最小能力的包装。

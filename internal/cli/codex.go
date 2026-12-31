@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -44,8 +45,7 @@ func (t *turn) codex(o Options, exe executable, dir string, req request) error {
 	if thread == "" || !r.Get("isolatedDynamicTools").Bool() || r.Get("modelProvider").String() != provider || r.Get("model").String() != o.Model || r.Get("approvalPolicy").String() != "never" || r.Get("sandbox.type").String() != "readOnly" || !r.Get("instructionSources").IsArray() || len(r.Get("instructionSources").Array()) != 0 {
 		return errIsolation
 	}
-	input := codexInput(req.text, req.images, req.audio)
-	startArgs := fields{"threadId": thread, "input": input}
+	startArgs := fields{"threadId": thread, "input": req.codexInput}
 	if o.Effort != "" {
 		startArgs["effort"] = o.Effort
 	}
@@ -61,10 +61,10 @@ func (t *turn) codex(o Options, exe executable, dir string, req request) error {
 }
 
 func codexProcess(ctx context.Context, o Options, exe executable, dir string) (*process, string, error) {
-	return startCodex(ctx, o, exe, dir, nil)
+	return startCodex(ctx, o, exe, dir, nil, 0)
 }
 
-func startCodex(ctx context.Context, o Options, exe executable, dir string, native *CodexSession) (*process, string, error) {
+func startCodex(ctx context.Context, o Options, exe executable, dir string, native *CodexSession, retries int) (*process, string, error) {
 	official := o.Source == config.CLIAuthOfficial
 	env := exe.clientEnv(o.Protocol, official, dir)
 	args := codexArgs(official)
@@ -114,7 +114,10 @@ stream_max_retries = 0
 			if native.searchEnabled() && (o.standaloneWebSearch == nil || *o.standaloneWebSearch) {
 				search = ",supports_standalone_web_search=true"
 			}
-			args = append(args, "-c", `model_provider="lathe"`, "-c", `model_providers.lathe={name="Lathe",base_url=`+string(url)+`,wire_api="responses",env_key="LATHE_MODEL_API_KEY",requires_openai_auth=false,supports_websockets=false,request_max_retries=0,stream_max_retries=0`+search+`}`)
+			// Only the sampling loop can safely reconnect after a tool result.
+			// Keep HTTP retries off so the two budgets cannot multiply.
+			limits := fmt.Sprintf(",request_max_retries=0,stream_max_retries=%d", retries)
+			args = append(args, "-c", `model_provider="lathe"`, "-c", `model_providers.lathe={name="Lathe",base_url=`+string(url)+`,wire_api="responses",env_key="LATHE_MODEL_API_KEY",requires_openai_auth=false,supports_websockets=false`+limits+search+`}`)
 		}
 		env = append(env, "LATHE_MODEL_API_KEY="+o.APIKey)
 	}
@@ -179,6 +182,9 @@ func officialCodexProvider(providers gjson.Result) bool {
 }
 
 func (p *process) exchange(ctx context.Context, id int, method string, params fields) (gjson.Result, error) {
+	if err := ctx.Err(); err != nil {
+		return gjson.Result{}, err
+	}
 	if err := p.send(fields{"id": id, "method": method, "params": params}); err != nil {
 		return gjson.Result{}, p.codexExit(method, err)
 	}
@@ -191,7 +197,7 @@ func (p *process) exchange(ctx context.Context, id int, method string, params fi
 		msg := gjson.ParseBytes(data)
 		if method == "turn/start" && msg.Get("method").Exists() {
 			notice := msg.Get("method").String()
-			if strings.HasPrefix(notice, "item/") || strings.HasPrefix(notice, "turn/") || notice == "thread/tokenUsage/updated" {
+			if strings.HasPrefix(notice, "item/") || strings.HasPrefix(notice, "turn/") || notice == "thread/tokenUsage/updated" || notice == "error" {
 				if len(p.early) >= 128 {
 					return gjson.Result{}, errProtocol
 				}
@@ -221,8 +227,16 @@ func (p *process) exchange(ctx context.Context, id int, method string, params fi
 		if msg.Get("method").Exists() || msg.Get("id").Int() != int64(id) {
 			return gjson.Result{}, errProtocol
 		}
-		if msg.Get("error").Exists() || !msg.Get("result").IsObject() {
-			return gjson.Result{}, codexFailure(method, msg.Get("error").Raw)
+		if body := msg.Get("error"); body.Exists() {
+			err := codexFailure(method, body.Raw)
+			// A malformed or ambiguous response can carry useful diagnostics,
+			// but must never authorize resubmitting the request.
+			err.rejected = msg.Get("id").Raw == strconv.Itoa(id) && !msg.Get("result").Exists() &&
+				body.Get("code").Type == gjson.Number && body.Get("message").Type == gjson.String
+			return gjson.Result{}, err
+		}
+		if !msg.Get("result").IsObject() {
+			return gjson.Result{}, errProtocol
 		}
 		return msg.Get("result"), nil
 	}
@@ -256,6 +270,8 @@ func (t *turn) codexEvents(p *process, thread, id string) (err error) {
 	var manualFinished bool
 	var steerID int
 	var manualAck bool
+	var pendingFailure *CodexError
+	var failureDeadline <-chan time.Time
 	var early chan []byte
 	if len(p.early) > 0 {
 		early = make(chan []byte, len(p.early))
@@ -278,6 +294,9 @@ func (t *turn) codexEvents(p *process, thread, id string) (err error) {
 			frames = p.frames
 		}
 		select {
+		case <-failureDeadline:
+			// No failed-turn acknowledgement: the outcome is unknown, never replay.
+			return pendingFailure
 		case <-t.ctx.Done():
 			if turnEnded {
 				return nil
@@ -312,15 +331,20 @@ func (t *turn) codexEvents(p *process, thread, id string) (err error) {
 				return err
 			}
 		case <-ready:
-			texts, err := t.native.NextSteer()
+			t.retry.blocked = true
+			messages, err := t.native.NextSteer()
 			if err != nil {
 				return err
 			}
-			if len(texts) == 0 {
+			if len(messages) == 0 {
 				continue
 			}
+			input, err := codexSteerInput(messages)
+			if err != nil {
+				return err
+			}
 			steerID++
-			if err := p.send(fields{"id": 100 + steerID, "method": "turn/steer", "params": fields{"threadId": thread, "expectedTurnId": id, "input": codexInput(strings.Join(texts, "\n\n"), nil, nil)}}); err != nil {
+			if err := p.send(fields{"id": 100 + steerID, "method": "turn/steer", "params": fields{"threadId": thread, "expectedTurnId": id, "input": input}}); err != nil {
 				return err
 			}
 			steerPending = true
@@ -333,6 +357,9 @@ func (t *turn) codexEvents(p *process, thread, id string) (err error) {
 			if !ok {
 				if turnEnded {
 					return nil
+				}
+				if pendingFailure != nil {
+					return pendingFailure
 				}
 				return p.codexExit("回合执行", errProcess)
 			}
@@ -399,16 +426,30 @@ func (t *turn) codexEvents(p *process, thread, id string) (err error) {
 			if v.Get("turnId").Exists() && v.Get("turnId").String() != id {
 				return errPair
 			}
+			if t.native != nil {
+				t.retry.observe(method, v, msg.Get("id").Exists())
+			}
 			if msg.Get("id").Exists() && method != "item/tool/call" {
 				if t.native == nil || id == "" || v.Get("turnId").String() != id || v.Get("threadId").String() != thread || (msg.Get("id").Type != gjson.Number && msg.Get("id").Type != gjson.String) {
-					return errIsolation
+					return codexIsolation("服务端请求没有可核验的线程、回合或授权范围")
 				}
-				// A parallel tool may still be running while the user reviews an
-				// approval. Snapshot the proposal; only this loop may write replies.
 				rpc, item := msg.Get("id").Raw, v.Get("itemId").String()
 				if approving[rpc] != nil || items.finished[item] {
 					return errPair
 				}
+				// This is a distinct, optional App Server prompt, not approval
+				// or a Lathe tool. Reject it without inventing an answer or grant.
+				if method == "item/tool/requestUserInput" && !manual && v.Get("itemId").Str != "" && v.Get("questions").IsArray() {
+					if err := p.send(fields{"id": json.RawMessage(msg.Get("id").Raw), "error": fields{"code": -32601, "message": "Native questions are disabled; use ask_user"}}); err != nil {
+						return err
+					}
+					if t.native.Warning != nil {
+						t.native.Warning(errors.New("已拒绝 Codex 原生提问，请使用 Lathe 的 ask_user 工具"))
+					}
+					continue
+				}
+				// A parallel tool may still be running while the user reviews an
+				// approval. Snapshot the proposal; only this loop may write replies.
 				ctx, stop := context.WithCancel(wait)
 				reply := &codexApprovalReply{rpc: rpc, item: item, patch: items.patches[item], stop: stop}
 				approving[rpc] = reply
@@ -428,7 +469,13 @@ func (t *turn) codexEvents(p *process, thread, id string) (err error) {
 			}
 			if t.native != nil && method != "item/tool/call" && (strings.HasPrefix(method, "item/") || method == "turn/plan/updated" || method == "turn/diff/updated") {
 				if err := items.observe(method, v); err != nil {
+					if err == errIsolation {
+						return codexIsolation("本轮未开启原生联网搜索，却收到 webSearch 事件")
+					}
 					return err
+				}
+				if method == "item/agentMessage/delta" && v.Get("delta").Str != "" {
+					t.retry.recovered()
 				}
 				if method == "item/completed" && v.Get("item.type").String() == "commandExecution" {
 					// Terminating a command can also retire a pending request (e.g.
@@ -463,8 +510,8 @@ func (t *turn) codexEvents(p *process, thread, id string) (err error) {
 				go c.waitCodex(wait, rpc, answers)
 			case "item/started", "item/completed":
 				switch v.Get("item.type").String() {
-				case "commandExecution", "fileChange", "mcpToolCall", "collabToolCall", "webSearch", "imageView", "imageGeneration":
-					return errIsolation
+				case "commandExecution", "fileChange", "mcpToolCall", "collabToolCall", "collabAgentToolCall", "subAgentActivity", "webSearch", "imageView", "imageGeneration":
+					return codexIsolation("临时隔离线程返回了未授权的原生工具事件")
 				}
 			case "item/agentMessage/delta", "item/reasoning/summaryTextDelta":
 				t.emitText(v.Get("delta").String(), method != "item/agentMessage/delta")
@@ -479,8 +526,20 @@ func (t *turn) codexEvents(p *process, thread, id string) (err error) {
 					usage = reportedUsage(u.Get("inputTokens"), u.Get("outputTokens"), u.Get("totalTokens"))
 				}
 			case "error":
-				if !v.Get("willRetry").Bool() {
-					return codexFailure("回合执行", v.Get("error").Raw)
+				if v.Get("willRetry").Type == gjson.True {
+					if err := t.reconnecting(v.Get("error")); err != nil {
+						return err
+					}
+					continue
+				}
+				pendingFailure = codexFailure("回合执行", v.Get("error").Raw)
+				if t.native == nil || manual || !t.retry.awaitFailure(v, thread, id, pendingFailure) {
+					return pendingFailure
+				}
+				// Codex follows the error with a failed turn summary. Wait for
+				// that boundary and observe any intervening side effects first.
+				if failureDeadline == nil {
+					failureDeadline = time.After(2 * time.Second)
 				}
 			case "turn/completed":
 				if manual && !items.compacted {
@@ -490,7 +549,14 @@ func (t *turn) codexEvents(p *process, thread, id string) (err error) {
 					return errors.New("Codex 回合结束前未确认引导输入，请检查会话后重新发送")
 				}
 				if v.Get("turn.status").String() == "failed" {
+					t.retry.confirmed = len(pending) == 0 && len(approving) == 0
+					if !v.Get("turn.error").IsObject() && pendingFailure != nil {
+						return pendingFailure
+					}
 					return codexFailure("回合执行", v.Get("turn.error").Raw)
+				}
+				if pendingFailure != nil {
+					return pendingFailure
 				}
 				if len(pending) != 0 || len(approving) != 0 || v.Get("turn.id").String() != id || v.Get("turn.status").String() != "completed" {
 					return errors.New("Codex 未正常结束本轮请求")
@@ -541,9 +607,6 @@ func (r result) codex() fields {
 	items := []fields{{"type": "inputText", "text": r.text}}
 	for _, img := range r.images {
 		items = append(items, fields{"type": "inputImage", "imageUrl": img.url()})
-	}
-	for _, audio := range r.audio {
-		items = append(items, fields{"type": "inputAudio", "audioUrl": audio.url()})
 	}
 	return fields{"success": !r.failed, "contentItems": items}
 }

@@ -13,16 +13,17 @@ import { useAttachmentInput } from './useAttachmentInput'
 interface Props {
   sessionId: string
   target: SubAgentView
+  codex: boolean
   onClose: () => void
 }
 
-export default function SubagentDebugModal({ sessionId, target, onClose }: Props) {
+export default function SubagentDebugModal({ sessionId, target, codex, onClose }: Props) {
   const { modal } = App.useApp()
   const { runs, receive } = useSubagentRuns(sessionId, EVENT_SUBAGENT_DEBUG)
   const [prompt, setPrompt] = useState('')
   const [files, setFiles] = useState<AttachmentDraft[]>([])
   const chooser = useRef<HTMLInputElement>(null)
-  const { importFiles, readingAttachments, dropTarget } = useAttachmentInput(sessionId, setFiles)
+  const { importFiles, readingAttachments, dropTarget } = useAttachmentInput(sessionId, setFiles, undefined, codex)
   const [selectedId, setSelectedId] = useState<string>()
   const [loading, setLoading] = useState(true)
   const [starting, setStarting] = useState(false)

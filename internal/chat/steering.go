@@ -35,6 +35,9 @@ func (s *Service) queueSteeringLocked(id string, msg QueuedMessage, index int) e
 	if run == nil || run.stopped || run.ended || run.sealed {
 		return errors.New("当前回合已结束，无法插入引导，请正常发送")
 	}
+	if err := run.codexMedia.validate(msg.metadata); err != nil {
+		return err
+	}
 	q := s.queue[id]
 	if index >= 0 {
 		if q[index].Steer {
@@ -89,7 +92,7 @@ func (s *Service) takeSteering(id string, seq int64, ending, failed bool) []Queu
 // 此时前一批中最慢的工具结果也已经写入，不会把用户消息夹进 tool_calls 中间。
 type steeringDelivery struct {
 	*adk.BaseChatModelAgentMiddleware
-	native            bool
+	codexMedia        codexMediaPolicy
 	service           *Service
 	id                string
 	remaining         int
@@ -117,6 +120,11 @@ func (d *steeringDelivery) BeforeModelRewriteState(ctx context.Context, state *a
 		return ctx, nil, adk.ErrExceedMaxIterations
 	}
 	d.remaining--
+	// 原生引导必须保留用户角色和音频。等动态工具答复后由 CLI 发送 turn/steer，
+	// 不能把它拼在最后一条工具回执里。自然结束后的剩余输入仍由 run 交接。
+	if d.codexMedia.native {
+		return ctx, state, ctx.Err()
+	}
 	d.service.mu.Lock()
 	q := d.service.queue[d.id]
 	pending := len(q) > 0 && q[0].Steer
@@ -135,9 +143,6 @@ func (d *steeringDelivery) BeforeModelRewriteState(ctx context.Context, state *a
 				return ctx, nil, result.err
 			}
 			after.Messages = append(slices.Clip(state.Messages), result.inputs...)
-			if d.native {
-				return ctx, &after, ctx.Err()
-			}
 			used := agent.EstimateState(&after, d.pending, d.extraPromptTokens)
 			estimate := agent.EstimateEvent{Estimated: used, Messages: len(after.Messages), Threshold: agent.CompactionThreshold(d.limit)}
 			if err := adk.SendEvent(ctx, &adk.AgentEvent{Action: &adk.AgentAction{CustomizedAction: estimate}}); err != nil {
@@ -178,8 +183,12 @@ func (d *steeringDelivery) appendInputs(ctx context.Context, seq int64, batch []
 		if err != nil {
 			return nil, err
 		}
-		if d.native {
+		if d.codexMedia.native {
 			useCodexAttachments(input)
+			input.UserInputMultiContent, err = s.codexAudioParts(ctx, d.codexMedia, saved)
+			if err != nil {
+				return nil, err
+			}
 		}
 		inputs = append(inputs, input)
 	}

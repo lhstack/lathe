@@ -220,11 +220,13 @@ function settleTurn(items: ChatItem[], { payload, id, elapsed, at }: Completion)
   const existing = items.find((item) => item.id === id || item.id === payload.messageId)
     ?? items.find((item) => item.role === 'assistant' && payload.userSeq && item.turnUserSeq === payload.userSeq)
   if (!existing && !payload.messageId && !error) return items
+  // 历史请求可能在首字前取数、在 done 后才返回。此时原生卡片还在轮首。
+  const owner = items.find(item => isTurnInput(item.role) && item.seq === payload.userSeq && item.tools.length)
   const final: ChatItem = {
     role: 'assistant', turnUserSeq: payload.userSeq, attachments: [],
     createdAt: at, promptTokens: 0, completionTokens: 0, feedback: '', continued: false,
     ...existing,
-    tools: settleTools(existing?.tools ?? []),
+    tools: settleTools(mergeToolSnapshots(owner?.tools ?? [], existing?.tools ?? [])),
     id: payload.messageId || existing?.id || `err-${at}`,
     seq: payload.seq ?? existing?.seq ?? 0,
     content: payload.content ?? existing?.content ?? '',
@@ -232,7 +234,8 @@ function settleTurn(items: ChatItem[], { payload, id, elapsed, at }: Completion)
     searches: payload.searches ?? existing?.searches,
     pending: false, durationMs: elapsed, stopped, error,
   }
-  return insertBySeq(items.filter((item) => item !== existing && item.id !== final.id), final)
+  const rest = items.filter((item) => item !== existing && item.id !== final.id)
+  return insertBySeq(owner ? rest.map(item => item === owner ? { ...item, tools: [] } : item) : rest, final)
 }
 
 /** 单会话对话面板：订阅 agent:* 事件做流式渲染。 */
@@ -749,6 +752,16 @@ export default function ChatPanel({
             }
             lastDelta.current = { seq: preview.userSeq, revision }
             setItems(items => items.map(item => item.id === id ? { ...item, content, reasoning, fullPreview: true } : item))
+          }
+          // 事件订阅先于运行状态回读。快照补漏，已到达的同轮实时事件优先；
+          // 随后的历史合并按 callId 去重，即使尚无助手正文也只建一个气泡。
+          const cards = (state.codexTools ?? []).filter(tool =>
+            tool.sessionId === sessionId && tool.userSeq === state.activeUserSeq && tool.callId)
+          if (cards.length && state.activeUserSeq === activeTurnUserSeqRef.current) {
+            const id = ensureStreamId(state.activeUserSeq)
+            const tools = cards.map(toolCallView)
+            setItems(items => items.map(item => item.id === id
+              ? { ...item, tools: mergeToolSnapshots(tools, item.tools) } : item))
           }
           state.searches?.forEach(applySearch)
         }
@@ -1346,7 +1359,8 @@ export default function ChatPanel({
     [sessionId, onSessionChanged, message],
   )
 
-  const { importFiles, readingAttachments, dropTarget } = useAttachmentInput(sessionId, setDrafts, composer.reads)
+  const nativeCodex = activeProvider?.protocol === 'codex-cli'
+  const { importFiles, readingAttachments, dropTarget } = useAttachmentInput(sessionId, setDrafts, composer.reads, nativeCodex)
   const localSequence = useRef(0)
 
   const handleSend = useCallback(
@@ -2115,6 +2129,7 @@ export default function ChatPanel({
       />
       <QueuedEditor
         sessionId={sessionId}
+        codex={nativeCodex}
         item={editingQueued}
         onClose={() => setEditingQueued(null)}
         onSaved={() => {
@@ -2191,7 +2206,7 @@ export default function ChatPanel({
                 setCompletion(null)
               }
             }}
-            placeholder="发消息，/ 命令，@ 引用文件，可粘贴图片、音视频和其他文件"
+            placeholder={nativeCodex ? '发消息，/ 命令，@ 引用文件，可粘贴图片、音频和其他文件' : '发消息，/ 命令，@ 引用文件，可粘贴图片、音视频和其他文件'}
             onCompletionKey={key => completionRef.current?.handleKey(key)}
             onEnter={steer => { setCompletion(null); void handleSend(steer) }}
             hint={running
@@ -2214,6 +2229,7 @@ export default function ChatPanel({
               </button>
             </Tooltip>}
             {composer.ready && polishModel && <PolishButton key={polishModel.id} sessionId={sessionId} modelId={polishModel.id}
+              codex={providers.find(p => p.id === polishModel.providerId)?.protocol === 'codex-cli'}
               modelLabel={polishModel.label || polishModel.name} text={input} files={drafts} reading={readingAttachments}
               apply={(next, attachments) => { composer.replace(next, attachments); setCompletion(null); inputRef.current?.focus() }} />}
             {running ? <>

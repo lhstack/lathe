@@ -6,11 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/cloudwego/eino/schema"
 	"github.com/tidwall/gjson"
 
 	"lathe/internal/config"
@@ -24,6 +26,7 @@ type CodexSession struct {
 	ThreadID, Fingerprint     string
 	ForkThrough, ForkBefore   string
 	Approval                  string
+	DisableSandbox            bool // explicit session opt-out; independent of approval policy
 	Search                    bool
 	SkillRoots                []string
 	ActiveSkills              map[string]bool // absolute SKILL.md paths after Lathe scope/policy resolution
@@ -35,8 +38,9 @@ type CodexSession struct {
 	Plan                      func([]events.TodoItem) error
 	Approve                   func(context.Context, string, string) (bool, error)
 	Warning                   func(error)
+	Reconnecting              func(attempt, limit int, reason error)
 	SteerReady                <-chan struct{}
-	NextSteer                 func() ([]string, error)
+	NextSteer                 func() ([]*schema.Message, error)
 	Cancels                   CodexCancels
 	manual                    bool
 }
@@ -64,7 +68,7 @@ func CompactCodex(ctx context.Context, opts Options, session *CodexSession, inst
 	return errors.Join(err, removeTurnDir(dir))
 }
 
-func (t *turn) nativeCodex(o Options, exe executable, dir string, req request) error {
+func (t *turn) runNativeCodex(o Options, exe executable, dir string, req *request) error {
 	s := t.native
 	if err := s.validateWorkspace(); err != nil {
 		return err
@@ -75,7 +79,7 @@ func (t *turn) nativeCodex(o Options, exe executable, dir string, req request) e
 	defer cancel()
 	stop := context.AfterFunc(t.ctx, func() { time.AfterFunc(2*time.Second, cancel) })
 	defer stop()
-	p, provider, err := startCodex(life, o, exe, dir, s)
+	p, provider, err := startCodex(life, o, exe, dir, s, t.retry.remaining())
 	if err != nil {
 		return err
 	}
@@ -87,21 +91,9 @@ func (t *turn) nativeCodex(o Options, exe executable, dir string, req request) e
 	if err != nil {
 		return err
 	}
-	params, approval, sandbox := s.params(o, provider, req.system, overrides)
-	method, signature := req.threadMethod, req.fingerprint
-	for key, value := range req.threadParams {
-		params[key] = value
-	}
-	if method == "thread/start" && s.ThreadID != "" && s.Warning != nil {
-		s.Warning(errors.New("模型或扩展工具清单已变化，本轮将使用当前会话历史建立新的 Codex 线程"))
-	}
-	r, err := p.exchange(t.ctx, 3, method, params)
+	thread, err := t.openThread(p, o, provider, overrides, req)
 	if err != nil {
 		return fmt.Errorf("建立 Codex 会话失败：%w", err)
-	}
-	thread := r.Get("thread.id").String()
-	if err = s.verifyThread(r, method, provider, o.Model, approval, sandbox); err != nil {
-		return err
 	}
 	if err := verifyCodexMCP(t.ctx, p, thread); err != nil {
 		return err
@@ -112,64 +104,160 @@ func (t *turn) nativeCodex(o Options, exe executable, dir string, req request) e
 		}
 		return t.codexEvents(p, thread, "")
 	}
-	input := codexInput(req.text, req.images, req.audio)
-	if len(input) == 0 {
+	if len(req.codexInput) == 0 {
 		return errors.New("Codex 本轮缺少新输入")
 	}
-	params = fields{"threadId": thread, "input": input, "summary": "auto"}
+	if err := t.ctx.Err(); err != nil {
+		return err
+	}
+	params := fields{"threadId": thread, "input": req.codexInput, "summary": "auto"}
 	if o.Effort != "" {
 		params["effort"] = o.Effort
 	}
-	r, err = p.exchange(t.ctx, 4, "turn/start", params)
+	r, err := p.exchange(t.ctx, 4, "turn/start", params)
 	if err != nil {
+		// A notification preceding the reply is evidence of a possibly accepted turn.
+		t.retry.blocked = t.retry.blocked || len(p.early) != 0
 		return err
 	}
 	id := r.Get("turn.id").String()
 	if id == "" {
 		return errProtocol
 	}
-	if err := s.Bind(thread, id, signature, method == "thread/start"); err != nil {
+	if err := s.Bind(thread, id, req.fingerprint, req.threadMethod == "thread/start"); err != nil {
 		return err
 	}
-	s.ThreadID, s.Fingerprint, s.ForkBefore, s.ForkThrough = thread, signature, "", ""
+	s.ThreadID, s.Fingerprint, s.ForkBefore, s.ForkThrough = thread, req.fingerprint, "", ""
+	t.retry.started = true
+	t.retry.observe("turn/started", r, false)
 	return t.codexEvents(p, thread, id)
 }
 
+// Only the documented missing-rollout replies authorize a fresh thread. Never
+// use a model 404, a corrupt rollout, a policy error or an ambiguous timeout.
+func (t *turn) openThread(p *process, o Options, provider string, overrides fields, req *request) (string, error) {
+	s := t.native
+	base, approval, sandbox := s.params(o, provider, req.system, overrides)
+	open := func(id int) (gjson.Result, error) {
+		params := maps.Clone(base)
+		maps.Copy(params, req.threadParams)
+		return p.exchange(t.ctx, id, req.threadMethod, params)
+	}
+	r, err := open(3)
+	if !s.manual && missingCodexThread(err, req.threadMethod, s.ThreadID) {
+		req.newThread(t.catalog)
+		r, err = open(41) // reserve 9..40 for the MCP inventory
+	}
+	if err != nil {
+		return "", err
+	}
+	if err := s.verifyThread(r, req.threadMethod, provider, o.Model, approval, sandbox); err != nil {
+		return "", err
+	}
+	return r.Get("thread.id").Str, nil
+}
+
+func missingCodexThread(err error, method, id string) bool {
+	var e *CodexError
+	if id == "" || (method != "thread/resume" && method != "thread/fork") || !errors.As(err, &e) || !e.rejected || e.detail.Method != method || e.detail.Status != 0 {
+		return false
+	}
+	switch e.detail.Message {
+	case "no rollout found for thread id " + id, "no rollout found for conversation id " + id, "thread not found: " + id:
+		return true
+	}
+	return false
+}
+
+// Build a new envelope without re-reading media or retaining fork boundaries.
+func (req *request) newThread(cat catalog) {
+	if req.threadMethod == "thread/start" {
+		return
+	}
+	req.threadMethod = "thread/start"
+	req.threadParams = fields{"developerInstructions": req.threadParams["developerInstructions"]}
+	attachCodexTools(req.threadParams, cat)
+	if req.history == "" {
+		return
+	}
+	if len(req.codexInput) > 0 && req.codexInput[0]["type"] == "text" {
+		req.codexInput[0]["text"] = req.history + req.codexInput[0]["text"].(string)
+	} else {
+		req.codexInput = append([]fields{{"type": "text", "text": req.history, "text_elements": []any{}}}, req.codexInput...)
+	}
+	req.history = ""
+}
+
 func (s *CodexSession) verifyThread(r gjson.Result, method, provider, model, approval, sandbox string) error {
-	thread := r.Get("thread.id").String()
-	if thread == "" || (method == "thread/resume" && thread != s.ThreadID) || (method == "thread/fork" && thread == s.ThreadID) || r.Get("isolatedDynamicTools").Bool() || r.Get("thread.ephemeral").Type != gjson.False {
+	thread := r.Get("thread.id").Str
+	resume := method == "thread/resume"
+	if thread == "" || resume != (thread == s.ThreadID) || r.Get("isolatedDynamicTools").Bool() || r.Get("thread.ephemeral").Type != gjson.False {
 		return errors.New("Codex 未确认请求的持久线程，未发送输入")
 	}
 	if r.Get("modelProvider").String() != provider || r.Get("model").String() != model || !sameDir(r.Get("cwd").String(), s.WorkDir) || !r.Get("instructionSources").IsArray() || len(r.Get("instructionSources").Array()) != 0 {
 		return errors.New("Codex 未确认工作目录、模型或提示词来源，未发送输入")
 	}
-	if r.Get("approvalPolicy").String() != approval || r.Get("approvalsReviewer").String() != "user" || r.Get("sandbox.type").String() != sandbox || r.Get("sandbox.networkAccess").Type != gjson.False {
+	if r.Get("approvalPolicy").String() != approval || r.Get("approvalsReviewer").String() != "user" || r.Get("sandbox.type").String() != sandbox {
 		return errors.New("Codex 未确认审批策略或沙箱限制，未发送输入")
+	}
+	network := r.Get("sandbox.networkAccess")
+	if sandbox == "dangerFullAccess" {
+		// App Server's full-access variant normally carries only its type.
+		if !s.DisableSandbox || s.manual || (network.Exists() && network.Type != gjson.True) {
+			return codexIsolation("未确认显式选择的沙箱策略，未发送输入")
+		}
+	} else if network.Type != gjson.False {
+		return codexIsolation("沙箱未确认禁用网络，未发送输入")
 	}
 	roots := r.Get("sandbox.writableRoots")
 	if (sandbox == "workspaceWrite" || roots.Exists()) && !roots.IsArray() {
-		return errIsolation
+		return codexIsolation("沙箱未返回可写目录清单，未发送输入")
 	}
 	for _, root := range roots.Array() {
 		if sandbox != "workspaceWrite" || !sameDir(root.String(), s.WorkDir) {
-			return errIsolation
+			return codexIsolation("沙箱包含未授权的可写目录，未发送输入")
 		}
 	}
 	return nil
 }
 
-func codexInput(text string, images []image, audio []audioPart) []fields {
+// Both turn/start and turn/steer may carry several guides. Join adjacent text,
+// but keep each recording immediately after the text it belongs to.
+func codexInput(messages []result) []fields {
 	var input []fields
-	if text != "" {
-		input = append(input, fields{"type": "text", "text": text, "text_elements": []any{}})
-	}
-	for _, img := range images {
-		input = append(input, fields{"type": "image", "url": img.url()})
-	}
-	for _, part := range audio {
-		input = append(input, fields{"type": "audio", "url": part.url()})
+	var texts []string
+	for i, msg := range messages {
+		texts = append(texts, msg.text)
+		if i+1 < len(messages) && len(msg.images) == 0 && len(msg.audio) == 0 {
+			continue
+		}
+		if text := strings.Join(texts, "\n\n"); text != "" {
+			input = append(input, fields{"type": "text", "text": text, "text_elements": []any{}})
+		}
+		texts = texts[:0]
+		for _, img := range msg.images {
+			input = append(input, fields{"type": "image", "url": img.url()})
+		}
+		for _, audio := range msg.audio {
+			input = append(input, fields{"type": "audio", "url": audio.url()})
+		}
 	}
 	return input
+}
+
+func codexSteerInput(messages []*schema.Message) ([]fields, error) {
+	batch := make([]result, 0, len(messages))
+	for _, m := range messages {
+		if m == nil || m.Role != schema.User {
+			return nil, errProtocol
+		}
+		part, err := parts(m, true)
+		if err != nil {
+			return nil, err
+		}
+		batch = append(batch, part)
+	}
+	return codexInput(batch), nil
 }
 
 func (s *CodexSession) validateWorkspace() error {
@@ -244,6 +332,7 @@ func (s *CodexSession) args(args []string) []string {
 		}
 	}
 	for _, option := range []string{
+		"features.unbounded_connection_retries=false",
 		"features.image_generation=false", "features.multi_agent=false", "features.multi_agent_v2=false", "agents.enabled=false",
 		"features.apps=false", "features.plugins=false", "features.skill_mcp_dependency_install=false",
 		"skills.bundled.enabled=false", "features.skip_host_skill_discovery=false", "skills.include_instructions=true",
@@ -328,8 +417,10 @@ func (s *CodexSession) params(o Options, provider, instruction string, overrides
 	case config.ApprovalAutoEdit:
 		sandbox, expected = "workspace-write", "workspaceWrite"
 	case config.ApprovalFullAuto:
-		// No unsandboxed escalation, even in auto mode.
 		approval, sandbox, expected = "never", "workspace-write", "workspaceWrite"
+	}
+	if s.DisableSandbox && !s.manual {
+		sandbox, expected = "danger-full-access", "dangerFullAccess"
 	}
 	return fields{"cwd": s.WorkDir, "model": o.Model, "modelProvider": provider, "useSearchMcp": false, "sandbox": sandbox, "approvalPolicy": approval, "approvalsReviewer": "user", "config": overrides, "baseInstructions": instruction}, approval, expected
 }
@@ -363,10 +454,14 @@ func (s *CodexSession) attachCatalog(params fields, cat catalog, o Options) (str
 		}
 		return "thread/resume", sig, nil
 	}
+	attachCodexTools(params, cat)
+	return "thread/start", sig, nil
+}
+
+func attachCodexTools(params fields, cat catalog) {
 	tools := make([]fields, 0, len(cat.specs))
 	for _, spec := range cat.specs {
 		tools = append(tools, fields{"type": "function", "name": spec.Name, "description": spec.Description, "inputSchema": spec.Input, "deferLoading": false})
 	}
 	params["dynamicTools"], params["ephemeral"], params["allowProviderModelFallback"], params["disableImplicitProjectTrust"] = tools, false, false, true
-	return "thread/start", sig, nil
 }

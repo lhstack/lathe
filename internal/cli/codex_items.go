@@ -92,6 +92,15 @@ func (c *codexItems) observe(method string, v gjson.Result) error {
 		if id == "" || len(id) > 512 {
 			return errProtocol
 		}
+		if item.Get("type").Str == "webSearch" && !s.searchEnabled() {
+			// An added Responses item without an action maps to this exact
+			// placeholder in Codex. It grants nothing and publishes no card.
+			// Recheck every subsequent snapshot, including the completion.
+			if !s.manual && method == "item/started" && emptySearchStart(item) {
+				return nil
+			}
+			return errIsolation
+		}
 		if c.finished[id] {
 			return nil
 		}
@@ -102,6 +111,24 @@ func (c *codexItems) observe(method string, v gjson.Result) error {
 		return c.item(id, item, completed)
 	}
 	return nil
+}
+
+func emptySearchStart(item gjson.Result) bool {
+	action := item.Get("action")
+	if completed := item.Get("completedAtMs"); completed.Exists() && completed.Type != gjson.Null {
+		return false
+	}
+	if item.Get("query").Raw != `""` || action.Get("type").Str != "other" || len(action.Map()) != 1 || item.Get("results").Raw != "null" {
+		return false
+	}
+	for field := range item.Map() {
+		switch field {
+		case "id", "type", "query", "action", "results", "startedAtMs", "completedAtMs":
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func (c *codexItems) item(id string, item gjson.Result, completed bool) error {
@@ -122,8 +149,12 @@ func (c *codexItems) item(id string, item gjson.Result, completed bool) error {
 	switch kind {
 	case "dynamicToolCall": // the ADK callback owns both live and stored cards
 		return nil
-	case "mcpToolCall", "imageGeneration", "collabToolCall", "collabAgentToolCall":
-		return errIsolation
+	case "mcpToolCall":
+		return codexIsolation("检测到 Codex 自带 MCP 调用，本轮只允许已注册的 Lathe MCP")
+	case "imageGeneration":
+		return codexIsolation("检测到未授权的 Codex 原生图片生成")
+	case "collabToolCall", "collabAgentToolCall", "subAgentActivity":
+		return codexIsolation("检测到未授权的 Codex 原生子代理活动")
 	case "agentMessage":
 		if completed && !s.manual {
 			c.complete(id, item.Get("text").String(), false)
@@ -140,9 +171,6 @@ func (c *codexItems) item(id string, item gjson.Result, completed bool) error {
 		s.Compaction(completed)
 		return c.card(id, "codex_compact", "", "", status, 0)
 	case "webSearch":
-		if !s.searchEnabled() {
-			return errIsolation
-		}
 		search := codexSearch(id, item, status)
 		if !completed {
 			search.Codex = c.terminals.control(id)
@@ -360,7 +388,7 @@ func codexSearch(id string, item gjson.Result, status string) events.SearchRecor
 // amendments or transform a command approval into session-wide permission.
 func (c *codexItems) approval(ctx context.Context, method string, v gjson.Result) (fields, error) {
 	if c.t.native.manual || c.t.native.Approve == nil || v.Get("itemId").String() == "" {
-		return nil, errIsolation
+		return nil, codexIsolation("审批请求缺少可核验的工具编号或审批通道")
 	}
 	var name string
 	deny := "decline"
@@ -392,7 +420,7 @@ func (c *codexItems) approval(ctx context.Context, method string, v gjson.Result
 	case "item/permissions/requestApproval":
 		name = "codex_permissions"
 	default:
-		return nil, errIsolation
+		return nil, codexIsolation("收到不在允许清单中的服务端请求")
 	}
 	// Never show a truncated command for an approval decision.
 	args := fields{}

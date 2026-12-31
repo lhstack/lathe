@@ -337,6 +337,7 @@ export default function SessionConfigPanel({ session, commands, providers, onCha
       </section>
 
       {debugTarget && <SubagentDebugModal key={`${sessionId}:${debugTarget.id}`} sessionId={sessionId}
+        codex={providers.find(p => p.id === debugTarget.providerId)?.protocol === 'codex-cli'}
         target={debugTarget} onClose={() => setDebugging(null)} />}
       <BackgroundTasks commands={commands} />
 

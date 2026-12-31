@@ -23,12 +23,22 @@ func (s *Service) StartSubagentDebug(ctx context.Context, sessionID string, req 
 	if req.Prompt == "" && len(req.Files) == 0 {
 		return events.Subagent{}, errors.New("请输入调试任务或添加附件")
 	}
-	if err := validateAttachments(req.Files); err != nil {
+	metadata, err := inspectAttachments(req.Files)
+	if err != nil {
 		return events.Subagent{}, err
 	}
 	def, err := s.debugDefinition(ctx, sessionID, req.AgentID)
 	if err != nil {
 		return events.Subagent{}, err
+	}
+	if len(metadata) != 0 {
+		policy, err := s.selectedCodexMedia(ctx, def.ProviderID, def.ModelID)
+		if err != nil {
+			return events.Subagent{}, err
+		}
+		if err := policy.validate(metadata); err != nil {
+			return events.Subagent{}, err
+		}
 	}
 	s.mu.Lock()
 	if run := s.sessions[sessionID]; s.closed.Load() || (run != nil && run.deleting) {

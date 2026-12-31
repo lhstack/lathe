@@ -328,8 +328,9 @@ type Queued struct {
 	Persistent *PersistentReasoning `json:"persistent,omitempty"`
 	// ActiveUserSeq 为 0 表示尚无执行中的轮首，即使交接期间 Running 为真。
 	ActiveUserSeq int64 `json:"activeUserSeq"`
-	// 仅 RunSnapshot 回读时附加；普通队列广播不携带正文。
+	// 仅 RunSnapshot 回读时附加；普通队列广播不携带正文或工具输出。
 	Preview        *Delta          `json:"preview,omitempty"`
+	CodexTools     []Tool          `json:"codexTools,omitempty"`
 	SteeringTarget *SteeringTarget `json:"steeringTarget,omitempty"`
 	QueueRevision  uint64          `json:"queueRevision"`
 	Running        bool            `json:"running"`

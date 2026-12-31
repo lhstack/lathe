@@ -838,6 +838,7 @@ type SessionRunState struct {
 	Persistent     *events.PersistentReasoning `json:"persistent,omitempty"`
 	ActiveUserSeq  int64                       `json:"activeUserSeq"`
 	Preview        *events.Delta               `json:"preview,omitempty"`
+	CodexTools     []events.Tool               `json:"codexTools,omitempty"`
 	SteeringTarget *events.SteeringTarget      `json:"steeringTarget,omitempty"`
 	Subagents      []events.Subagent           `json:"subagents,omitempty"`
 	Searches       []events.Search             `json:"searches,omitempty"`
@@ -864,6 +865,7 @@ func (a *App) SessionRunState(sessionID string) (SessionRunState, error) {
 		Persistent:     snapshot.Persistent,
 		ActiveUserSeq:  snapshot.ActiveUserSeq,
 		Preview:        snapshot.Preview,
+		CodexTools:     snapshot.CodexTools,
 		SteeringTarget: snapshot.SteeringTarget,
 		Subagents:      service.SubagentRuns(id),
 		Searches:       searches,
@@ -1339,6 +1341,15 @@ func (a *App) SetSessionNativeTools(sessionID string, tools config.NativeTools) 
 		return err
 	}
 	return service.SetSessionNativeTools(a.ctx, strings.TrimSpace(sessionID), tools)
+}
+
+// SetCodexSandbox 保存当前会话对指定 Codex CLI 供应商的沙箱选择。
+func (a *App) SetCodexSandbox(sessionID, providerID string, enabled bool) error {
+	service, err := a.chatService()
+	if err != nil {
+		return err
+	}
+	return service.SetCodexSandbox(a.ctx, strings.TrimSpace(sessionID), strings.TrimSpace(providerID), enabled)
 }
 
 // SetSessionApproval 切换会话的审批模式。

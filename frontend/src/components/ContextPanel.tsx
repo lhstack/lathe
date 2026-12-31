@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import type { ReactNode } from 'react'
-import { Empty, Tag, Tooltip } from 'antd'
+import { App, Empty, Modal, Switch, Tag, Tooltip } from 'antd'
 import {
   ClockCircleOutlined,
   FolderOutlined,
@@ -11,6 +11,8 @@ import {
   MinusCircleOutlined,
 } from '@ant-design/icons'
 import { backend, type ApprovalRecord, type RuntimeInfo, type Session } from '../api/backend'
+import { isWeb } from '../api/web'
+import { actionError } from '../lib/errors'
 import { formatRelativeTime, formatTokens, type ChatContextState } from '../types/chat'
 import { APPROVAL_LABELS } from './labels'
 import PersistentReasoningCard from './PersistentReasoningCard'
@@ -143,6 +145,10 @@ export default function ContextPanel({
             {session ? (APPROVAL_LABELS[session.approval] ?? session.approval) : '—'}
           </span>
         </div>
+        {nativeCodex && session && runtime?.codexSandbox?.providerId === session.providerId && (
+          <CodexSandboxSwitch key={`${session.id}:${session.providerId}`} session={session}
+            enabled={runtime.codexSandbox.enabled} onChanged={onPromptChanged} />
+        )}
       </section>
 
       {session && context.persistent?.sessionId === session.id ? (
@@ -246,6 +252,50 @@ export default function ContextPanel({
       )}
     </aside>
   )
+}
+
+function CodexSandboxSwitch({ session, enabled, onChanged }: {
+  session: Session
+  enabled: boolean
+  onChanged: () => void
+}) {
+  const { message } = App.useApp()
+  const [checked, setChecked] = useState(enabled)
+  const [confirming, setConfirming] = useState(false)
+  const [saving, setSaving] = useState(false)
+  useEffect(() => { setChecked(enabled); setConfirming(false) }, [enabled])
+
+  async function save(value: boolean) {
+    if (saving) return
+    setSaving(true)
+    try {
+      await backend.setCodexSandbox(session.id, session.providerId, value)
+      setChecked(value)
+      setConfirming(false)
+      onChanged()
+    } catch (err) {
+      message.error(actionError('保存 Codex 沙箱设置失败', err))
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return <>
+    <div className="context-kv">
+      <Tooltip title="仅当前会话的此 Codex 供应商生效，重启后保留。下轮生效，不改变审批模式。">
+        <span>Codex 沙箱</span>
+      </Tooltip>
+      <Switch aria-label="Codex 沙箱" checkedChildren="开" unCheckedChildren="关" checked={checked}
+        loading={saving} onChange={next => next ? void save(true) : setConfirming(true)} />
+    </div>
+    {!checked && <div className="context-hint">沙箱已关闭，Codex 可访问{isWeb ? '服务器' : '本机'}工作区外的文件和网络。</div>}
+    <Modal title="关闭 Codex 沙箱？" open={confirming} okText="关闭沙箱" okButtonProps={{ danger: true }}
+      cancelText="取消" confirmLoading={saving} onCancel={() => !saving && setConfirming(false)} onOk={() => save(false)}>
+      <p>{isWeb ? 'Web 版操作的是运行 Lathe 的服务器，不是浏览器所在电脑。' : '此设置作用于运行 Lathe 的本机。'}
+        Codex 原生命令将能以运行账号的权限访问工作区外的文件和网络。</p>
+      <p>仅对当前会话的此供应商生效，重启后保留。下轮生效，不改变审批模式。</p>
+    </Modal>
+  </>
 }
 
 /** 路径过长时保留尾部两级目录，避免撑破面板宽度。 */

@@ -9,6 +9,7 @@
 package media
 
 import (
+	"context"
 	"sync"
 
 	"github.com/cloudwego/eino/schema"
@@ -34,11 +35,57 @@ type Loader struct {
 	mu sync.Mutex
 	// parts 以 tool call id 为键；同一个 id 多次读取会累加。
 	parts map[string][]schema.MessageInputPart
+	reads map[attachmentRead]chan struct{}
+}
+
+// 只合并不可变的同一附件。托管视频的不同观察问题属于不同请求。
+type attachmentRead struct {
+	id, focus string
 }
 
 // NewLoader 构造一个空的加载器。
 func NewLoader() *Loader {
 	return &Loader{parts: make(map[string][]schema.MessageInputPart)}
+}
+
+// 同一附件的并发调用等到首个调用提交或放弃。失败释放占位，成功保留
+// 已关闭的通道作为标记；不持锁读文件，也不缓存第二份媒体内容。
+func (l *Loader) beginRead(ctx context.Context, key attachmentRead) (func(bool), error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		l.mu.Lock()
+		if l.reads == nil {
+			l.reads = make(map[attachmentRead]chan struct{})
+		}
+		done, exists := l.reads[key]
+		if !exists {
+			done = make(chan struct{})
+			l.reads[key] = done
+			l.mu.Unlock()
+			return func(committed bool) {
+				l.mu.Lock()
+				defer l.mu.Unlock()
+				if !committed && l.reads[key] == done {
+					delete(l.reads, key)
+				}
+				close(done)
+			}, nil
+		}
+		l.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-done:
+			l.mu.Lock()
+			committed := l.reads[key] == done
+			l.mu.Unlock()
+			if committed {
+				return nil, ctx.Err()
+			}
+		}
+	}
 }
 
 // Record 记录某个工具调用读取到的模态内容。
@@ -72,4 +119,5 @@ func (l *Loader) Reset() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.parts = make(map[string][]schema.MessageInputPart)
+	l.reads = nil
 }

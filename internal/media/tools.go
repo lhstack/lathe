@@ -53,7 +53,9 @@ type AttachmentProvider interface {
 
 // Options 控制媒体工具的装配。
 type Options struct {
-	ValidateAudio func(string) error
+	// 仅普通对话在同一轮内复用已注入的附件，不影响单独预读或工作区文件。
+	DeduplicateAttachments bool
+	ValidateAudio          func(string) error
 	// InspectVideo 仅用于托管读取，观察结果不进入持久化的工具状态。
 	InspectVideo func(ctx context.Context, callID, mime, focus string, data []byte) (string, error)
 	// Loader 接收读到的模态内容，供中间件注入。
@@ -197,6 +199,7 @@ func attachmentSchema(label string) *jsonschema.Schema {
 //
 // 混在一起会让错误提示说错「去哪里找这个文件」。
 type mediaSource struct {
+	attachmentID string
 	// label 是展示名，用于状态与错误文案。
 	label    string
 	mimeType string
@@ -261,6 +264,23 @@ func readMedia(
 			source.label, float64(source.size)/(1<<20), maxBytes>>20), nil
 	}
 
+	callID := callIDFrom(ctx)
+	recorded := false
+	if opts.DeduplicateAttachments && opts.Loader != nil && source.attachmentID != "" && callID != "" {
+		key := attachmentRead{id: source.attachmentID}
+		if kind == KindVideo && opts.InspectVideo != nil {
+			key.focus = strings.TrimSpace(in.Focus)
+		}
+		finish, err := opts.Loader.beginRead(ctx, key)
+		if err != nil {
+			return "", err
+		}
+		if finish == nil {
+			return "该附件已加入本轮上下文，无需重复读取。", nil
+		}
+		defer func() { finish(recorded) }()
+	}
+
 	data, err := source.load()
 	if ctx.Err() != nil {
 		return "", ctx.Err()
@@ -286,7 +306,7 @@ func readMedia(
 
 	var part schema.MessageInputPart
 	if kind == KindVideo && opts.InspectVideo != nil {
-		text, err := opts.InspectVideo(ctx, callIDFrom(ctx), source.mimeType, in.Focus, data)
+		text, err := opts.InspectVideo(ctx, callID, source.mimeType, in.Focus, data)
 		if ctx.Err() != nil {
 			return "", ctx.Err()
 		}
@@ -305,7 +325,8 @@ func readMedia(
 		return "", ctx.Err()
 	}
 	if opts.Loader != nil {
-		opts.Loader.Record(callIDFrom(ctx), []schema.MessageInputPart{part})
+		opts.Loader.Record(callID, []schema.MessageInputPart{part})
+		recorded = true
 	}
 	return fmt.Sprintf("已读取 %s（%s，%.1f KB），内容已加入本轮上下文。",
 		source.label, source.mimeType, float64(len(data))/1024), nil
@@ -318,10 +339,11 @@ func resolveMediaSource(path string, opts Options) (mediaSource, bool) {
 			// 拷贝一份：闭包会活到后面，不能让循环变量被复用。
 			attached := item
 			return mediaSource{
-				label:    displayName(attached),
-				mimeType: attached.MimeType,
-				size:     attached.Bytes,
-				load:     func() ([]byte, error) { return opts.Attachments.ReadAttachmentBytes(attached) },
+				attachmentID: attached.ID,
+				label:        displayName(attached),
+				mimeType:     attached.MimeType,
+				size:         attached.Bytes,
+				load:         func() ([]byte, error) { return opts.Attachments.ReadAttachmentBytes(attached) },
 			}, true
 		}
 	}

@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 
+	"lathe/internal/config"
 	"lathe/internal/events"
 )
 
@@ -24,6 +26,40 @@ type CodexBinding struct {
 
 const codexHead = "codex:head:"
 const codexItems = "codex:items:"
+
+// This is a provider-scoped session preference, not a thread checkpoint.
+// It survives ClearMessages but is not copied when a session is branched.
+const codexSandboxKey = "sandbox:codex:"
+
+func (s *Store) CodexSandboxEnabled(ctx context.Context, session, provider string) (bool, error) {
+	// Only an explicit opt-out disables sandboxing. Old sessions have no key.
+	var disabled bool
+	if err := s.readExtra(ctx, session, codexSandboxKey+provider, &disabled); err != nil {
+		return false, err
+	}
+	return !disabled, nil
+}
+
+func (s *Store) SetCodexSandbox(ctx context.Context, session, provider string, enabled bool) error {
+	// Validate the selection in the same statement as the write. A delayed
+	// confirmation must not change another provider's permissions.
+	res, err := s.db.ExecContext(ctx, `INSERT INTO session_extras(session_id,kind,payload)
+		SELECT s.id,?,? FROM sessions s JOIN providers p ON p.id=s.provider_id
+		WHERE s.id=? AND p.id=? AND p.protocol=?
+		ON CONFLICT(session_id,kind) DO UPDATE SET payload=excluded.payload`,
+		codexSandboxKey+provider, strconv.FormatBool(!enabled), session, provider, config.ProtocolCodexCLI)
+	if err != nil {
+		return fmt.Errorf("store: save Codex sandbox: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("store: confirm Codex sandbox: %w", err)
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
 
 // CodexInput returns only the latest input identity;
 // manual compaction must not load the transcript or construct a second prompt.

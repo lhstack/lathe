@@ -154,7 +154,7 @@ func TestCodexAudioAndDiagnostics(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	input := codexInput(req.text, req.images, req.audio)
+	input := req.codexInput
 	if len(input) != 2 || input[1]["type"] != "audio" || input[1]["url"] != "data:audio/wav;base64,YXVkaW8=" {
 		t.Fatal(input)
 	}
@@ -167,5 +167,34 @@ func TestCodexAudioAndDiagnostics(t *testing.T) {
 	err = p.codexExit("initialize", errProcess)
 	if !strings.Contains(err.Error(), "启动选项") || strings.Contains(err.Error(), "synthetic-secret") {
 		t.Fatal(err)
+	}
+}
+
+func TestCodexSteerInputPreservesAudioOrder(t *testing.T) {
+	voice := func(text, data string) *schema.Message {
+		m := schema.UserMessage(text)
+		m.UserInputMultiContent = []schema.MessageInputPart{{Type: schema.ChatMessagePartTypeAudioURL,
+			Audio: &schema.MessageInputAudio{MessagePartCommon: schema.MessagePartCommon{MIMEType: "audio/wav", Base64Data: &data}}}}
+		return m
+	}
+	batch := []*schema.Message{voice("a", "YQ=="), voice("b", "Yg=="), schema.UserMessage("c")}
+	input, err := codexSteerInput(batch)
+	if err != nil || len(input) != 5 || input[0]["text"] != "a" || input[1]["url"] != "data:audio/wav;base64,YQ==" ||
+		input[2]["text"] != "b" || input[3]["url"] != "data:audio/wav;base64,Yg==" || input[4]["text"] != "c" {
+		t.Fatal("steering reordered media", err)
+	}
+	// If a reply ended before delivery, these same messages start the next native turn.
+	MarkCodexInput(batch[0])
+	req, err := prepareRequest(batch, &CodexSession{}, catalog{}, Options{Protocol: config.ProtocolCodexCLI})
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := req.codexInput
+	if len(start) != 5 || start[0]["text"] != "a" || start[1]["url"] != "data:audio/wav;base64,YQ==" ||
+		start[2]["text"] != "b" || start[3]["url"] != "data:audio/wav;base64,Yg==" || start[4]["text"] != "c" {
+		t.Fatal("turn/start reordered pending audio")
+	}
+	if _, err := codexSteerInput([]*schema.Message{schema.ToolMessage("x", "call")}); err == nil {
+		t.Fatal("tool result accepted as user steering")
 	}
 }

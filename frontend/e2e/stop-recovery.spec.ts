@@ -184,6 +184,47 @@ for (const transport of ['wails', 'web'] as const) {
       await expect(reply(page)).toHaveCount(0)
     })
 
+    test('Codex merges live and persisted tools when switching back before the first text', async ({ page }) => {
+      await page.goto(`${fixture}&nativeCodex`)
+      await expect(page.locator('.msg-assistant')).toHaveCount(4)
+      await page.evaluate(() => {
+        const api = window.__e2eHandlers
+        const list = api.ListMessagePage
+        const sessionId = 'second-session'
+        const cmd = { sessionId, userSeq: 7, callId: 'codex:live:cmd', index: 0, toolName: 'codex_command', status: 'running' }
+        api.ListMessagePage = async (...args) => {
+          const result = await list(...args) as { messages: Record<string, unknown>[] }
+          if (args[0] === sessionId) result.messages = result.messages.filter(m => m.seq !== 8).map(m =>
+            m.seq === 7 ? { ...m, nativeItems: [cmd] } : m)
+          return result
+        }
+        api.SessionRunState = async id => {
+          if (id !== sessionId) return { running: false, activeUserSeq: 0, queueRevision: 1, pending: 0 }
+          const other = { ...cmd, index: 1, toolName: 'read_audio', callId: 'audio' }
+          window.__e2eEmit('agent:tool', { ...other, status: 'ok', content: '音频已读' })
+          return { running: true, activeUserSeq: 7, queueRevision: 2, pending: 0,
+            codexTools: [{ ...cmd, content: '切换前的最新输出' }, other, { ...cmd, userSeq: 5, callId: 'old' },
+              { ...cmd, sessionId: 'e2e-session', callId: 'foreign' }] }
+        }
+      })
+      await page.locator('.session-row-title').filter({ hasText: '另一段长对话' }).click()
+      const active = page.locator('.msg-assistant[data-turn="4"]')
+      await expect(active).toHaveCount(1)
+      await expect(active.locator('.tool-group-title')).toContainText('2 次工具调用')
+      await active.locator('.tool-group-head').click()
+      await expect(active.locator('.tool-card.running')).toHaveCount(1)
+      await expect(active.locator('.tool-card.ok')).toHaveCount(1)
+      await active.locator('.tool-card.running .tool-head').click()
+      await expect(active).toContainText('切换前的最新输出')
+      await page.evaluate(() => {
+        const turn = { sessionId: 'second-session', userSeq: 7 }
+        window.__e2eEmit('agent:tool', { ...turn, callId: 'codex:live:cmd', index: 0, toolName: 'codex_command', status: 'ok', content: '最终输出' })
+        window.__e2eEmit('agent:done', { ...turn, messageId: 'last', seq: 8, content: '完成', queueRevision: 3 })
+      })
+      await expect(active.locator('.tool-card.ok')).toHaveCount(2)
+      await expect(active).toContainText('最终输出')
+    })
+
     test('Codex restores pre-text controls, rejects a delayed search confirmation and displays history', async ({ page }) => {
       await page.goto(`${fixture}&nativeCodex`)
       await expect(page.locator('.msg-assistant')).toHaveCount(4)

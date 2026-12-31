@@ -14,6 +14,7 @@ import (
 	"github.com/openai/openai-go/v4/responses"
 
 	"lathe/internal/agent"
+	"lathe/internal/cli"
 	"lathe/internal/config"
 	"lathe/internal/provider"
 	"lathe/internal/reqlog"
@@ -119,6 +120,10 @@ func (s *Service) logRequestDiagnostic(entry reqlog.Entry, kind, phase, outcome 
 
 // 摘要被截断和网关拒绝预算需要不同的处理，后者不能建议盲目调高上限。
 func modelErrorHint(err error) string {
+	var codex *cli.CodexError
+	if errors.As(err, &codex) {
+		return codex.Error()
+	}
 	if errors.Is(err, agent.ErrSummaryOutputLimit) {
 		return agent.ErrSummaryOutputLimit.Error()
 	}

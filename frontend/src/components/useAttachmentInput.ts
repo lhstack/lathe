@@ -8,8 +8,14 @@ import type { AttachmentDraft } from '../types/chat'
 
 export type AttachmentReads = { pending: number; onIdle?: () => void }
 
+function isVideo(name: string, mime: string) {
+  const type = mime.split(';')[0].trim().toLowerCase()
+  return type.startsWith('video/') || ((!type || type === 'application/octet-stream') &&
+    /\.(mp4|m4v|mov|webm|mkv|avi|mpg|mpeg|flv|wmv|3gp|ogv)$/i.test(name))
+}
+
 /** 发送和队列编辑共用；旧草稿的异步回调不能把文件追加到下一条消息。 */
-export function useAttachmentInput(draftKey: string, setDrafts: Dispatch<SetStateAction<AttachmentDraft[]>>, shared?: AttachmentReads) {
+export function useAttachmentInput(draftKey: string, setDrafts: Dispatch<SetStateAction<AttachmentDraft[]>>, shared?: AttachmentReads, codex = false) {
   const { message } = AntApp.useApp()
   // Only session drafts outlive the panel. Queue edits and polish references stay local.
   const reads = useRef<AttachmentReads>(shared ?? { pending: 0 })
@@ -21,6 +27,10 @@ export function useAttachmentInput(draftKey: string, setDrafts: Dispatch<SetStat
       const accepted: AttachmentDraft[] = []
       for (const file of files) {
         if (reads.current !== batch) return
+        if (codex && isVideo(file.name, file.type)) {
+          message.warning('Codex CLI 不支持视频输入，请选择其他文件或切换模型')
+          continue
+        }
         const reason = checkAttachmentFile(file)
         if (reason) {
           message.warning(reason)
@@ -44,7 +54,7 @@ export function useAttachmentInput(draftKey: string, setDrafts: Dispatch<SetStat
       batch.pending--
       if (!batch.pending) batch.onIdle?.()
     }
-  }, [message, setDrafts])
+  }, [codex, message, setDrafts])
 
   function dropTarget(enabled: boolean) {
     return {
@@ -62,6 +72,7 @@ export function useAttachmentInput(draftKey: string, setDrafts: Dispatch<SetStat
           event.preventDefault()
           if (!enabled) return
           if (Array.isArray(dropped)) void importFiles(dropped)
+          else if (codex && isVideo(dropped.name, dropped.mimeType)) message.warning('Codex CLI 不支持视频输入，请选择其他文件或切换模型')
           else setDrafts(prev => [...prev, dropped])
         } catch (err) {
           event.preventDefault()

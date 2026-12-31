@@ -9,6 +9,51 @@ async function open(page: Page, query: string, width = 1360) {
 const attachment = { name: 'notes.txt', mimeType: 'text/plain', buffer: Buffer.from('file notes') }
 
 for (const transport of ['web', 'wails']) {
+  test(`${transport} Codex accepts audio attachments but not video input`, async ({ page }) => {
+    await open(page, `transport=${transport}&nativeCodex`)
+    const composer = page.locator('.composer')
+    await expect(composer.locator('textarea')).not.toHaveAttribute('placeholder', /视频/)
+    await composer.locator('input[type=file]').setInputFiles([
+      { name: 'clip.mp4', mimeType: 'video/mp4', buffer: Buffer.from('clip') },
+      { name: 'voice.webm', mimeType: 'audio/webm', buffer: Buffer.from('sound') },
+    ])
+    await expect(page.getByText(/Codex CLI 不支持视频输入/)).toBeVisible()
+    await expect(composer.getByRole('button', { name: '预览 voice.webm' })).toBeVisible()
+    await expect(composer.getByText('clip.mp4')).toHaveCount(0)
+    await page.locator('.send-btn').click()
+    await expect.poll(() => page.evaluate(() => window.__e2eCalls
+      .filter(call => /^SendTrackedMessage(WithOptions)?$/.test(call.method)).map(call => call.args[4])))
+      .toEqual([[{ name: 'voice.webm', mimeType: 'audio/webm', base64Data: 'data:audio/webm;base64,c291bmQ=' }]])
+  })
+
+  test(`${transport} Codex sandbox is a separate session preference`, async ({ page }) => {
+    await open(page, `transport=${transport}&nativeCodex`)
+    await page.getByRole('button', { name: '展开会话状态栏' }).click()
+    const toggle = page.getByRole('switch', { name: 'Codex 沙箱' })
+    await expect(toggle).toBeChecked()
+    await toggle.click()
+    const dialog = page.getByRole('dialog', { name: '关闭 Codex 沙箱？' })
+    await expect(dialog).toContainText(transport === 'web' ? '服务器' : '本机')
+    await dialog.getByRole('button', { name: /取\s*消/ }).click()
+    await expect(toggle).toBeChecked()
+    await toggle.click()
+    await dialog.getByRole('button', { name: '关闭沙箱' }).click()
+    await expect(toggle).not.toBeChecked()
+    await toggle.click()
+    await expect(toggle).toBeChecked()
+    const saved = await page.evaluate(() => window.__e2eCalls.filter(c =>
+      ['SetCodexSandbox', 'SetSessionApproval'].includes(c.method)))
+    expect(saved).toEqual([
+      { method: 'SetCodexSandbox', args: ['e2e-session', 'provider-1', false] },
+      { method: 'SetCodexSandbox', args: ['e2e-session', 'provider-1', true] },
+    ])
+    await open(page, `transport=${transport}`)
+    const expand = page.getByRole('button', { name: '展开会话状态栏' })
+    if (await expand.isVisible()) await expand.click()
+    await expect(page.locator('.context-panel')).toContainText('审批模式')
+    await expect(toggle).toHaveCount(0)
+  })
+
   test(`${transport} formula rendering protects code and plain text`, async ({ page }) => {
     await open(page, `math&transport=${transport}`, transport === 'web' ? 360 : 1360)
     const user = page.locator('.msg-user-bubble').last()

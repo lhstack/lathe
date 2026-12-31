@@ -11,6 +11,7 @@ interface Props {
   sessionId: string | null // null 仅用于主控，禁止读取项目会话。
   modelId: string
   modelLabel: string
+  codex?: boolean
   text: string
   files: AttachmentDraft[]
   reading: () => boolean
@@ -20,7 +21,7 @@ interface Props {
 // 两种绑定都只返回错误文本。仅识别后端原生输出校验失败的标记，不匹配中文文案。
 const schemaInvalid = '[POLISH_SCHEMA_INVALID] '
 
-export default function PolishButton({ sessionId, modelId, modelLabel, text, files, reading, apply }: Props) {
+export default function PolishButton({ sessionId, modelId, modelLabel, codex, text, files, reading, apply }: Props) {
   const [open, setOpen] = useState(false)
   const [loading, setLoading] = useState(false)
   const [confirm, setConfirm] = useState(false)
@@ -33,7 +34,7 @@ export default function PolishButton({ sessionId, modelId, modelLabel, text, fil
   const chooser = useRef<HTMLInputElement>(null)
   const original = useRef({ text, files })
   const control = sessionId === null
-  const { importFiles, readingAttachments, dropTarget } = useAttachmentInput(`${sessionId}:${open}`, setAdded)
+  const { importFiles, readingAttachments, dropTarget } = useAttachmentInput(`${sessionId}:${open}`, setAdded, undefined, codex)
   useEffect(() => () => { request.current++ }, [])
   const changed = original.current.text !== text || original.current.files !== files
 
