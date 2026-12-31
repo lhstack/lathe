@@ -12,6 +12,7 @@ import (
 	"github.com/cloudwego/eino/schema"
 
 	"lathe/internal/agent"
+	"lathe/internal/cli"
 	"lathe/internal/config"
 	"lathe/internal/provider"
 	"lathe/internal/store"
@@ -259,6 +260,11 @@ func (turn *controlDispatch) dispatchControl(ctx context.Context, in ControlRequ
 			}
 			if turn.files != nil && turn.files.private {
 				return ControlReply{}, errors.New("主控附件请求失败，未自动重试。请检查格式、模型能力及供应商设置")
+			}
+			var codex *cli.CodexError
+			if creds.Protocol == config.ProtocolCodexCLI && errors.As(err, &codex) {
+				// Only the CLI's allowlisted projection, never the outer error or raw frame.
+				return ControlReply{}, codex
 			}
 			return ControlReply{}, errors.New("主控请求失败，请检查网络、供应商凭据和模型的工具调用能力")
 		}

@@ -1,30 +1,28 @@
 import { createContext, useCallback, useContext, useState, type ReactNode } from 'react'
 import { App as AntApp } from 'antd'
-import { backend, type SaveResult, type WorkspaceDownload } from '../api/backend'
-import { isWeb } from '../api/web'
+import { backend, type SaveResult } from '../api/backend'
+import { isWeb, prepareWebDownload } from '../api/web'
 import { actionError } from '../lib/errors'
 import DirectoryPicker from './DirectoryPicker'
 
 interface DownloadJob {
   save: (directory: string) => Promise<SaveResult>
-  browser: () => Promise<void>
+  browser: (signal: AbortSignal) => Promise<void>
 }
 
 const DownloadContext = createContext<((job: DownloadJob) => void) | null>(null)
 
-function downloadInBrowser({ name, mimeType, data }: WorkspaceDownload) {
-  const raw = atob(data)
-  const bytes = new Uint8Array(raw.length)
-  for (let i = 0; i < raw.length; i += 1) bytes[i] = raw.charCodeAt(i)
-  const url = URL.createObjectURL(new Blob([bytes], { type: mimeType || 'application/octet-stream' }))
+async function downloadInBrowser(request: Parameters<typeof prepareWebDownload>[0], signal: AbortSignal) {
+  const { name, url } = await prepareWebDownload(request, signal)
+  signal.throwIfAborted()
   clickDownload(name, url)
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
 function clickDownload(name: string, url: string) {
   const anchor = document.createElement('a')
   anchor.href = url
   anchor.download = name || 'download'
+  anchor.referrerPolicy = 'no-referrer'
   document.body.appendChild(anchor)
   anchor.click()
   anchor.remove()
@@ -33,47 +31,42 @@ function clickDownload(name: string, url: string) {
 export function fileSystemDownload(paths: string[]): DownloadJob {
   return {
     save: (directory) => backend.saveFileSystemDownload(paths, directory),
-    browser: async () => downloadInBrowser(await backend.fileSystemDownload(paths)),
+    browser: signal => downloadInBrowser({ scope: 'filesystem', paths }, signal),
   }
 }
 
 export function workspaceDownload(sessionId: string, paths: string[]): DownloadJob {
   return {
     save: (directory) => backend.saveWorkspaceDownload(sessionId, paths, directory),
-    browser: async () => {
-      for (const [index, path] of paths.entries()) {
-        if (index > 0) await new Promise((resolve) => window.setTimeout(resolve, 120))
-        downloadInBrowser(await backend.downloadWorkspace(sessionId, path))
-      }
-    },
+    browser: signal => downloadInBrowser({ scope: 'workspace', sessionId, paths }, signal),
   }
 }
 
 export function previewDownload(sessionId: string, path: string): DownloadJob {
   return {
     save: (directory) => backend.savePreviewDownload(sessionId, path, directory),
-    browser: async () => downloadInBrowser(await backend.downloadPreviewWorkspace(sessionId, path)),
+    browser: signal => downloadInBrowser({ scope: 'preview', sessionId, paths: [path] }, signal),
   }
 }
 
 export function sessionMarkdownDownload(sessionId: string): DownloadJob {
   return {
     save: (directory) => backend.saveSessionMarkdownDownload(sessionId, directory),
-    browser: async () => downloadInBrowser(await backend.downloadSessionMarkdown(sessionId)),
+    browser: signal => downloadInBrowser({ scope: 'markdown', sessionId }, signal),
   }
 }
 
 export function promptDownload(ids: string[]): DownloadJob {
   return {
     save: directory => backend.savePromptDownload(ids, directory),
-    browser: async () => downloadInBrowser(await backend.exportPrompts(ids)),
+    browser: signal => downloadInBrowser({ scope: 'prompts', ids }, signal),
   }
 }
 
 export function modelCapabilityTemplateDownload(): DownloadJob {
   return {
     save: (directory) => backend.saveModelCapabilityTemplateDownload(directory),
-    browser: async () => downloadInBrowser(await backend.downloadModelCapabilityTemplate()),
+    browser: signal => downloadInBrowser({ scope: 'model-template' }, signal),
   }
 }
 
@@ -82,11 +75,11 @@ export function attachmentDownload(item: { name?: string; path?: string; mimeTyp
   const path = item.path || ''
   return {
     save: directory => backend.saveAttachmentDownload(name, path, path ? '' : dataUrl, directory),
-    browser: async () => {
-      // 卡片右键下载时通常还没预览过；只在浏览器真正下载时读取原件。
-      const src = dataUrl || (path && await backend.readAttachment(path, item.mimeType))
-      if (!src || !/^data:[^,]*;base64,/i.test(src)) throw new Error('附件数据不可用')
-      clickDownload(name, src)
+    browser: async signal => {
+      if (path) return downloadInBrowser({ scope: 'attachment', paths: [path], name }, signal)
+      // 未落盘的本地草稿没有服务器资源，不能为下载而上传。
+      if (!/^data:[^,]*;base64,/i.test(dataUrl)) throw new Error('附件数据不可用')
+      clickDownload(name, dataUrl)
     },
   }
 }
@@ -98,8 +91,11 @@ export function DownloadProvider({ children }: { children: ReactNode }) {
   const [lastDirectory, setLastDirectory] = useState('')
   const request = useCallback((next: DownloadJob) => {
     if (isWeb) {
-      void next.browser().then(() => { message.success('已开始下载') })
-        .catch((err: unknown) => message.error(actionError('下载失败', err)))
+      const controller = new AbortController()
+      const hide = message.loading(<>正在准备下载… <button type="button" onClick={() => controller.abort()}>取消下载</button></>, 0)
+      void next.browser(controller.signal).then(() => { message.success('已发起下载，请在浏览器中查看进度') })
+        .catch((err: unknown) => { if (!controller.signal.aborted) message.error(actionError('下载失败', err)) })
+        .finally(() => { hide() })
       return
     }
     setJob((current) => current ?? next)

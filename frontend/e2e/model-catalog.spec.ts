@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test'
+import { serveWebDownloads } from './downloads'
 import type { ModelCapabilityPreset } from '../src/api/backend'
 
 const templateName = 'model-capability-template.csv'
@@ -19,7 +20,7 @@ for (const [layout, width] of [['desktop', 1280], ['phone', 390]] as const) {
       modelId: 'glm-5.3-flash', label: '智谱 GLM-5.3 Flash', aliases: 'vision-demo', capabilities: 'text,image',
       contextWindow: 252000, maxOutputTokens: 32768, reasoningLevels: 'low,high,max', webSearchProtocol: '',
     }
-    await page.evaluate(({ first, expectedCSV, downloadData, filename, home, downloads }) => {
+    await page.evaluate(({ first, expectedCSV, filename, home, downloads }) => {
       const api = window.__e2eHandlers
       let data = [first, ...Array.from({ length: 12 }, (_, i) => ({
         ...first, modelId: `gpt-${i + 1}`, label: `OpenAI GPT ${i + 1}`, aliases: '',
@@ -55,7 +56,6 @@ for (const [layout, width] of [['desktop', 1280], ['phone', 390]] as const) {
       } : {
         path: home, parent: 'C:\\Users', dirs: [{ name: 'Downloads', path: downloads }], files: [],
       }
-      api.DownloadModelCapabilityTemplate = async () => ({ name: filename, mimeType: 'text/csv;charset=utf-8', data: downloadData })
       api.SaveModelCapabilityTemplateDownload = async (directory) => ({ path: `${directory}/${filename}`, conflictToken: 'csv' })
       api.ResolveDownloadConflict = async () => {}
       api.BrowseDirectories = async (path) => ({
@@ -68,7 +68,7 @@ for (const [layout, width] of [['desktop', 1280], ['phone', 390]] as const) {
       api.DeleteModelCapabilityPresets = async (ids) => {
         data = data.filter((p) => !(ids as string[]).includes(p.modelId))
       }
-    }, { first, expectedCSV: importCSV.slice(1), downloadData: Buffer.from(templateCSV).toString('base64'), filename: templateName, home: desktopHome, downloads: desktopDownloads })
+    }, { first, expectedCSV: importCSV.slice(1), filename: templateName, home: desktopHome, downloads: desktopDownloads })
 
     if (layout === 'phone') await page.getByRole('button', { name: /更多$/ }).click()
     await page.getByRole('button', { name: '模型能力库', exact: true }).click()
@@ -431,16 +431,17 @@ for (const [layout, width] of [['desktop', 1280], ['phone', 390]] as const) {
     }
     await page.setViewportSize({ width, height: 840 })
     await catalog.screenshot({ path: testInfo.outputPath(`toolbar-${layout}.png`), animations: 'disabled' })
-    const calls = () => page.evaluate(() => window.__e2eCalls.filter(c => c.method.includes('ModelCapabilityTemplate')))
+    const calls = () => page.evaluate(() => window.__e2eCalls.filter(c => /ModelCapabilityTemplate|PrepareWebDownload/.test(c.method)))
     const picker = page.getByRole('dialog', { name: '选择下载目录' })
     if (layout === 'phone') {
+      await serveWebDownloads(page, { 'model-template': { name: templateName, body: templateCSV } })
       const [download] = await Promise.all([page.waitForEvent('download'), exportButton.click()])
       expect(download.suggestedFilename()).toBe(templateName)
       const chunks: Buffer[] = []
       for await (const chunk of await download.createReadStream()) chunks.push(Buffer.from(chunk))
       expect(Buffer.concat(chunks).toString('utf8')).toBe(templateCSV)
       await expect(picker).toHaveCount(0)
-      expect(await calls()).toEqual([{ method: 'DownloadModelCapabilityTemplate', args: [] }])
+      expect(await calls()).toEqual([{ method: 'PrepareWebDownload', args: [{ scope: 'model-template' }] }])
     } else {
       await exportButton.click()
       await picker.getByRole('button', { name: /Downloads$/ }).click()

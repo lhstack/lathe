@@ -302,7 +302,6 @@ func (p *process) exchange(ctx context.Context, id int, method string, params fi
 }
 
 func (t *turn) codexEvents(p *process, thread, id string) (err error) {
-	var usage *schema.TokenUsage
 	pending := map[string]bool{}
 	answers := make(chan codexReply)
 	var approvals sync.WaitGroup
@@ -589,8 +588,8 @@ func (t *turn) codexEvents(p *process, thread, id string) (err error) {
 					}
 					continue
 				}
-				if u := v.Get("tokenUsage.total"); u.IsObject() {
-					usage = reportedUsage(u.Get("inputTokens"), u.Get("outputTokens"), u.Get("totalTokens"))
+				if u := codexUsage(v.Get("tokenUsage")); u != nil {
+					t.emit(event{usage: u})
 				}
 			case "error":
 				if v.Get("willRetry").Type == gjson.True {
@@ -632,7 +631,6 @@ func (t *turn) codexEvents(p *process, thread, id string) (err error) {
 					manualFinished = true
 					continue
 				}
-				t.finish(usage)
 				if items.terminals != nil {
 					turnEnded, cancels = true, nil
 					continue
@@ -784,18 +782,4 @@ func (t *turn) emitText(text string, reasoning bool) {
 		m.Content = text
 	}
 	t.emit(event{chunk: m})
-}
-func (t *turn) finish(usage *schema.TokenUsage) {
-	t.usage = usage
-}
-func reportedUsage(in, out, total gjson.Result) *schema.TokenUsage {
-	if in.Type != gjson.Number || out.Type != gjson.Number {
-		return nil
-	}
-	u := &schema.TokenUsage{PromptTokens: int(in.Int()), CompletionTokens: int(out.Int())}
-	u.TotalTokens = u.PromptTokens + u.CompletionTokens
-	if total.Type == gjson.Number {
-		u.TotalTokens = int(total.Int())
-	}
-	return u
 }

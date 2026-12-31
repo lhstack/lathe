@@ -121,6 +121,10 @@ func webHandler(app *App, token string) (http.Handler, error) {
 	mux := http.NewServeMux()
 	mux.Handle("GET /", http.FileServerFS(dist))
 	mux.Handle("GET /api/media/{ticket}", &app.media)
+	downloads := newWebDownloads()
+	app.closeWebDownloads = downloads.close
+	mux.HandleFunc("POST /api/download", downloads.prepare(app))
+	mux.HandleFunc("GET /api/download/{ticket}", downloads.serve)
 	mux.HandleFunc("POST /api/auth", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	})

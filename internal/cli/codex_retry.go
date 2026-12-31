@@ -18,6 +18,7 @@ type CodexRetryPolicy struct {
 	OnRetry     func(attempt, max int, err error, delay time.Duration)
 	OnAttempt   func(attempt int)
 	OnRecovered func()
+	OnReconnect func(error)
 }
 
 func (m *Model) WithCodexRetry(policy CodexRetryPolicy) *Model {
@@ -163,6 +164,13 @@ func (t *turn) reconnecting(v gjson.Result) error {
 	}
 	if attempt > r.remaining() {
 		return failure
+	}
+	// The reconnect is part of the same request. Never pass through raw gateway
+	// text or profile-specific data before source redaction has run.
+	if r.policy.OnReconnect != nil {
+		r.policy.OnReconnect(&CodexError{public: failure.Error(), detail: CodexDetail{
+			Method: failure.detail.Method, Status: failure.detail.Status,
+		}})
 	}
 	// Only the public classification reaches the UI; this isn't a host RPC.
 	if t.native.Reconnecting != nil {

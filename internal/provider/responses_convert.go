@@ -10,6 +10,7 @@ import (
 	"github.com/openai/openai-go/v4/packages/param"
 	"github.com/openai/openai-go/v4/responses"
 
+	"lathe/internal/config"
 	"lathe/internal/store"
 )
 
@@ -157,31 +158,14 @@ func responseAudio(audio *schema.MessageInputAudio) (string, error) {
 	if audio == nil || audio.Base64Data == nil || *audio.Base64Data == "" {
 		return "", fmt.Errorf("Responses 音频缺少内联数据")
 	}
-	mime, err := responseAudioMIME(audio.MIMEType)
+	mime, err := config.ResponseAudioMIME(audio.MIMEType)
 	if err != nil {
 		return "", err
 	}
 	return "data:" + mime + ";base64," + *audio.Base64Data, nil
 }
 
-func ValidateResponseAudio(mime string) error { _, err := responseAudioMIME(mime); return err }
-
-func responseAudioMIME(raw string) (string, error) {
-	mime, _, _ := strings.Cut(raw, ";")
-	mime = strings.ToLower(strings.TrimSpace(mime))
-	switch mime {
-	case "audio/x-wav":
-		mime = "audio/wav"
-	case "audio/m4a", "audio/x-m4a":
-		mime = "audio/mp4"
-	case "audio/mp3":
-		mime = "audio/mpeg"
-	case "audio/mpeg", "audio/wav", "audio/mp4", "audio/ogg", "audio/webm":
-	default:
-		return "", fmt.Errorf("Responses 不支持音频格式 %q，请使用 MP3、WAV、M4A、Ogg 或 WebM", mime)
-	}
-	return mime, nil
-}
+func ValidateResponseAudio(mime string) error { _, err := config.ResponseAudioMIME(mime); return err }
 
 func responseImageURL(part schema.MessageInputPart) (string, error) {
 	if part.Type == schema.ChatMessagePartTypeImageURL && part.Image != nil {

@@ -343,3 +343,24 @@ func TestResponsesRejectionDiagnostics(t *testing.T) {
 		}
 	}
 }
+
+func TestCodexRetryDiagnosticIsNotAHostRetry(t *testing.T) {
+	s, _, _, _ := newTestService(t)
+	defer s.Close()
+	var trace requestTrace
+	trace.Kind, trace.Detail = reqlog.KindRun, "chat"
+	policy := provider.RetryPolicy{OnRetry: func(int, int, error, time.Duration) { t.Fatal("replayed CLI request") }}
+	s.trackRequests(&policy, &trace, "p1", provider.Credentials{Protocol: config.ProtocolCodexCLI, ModelName: "gpt-6.1-sol", APIKey: "synthetic-private"})
+	policy.OnAttempt(1)
+	if policy.OnCodexRetry == nil {
+		t.Fatal("missing CLI observer")
+	}
+	policy.OnCodexRetry(errors.New("Codex 连接中断"))
+	entries := requestLogEntries(t, s)
+	if len(entries) != 2 || entries[1].Phase != "retry" || entries[1].Attempt != 1 || entries[1].RequestID == "" || entries[1].RequestID != entries[0].RequestID || entries[1].ErrorDetail == nil || !strings.Contains(entries[1].ErrorDetail.Message, "连接中断") {
+		t.Fatalf("missing client retry: %+v", entries)
+	}
+	if next := trace.withError(nil); next.ErrorDetail != nil || next.Err != "" {
+		t.Fatal("recovered retry persisted on success")
+	}
+}

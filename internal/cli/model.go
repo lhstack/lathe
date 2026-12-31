@@ -48,13 +48,14 @@ type turn struct {
 	waiting       []*invocation
 	seen          map[string]bool
 	failed        sync.Map // tool ID -> struct{}; host outcomes, never inferred from tool text
-	usage         *schema.TokenUsage
+	usage         usageLedger
 	native        *CodexSession
 	controlSearch controlSearchObserver
 	retry         codexRetries // owned by the App Server reader, not the ADK tool consumer
 }
 
 type event struct {
+	usage *usageSnapshot
 	chunk *schema.Message
 	call  *invocation
 	err   error
@@ -249,7 +250,7 @@ func (t *turn) drive(o Options, exe executable, req request) {
 		return
 	}
 	m := schema.AssistantMessage("", nil)
-	m.ResponseMeta = &schema.ResponseMeta{FinishReason: "stop", Usage: t.usage}
+	m.ResponseMeta = &schema.ResponseMeta{FinishReason: "stop"}
 	t.emit(event{chunk: m, final: true})
 }
 
@@ -295,15 +296,30 @@ func (t *turn) step(ctx context.Context, input []*schema.Message, cat catalog, w
 		case <-timer.C:
 			return false, errors.New("等待 CLI 输出超时")
 		case <-batch:
-			if w.Send(schema.AssistantMessage("", calls), nil) {
+			msg := schema.AssistantMessage("", calls)
+			t.usage.attach(msg)
+			if w.Send(msg, nil) {
 				return false, context.Canceled
 			}
 			return true, nil
 		case e := <-t.events:
 			if e.err != nil {
+				// A failed request can still report billable work before the error.
+				msg := schema.AssistantMessage("", nil)
+				t.usage.attach(msg)
+				if msg.ResponseMeta != nil && w.Send(msg, nil) {
+					return false, context.Canceled
+				}
 				return false, e.err
 			}
 			timer.Reset(5 * time.Minute)
+			if e.usage != nil {
+				t.usage.current = *e.usage
+				continue
+			}
+			if e.final && e.chunk != nil {
+				t.usage.attach(e.chunk)
+			}
 			if e.chunk != nil && w.Send(e.chunk, nil) {
 				return false, context.Canceled
 			}

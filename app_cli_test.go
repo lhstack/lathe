@@ -155,3 +155,43 @@ func TestCLIOutputBudgetRoundTrip(t *testing.T) {
 		}
 	})
 }
+
+func TestCLIImportUsesRestrictedPresets(t *testing.T) {
+	a, db := newTestApp(t)
+	t.Cleanup(a.service.Close)
+	const protocol = config.ProtocolCodexCLI
+	p, err := a.CreateProvider(protocol, "", "", "", protocol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.SyncModels(p.ID, []string{"ok", "bad id"}); err == nil {
+		t.Fatal("invalid model accepted")
+	}
+	if rows, err := db.ListModels(a.ctx, p.ID); err != nil || len(rows) != 0 {
+		t.Fatal("partial import", err)
+	}
+	const id = "GW/GPT-6.3-ASTRA-20261221"
+	if _, err := a.CreateModel(p.ID, "existing", "keep", 90000, 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.SyncModels(p.ID, []string{id, "other", id, "existing"}); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := db.ListModels(a.ctx, p.ID)
+	if err != nil || len(rows) != 3 {
+		t.Fatal(rows, err)
+	}
+	for _, m := range rows {
+		if m.Name == "existing" {
+			if m.Label != "keep" || m.ContextWindow != 90000 {
+				t.Fatal("overwrote existing model")
+			}
+			continue
+		}
+		if m.MaxOutputTokens != 0 || config.HasCapability(m.Capabilities, config.CapabilityVideo) ||
+			!config.HasCapability(m.Capabilities, config.CapabilityText) ||
+			config.HasCapability(m.Capabilities, config.CapabilityAudio) != (m.Name == id) {
+			t.Fatalf("unexpected CLI model: %+v", m)
+		}
+	}
+}

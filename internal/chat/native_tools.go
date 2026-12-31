@@ -23,6 +23,12 @@ func ModelCapabilities(target config.NativeToolTarget, model store.Model, preset
 // 展示、保存会话偏好和发送共用。只有从未配置过的协议才查能力库；显式空集不回退。
 func availableNativeTools(target config.NativeToolTarget, model store.Model, load func() ([]store.ModelCapabilityPreset, error)) (config.NativeTools, error) {
 	supported := target.Supported(model.Name)
+	// A CLI must be explicitly configured for its own protocol. A legacy
+	// HTTP declaration, a catalog refresh or a preset is not consent.
+	if config.IsCLI(target.Protocol) {
+		rules, err := model.NativeTools.Rules("")
+		return rules[target.Protocol] & supported, err
+	}
 	if model.NativeTools == "" {
 		return config.DeclaredNativeTools(model.Capabilities) & supported, nil
 	}

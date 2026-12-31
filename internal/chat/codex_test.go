@@ -720,7 +720,10 @@ func newCodexFixture(t *testing.T) *codexFixture {
 		check(os.WriteFile(filepath.Join(root, "fixture", "SKILL.md"), []byte("---\nname: fixture\ndescription: fixture\n---\nbody"), 0600))
 	}
 	check(db.UpdateProvider(ctx, store.Provider{ID: "p1", Name: "isolated", Protocol: config.ProtocolCodexCLI, BaseURL: "http://127.0.0.1:1/v1", APIKey: "codex-stdio-fixture", Responses: config.ResponsesOptions{CLIAuth: config.CLIAuthKey}}))
-	model, err := db.CreateModel(ctx, store.Model{ID: "fixture", ProviderID: "p1", Name: "gpt-5.4", ContextWindow: 200000, Capabilities: config.CapabilityWebSearch})
+	model, err := db.CreateModel(ctx, store.Model{
+		ID: "fixture", ProviderID: "p1", Name: "gpt-5.4", ContextWindow: 200000,
+		Capabilities: config.CapabilityWebSearch, NativeTools: `{"codex-cli":["web_search"]}`,
+	})
 	check(err)
 	_, err = db.CreateSession(ctx, store.Session{ID: "main", ProviderID: "p1", ModelID: model.ID, Title: "fixture", WorkDir: work, Approval: config.ApprovalSuggest})
 	check(err)

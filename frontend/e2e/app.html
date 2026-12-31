@@ -33,7 +33,11 @@
         ] })
       }
       const nativeMode = new URLSearchParams(location.search).get('nativeTools')
-      if (nativeMode) {
+      if (nativeMode === 'codex' || nativeMode === 'codexOff') {
+        providers[0].protocol = 'codex-cli'
+        Object.assign(model, { name: 'gpt-6.3-astra', capabilities: nativeMode === 'codex' ? 'text,web_search' : 'text', supportedNativeTools: ['web_search'] })
+        Object.assign(session, { enabledNativeTools: [] })
+      } else if (nativeMode) {
         providers[0].protocol = 'deepseek-responses'
         providers[0].nativeToolGateway = true
         Object.assign(model, {
@@ -218,7 +222,7 @@
         ListCodexAccounts: async () => [],
         CheckCodexAccount: async () => ({ loggedIn: false, account: {} }),
         NativeToolRules: async () => [
-          ...['openai-chat', 'openai-responses', 'anthropic', 'gemini'].map(protocol => ({ protocol, tools: ['web_search'] })),
+          ...['openai-chat', 'openai-responses', 'anthropic', 'gemini', 'codex-cli'].map(protocol => ({ protocol, tools: ['web_search'] })),
           { protocol: 'deepseek-responses', models: ['deepseek-flash'], tools: ['web_search', 'read_url'] },
           { protocol: 'deepseek-responses', models: ['deepseek-v4-pro'], tools: ['web_search'] },
           { protocol: 'deepseek-responses', gatewayOnly: true, tools: ['web_search', 'read_url'] },
@@ -456,10 +460,11 @@
         handlers.EditQueuedMessage = async (id, localId, content) => publish(id, rows(id).map(row => row.localId === localId ? { ...row, content } : row))
       }
       if (new URLSearchParams(location.search).has('persistent')) {
-        providers[0].protocol = 'openai-responses'
+        const codex = new URLSearchParams(location.search).has('codex')
+        providers[0].protocol = codex ? 'codex-cli' : 'openai-responses'
         model.reasoning = 'persistent'
-        model.reasoningLevels = ['medium', 'persistent']
-        handlers.ProtocolReasoningLevels = async () => ({ 'openai-responses': ['none', 'low', 'medium', 'high', 'persistent'] })
+        model.reasoningLevels = codex ? ['low', 'medium', 'high', 'xhigh', 'max', 'persistent'] : ['medium', 'persistent']
+        handlers.ProtocolReasoningLevels = async () => ({ [providers[0].protocol]: codex ? model.reasoningLevels : ['none', 'low', 'medium', 'high', 'persistent'] })
         handlers.SetSessionModel = async (id, providerId, modelId, reasoning) => {
           Object.assign(sessions.find(s => s.id === id), { providerId, modelId, reasoning })
         }
@@ -487,8 +492,13 @@
       const webMode = new URLSearchParams(window.location.search).get('transport') === 'web'
       window.__e2eHandlers = handlers
       if (webMode) {
+        const network = window.fetch.bind(window)
         window.fetch = async (input, init = {}) => {
           const pathname = new URL(input, window.location.href).pathname
+          if (pathname === '/api/download') {
+            window.__e2eCalls.push({ method: 'PrepareWebDownload', args: [JSON.parse(init.body)] })
+            return network(input, init)
+          }
           if (pathname === '/api/auth') return new Response(null, { status: 204 })
           if (pathname === '/api/events') return new Response(new ReadableStream({ start(controller) { eventStreamController = controller } }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } })
           const prefix = '/api/call/'

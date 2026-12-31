@@ -6,6 +6,8 @@ import (
 
 	"github.com/cloudwego/eino/adk/middlewares/summarization"
 	"github.com/cloudwego/eino/schema"
+
+	"lathe/internal/cli"
 )
 
 // ContextTokens 使用最近一次完整请求的用量（已包含系统提示、工具定义和回复）。
@@ -19,6 +21,11 @@ func ContextTokens(msg *schema.Message) int {
 func ContextTokenUsage(msg *schema.Message) (tokens int, estimatedReply bool) {
 	if msg == nil || msg.Role != schema.Assistant || msg.ResponseMeta == nil || msg.ResponseMeta.Usage == nil {
 		return 0, false
+	}
+	if d, ok := msg.Extra[cli.UsageKey].(cli.UsageDetails); ok {
+		// A single CLI step can include several requests. Without a last
+		// request, keep estimating instead of anchoring to cumulative spend.
+		return d.ContextTokens, false
 	}
 	u := msg.ResponseMeta.Usage
 	// 流式分片可能分别回报输入和输出，合并后的 total 只是其中较大的一个。

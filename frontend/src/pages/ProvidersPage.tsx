@@ -1157,6 +1157,7 @@ export default function ProvidersPage({ onChanged }: Props) {
       {remote && (
         <RemoteModelModal
           providerName={remote.provider.name}
+          cli={isCLI(remote.provider.protocol)}
           models={remote.models}
           busy={busy}
           onCancel={() => setRemote(null)}

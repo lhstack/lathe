@@ -28,6 +28,8 @@ type RetryPolicy struct {
 	Observe   ObserveAttempt
 	// OnRetry 在等待前调用，用于上报「即将第 attempt 次重试」。
 	OnRetry func(attempt, max int, err error, wait time.Duration)
+	// OnCodexRetry 仅记录客户端内部的重连，不触发宿主重发。
+	OnCodexRetry func(error)
 	// RetryInput 可在等待结束后为下一次尝试调整输入。默认原样重发，不能修改原消息。
 	RetryInput func(input []*schema.Message, cause error) []*schema.Message
 	// OnRecovered 在「曾失败过、这次成功了」时调用，用于销毁重试抽屉。
@@ -73,7 +75,7 @@ func WithRetry(inner model.ToolCallingChatModel, policy RetryPolicy) model.ToolC
 		// CLI 只在协议层知道请求是否被接受；绝不重放 ADK 调用或工具结果。
 		inner = m.WithCodexRetry(cli.CodexRetryPolicy{
 			Max: policy.Max, Delay: policy.Delay, OnRetry: policy.OnRetry,
-			OnAttempt: policy.OnAttempt, OnRecovered: policy.OnRecovered,
+			OnAttempt: policy.OnAttempt, OnRecovered: policy.OnRecovered, OnReconnect: policy.OnCodexRetry,
 		})
 		policy.Max = 0
 	}

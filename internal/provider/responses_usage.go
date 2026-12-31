@@ -4,6 +4,7 @@ import (
 	"github.com/cloudwego/eino/schema"
 	"github.com/openai/openai-go/v4/responses"
 
+	"lathe/internal/cli"
 	"lathe/internal/store"
 )
 
@@ -47,9 +48,20 @@ func responseUsageExtra(r *responses.Response, cachedReported bool, write *int64
 	return map[string]any{responseUsageKey: u}
 }
 
+func messageUsage(msg *schema.Message) (responseUsage, bool) {
+	if d, ok := msg.Extra[cli.UsageKey].(cli.UsageDetails); ok && msg.ResponseMeta != nil && msg.ResponseMeta.Usage != nil {
+		write := msg.ResponseMeta.Usage.PromptTokenDetails.CacheWriteTokens
+		return responseUsage{cachedReported: d.CachedReported, counters: store.ResponseCounters{
+			CacheWriteTokens: reported(int64(write), d.WriteReported),
+		}}, true
+	}
+	u, ok := msg.Extra[responseUsageKey].(responseUsage)
+	return u, ok
+}
+
 // WithResponseUsage 只复制白名单中的用量。未上报的输入不参与命中率分母。
 func WithResponseUsage(row store.Message, msg *schema.Message) store.Message {
-	u, ok := msg.Extra[responseUsageKey].(responseUsage)
+	u, ok := messageUsage(msg)
 	if ok {
 		row.ResponseCounters, row.CacheDiagnostic = u.counters, u.diagnostic
 	}

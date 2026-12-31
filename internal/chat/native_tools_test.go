@@ -40,6 +40,53 @@ func TestTurnNativeToolJSON(t *testing.T) {
 	}
 }
 
+func TestCodexSearchRequiresDeclarationAndTurnConsent(t *testing.T) {
+	ctx := t.Context()
+	s, db, _, modelID := newTestService(t)
+	t.Cleanup(s.Close)
+	if err := db.UpdateProvider(ctx, store.Provider{ID: "p1", Name: "Codex", Protocol: config.ProtocolCodexCLI, Responses: config.ResponsesOptions{CLIAuth: config.CLIAuthOfficial}}); err != nil {
+		t.Fatal(err)
+	}
+	session := newSession(t, db, modelID)
+	m, err := db.GetModel(ctx, modelID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetSessionNativeTools(ctx, session.ID, config.NativeSearch); err == nil {
+		t.Fatal("undeclared search accepted")
+	}
+	m.Capabilities = "text,web_search"
+	if err := s.UpdateModel(ctx, m); err != nil {
+		t.Fatal(err)
+	}
+	if saved, err := db.GetSession(ctx, session.ID); err != nil || saved.WebSearch {
+		t.Fatal("model declaration changed the session", err)
+	}
+	if err := s.SetSessionWebSearch(ctx, session.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetSessionNativeTools(ctx, session.ID, config.NativeReadURL); err == nil {
+		t.Fatal("Codex does not provide a separate read_url tool")
+	}
+	target := config.NativeToolsFor(config.ProtocolCodexCLI, "")
+	m, err = db.GetModel(ctx, modelID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if caps, err := ModelCapabilities(target, m, nil); err != nil || !config.HasCapability(caps, config.CapabilityWebSearch) {
+		t.Fatalf("saved declaration: %q, %v", caps, err)
+	}
+	for _, rules := range []config.NativeToolMap{"", `{"openai-responses":["web_search"]}`, `{"codex-cli":[]}`} {
+		m.NativeTools = rules
+		if err := s.validateTurnTools(ctx, target, m, config.NativeSearch); err == nil {
+			t.Fatal("accepted stale or cross-protocol permission", rules)
+		}
+	}
+	if ValidateCLIModel(target.Protocol, "bad id", 0, "text,web_search") == nil || ValidateCLIModel(target.Protocol, "model", 0, "text,web_search,video") == nil {
+		t.Fatal("search skipped CLI validation")
+	}
+}
+
 // 走主 Agent、真实 SDK 的 SSE、引导、排队、历史回放与 SQLite，不访问公网。
 func TestDeepSeekNativeToolSnapshots(t *testing.T) {
 	ctx := t.Context()

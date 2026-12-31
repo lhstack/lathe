@@ -66,12 +66,18 @@ func (s *Service) trackRequests(policy *provider.RetryPolicy, entry *requestTrac
 		s.recorder.Write(entry.Entry)
 		s.logRequestDiagnostic(entry.Entry, "model", "request", "started", nil, 0)
 	}
-	onRetry := policy.OnRetry
-	policy.OnRetry = func(attempt, max int, err error, delay time.Duration) {
+	recordRetry := func(err error) {
 		retry := *entry
 		retry.Phase = "retry"
 		s.recorder.Write(retry.withError(err))
 		s.logRequestDiagnostic(retry.Entry, "model", "retry", "scheduled", err, 0)
+	}
+	if creds.Protocol == config.ProtocolCodexCLI {
+		policy.OnCodexRetry = recordRetry
+	}
+	onRetry := policy.OnRetry
+	policy.OnRetry = func(attempt, max int, err error, delay time.Duration) {
+		recordRetry(err)
 		if onRetry != nil {
 			onRetry(attempt, max, err, delay)
 		}

@@ -182,3 +182,14 @@ test('persistent level enables local tools without a saved clock preference', as
   await expect(skills).not.toBeChecked()
   expect(await page.evaluate(() => window.__e2eCalls.some(c => c.method.startsWith('Send')))).toBe(false)
 })
+
+test('Codex native persistent reasoning does not start a local Responses budget', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.goto('/e2e/app.html?fourTurns=1&persistent&transport=wails&codex')
+  await expect(page.locator('.msg-assistant').first()).toBeVisible()
+  await togglePanel(page, false, true)
+  await selectPersistent(page)
+  await page.locator('.chat-turn-label').click()
+  await expect(page.getByRole('region', { name: '持续推理' })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: '刷新 24 小时' })).toHaveCount(0)
+})
