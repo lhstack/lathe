@@ -248,7 +248,7 @@ CREATE TABLE IF NOT EXISTS session_subagents (
 	subagent_id TEXT NOT NULL,
 	PRIMARY KEY (session_id, subagent_id)
 );
-` + generationSchema
+` + generationSchema + controlSchema
 
 // ErrNotFound 表示目标记录不存在。
 var ErrNotFound = errors.New("store: record not found")
@@ -775,6 +775,9 @@ type Attachment struct {
 
 // CreateProvider 新建供应商。
 func (s *Store) CreateProvider(ctx context.Context, p Provider) (Provider, error) {
+	if config.Protocol(p.Protocol) == retiredClaudeCLI {
+		return Provider{}, ErrProviderRetired
+	}
 	// 仅新建且未指定模式时默认 Developer。读取和更新旧库的空值仍表示原生。
 	if p.Responses.InstructionMode == "" && config.SupportsDeveloperInstructions(p.Protocol) {
 		p.Responses.InstructionMode = config.InstructionDeveloper
@@ -806,6 +809,9 @@ func (s *Store) CreateProvider(ctx context.Context, p Provider) (Provider, error
 //
 // 同一 CLI 协议和显式端点下不填密钥保留旧值；切换来源不沿用。HTTP 仍按原规则保留。
 func (s *Store) UpdateProvider(ctx context.Context, p Provider) error {
+	if config.Protocol(p.Protocol) == retiredClaudeCLI {
+		return ErrProviderRetired
+	}
 	opts, err := p.Responses.ForProtocol(p.Protocol)
 	if err != nil {
 		return err
@@ -877,7 +883,12 @@ func (s *Store) DeleteProvider(ctx context.Context, providerID string) error {
 	return nil
 }
 
-// GetProvider 读取单个供应商。
+// 旧记录只保留历史引用；不迁移凭据，也不将旧协议解释为 HTTP 协议。
+const retiredClaudeCLI = "claude-cli"
+
+var ErrProviderRetired = errors.New("Claude Code 供应商已移除，请重新选择模型")
+
+// GetProvider 读取单个可用供应商。
 func (s *Store) GetProvider(ctx context.Context, providerID string) (Provider, error) {
 	var p Provider
 	err := s.db.QueryRowContext(ctx,
@@ -889,13 +900,16 @@ func (s *Store) GetProvider(ctx context.Context, providerID string) (Provider, e
 	if err != nil {
 		return Provider{}, fmt.Errorf("store: get provider: %w", err)
 	}
+	if config.Protocol(p.Protocol) == retiredClaudeCLI {
+		return Provider{}, ErrProviderRetired
+	}
 	return p, nil
 }
 
-// ListProviders 按创建时间正序返回供应商。
+// ListProviders 按创建时间正序返回可用供应商。
 func (s *Store) ListProviders(ctx context.Context) ([]Provider, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, name, base_url, api_key, protocol, responses_transport, responses_cache_ttl, responses_diagnostics, instruction_mode, cli_auth, codex_account_id, created_at, updated_at FROM providers ORDER BY created_at ASC`)
+		`SELECT id, name, base_url, api_key, protocol, responses_transport, responses_cache_ttl, responses_diagnostics, instruction_mode, cli_auth, codex_account_id, created_at, updated_at FROM providers WHERE trim(protocol) <> ? ORDER BY created_at ASC`, retiredClaudeCLI)
 	if err != nil {
 		return nil, fmt.Errorf("store: list providers: %w", err)
 	}
@@ -915,10 +929,10 @@ func (s *Store) ListProviders(ctx context.Context) ([]Provider, error) {
 	return out, nil
 }
 
-// CountProviders 返回供应商数量。
+// CountProviders 返回可用供应商数量。
 func (s *Store) CountProviders(ctx context.Context) (int, error) {
 	var count int
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM providers`).Scan(&count); err != nil {
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM providers WHERE trim(protocol) <> ?`, retiredClaudeCLI).Scan(&count); err != nil {
 		return 0, fmt.Errorf("store: count providers: %w", err)
 	}
 	return count, nil
@@ -1024,7 +1038,8 @@ func (s *Store) GetModel(ctx context.Context, modelID string) (Model, error) {
 func (s *Store) ListModels(ctx context.Context, providerID string) ([]Model, error) {
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT id, provider_id, model_name, label, context_window, max_output_tokens, reasoning, capabilities, native_tools, created_at
-		 FROM models WHERE provider_id = ? ORDER BY created_at ASC`, providerID)
+		 FROM models WHERE provider_id = ? AND provider_id NOT IN (SELECT id FROM providers WHERE trim(protocol) = ?)
+         ORDER BY created_at ASC`, providerID, retiredClaudeCLI)
 	if err != nil {
 		return nil, fmt.Errorf("store: list models: %w", err)
 	}
@@ -1032,11 +1047,12 @@ func (s *Store) ListModels(ctx context.Context, providerID string) ([]Model, err
 	return scanModels(rows)
 }
 
-// ListAllModels 返回全部模型，按供应商聚合使用。
+// ListAllModels 返回可用供应商的模型，按供应商聚合使用。
 func (s *Store) ListAllModels(ctx context.Context) ([]Model, error) {
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT id, provider_id, model_name, label, context_window, max_output_tokens, reasoning, capabilities, native_tools, created_at
-		 FROM models ORDER BY created_at ASC`)
+		 FROM models WHERE provider_id NOT IN (SELECT id FROM providers WHERE trim(protocol) = ?)
+         ORDER BY created_at ASC`, retiredClaudeCLI)
 	if err != nil {
 		return nil, fmt.Errorf("store: list all models: %w", err)
 	}

@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -16,8 +15,8 @@ import (
 	"lathe/internal/config"
 )
 
-// ListCodexModels never probes a gateway with credentials from an official
-// account. Conversely API providers must not see the built-in Codex catalog.
+// ListCodexModels delegates both profile sources to Codex. Only an explicit
+// API key authorizes Lathe to query a gateway directly.
 func ListCodexModels(parent context.Context, o Options) ([]string, error) {
 	if o.Protocol != config.ProtocolCodexCLI {
 		return nil, errSource
@@ -30,30 +29,10 @@ func ListCodexModels(parent context.Context, o Options) ([]string, error) {
 	if o.Source == config.CLIAuthKey {
 		return gatewayModels(ctx, o)
 	}
-	env, err := clientEnvironment(ctx, o.CommandShell, o.DataDir)
+	exe, err := resolveClient(ctx, o)
 	if err != nil {
 		return nil, err
 	}
-	if o.Source == config.CLIAuthLocal {
-		resolved, err := env.localConfig(ctx, o)
-		if err != nil {
-			return nil, err
-		}
-		return gatewayModels(ctx, resolved)
-	}
-	if o.CodexAccountID == "" {
-		if _, err := env.configDir(o.Protocol); err != nil {
-			return nil, err
-		}
-	}
-	exe, err := env.locate("codex")
-	if err != nil {
-		return nil, err
-	}
-	return officialModels(ctx, o, exe)
-}
-
-func officialModels(ctx context.Context, o Options, exe executable) ([]string, error) {
 	dir, err := os.MkdirTemp("", "lathe-codex-models-*")
 	if err != nil {
 		return nil, errors.New("无法创建模型查询临时目录")
@@ -64,9 +43,6 @@ func officialModels(ctx context.Context, o Options, exe executable) ([]string, e
 		return nil, err
 	}
 	defer p.close()
-	if err := codexInit(ctx, p, true); err != nil {
-		return nil, err
-	}
 	return codexPages(ctx, provider, p.exchange)
 }
 
@@ -127,18 +103,13 @@ func (m *modelIDs) add(value gjson.Result) error {
 }
 
 func gatewayModels(ctx context.Context, o Options) ([]string, error) {
+	if o.Source != config.CLIAuthKey {
+		return nil, errSource
+	}
 	if err := validateEndpoint(o, false); err != nil {
 		return nil, err
 	}
 	endpoint := strings.TrimRight(o.BaseURL, "/") + "/models"
-	if o.Source == config.CLIAuthLocal && o.CatalogURL != "" {
-		base, err := url.Parse(o.BaseURL)
-		catalog, parseErr := url.Parse(o.CatalogURL)
-		if err != nil || parseErr != nil || config.ValidateResponsesURL(o.CatalogURL) != nil || strings.ContainsAny(o.CatalogURL, "?#\\") || catalog.Scheme != base.Scheme || !strings.EqualFold(catalog.Host, base.Host) {
-			return nil, errors.New("model_catalog_url 必须与 base_url 同源，不得包含凭据、查询参数或片段")
-		}
-		endpoint = o.CatalogURL
-	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, errors.New("无效的模型目录地址")

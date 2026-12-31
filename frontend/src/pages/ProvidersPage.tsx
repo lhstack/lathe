@@ -83,7 +83,6 @@ const protocolURLs: Record<string, string> = {
   anthropic: 'https://api.anthropic.com',
   gemini: 'https://generativelanguage.googleapis.com',
   'codex-cli': 'https://api.openai.com/v1',
-  'claude-cli': 'https://api.anthropic.com',
 }
 
 const defaultResponses: ResponsesOptions = { instructionMode: 'native', transport: 'sse', cacheTTL: '', diagnostics: false }
@@ -171,13 +170,12 @@ function ProtocolFields({ initial, creating, url, hasKey, onKey, onProtocol, onU
         <Segmented<NonNullable<ResponsesOptions['cliAuth']>> block aria-label="CLI 授权来源" value={source}
           options={(Object.keys(cliSources) as (keyof typeof cliSources)[]).map(value => ({ value, label: cliSources[value] }))}
           onChange={cliAuth => { resetCredentials(); changeOptions({ cliAuth, codexAccountId: undefined }) }} />
-        {protocol === 'codex-cli' && source === 'official' ? <>
+        {source === 'official' ? <>
           <CodexAccounts value={options.codexAccountId ?? ''} onSelect={id => changeOptions({ codexAccountId: id || undefined })} onAuthorizing={onAuthorizing} />
           {hasKey && <Text type="secondary">保存将清除原密钥和地址。</Text>}
         </> : <Text type="secondary" style={{ fontSize: 12 }}>
           {isWeb && '使用服务器上 Lathe 运行账号的客户端、配置和工作目录，不使用浏览器所在设备。'}
-          {source === 'official' ? `请先${isWeb ? '以该账号在服务器上' : '在终端'}运行 claude auth login 登录官方账号。权益和额度由客户端决定，不回退到 API Key。`
-            : source === 'local' ? `仅在检查和调用时读取${protocol === 'codex-cli' ? ' config.toml 的提供商 base_url 和 api_key / env_key' : ' settings.json 的 env.ANTHROPIC_BASE_URL 与 ANTHROPIC_API_KEY'}，按 API 计费，不导入登录凭据。`
+          {source === 'local' ? '由 Codex CLI 加载本地配置和认证，使用默认提供商获取模型并对话。配置目录为 CODEX_HOME，未设置时使用 ~/.codex。'
               : '使用 API Key 计费，不使用官方账号权益。切换协议、地址或授权来源需重新填写密钥。'}
           {hasKey && source !== 'key' && '保存将清除原密钥和地址。'}
         </Text>}
@@ -877,7 +875,9 @@ export default function ProvidersPage({ onChanged }: Props) {
       }
       const ids = new Set(names.map((name) => name.trim()).filter(Boolean))
       if (ids.size === 0) {
-        message.warning('连接成功，但该供应商未返回任何模型')
+        message.warning(fetchCodex && !needsKey(provider)
+          ? 'Codex CLI 未返回可用模型，请检查所选账号或默认提供商的模型目录。'
+          : '连接成功，但该供应商未返回任何模型')
         return
       }
       const local = new Set((provider.models ?? []).map((m) => m.name))
@@ -1134,7 +1134,7 @@ export default function ProvidersPage({ onChanged }: Props) {
 
                       {models.length === 0 ? (
                         <div className="model-empty">
-                          {provider.protocol === 'claude-cli' ? '检查客户端无需发起推理，请手动添加当前账号或 API 支持的模型 ID。' : '这个供应商还没有模型。点「获取远端模型」选择要导入的模型，或「手动添加」逐个填。'}
+                          这个供应商还没有模型。点「获取远端模型」选择要导入的模型，或「手动添加」逐个填。
                         </div>
                       ) : (
                         <ProviderModelTable

@@ -83,6 +83,19 @@ func (c *Credentials) SetNativeTools(tools config.NativeTools) {
 	c.ReadURL = tools&config.NativeReadURL != 0
 }
 
+// NormalizeToolCallTypes 将完整回复中的 Gemini functionCall 和 Anthropic
+// tool_use 映射为 Eino 的 function。两个适配器均未填写 Type；不改显式类型或调用 ID。
+func NormalizeToolCallTypes(protocol string, calls []schema.ToolCall) {
+	if protocol != config.ProtocolGemini && protocol != config.ProtocolAnthropic {
+		return
+	}
+	for i := range calls {
+		if calls[i].Type == "" && calls[i].Function.Name != "" {
+			calls[i].Type = "function"
+		}
+	}
+}
+
 // OutputBudget 返回实际请求采用的输出上限，0 表示未指定。
 func (c Credentials) OutputBudget() int {
 	protocol := config.Protocol(c.Protocol)
@@ -188,11 +201,15 @@ func newProtocolModel(ctx context.Context, creds Credentials) (model.ToolCalling
 		if creds.SingleUpload {
 			return nil, errors.New("CLI 无法保证附件仅上传一次，请移除附件或切换到 HTTP 模型")
 		}
-		if creds.ReadURL || creds.OutputSchema != nil || (creds.WebSearch && (creds.Protocol != config.ProtocolCodexCLI || creds.PromptPurpose != "chat")) {
-			return nil, errors.New("CLI 仅在 Codex 主会话中支持原生搜索，不支持独立读取链接或结构化输出")
+		searchTurn := creds.Protocol == config.ProtocolCodexCLI && (creds.PromptPurpose == "chat" || creds.PromptPurpose == "control")
+		if creds.ReadURL || creds.OutputSchema != nil || (creds.WebSearch && !searchTurn) {
+			return nil, errors.New("CLI 仅在 Codex 主会话和主控中支持原生搜索，不支持独立读取链接或结构化输出")
 		}
 		if err := cli.ValidateModel(creds.ModelName, creds.MaxOutputTokens); err != nil {
 			return nil, err
+		}
+		if creds.WebSearch && creds.PromptPurpose == "control" {
+			return cli.NewControlSearch(ctx, creds.CLIOptions(), newWebSources(ctx).observe)
 		}
 		return cli.New(ctx, creds.CLIOptions())
 	}

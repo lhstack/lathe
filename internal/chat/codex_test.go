@@ -57,6 +57,38 @@ func serveCodexFixture() {
 		return v
 	}
 	reply := func(m gjson.Result, r frame) { send(frame{"id": m.Get("id").Value(), "result": r}) }
+	callAudio := func(thread, turnID, path string) gjson.Result {
+		params := frame{"threadId": thread, "turnId": turnID, "callId": "audio-" + turnID, "tool": "read_audio", "arguments": frame{"path": path}}
+		if thread != "debug" {
+			params["namespace"] = "lathe_media"
+		}
+		send(frame{"id": 83, "method": "item/tool/call", "params": params})
+		answer := read("")
+		check(answer.Get("id").Int() == 83, "mismatched audio request")
+		return answer.Get("result")
+	}
+	checkAudio := func(result gjson.Result, want string) {
+		check(result.Get("success").Bool() && result.Get("contentItems.#").Int() == 2 &&
+			result.Get("contentItems.0.type").Str == "inputText" && !strings.Contains(result.Get("contentItems.0.text").Str, "base64") &&
+			result.Get("contentItems.1.type").Str == "inputAudio" && result.Get("contentItems.1.audioUrl").Str == want, "incorrect audio tool output")
+	}
+	// 只使用模型在附件清单里看见的路径，禁止从本机测试数据猜测路径。
+	readAudio := func(input gjson.Result, thread, turnID, name, want string) string {
+		check(input.Get("#").Int() == 1 && input.Get("0.type").Str == "text" &&
+			!strings.Contains(input.Raw, "data:audio/") && !strings.Contains(input.Raw, "YXVkaW8=") &&
+			!strings.Contains(input.Raw, tinyWAV), "audio content in initial input")
+		var path string
+		for _, line := range strings.Split(input.Get("0.text").Str, "\n") {
+			if strings.HasPrefix(line, "- "+name+"（") {
+				_, rest, ok := strings.Cut(line, "，path=")
+				check(ok && strings.HasSuffix(rest, "，工具=read_audio"), "missing audio reader or path")
+				path = strings.TrimSuffix(rest, "，工具=read_audio")
+			}
+		}
+		check(strings.HasPrefix(path, ".lathe/attachments/") && filepath.IsLocal(path), "missing workspace audio attachment reference")
+		checkAudio(callAudio(thread, turnID, path), want)
+		return path
+	}
 	args := strings.Join(os.Args[2:], " ")
 	provider := "lathe"
 	if strings.Contains(args, `cli_auth_credentials_store="file"`) {
@@ -90,7 +122,7 @@ func serveCodexFixture() {
 		start := read("thread/start")
 		p := start.Get("params")
 		check(p.Get("isolatedDynamicTools").Bool() && p.Get("ephemeral").Bool(), "unisolated subagent")
-		check(!p.Get(`dynamicTools.#(name=="read_audio")`).Exists() && !p.Get(`dynamicTools.#(name=="read_video")`).Exists(), "debug registered media readers")
+		check(!p.Get(`dynamicTools.#(name=="read_video")`).Exists(), "debug registered video reader")
 		reply(start, frame{"thread": frame{"id": "debug"}, "modelProvider": provider, "model": p.Get("model").String(),
 			"isolatedDynamicTools": true, "approvalPolicy": "never", "sandbox": frame{"type": "readOnly"}, "instructionSources": []string{}})
 		turn := read("turn/start")
@@ -118,9 +150,9 @@ func serveCodexFixture() {
 			check(!scan.Scan(), "polish unexpectedly executed a tool")
 			return
 		}
-		check(turn.Get("params.input.#").Int() == 2 && turn.Get("params.input.1.type").String() == "audio" &&
-			turn.Get("params.input.1.url").String() == "data:audio/wav;base64,YXVkaW8=" && !strings.Contains(turn.Raw, "read_audio"), "debug audio not native")
+		check(p.Get(`dynamicTools.#(name=="read_audio")`).Exists() && !strings.Contains(input.Raw, codexPicture().Base64Data), "debug media not isolated")
 		reply(turn, frame{"turn": frame{"id": "debug-turn"}})
+		readAudio(input, "debug", "debug-turn", "sound.wav", codexRecording().Base64Data)
 		if strings.Contains(input.Get("0.text").String(), "pic.png") {
 			check(p.Get(`dynamicTools.#(name=="read_img")`).Exists(), "missing debug image reader")
 			send(frame{"id": 82, "method": "item/tool/call", "params": frame{"threadId": "debug", "turnId": "debug-turn",
@@ -137,7 +169,10 @@ func serveCodexFixture() {
 	}
 	cfg := read("config/read")
 	work := cfg.Get("params.cwd").String()
-	reply(cfg, frame{"config": frame{"mcp_servers": frame{"unrelated": frame{"enabled": true}}}})
+	reply(cfg, frame{"config": frame{
+		"mcp_servers": frame{"unrelated": frame{"enabled": true}},
+		"features":    frame{"code_mode": frame{"direct_only_tool_namespaces": []string{"existing"}}},
+	}})
 	roots := read("skills/extraRoots/set")
 	paths := roots.Get("params.extraRoots").Array()
 	check(len(paths) == 2 && paths[0].String() == skills.ProjectDir(work), "project/global skill roots")
@@ -169,8 +204,10 @@ func serveCodexFixture() {
 	check(p.Get("config.projects").Map()[work].Get("trust_level").String() == "untrusted", "implicit trust not blocked")
 	check(!p.Get("isolatedDynamicTools").Bool() && !p.Get("ephemeral").Bool() && p.Get("modelProvider").String() == provider, "thread scope")
 	check(!p.Get("useSearchMcp").Bool(), "enabled search MCP")
-	check(strings.Contains(p.Get("developerInstructions").String(), "优先使用 Codex 原生联网搜索") == live, "wrong search instruction for this turn")
-	check(strings.Contains(p.Get("baseInstructions").String(), "fixture-rule") && !strings.Contains(p.Get("baseInstructions").String(), "read_skill"), "base prompt")
+	instructions := p.Get("developerInstructions").String()
+	check(!p.Get("baseInstructions").Exists(), "native thread must keep Codex base instructions")
+	check(strings.Count(instructions, "fixture-rule") == 1 && !strings.Contains(instructions, "read_skill"), "session prompt")
+	check(strings.Contains(instructions, "优先使用 Codex 原生联网搜索") == live, "wrong search instruction for this turn")
 	check(p.Get(`config.mcp_servers\.unrelated\.enabled`).Type == gjson.False, "native MCP not disabled")
 	rules := p.Get(`config.skills\.config`).Array()
 	check(len(rules) == 3 && rules[0].Get("enabled").Bool() && !rules[1].Get("enabled").Bool() && !rules[2].Get("enabled").Bool(), "skill precedence")
@@ -185,6 +222,17 @@ func serveCodexFixture() {
 		check(p.Get("disableImplicitProjectTrust").Bool(), "project trust")
 		names := map[string]bool{}
 		for _, spec := range p.Get("dynamicTools").Array() {
+			if spec.Get("name").Str == "lathe_ui" {
+				check(spec.Get("type").Str == "namespace" && spec.Get("tools.#").Int() == 1 && spec.Get("tools.0.name").Str == "ask_user", "wrong direct question group")
+				spec = spec.Get("tools.0")
+				check(spec.Get("type").Str == "function" && spec.Get("inputSchema.properties.question.type").Str == "string" && !spec.Get("deferLoading").Bool(), "wrong ask schema")
+			} else if spec.Get("name").Str == "lathe_media" {
+				check(spec.Get("type").Str == "namespace" && spec.Get("tools.#").Int() == 1 && spec.Get("tools.0.name").Str == "read_audio", "wrong direct audio group")
+				spec = spec.Get("tools.0")
+				check(spec.Get("inputSchema.properties.path.type").Str == "string" && strings.Contains(spec.Get("inputSchema.properties.path.description").Str, "工作区"), "missing workspace audio path")
+			} else {
+				check(spec.Get("name").Str != "ask_user" && spec.Get("name").Str != "read_audio" && spec.Get("type").Str == "function", "flat direct tool or unexpected namespace")
+			}
 			check(!names[spec.Get("name").String()], "duplicate dynamic tool")
 			names[spec.Get("name").String()] = true
 			if spec.Get("name").String() == echo {
@@ -199,7 +247,7 @@ func serveCodexFixture() {
 		for _, name := range []string{"read", "write", "edit", "grep", "glob", "bash", "todo_write", "skill_list", "read_skill", "view_image", "read_img"} {
 			check(!names[name], "duplicate tool "+name)
 		}
-		check(!names["read_video"] && !names["read_audio"], "Codex must not receive dynamic audio or video readers")
+		check(!names["read_video"] && names["read_audio"], "Codex needs a stable audio reader and no video tool")
 	case "thread/fork":
 		check(p.Get("threadId").String() == thread && !p.Get("dynamicTools").Exists(), "fork boundary")
 		if p.Get("beforeTurnId").Exists() {
@@ -228,16 +276,13 @@ func serveCodexFixture() {
 	}
 	var imagePath string
 	if strings.HasPrefix(id, "附件（") {
-		check(turn.Get("params.input.#").Int() == 3 && turn.Get("params.input.1.url").String() == "data:audio/wav;base64,"+tinyWAV &&
-			turn.Get("params.input.2.url").String() == "data:audio/wav;base64,YXVkaW8=", "wrong audio-only input order")
-		check(!strings.Contains(id, "path=") && !strings.Contains(id, "read_audio"), "audio should not prompt a second read")
+		check(strings.Count(id, "，工具=read_audio") == 2 && strings.Index(id, "a.wav") < strings.Index(id, "sound.wav"), "wrong audio-only list")
 		id = "audio-only"
 	}
 	if text, list, ok := strings.Cut(id, "\n\n附件"); ok && (text == "attachments-once" || strings.HasPrefix(text, "audio-")) {
-		check(!strings.Contains(list, "read_img") && !strings.Contains(list, "read_video") && !strings.Contains(list, "read_audio"), "nonexistent media hint")
+		check(!strings.Contains(list, "read_img") && !strings.Contains(list, "read_video") && strings.Contains(list, "，工具=read_audio"), "incorrect media hint")
 		check(!strings.Contains(id, "YXVkaW8=") && !strings.Contains(id, "data:audio/"), "inline audio in text")
-		check(turn.Get("params.input.#").Int() == 2 && turn.Get("params.input.1.type").String() == "audio" &&
-			turn.Get("params.input.1.url").String() == "data:audio/wav;base64,YXVkaW8=", "missing or duplicate native audio")
+		check(turn.Get("params.input.#").Int() == 1 && turn.Get("params.input.0.type").Str == "text", "expected only metadata")
 		if text == "attachments-once" {
 			check(strings.Contains(list, "view_image"), "missing native image hint")
 			for _, line := range strings.Split(list, "\n") {
@@ -256,7 +301,7 @@ func serveCodexFixture() {
 	}
 	if strings.HasSuffix(id, "\n本轮输入：\nnew-model") {
 		check(method == "thread/start" && strings.Contains(id, "attachments-once"), "missing history on model change")
-		check(turn.Get("params.input.#").Int() == 1 && !strings.Contains(id, "YXVkaW8=") && !strings.Contains(id, "read_audio"), "audio leaked into thread rebuild")
+		check(turn.Get("params.input.#").Int() == 1 && !strings.Contains(id, "YXVkaW8=") && !strings.Contains(id, "data:audio/"), "audio leaked into thread rebuild")
 		id = "new-model"
 	}
 	check((id == "sandbox-off") == (sandbox["type"] == "dangerFullAccess"), "unexpected sandbox scope")
@@ -308,6 +353,9 @@ func serveCodexFixture() {
 		reply(turn, frame{})
 		return
 	}
+	check(strings.Count(instructions, "前台文件操作和命令、技能使用 Codex 原生能力。") == 1, "missing or repeated tool instructions")
+	check(p.Get(`config.features\.code_mode\.direct_only_tool_namespaces`).Raw == `["existing","lathe_ui","lathe_media"]`, "question and audio must stay direct on start/resume/fork")
+	check(!strings.Contains(instructions, "本轮清单"), "audio restricted to current uploads")
 	check(turn.Get("method").String() == "turn/start" && turn.Get("params.summary").String() == "auto", "turn params")
 	if strings.HasPrefix(id, "test-retry-") {
 		serveCodexRetryFixture(work, id, args, method, thread, turn, trace, send, read, check)
@@ -398,30 +446,48 @@ func serveCodexFixture() {
 	case "attachments-once":
 		item("completed", "imageView", "img", frame{"path": imagePath})
 		usage(id, 3, 1)
+	case "audio-save":
+		path := readAudio(turn.Get("params.input"), thread, id, "sample.mp3", "data:audio/mpeg;base64,YXVkaW8=")
+		// 模拟 CLI 在 thread/resume 后仍记得上次调用的参数，不向下一轮用户输入追加路径。
+		check(os.WriteFile(filepath.Join(filepath.Dir(os.Args[0]), "last-audio-path"), []byte(path), 0600) == nil, "remember audio path")
+	case "audio-again":
+		path, err := os.ReadFile(filepath.Join(filepath.Dir(os.Args[0]), "last-audio-path"))
+		check(err == nil && method == "thread/resume" && turn.Get("params.input.#").Int() == 1, "lost previous tool path")
+		checkAudio(callAudio(thread, id, string(path)), "data:audio/mpeg;base64,bmV3")
+	case "audio-disk":
+		checkAudio(callAudio(thread, id, "音乐/clip.mp3"), "data:audio/mpeg;base64,ZGlzaw==")
+	case "audio-missing", "audio-outside", "audio-format", "audio-empty", "audio-large":
+		probe := map[string]struct{ path, reason string }{
+			"audio-missing": {"absent.mp3", "没有找到"}, "audio-outside": {"../secret.mp3", "工作区"},
+			"audio-format": {"clip.flac", "格式"}, "audio-empty": {"empty.mp3", "空文件"}, "audio-large": {"large.mp3", "上限"},
+		}[id]
+		res := callAudio(thread, id, probe.path)
+		check(!res.Get("success").Bool() && res.Get("contentItems.#").Int() == 1 && strings.Contains(res.Get("contentItems.0.text").Str, probe.reason), "wrong workspace failure: "+id)
 	case "audio-unsupported":
+		readAudio(turn.Get("params.input"), thread, id, "sound.wav", codexRecording().Base64Data)
 		failure := frame{"codexErrorInfo": "other", "message": "The selected model does not support uploaded audio. Choose an audio-capable model or remove the attachment."}
 		notify("turn/completed", frame{"turn": frame{"id": id, "status": "failed", "error": failure}})
 		return
 	case "audio-max", "audio-persistent":
 		check(turn.Get("params.effort").String() == strings.TrimPrefix(id, "audio-"), "missing native reasoning effort")
-		check(p.Get("model").String() == "gpt-6.3-astra" && turn.Get("params.input.1.type").String() == "audio", "missing native audio")
+		check(p.Get("model").String() == "gpt-6.3-astra", "wrong audio model")
+		readAudio(turn.Get("params.input"), thread, id, "sound.wav", codexRecording().Base64Data)
 		usage(id, 3, 1)
 	case "audio-resume":
 		check(method == "thread/resume" && turn.Get("params.input.#").Int() == 1, "resent historical recording")
 		usage(id, 3, 1)
 	case "audio-live", "audio-tool":
 		if id == "audio-tool" {
-			send(frame{"method": "item/tool/call", "id": 71, "params": frame{"threadId": thread, "turnId": id, "callId": "ask_audio", "tool": "ask_user", "arguments": frame{"question": "audio?"}}})
+			send(frame{"method": "item/tool/call", "id": 71, "params": frame{"threadId": thread, "turnId": id, "callId": "ask_audio", "namespace": "lathe_ui", "tool": "ask_user", "arguments": frame{"question": "audio?"}}})
 			answer := read("")
 			check(answer.Get("id").Int() == 71 && answer.Get("result.success").Bool() && answer.Get("result.contentItems.#").Int() == 1 && !strings.Contains(answer.Raw, "补充录音"), "audio steering became a tool result")
 		} else {
 			usage(id, 3, 1)
 		}
 		steer := read("turn/steer")
-		check(steer.Get("params.expectedTurnId").String() == id && steer.Get("params.input.#").Int() == 2, "wrong audio steering envelope")
-		check(strings.HasPrefix(steer.Get("params.input.0.text").String(), "补充录音") && !strings.Contains(steer.Raw, "read_audio"), "wrong audio steering text")
-		check(steer.Get("params.input.1.type").String() == "audio" && steer.Get("params.input.1.url").String() == "data:audio/wav;base64,YXVkaW8=", "audio steering payload")
+		check(steer.Get("params.expectedTurnId").String() == id && strings.HasPrefix(steer.Get("params.input.0.text").String(), "补充录音"), "wrong audio steering envelope")
 		reply(steer, frame{"turnId": id})
+		readAudio(steer.Get("params.input"), thread, id, "sound.wav", codexRecording().Base64Data)
 	case "mcp":
 		check(method == "thread/start" && thread == "with-mcp" && live, "missing Lathe MCP or native search")
 		item("started", "dynamicToolCall", "call_echo", frame{})
@@ -438,11 +504,17 @@ func serveCodexFixture() {
 		usage(id, 2, 1)
 	case "anchor", "switched", "new-model", "audio-only":
 		check(method == "thread/start", "anchor was not fresh")
+		if id == "audio-only" {
+			readAudio(turn.Get("params.input"), thread, id, "a.wav", "data:audio/wav;base64,"+tinyWAV)
+		}
 		usage(id, 1, 1)
 	case "redo":
 		check(method == "thread/resume", "second input was not resumed")
 		usage(id, 4, 1)
 	case "redone", "recovered":
+		if id == "redone" && strings.Contains(turn.Get("params.input.0.text").Str, "audio-redo") {
+			readAudio(turn.Get("params.input"), thread, id, "sound.wav", codexRecording().Base64Data)
+		}
 		usage(id, 3, 1)
 	case "notice-sleep", "notice-live", "notice-bound":
 		if id == "notice-sleep" {
@@ -503,7 +575,7 @@ func serveCodexFixture() {
 			return
 		case "notice-overlap":
 			send(frame{"method": "item/tool/call", "id": 72, "params": frame{"threadId": thread, "turnId": id,
-				"callId": "overlap", "tool": "ask_user", "arguments": frame{"question": "continue?"}}})
+				"callId": "overlap", "namespace": "lathe_ui", "tool": "ask_user", "arguments": frame{"question": "continue?"}}})
 			reply(steer, frame{"turnId": id})
 			answer := read("")
 			check(answer.Get("id").Int() == 72 && strings.Contains(answer.Raw, "yes") &&
@@ -528,7 +600,7 @@ func serveCodexFixture() {
 		check(method == "thread/resume" && !strings.Contains(turn.Raw, "pending-result"), "blind replay after uncertain delivery")
 		usage(id, 2, 1)
 	case "notice":
-		send(frame{"method": "item/tool/call", "id": 71, "params": frame{"threadId": thread, "turnId": id, "callId": "notice_ask", "tool": "ask_user", "arguments": frame{"question": "deliver?"}}})
+		send(frame{"method": "item/tool/call", "id": 71, "params": frame{"threadId": thread, "turnId": id, "callId": "notice_ask", "namespace": "lathe_ui", "tool": "ask_user", "arguments": frame{"question": "deliver?"}}})
 		answer := read("")
 		text := answer.Get("result.contentItems.0.text").String()
 		check(answer.Get("id").Int() == 71 && answer.Get("result.success").Bool() && strings.Contains(text, "yes") && strings.Count(text, "background-result") == 1, "background result not delivered")
@@ -546,7 +618,7 @@ func serveCodexFixture() {
 		answer := read("")
 		check(answer.Get("id").String() == "approval" && answer.Get("result.decision").String() == "decline", "wrong approval")
 		item("completed", "commandExecution", "cmd", frame{"status": "declined"})
-		send(frame{"method": "item/tool/call", "id": 71, "params": frame{"threadId": thread, "turnId": id, "callId": "call_ask", "tool": "ask_user", "arguments": frame{"question": "fixture?"}}})
+		send(frame{"method": "item/tool/call", "id": 71, "params": frame{"threadId": thread, "turnId": id, "callId": "call_ask", "namespace": "lathe_ui", "tool": "ask_user", "arguments": frame{"question": "fixture?"}}})
 		answer = read("")
 		check(answer.Get("id").Int() == 71 && answer.Get("result.success").Bool() && strings.Contains(answer.Get("result.contentItems.0.text").String(), "yes"), "dynamic result")
 		usage(id, 2, 1)

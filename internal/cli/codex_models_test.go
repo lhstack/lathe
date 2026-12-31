@@ -2,12 +2,9 @@ package cli
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -17,39 +14,48 @@ import (
 	"lathe/internal/config"
 )
 
+type catalogTransport struct{ http.Handler }
+
+func (tr catalogTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	w := httptest.NewRecorder()
+	tr.ServeHTTP(w, r)
+	return w.Result(), nil
+}
+
 func TestCodexGatewayCatalog(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer synthetic-secret" || r.Method != "GET" {
+	previous := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = previous })
+	http.DefaultTransport = catalogTransport{http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer synthetic-secret" || r.Method != "GET" || r.URL.Host != "fixture.invalid" {
 			t.Error("unexpected request")
 		}
 		switch r.URL.Path {
 		case "/v1/models":
 			fmt.Fprint(w, `{"data":[{"id":"gpt-6.3-astra"},{"id":"gpt-6.3-astra"},{"id":"hidden","hidden":true}]}`)
-		case "/catalog":
+		case "/catalog/models":
 			fmt.Fprint(w, `{"models":[{"slug":"gpt-6-astra"}]}`)
-		case "/unauthorized":
+		case "/unauthorized/models":
 			http.Error(w, "synthetic-secret", 401)
-		case "/redirect":
-			http.Redirect(w, r, "/catalog", 302)
+		case "/redirect/models":
+			http.Redirect(w, r, "/catalog/models", 302)
 		default:
 			t.Error("unexpected endpoint")
 			w.WriteHeader(400)
 		}
-	}))
-	defer server.Close()
-	o := Options{Protocol: config.ProtocolCodexCLI, Source: config.CLIAuthKey, BaseURL: server.URL + "/v1/", APIKey: "synthetic-secret"}
+	})}
+	const host = "https://fixture.invalid"
+	o := Options{Protocol: config.ProtocolCodexCLI, Source: config.CLIAuthKey, BaseURL: host + "/v1/", APIKey: "synthetic-secret"}
 	ids, err := ListCodexModels(t.Context(), o)
 	if err != nil || !slices.Equal(ids, []string{"gpt-6.3-astra"}) {
 		t.Fatal(ids, err)
 	}
-	o.Source = config.CLIAuthLocal
-	o.CatalogURL = server.URL + "/catalog"
-	if ids, err = gatewayModels(t.Context(), o); err != nil || !slices.Equal(ids, []string{"gpt-6-astra"}) {
+	o.BaseURL = host + "/catalog"
+	if ids, err = ListCodexModels(t.Context(), o); err != nil || !slices.Equal(ids, []string{"gpt-6-astra"}) {
 		t.Fatal(ids, err)
 	}
-	for _, address := range []string{"https://example.invalid/catalog", server.URL + "/catalog?key=synthetic-secret", server.URL + "/redirect", server.URL + "/unauthorized"} {
-		o.CatalogURL = address
-		if _, err = gatewayModels(t.Context(), o); err == nil || strings.Contains(err.Error(), "synthetic-secret") {
+	for _, address := range []string{host + "/catalog?key=synthetic-secret", host + "/redirect", host + "/unauthorized"} {
+		o.BaseURL = address
+		if _, err = ListCodexModels(t.Context(), o); err == nil || strings.Contains(err.Error(), "synthetic-secret") {
 			t.Fatal("accepted unsafe response", err)
 		}
 	}
@@ -84,65 +90,23 @@ func TestCodexOfficialCatalogPagination(t *testing.T) {
 	}
 }
 
-func TestCodexLocalStandaloneSearch(t *testing.T) {
-	dir := t.TempDir()
-	env := commandEnv{profiles: map[string]string{"CODEX_HOME": dir}}
-	o := Options{Protocol: config.ProtocolCodexCLI, Source: config.CLIAuthLocal}
-	const body = `model_provider = "selected"
-[model_providers.other]
-supports_standalone_web_search = false
-[model_providers.selected]
-base_url = "https://example.invalid/v1"
-api_key = "fixture"
-`
-	for _, value := range []string{"", "false", "true", `"not a boolean"`} {
-		cfg := body
-		if value != "" {
-			cfg += "supports_standalone_web_search = " + value + "\n"
-		}
-		fixtureFile(t, filepath.Join(dir, "config.toml"), cfg)
-		resolved, err := env.localConfig(t.Context(), o)
-		if value == `"not a boolean"` {
-			if err == nil {
-				t.Fatal("accepted invalid provider flag")
-			}
-			continue
-		}
-		flag := resolved.standaloneWebSearch
-		if err != nil || (flag == nil) != (value == "") || (flag != nil && *flag != (value == "true")) {
-			t.Fatal("wrong selected provider flag", value, err)
+func TestCodexLocalProviderSelection(t *testing.T) {
+	for _, raw := range []string{
+		`{}`,
+		`{"defaultProviderId":"missing","data":[{"id":"openai"}]}`,
+		`{"defaultProviderId":" ","data":[{"id":" "}]}`,
+		`{"defaultProviderId":"local","data":{"id":"local"}}`,
+		`{"defaultProviderId":7,"data":[{"id":7}]}`,
+	} {
+		if _, err := localCodexProvider(gjson.Parse(raw)); err == nil {
+			t.Fatal("invalid default provider accepted")
 		}
 	}
-}
-
-func TestCodexLocalEnvOptIn(t *testing.T) {
-	dir := t.TempDir()
-	env := commandEnv{profiles: map[string]string{"CODEX_HOME": dir}}
-	o := Options{Protocol: config.ProtocolCodexCLI, Source: config.CLIAuthLocal}
-	t.Setenv("OPENAI_API_KEY", "synthetic-secret")
-	const body = `model_provider = "OpenAI"
-[model_providers.OpenAI]
-base_url = "https://example.invalid/v1"
-model_catalog_url = "https://example.invalid/v1/models"
-wire_api = "responses"
-requires_openai_auth = true
-`
-	path := filepath.Join(dir, "config.toml")
-	if err := os.WriteFile(path, []byte(body), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := env.localConfig(t.Context(), o); err == nil || !strings.Contains(err.Error(), "env_key") {
-		t.Fatal("implicit environment key accepted", err)
-	}
-	if err := os.WriteFile(path, []byte(body+`env_key = "OPENAI_API_KEY"`), 0600); err != nil {
-		t.Fatal(err)
-	}
-	resolved, err := env.localConfig(t.Context(), o)
-	if err != nil || resolved.CatalogURL != "https://example.invalid/v1/models" || resolved.APIKey != "synthetic-secret" {
-		t.Fatal("failed to resolve explicit env_key", err)
-	}
-	if data, err := json.Marshal(resolved); err != nil || strings.Contains(string(data), "synthetic-secret") || strings.Contains(string(data), "example.invalid") {
-		t.Fatal("serialized credentials")
+	for _, id := range []string{"openai", "custom-gateway"} {
+		providers := gjson.Parse(fmt.Sprintf(`{"defaultProviderId":%q,"data":[{"id":"other"},{"id":%q}]}`, id, id))
+		if got, err := localCodexProvider(providers); err != nil || got != id {
+			t.Fatal("did not follow the selected provider", got, err)
+		}
 	}
 }
 
@@ -158,8 +122,8 @@ func TestCodexAudioAndDiagnostics(t *testing.T) {
 	if len(input) != 2 || input[1]["type"] != "audio" || input[1]["url"] != "data:audio/wav;base64,YXVkaW8=" {
 		t.Fatal(input)
 	}
-	if _, err := prepareRequest([]*schema.Message{msg}, nil, catalog{}, Options{Protocol: config.ProtocolClaudeCLI}); err == nil {
-		t.Fatal("Claude accepted audio")
+	if _, err := prepareRequest([]*schema.Message{msg}, nil, catalog{}, Options{Protocol: "claude-cli"}); err == nil {
+		t.Fatal("retired CLI accepted a Codex request")
 	}
 	p := &process{diagnostic: &bounded{}, exited: make(chan struct{})}
 	p.diagnostic.Write([]byte("Error: unknown configuration field `synthetic-secret`"))

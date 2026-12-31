@@ -115,7 +115,7 @@ for (const transport of ['wails', 'web']) {
     await setupProgress(page)
     await send(page, '核对资料')
     const request = (await calls(page, 'ControlChat'))[0][0]
-    expect(request).toEqual({ progressId: id, modelId: 'model-1', history: [], text: '核对资料', nativeTools: ['web_search', 'read_url'] })
+    expect(request).toEqual({ progressId: id, modelId: 'model-1', personal: true, history: [], text: '核对资料', nativeTools: ['web_search', 'read_url'] })
     await expect(log(page)).toContainText('生成中')
     await log(page).locator('.reasoning-toggle').click()
     await expect(log(page)).toContainText('首个片段')
@@ -147,6 +147,28 @@ for (const transport of ['wails', 'web']) {
     for (const method of ['SetSessionNativeTools', 'SetSessionWebSearch', 'SetSessionModel', 'ControlChatWithBash']) expect(await calls(page, method)).toEqual([])
   })
 
+  test(`${transport} 供应商凭据单独提交，不进入主控聊天或草稿`, async ({ page }) => {
+    await open(page, `transport=${transport}`)
+    await setupProgress(page)
+    await page.evaluate(() => {
+      const w = window as any
+      w.progress = { revision: 1, providerInput: { requestId: 'input-1', name: '本地推理', protocol: 'openai', baseURL: 'http://127.0.0.1:1' } }
+      w.__e2eHandlers.SubmitControlProviderKey = async () => w.complete({ text: '供应商已创建', progress: { revision: 2, tools: [{ name: 'control_admin', status: 'ok', callId: 'call' }] } })
+    })
+    await send(page, '新增本地推理供应商')
+    await expect(log(page)).toContainText('http://127.0.0.1:1')
+    const field = page.getByLabel('供应商 API Key')
+    await expect(field).toHaveAttribute('type', 'password')
+    await field.fill('fixture-value')
+    await button(page, '保存供应商').click()
+    await expect(log(page)).toContainText('供应商已创建')
+    const requests = await calls(page, 'ControlChat')
+    expect(await calls(page, 'SubmitControlProviderKey')).toEqual([[requests[0][0].progressId, 'input-1', 'fixture-value']])
+    expect(JSON.stringify(requests)).not.toContain('fixture-value')
+    await expect(log(page)).not.toContainText('fixture-value')
+    await expect(draft(page)).toHaveValue('')
+  })
+
   test(`${transport} 终态失败保留已完成步骤，迟到进度不会覆盖快速完成或清空结果`, async ({ page }) => {
     await open(page, `transport=${transport}&nativeTools=pro`)
     await button(page, '联网搜索').click()
@@ -161,7 +183,7 @@ for (const transport of ['wails', 'web']) {
     await expect(log(page)).toContainText('模型断流')
     await expect(log(page)).toContainText('1 次工具调用')
     await expect(draft(page)).toHaveValue('按轮隔离')
-    await button(page, '清空主控记录').click()
+    await button(page, '新建主控对话').click()
     await page.evaluate(() => {
       const w = window as any
       w.__e2eHandlers.ControlChat = async () => ({ text: '快速完成', progress: { revision: 1, searches: w.doneProgress.searches } })
@@ -178,15 +200,56 @@ for (const transport of ['wails', 'web']) {
   })
 }
 
-test('桌面联网、附件和润色保留已开启的 Bash，不回放这些轮次', async ({ page }) => {
-  await open(page, 'polish&nativeTools=read')
-  await page.evaluate(() => {
-    const api = (window as any).__e2eHandlers
-    api.EnableControlBash = async () => ({ id: 'fixture-grant', shell: 'zsh', workDir: '/fixture' })
-    api.ControlChatWithBash = async (_: string, req: any) => ({ text: `主控回答：${req.text}` })
+test('Codex 主控未声明搜索时隐藏入口，附件仍可独立发送', async ({ page }) => {
+  await open(page, 'nativeCodex&nativeTools=none')
+  await expect(button(page, '联网搜索')).toHaveCount(0)
+  await page.locator('.cc-core input[type=file]').setInputFiles({ name: 'memo.txt', mimeType: 'text/plain', buffer: Buffer.from('note') })
+  await expect(page.getByText(/先向模型发送附件清单.*绝对路径.*历史附件/)).toBeVisible()
+  await expect(page.getByText(/CLI 可能多次上传/)).toBeVisible()
+  await send(page, '核对文件')
+  await expect(log(page)).toContainText('主控回答：核对文件')
+  const requests = await calls(page, 'ControlChat')
+  expect(requests).toHaveLength(1)
+  const request = requests[0][0]
+  expect(request.personal).toBe(true)
+  expect(request.nativeTools).toBeUndefined()
+  expect(request.files.map((file: { name: string }) => file.name)).toEqual(['memo.txt'])
+})
+
+for (const transport of ['wails', 'web']) {
+  test(`${transport} Codex 主控联网搜索随本轮发送，关闭和换模型不继承`, async ({ page }) => {
+    await open(page, `transport=${transport}&nativeCodex&nativeTools=pro&defaultSessionModel`)
+    await chooseControlModel(page, 'E2E Model')
+    const search = button(page, '联网搜索')
+    await expect(search).toBeVisible()
+    await expect(search).toHaveAttribute('aria-pressed', 'false')
+    await search.click()
+    await expect(search).toHaveAttribute('aria-pressed', 'true')
+    // 即使是本地快捷指令，联网时也必须进入模型请求。
+    await send(page, '运行状态')
+    await expect(log(page)).toContainText('主控回答：运行状态')
+    await search.click()
+    await expect(search).toHaveAttribute('aria-pressed', 'false')
+    await draft(page).fill('仅离线回答')
+    await button(page, '发送主控消息').click()
+    await expect(log(page)).toContainText('主控回答：仅离线回答')
+    const requests = await calls(page, 'ControlChat')
+    expect(requests).toHaveLength(2)
+    expect(requests[0][0]).toMatchObject({ personal: true, modelId: 'model-1', text: '运行状态', nativeTools: ['web_search'] })
+    expect(requests[1][0].nativeTools).toBeUndefined()
+    await search.click()
+    await chooseControlModel(page, 'Claude 测试')
+    await expect(search).toHaveCount(0)
+    await chooseControlModel(page, 'E2E Model')
+    await expect(search).toHaveAttribute('aria-pressed', 'false')
+    for (const method of ['SetSessionNativeTools', 'SetSessionWebSearch', 'SetSessionModel']) {
+      expect(await calls(page, method)).toEqual([])
+    }
   })
-  await toggle(page, '主控 Bash').click()
-  await button(page, '开启免审批 Bash').click()
+}
+
+test('桌面联网、附件和润色使用主控统一入口，不重复上传', async ({ page }) => {
+  await open(page, 'polish&nativeTools=read')
   await button(page, '读取链接').click()
   await expect(page.locator('.cc-safe-turn')).toHaveCount(0)
   await page.locator('.cc-core input[type=file]').setInputFiles({ name: 'memo.txt', mimeType: 'text/plain', buffer: Buffer.from('note') })
@@ -201,13 +264,13 @@ test('桌面联网、附件和润色保留已开启的 Bash，不回放这些轮
   await draft(page).press('Enter')
   await expect(log(page)).toContainText('主控回答：主控候选1 执行命令')
   await expect(page.locator('.cc-core')).not.toContainText('此轮不启用')
-  expect(await calls(page, 'ControlChat')).toEqual([])
+  expect(await calls(page, 'ControlChatWithBash')).toEqual([])
   await send(page, '纯文字')
-  const common = { modelId: 'model-1', progressId: id, history: [] }
-  await expect.poll(() => calls(page, 'ControlChatWithBash')).toEqual([
-    ['fixture-grant', { ...common, text: '网页内容', nativeTools: ['read_url'], files: [{ name: 'memo.txt', mimeType: 'text/plain', base64Data: 'data:text/plain;base64,bm90ZQ==' }] }],
-    ['fixture-grant', { ...common, text: '主控候选1 执行命令' }],
-    ['fixture-grant', { ...common, text: '纯文字' }],
+  const common = { modelId: 'model-1', progressId: id, personal: true, history: [] }
+  await expect.poll(() => calls(page, 'ControlChat')).toEqual([
+    [{ ...common, text: '网页内容', nativeTools: ['read_url'], files: [{ name: 'memo.txt', mimeType: 'text/plain', base64Data: 'data:text/plain;base64,bm90ZQ==' }] }],
+    [{ ...common, text: '主控候选1 执行命令' }],
+    [{ ...common, text: '纯文字' }],
   ])
 })
 
@@ -224,12 +287,12 @@ test('长推理时模型右侧状态、清空入口和输入按钮在横竖屏�
     await expect.poll(() => page.locator('.cc-console').evaluate(el => {
       const pane = el.getBoundingClientRect()
       const rect = (selector: string) => el.querySelector(selector)!.getBoundingClientRect()
-      const model = rect('.cc-model'), running = rect('.cc-running'), clear = rect('[aria-label="清空主控记录"]')
+      const model = rect('.cc-model'), running = rect('.cc-running'), clear = rect('[aria-label="新建主控对话"]')
       const items = [model, running, clear, rect('.composer'), rect('.send-btn'), rect('.polish-button'), rect('[aria-label="联网搜索"]')]
       const issues = items.filter(b => b.width <= 0 || b.left < pane.left - 1 || b.right > pane.right + 1 || b.bottom > pane.bottom + 1).length
       const overflow = Array.from(el.querySelectorAll('.cc-head,.cc-log,.composer,.composer-actions')).filter(node => node.scrollWidth > node.clientWidth + 1).map(node => node.className)
       const position = (running.left >= model.right || running.top >= model.bottom) && clear.right >= pane.right - 38 && clear.top <= pane.top + 24
-      const covered = ['.cc-running button', '.send-btn', '.polish-button', '[aria-label="联网搜索"]', '[aria-label="清空主控记录"]'].filter(selector => {
+      const covered = ['.cc-running button', '.send-btn', '.polish-button', '[aria-label="联网搜索"]', '[aria-label="新建主控对话"]'].filter(selector => {
         const b = rect(selector)
         const hit = document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2)
         return !hit?.closest(selector)
@@ -242,5 +305,5 @@ test('长推理时模型右侧状态、清空入口和输入按钮在横竖屏�
   await expect(log(page)).toContainText('主控推理已停止')
   await expect(log(page)).toContainText('已中断')
   await expect(page.locator('.cc-running')).toHaveCount(0)
-  await expect(button(page, '清空主控记录')).toBeEnabled()
+  await expect(button(page, '新建主控对话')).toBeEnabled()
 })

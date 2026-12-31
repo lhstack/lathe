@@ -46,7 +46,7 @@ type Version struct {
 	RegistryProblem string `json:"registryProblem,omitempty"`
 }
 
-var clientProtocols = []string{config.ProtocolCodexCLI, config.ProtocolClaudeCLI}
+var clientProtocols = []string{config.ProtocolCodexCLI}
 var managerNames = []string{"npm", "pnpm", "bun"}
 
 func isManager(name string) bool {
@@ -57,8 +57,6 @@ func packageName(protocol string) string {
 	switch protocol {
 	case config.ProtocolCodexCLI:
 		return "@openai/codex"
-	case config.ProtocolClaudeCLI:
-		return "@anthropic-ai/claude-code"
 	}
 	return ""
 }

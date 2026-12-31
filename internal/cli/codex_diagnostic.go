@@ -143,8 +143,10 @@ func codexDiagnosis(text string) string {
 	switch {
 	case strings.Contains(text, "unknown configuration field"), strings.Contains(text, "unexpected argument"), strings.Contains(text, "unknown feature"):
 		return "客户端不支持当前启动选项，请检查 Codex CLI 与 Lathe 版本"
-	case strings.Contains(text, "error loading config"), strings.Contains(text, "invalid configuration"), strings.Contains(text, "toml parse error"):
+	case strings.Contains(text, "failed to read providers"), strings.Contains(text, "error loading config"), strings.Contains(text, "invalid configuration"), strings.Contains(text, "toml parse error"):
 		return "无法加载 Codex 配置，请检查配置格式和权限"
+	case strings.Contains(text, "missing environment variable"):
+		return "Codex 缺少提供商所需的环境变量，请检查 env_key 和 Codex 配置目录中的 .env"
 	case strings.Contains(text, "alpha/search"), strings.Contains(text, "supports_standalone_web_search"):
 		return codexSearchDiagnosis(text)
 	case strings.Contains(text, "unauthorized"), strings.Contains(text, "invalid_api_key"), strings.Contains(text, "401 "):

@@ -2,7 +2,6 @@ package chat
 
 import (
 	"context"
-	"errors"
 	"strings"
 
 	"github.com/google/uuid"
@@ -17,9 +16,6 @@ func (s *Service) SyncModels(ctx context.Context, providerID string, modelNames 
 	p, err := s.store.GetProvider(ctx, providerID)
 	if err != nil {
 		return nil, err
-	}
-	if p.Protocol == config.ProtocolClaudeCLI {
-		return nil, errors.New("Claude Code 不提供远端模型导入，请手动添加模型 ID")
 	}
 	presets, err := s.store.ListModelCapabilityPresets(ctx)
 	if err != nil {

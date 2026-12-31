@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cloudwego/eino/schema"
 	"github.com/tidwall/gjson"
 	"lathe/internal/config"
 	"lathe/internal/shell"
@@ -45,6 +46,13 @@ func serveLoginFixture() {
 	if err != nil {
 		os.Exit(4)
 	}
+	local := string(mode) == "native-profile"
+	if local {
+		args := strings.Join(os.Args, " ")
+		if managed || strings.Contains(args, "model_provider") || strings.Contains(args, "chatgpt_base_url") || strings.Contains(args, "synthetic-secret") {
+			os.Exit(14)
+		}
+	}
 	scan := bufio.NewScanner(os.Stdin)
 	out := json.NewEncoder(os.Stdout)
 	send := func(v fields) {
@@ -62,9 +70,13 @@ func serveLoginFixture() {
 		case "initialized":
 			send(fields{"method": "account/updated", "params": fields{"reason": "workspaceRoutingReady"}})
 		case "modelProvider/list":
+			if local {
+				reply(fields{"defaultProviderId": "my-provider", "data": []fields{{"id": "openai"}, {"id": "my-provider"}}})
+				continue
+			}
 			reply(fields{"defaultProviderId": "openai", "data": []fields{{"id": "openai", "settings": fields{"type": "openai"}, "baseUrl": nil}}})
 		case "account/read":
-			if m.Get("params.refreshToken").Type != gjson.False {
+			if local || m.Get("params.refreshToken").Type != gjson.False {
 				os.Exit(6)
 			}
 			name, err := os.ReadFile(filepath.Join(home, "fixture-user"))
@@ -78,10 +90,34 @@ func serveLoginFixture() {
 			account = string(name)
 			reply(fields{"account": fields{"type": "chatgpt", "email": string(name) + "@example.test", "workspaceName": "work", "planType": "plus"}, "userId": "private-user-" + string(name), "workspaceRouting": fields{"chatgptAccountId": "private-workspace"}, "requiresOpenaiAuth": true})
 		case "model/list":
+			if local && m.Get("params.modelProvider").Str == "my-provider" {
+				reply(fields{"data": []fields{{"model": "fixture-local"}}, "nextCursor": nil})
+				continue
+			}
 			if !managed || account == "" || m.Get("params.modelProvider").String() != "openai" {
 				os.Exit(13)
 			}
 			reply(fields{"data": []fields{{"model": "fixture-" + account}}, "nextCursor": nil})
+		case "thread/start", "thread/resume":
+			params := m.Get("params")
+			if !local || params.Get("modelProvider").Str != "my-provider" || params.Get("model").Str != "fixture-local" {
+				os.Exit(15)
+			}
+			if params.Get("ephemeral").Bool() && params.Get("isolatedDynamicTools").Bool() {
+				reply(fields{"thread": fields{"id": "fixture-ephemeral", "ephemeral": true}, "modelProvider": "my-provider", "model": "fixture-local",
+					"approvalPolicy": "never", "isolatedDynamicTools": true, "instructionSources": []string{}, "sandbox": fields{"type": "readOnly"}})
+				continue
+			}
+			reply(fields{"thread": fields{"id": "fixture-thread", "ephemeral": false}, "modelProvider": "my-provider", "model": "fixture-local",
+				"cwd": params.Get("cwd").Str, "approvalPolicy": "untrusted", "approvalsReviewer": "user", "instructionSources": []string{},
+				"sandbox": fields{"type": "readOnly", "networkAccess": false, "writableRoots": []string{}}})
+		case "turn/start":
+			if !local || m.Get("params.threadId").Str != "fixture-ephemeral" || !strings.HasSuffix(m.Get("params.input.0.text").Str, "fixture-request") {
+				os.Exit(16)
+			}
+			reply(fields{"turn": fields{"id": "turn"}})
+			send(fields{"method": "item/agentMessage/delta", "params": fields{"threadId": "fixture-ephemeral", "turnId": "turn", "itemId": "msg", "delta": "fixture-reply"}})
+			send(fields{"method": "turn/completed", "params": fields{"threadId": "fixture-ephemeral", "turn": fields{"id": "turn", "status": "completed"}}})
 		case "account/login/start":
 			if !managed {
 				os.Exit(8)
@@ -179,6 +215,82 @@ func loginOutcome(t *testing.T, m *CodexAuthorizer, ticket CodexLoginTicket, wan
 	}
 }
 
+func TestCodexLocalProfile(t *testing.T) {
+	ctx := t.Context()
+	m, dir := loginFixture(t, false)
+	fixtureFile(t, filepath.Join(dir, "scenario"), "native-profile")
+	configPath := filepath.Join(dir, "system", "config.toml")
+	const body = `model_provider = "my-provider"
+[model_providers.my-provider]
+name = "Fixture"
+base_url = "https://fixture.invalid/v1"
+experimental_bearer_token = "synthetic-secret"
+http_headers = { "X-Test" = "native" }
+`
+	fixtureFile(t, configPath, body)
+	shellID, err := m.shell(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := Options{Protocol: config.ProtocolCodexCLI, Source: config.CLIAuthLocal, CommandShell: shellID, Model: "fixture-local"}
+	ids, err := ListCodexModels(ctx, o)
+	if err != nil || len(ids) != 1 || ids[0] != o.Model {
+		t.Fatal("local catalog did not use the native default", ids, err)
+	}
+	model, err := New(ctx, o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply, err := model.Generate(ctx, []*schema.Message{schema.SystemMessage("fixture"), schema.UserMessage("fixture-request")})
+	model.Close()
+	if err != nil || reply == nil || reply.Content != "fixture-reply" {
+		t.Fatal("local conversation did not use the selected provider", err)
+	}
+	resolved, exe, err := prepare(ctx, o)
+	if err != nil || resolved.APIKey != "" || resolved.BaseURL != "" || resolved.localProvider != "my-provider" {
+		t.Fatal("local preflight did not pin only the provider ID", err)
+	}
+	s := &CodexSession{WorkDir: t.TempDir(), Home: filepath.Join(dir, "key-only"), ProviderID: "fixture", Approval: config.ApprovalSuggest}
+	turn := &turn{ctx: ctx, native: s}
+	for _, want := range []string{"thread/start", "thread/resume"} {
+		p, err := startCodex(ctx, resolved, exe, t.TempDir(), s, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		provider, err := codexInit(ctx, p, resolved)
+		if err != nil {
+			p.close()
+			t.Fatal(err)
+		}
+		req := request{threadParams: fields{}}
+		req.threadMethod, req.fingerprint, err = s.attachCatalog(req.threadParams, catalog{}, resolved)
+		if err != nil || req.threadMethod != want {
+			p.close()
+			t.Fatal("unexpected thread method", req.threadMethod, err)
+		}
+		s.ThreadID, err = turn.openThread(p, resolved, provider, fields{}, &req)
+		p.close()
+		if err != nil || s.ThreadID != "fixture-thread" {
+			t.Fatal(want, err)
+		}
+		s.Fingerprint = req.fingerprint
+	}
+	resolved.localProvider = "another-provider"
+	if method, _, err := s.attachCatalog(fields{}, catalog{}, resolved); err != nil || method != "thread/start" {
+		t.Fatal("changed provider reused a thread", err)
+	}
+	if p, _, err := codexProcess(ctx, resolved, exe, t.TempDir()); err == nil {
+		p.close()
+		t.Fatal("accepted a provider change after preflight")
+	}
+	if data, err := os.ReadFile(configPath); err != nil || string(data) != body {
+		t.Fatal("profile was modified", err)
+	}
+	if _, err := os.Stat(s.Home); !os.IsNotExist(err) {
+		t.Fatal("local profile used the explicit key home", err)
+	}
+}
+
 func TestCodexOfficialLoginLifecycle(t *testing.T) {
 	m, dir := loginFixture(t, false)
 	ctx := t.Context()
@@ -260,14 +372,13 @@ func TestCodexOfficialLoginLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p, _, err := codexProcess(ctx, resolved, exe, t.TempDir())
+	p, provider, err := codexProcess(ctx, resolved, exe, t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	initErr := codexInit(ctx, p, true)
 	p.close()
-	if initErr != nil {
-		t.Fatal(initErr)
+	if provider != "openai" {
+		t.Fatal("official process did not select OpenAI")
 	}
 	fixtureFile(t, filepath.Join(current.home, "fixture-user"), "bob")
 	if _, err := ListCodexModels(ctx, o); !errors.Is(err, errDifferentOwner) {

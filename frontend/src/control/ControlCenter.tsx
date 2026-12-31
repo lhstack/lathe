@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { App, Button, Select, Switch, Tooltip } from 'antd'
 import {
-  AudioOutlined, CheckCircleOutlined, ClockCircleOutlined, CloseOutlined, ControlOutlined, DeleteOutlined,
+  AudioOutlined, CheckCircleOutlined, ClockCircleOutlined, CloseOutlined, ControlOutlined,
   DeploymentUnitOutlined, HistoryOutlined, MessageOutlined, PauseOutlined, QuestionCircleOutlined,
   RadarChartOutlined, ReloadOutlined, SettingOutlined, SoundOutlined,
 } from '@ant-design/icons'
 import { backend, type ControlProgress, type ControlReference, type ControlRequest, type ControlTask, type NativeTool, type ProviderView, type Session } from '../api/backend'
-import { EVENT_APPROVAL, onEvent, type ApprovalPayload } from '../api/events'
+import { EVENT_APPROVAL, EVENT_CONTROL_BACKGROUND, onEvent, type ApprovalPayload } from '../api/events'
 import { isWeb } from '../api/web'
 import type { AttachmentDraft, ViewKey } from '../types/chat'
 import { draftToAttachment, newDraftId } from '../lib/images'
@@ -18,9 +18,9 @@ import Markdown from '../components/Markdown'
 import { AssistantActivity } from '../components/MessageList'
 import PolishButton from '../components/PolishButton'
 import NativeToolsButton from '../components/NativeToolsButton'
-import { modelTools } from '../lib/nativeTools'
+import { availableNativeTools } from '../lib/nativeTools'
 import { interruptProgress, useControlProgress } from './useControlProgress'
-import { useControlBash } from './ControlBash'
+import ControlMemoryPanel from './ControlMemoryPanel'
 import RecordingCard, { type Recording } from './RecordingCard'
 import { actionError, humanizeError } from '../lib/errors'
 import { actions, commandPrefix, isAction, isMenu, localAction, modelOptions, type Action, type Panel } from './actions'
@@ -43,6 +43,7 @@ interface Props {
   createSession: () => void
   deleteSession: (session: Session) => void
   onChanged: () => void
+  onAdminChanged: () => void
 }
 interface Exchange {
   id: string
@@ -51,7 +52,7 @@ interface Exchange {
   progress?: ControlProgress
   question: string
   answer: string
-  contextKey?: string
+  receipts?: import('../api/backend').ControlRecord['receipts']
   recording?: Recording
   files?: AttachmentDraft[]
   error?: string
@@ -60,6 +61,14 @@ interface Exchange {
   references?: ControlReference[]
   queries?: string[]
 }
+
+type Receipt = NonNullable<Exchange['receipts']>[number]
+function mergeReceipts(old: Receipt[] = [], added: Receipt[] = []) {
+  return [...new Map([...old, ...added].map(r => [r.callId, r])).values()]
+}
+
+const readOnlyTools = new Set(['control', 'session_list', 'session_history', 'session_search', 'session_inspect',
+  'control_background_list', 'read', 'read_img', 'read_audio', 'read_video', 'ask_user'])
 
 const modelKey = 'lathe.control.model'
 const reasoningKey = 'lathe.control.reasoning'
@@ -116,24 +125,55 @@ export default function ControlCenter(props: Props) {
   const target = selected?.audioTarget
   const contextKey = selected?.contextKey
   const polishModel = models.find(m => m.value === polishId)
-  const available = modelTools(selected?.model).filter(tool => selected?.model.capabilities?.split(',').includes(tool))
+  const available = availableNativeTools(selected?.model)
   const enabled = network && network.key === contextKey ? available.filter(tool => network.tools.includes(tool)) : []
   const online = enabled.length > 0
-  const bash = useControlBash(selected?.value, contextKey)
+  const inFlight = useRef<{ id: string; receipts: Receipt[] } | undefined>(undefined)
+  useEffect(() => onEvent<Receipt & { turnId: string }>(EVENT_CONTROL_BACKGROUND, r => {
+    const current = inFlight.current
+    if (current?.id === r.turnId) current.receipts = mergeReceipts(current.receipts, [r])
+    else setTurns(items => items.map(t => t.id === r.turnId ? { ...t, receipts: mergeReceipts(t.receipts, [r]) } : t))
+    message.info('主控后台任务 ' + r.target + ' · ' + r.status + ' · ' + r.summary)
+  }), [message])
+  const [memoryOpen, setMemoryOpen] = useState(false)
+  const [restoring, setRestoring] = useState(true)
+  const [before, setBefore] = useState(0)
+  const [historyError, setHistoryError] = useState('')
+  const loadHistory = useCallback(async (cursor: number, stale: () => boolean) => {
+    setRestoring(true)
+    try {
+      const rows = await backend.controlHistory(cursor)
+      if (stale()) return
+      setBefore(rows.length === 40 ? rows[0].seq : 0)
+      setHistoryError('')
+      const restored: Exchange[] = rows.map(r => ({
+        id: r.id, question: r.question, answer: r.answer, receipts: r.receipts,
+        error: ({ error: '这轮执行失败', interrupted: '已停止', unknown: '上次执行结果未确认，请核对后再继续', running: '正在执行' } as Record<string,string>)[r.status],
+      }))
+      setTurns(items => [...restored, ...items])
+    } catch (err) {
+      if (!stale()) setHistoryError(actionError('读取主控历史失败', err))
+    } finally { if (!stale()) setRestoring(false) }
+  }, [])
+  useEffect(() => {
+    let stale = false
+    void loadHistory(0, () => stale)
+    return () => { stale = true }
+  }, [loadHistory])
   const audioIssue = selected?.audioIssue ?? '请先选择支持音频输入的主控模型。'
-  const covered = expanded || !!panel || !!interaction
+  const covered = expanded || !!panel || !!interaction || memoryOpen
   const voice = useVoice(active && !config, covered, recognized, audioIssue, target && contextKey)
   const { snapshot, error, refresh, recent, record, outcomes, activity, noticeHolder } = useMonitor(active, sessions, review, voice.notify)
   const running = sessions.filter(s => activity.has(s.id))
   const name = (id: string) => sessions.find(s => s.id === id)?.title || id
   const { prefs, mic, speaking, live } = voice
   const listening = mic !== 'idle' && !live
-  const busy = !!pending || executing || bash.changing || cutting
+  const busy = !!pending || executing || restoring || cutting
   const dialogue = turns.length > 0 || !!pending
   const direct = prefs.voice && prefs.source === 'direct'
   const liveAudio = !!live && direct
   const recordingMode = liveAudio || !!voice.preview
-  const recipient = target && `${target.providerName} · ${target.modelName}（${target.baseURL}）`
+  const recipient = target && `${target.providerName} · ${target.modelName}（${target.baseURL || 'Codex CLI 当前账号'}）`
   const decisions = snapshot ? snapshot.asks.length + snapshot.approvals.length : undefined
   const phase = live?.muted ? (covered ? '暂停收音' : '播放中 · 暂停收音') : live?.full ? '录音已满 · 暂停追加' : mic !== 'idle' ? {
     authorizing: '等待权限', starting: '正在启动', restarting: '正在重试启动', listening: '聆听中', transcribing: direct ? '处理录音' : '识别中',
@@ -218,7 +258,7 @@ export default function ControlCenter(props: Props) {
   }
 
   const activeAsk = liveProgress?.progress?.ask
-  const runId = pending?.runId ?? (activeAsk ? pending?.progressId : undefined)
+  const runId = pending?.runId ?? pending?.progressId
   useEffect(() => {
     if (!runId) return
     const leave = () => { void backend.stopControlReasoning(runId).catch(err => message.error(actionError('停止主控推理失败', err))) }
@@ -327,7 +367,9 @@ export default function ControlCenter(props: Props) {
   }
 
   function append(turn: Exchange) {
-    setTurns(items => [...items.slice(-39), turn])
+    const current = inFlight.current
+    const receipts = current?.id === turn.id ? mergeReceipts(turn.receipts, current.receipts) : turn.receipts
+    setTurns(items => [...items, { ...turn, receipts }])
   }
 
   function insert(text: string) {
@@ -352,7 +394,7 @@ export default function ControlCenter(props: Props) {
     const question = text
     const skipShortcut = withRecording || files.length || localExcerpt || dictated || online || polished
     const local = skipShortcut ? undefined : localAction(text)
-    const action = bash.grant && local === 'command' && text.replace(commandPrefix, '').trim() ? undefined : local
+    const action = !isWeb && selected && local === 'command' && text.replace(commandPrefix, '').trim() ? undefined : local
     follow.current = true
     voice.beforeSend()
     if (action) {
@@ -380,18 +422,16 @@ export default function ControlCenter(props: Props) {
       if (!recording) return
     }
     const audio = recording && target ? { ...target, mimeType: 'audio/wav' as const, base64Data: encodeRecording(recording.wav) } : undefined
-    // 只回放同一模型的纯文字问答。录音、附件、命令和本地操作不参与下一轮。
-    const history = turns.filter(t => t.contextKey === selected.contextKey).slice(-8)
-      .map(({ question, answer }) => ({ question, answer }))
     const progressId = newRunId()
-    const request: ControlRequest = { modelId: selected.value, text, history, progressId }
+    const request: ControlRequest = { modelId: selected.value, text, personal: true, history: [], progressId }
     if (online) request.nativeTools = enabled
     if (reasoning) request.reasoning = reasoning
     if (runId) request.runId = runId
     if (audio) request.audio = audio
     if (files.length) request.files = files.map(f => ({ name: f.name, mimeType: f.mimeType, base64Data: f.dataUrl }))
-    const exchange: Exchange = { id, question, answer: '', files, recording, runId, progressId }
+    const exchange: Exchange = { id: progressId, question, answer: '', files, recording, runId, progressId }
     let finalProgress: ControlProgress | undefined
+    inFlight.current = { id: progressId, receipts: [] }
     setPending(exchange)
     setDraft('')
     setLocalExcerpt(false)
@@ -399,11 +439,10 @@ export default function ControlCenter(props: Props) {
     setDictated(false)
     setFiles([])
     try {
-      const result = bash.grant
-        ? await backend.controlChatWithBash(bash.grant.id, request)
-        : await backend.controlChat(request)
+      const result = await backend.controlChat(request)
       finalProgress = result.progress
-      if (result.bashRevoked) await bash.disable()
+      if (result.receipts) inFlight.current.receipts = mergeReceipts(result.receipts, inFlight.current.receipts)
+      result.warnings?.forEach(warning => message.warning(warning))
       if (result.failure) throw new Error(result.failure)
       const completed = { ...exchange, progressId: undefined, progress: finalProgress, queries: result.queries }
       if (result.stopped) {
@@ -422,18 +461,17 @@ export default function ControlCenter(props: Props) {
       } else {
         if (!result.text?.trim()) throw new Error('未收到主控回答')
         const ranBash = finalProgress?.tools?.some(tool => tool.name === 'bash')
-        const privateTurn = recording || files.length || localExcerpt || online || polished || ranBash || result.references?.length || result.queries?.length
-        append({ ...completed, answer: result.text, contextKey: privateTurn ? undefined : contextKey, references: result.references })
+        append({ ...completed, answer: result.text, references: result.references })
         voice.reply(ranBash || localExcerpt ? '主控已回复，请在屏幕上查看。' : result.text)
       }
       record('主控回复完成')
     } catch (e) {
       const interrupted = latest.current?.id === progressId ? interruptProgress(latest.current.progress) : undefined
       const progress = finalProgress ?? interrupted
-      const attemptedBash = progress?.tools?.some(tool => tool.name === 'bash')
-      append({ id, question, answer: '', progress, files: attemptedBash ? files : undefined, error: humanizeError(e, '主控请求失败') })
+      const attemptedAction = progress?.tools?.some(tool => !readOnlyTools.has(tool.name))
+      append({ id: progressId, question, answer: '', progress, files: attemptedAction ? files : undefined, error: humanizeError(e, '主控请求失败') })
       // 命令可能已产生副作用，后续请求失败时保留工具结果，不把它重新放进待发送草稿。
-      if (!attemptedBash) {
+      if (!attemptedAction) {
         if (files.length) setFiles(prev => [...files, ...prev])
         setDraft(d => dictated && d && text ? `${text} ${d}` : d || text)
         if (localExcerpt) setLocalExcerpt(true)
@@ -441,7 +479,16 @@ export default function ControlCenter(props: Props) {
         if (dictated) setDictated(true)
       }
       record('主控请求失败')
-    } finally { setPending(undefined); setStopping('') }
+    } finally {
+      const progress = finalProgress ?? (latest.current?.id === progressId ? latest.current.progress : undefined)
+      const actions = [...(progress?.tools ?? []), ...(inFlight.current?.receipts ?? [])]
+      inFlight.current = undefined
+      setPending(undefined)
+      setStopping('')
+      if (actions.some(t => t.name === 'control_admin')) props.onAdminChanged()
+      else if (actions.some(t => t.name.startsWith('session_') && !readOnlyTools.has(t.name))) props.onChanged()
+      if (actions.some(t => t.name.startsWith('session_') || t.name === 'control_admin')) void refresh()
+    }
   }
 
   // 切换页面时保留已发送问答，卸载播放器并释放麦克风。
@@ -460,7 +507,13 @@ export default function ControlCenter(props: Props) {
     try { await backend.openMicrophoneSettings() }
     catch (err) { message.error(actionError('打开 Windows 麦克风设置失败', err)) }
   }
-  function clearLog() {
+  async function clearLog() {
+    setRestoring(true)
+    try { await backend.newControlThread() }
+    catch (err) { message.error(actionError('新建主控对话失败', err)); return }
+    finally { setRestoring(false) }
+    setBefore(0)
+    setHistoryError('')
     voice.interrupt()
     if (liveAudio) voice.clearRecording()
     else if (!live) voice.cancel()
@@ -468,30 +521,27 @@ export default function ControlCenter(props: Props) {
   }
   return <main className="page-pane control-center" aria-label="主控中心">
     {noticeHolder}
+    {memoryOpen && <ControlMemoryPanel close={() => setMemoryOpen(false)} />}
     <div className="cc-console" data-mode={mode}>
       <header className="cc-head page-head">
         <h1 className="page-title"><RadarChartOutlined />主控中心</h1>
         {models.length > 0 && <ControlModelPicker providers={providers} selected={selected} reasoning={reasoning}
           disabled={busy} change={chooseModel} />}
         {runId && <div className="cc-running" role="status">
-          {activeAsk ? '等待回答' : '持久化推理中'}
+          {activeAsk ? '等待回答' : pending?.runId ? '持久化推理中' : '执行中'}
           <Button danger size="small" disabled={stopping === runId} onClick={() => void stopReasoning(runId)}>
             {stopping === runId ? '正在停止…' : '停止推理'}
           </Button>
         </div>}
         <div className="cc-options">
-          {!isWeb && <Tooltip title={bash.grant
-            ? `当前窗口免审批 · ${bash.grant.shell} · ${bash.grant.workDir}（非沙箱）。关闭将中止当前 Bash 请求，不撤回已产生的更改。`
-            : '仅当前窗口及所选模型可免审批执行本机命令，非沙箱，开启前需确认。'}>
-            <span><Switch size="small" aria-label="主控 Bash" checked={!!bash.grant} disabled={!bash.grant && (!selected || busy)} onChange={bash.toggle} /> Bash</span>
-          </Tooltip>}
+          <Button size="small" type="text" onClick={() => setMemoryOpen(true)} aria-label="长期记忆">记忆</Button>
           <span><Switch size="small" aria-label="语音对话" checked={prefs.voice} onChange={voice.toggleVoice} /> 语音对话</span>
           <span><Switch size="small" aria-label="完成播报" checked={prefs.notice} onChange={voice.toggleNotice} /> 完成播报</span>
         </div>
         <div className="cc-head-actions">
           <Button type="text" aria-label="语音设置" onClick={() => open('voice')} icon={<SettingOutlined />} />
-          <Tooltip title="清空主控记录">
-            <Button type="text" aria-label="清空主控记录" icon={<DeleteOutlined />} disabled={busy || (!dialogue && !voice.preview)} onClick={clearLog} />
+          <Tooltip title="新建主控对话，保留长期记忆和过往记录">
+            <Button type="text" aria-label="新建主控对话" icon={<MessageOutlined />} disabled={busy || (!dialogue && !voice.preview)} onClick={clearLog} />
           </Tooltip>
         </div>
       </header>
@@ -538,13 +588,22 @@ export default function ControlCenter(props: Props) {
               {target && <Button type="link" size="small" disabled={busy} onClick={() => changeSource('direct')}>切换到音频直发</Button>}
             </>}
           </div>}
+          {historyError && <div className="cc-error" role="alert">{historyError} <Button size="small" disabled={busy} onClick={() => void loadHistory(before, () => false)}>重试</Button></div>}
           {selection.issue && <div className="cc-hint" role="alert">{selection.issue}</div>}
           {!models.length && <button className="cc-guide" onClick={() => open('providers')}>尚未配置对话模型 · 前往供应商配置</button>}
+          {!!files.length && <small className="cc-hint">
+            主控对话共用附件目录和默认工作目录。先发送文件名和路径，按需读取文件；新建对话不会删除文件。
+            {selected?.protocol === 'codex-cli' && 'Codex CLI 可能多次上传。'}
+          </small>}
+          {selected?.protocol === 'codex-cli' && direct && <small className="cc-hint">
+            录音将直接发送。Codex CLI 可能多次上传；录音不写入主控历史。
+          </small>}
           {!!models.length && !selected && chosen && <span className="cc-hint">上次的主控模型已不可用，请重新选择。</span>}
           {dialogue ? <div className="cc-log" role="log" ref={transcript} onScroll={e => {
             const box = e.currentTarget
             follow.current = box.scrollHeight - box.clientHeight - box.scrollTop < 32
           }}>
+            {!!before && <Button size="small" type="text" disabled={busy} onClick={() => { follow.current = false; void loadHistory(before, () => false) }}>查看更早记录</Button>}
             {(pending ? [...turns, pending] : turns).map(t => <div key={t.id}>
               <div className="cc-question">
                 {t.question && <div>{t.question}</div>}
@@ -554,12 +613,16 @@ export default function ControlCenter(props: Props) {
               {t === pending && !activeAsk && <div className="cc-thinking" role="status">{stopping ? '正在停止…' : '主控思考中…'}</div>}
               {t === pending && liveProgress?.issue && <small role="alert">{liveProgress.issue}</small>}
               <ControlActivity progress={t === pending ? liveProgress?.progress : t.progress} queries={t.queries} />
+              {t === pending && t.progressId && liveProgress?.progress?.providerInput && !stopping &&
+                <ProviderInput key={liveProgress.progress.providerInput.requestId} progressId={t.progressId} target={liveProgress.progress.providerInput} />}
               {t === pending && activeAsk && t.progressId && !stopping && <AskDrawer asks={[activeAsk]} onAnswer={async (ask, answer) => {
                 try { await backend.resolveControlAsk(t.progressId!, ask.requestId, answer) }
                 catch (err) { message.error(actionError('提交主控回答失败', err)) }
               }} />}
               {t.error && <div className="cc-error" role="alert">{t.error}</div>}
               {t.answer && <Markdown content={t.answer} searches={t.progress?.searches} textOnly />}
+              {!!t.receipts?.length && <details><summary>执行记录 · {t.receipts.length}</summary>{t.receipts.map(r =>
+                <div key={r.callId} style={{ overflowWrap: 'anywhere' }}>{r.name} · {r.status} {r.target} {r.summary}</div>)}</details>}
               {proposalCard(t)}
               {!!t.references?.length && <details><summary>对应会话与任务 · {t.references.length}</summary>
                 {t.references.map(ref => <div key={ref.ref}>{targetName(ref)}</div>)}
@@ -589,7 +652,7 @@ export default function ControlCenter(props: Props) {
             drafts={files} onRemove={id => setFiles(prev => prev.filter(file => file.id !== id))}
             hideAttachment={recordingMode} attachmentLabel="添加主控附件"
             importFiles={!recordingMode && !busy ? importFiles : undefined}
-            hint={recordingMode ? '仅点击按钮发送录音' : 'Shift+Enter 换行 · 独立上下文，仅保留在当前窗口'}
+            hint={recordingMode ? '仅点击按钮发送录音' : 'Shift+Enter 换行 · 对话保存在本机，切换模型保留记忆'}
             tools={selected && <NativeToolsButton key={contextKey} available={available} enabled={enabled}
               saving={busy} running={false} deepSeek={selected.protocol === 'deepseek-responses'}
               reasoning={reasoning || selected.model.reasoning || ''} onChange={tools => setNetwork({ key: selected.contextKey, tools })} />}
@@ -642,6 +705,29 @@ export default function ControlCenter(props: Props) {
     {config && <VoiceSettings prefs={prefs} initialSource={config === 'mic' ? prefs.source : config} enable={config === 'mic'}
       recipient={recipient} audioIssue={audioIssue} close={() => setConfig(undefined)} save={voice.save} />}
   </main>
+}
+
+function ProviderInput({ progressId, target }: { progressId: string; target: NonNullable<ControlProgress['providerInput']> }) {
+  const { message } = App.useApp()
+  const field = useRef<HTMLInputElement>(null)
+  const [sent, setSent] = useState(false)
+  async function submit(cancel: boolean) {
+    const input = field.current
+    if (!input || sent) return
+    const key = cancel ? '' : input.value.trim()
+    if (!cancel && !key) return message.warning('请输入 API Key 或取消保存')
+    input.value = ''
+    setSent(true)
+    try { await backend.submitControlProviderKey(progressId, target.requestId, key) }
+    catch { setSent(false); message.error('提交凭据失败，请核对供应商状态') }
+  }
+  return <form onSubmit={e => { e.preventDefault(); void submit(false) }} style={{ overflowWrap: 'anywhere' }}>
+    <p>供应商：{target.name} · {target.protocol} · {target.baseURL || '协议默认地址'}</p>
+    <p>密钥直接交给供应商设置，不发给主控模型。请核对服务地址。</p>
+    <input type="password" aria-label="供应商 API Key" autoComplete="new-password" ref={field} disabled={sent} maxLength={8192} />
+    <Button htmlType="submit" type="primary" disabled={sent}>保存供应商</Button>
+    <Button htmlType="button" disabled={sent} onClick={() => void submit(true)}>取消保存</Button>
+  </form>
 }
 
 function ControlActivity({ progress, queries }: Pick<Exchange, 'progress' | 'queries'>) {

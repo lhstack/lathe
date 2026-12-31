@@ -17,7 +17,7 @@ export const APPROVAL_HINTS: Record<string, string> = {
 }
 
 export function isCLI(protocol: string) {
-  return protocol === 'codex-cli' || protocol === 'claude-cli'
+  return protocol === 'codex-cli'
 }
 
 /** 供应商协议：取值与后端 config.Protocol* 一致。 */
@@ -28,7 +28,6 @@ export const PROTOCOL_LABELS: Record<string, string> = {
   gemini: 'Google Gemini',
   anthropic: 'Anthropic Messages',
   'codex-cli': 'Codex CLI',
-  'claude-cli': 'Claude Code',
 }
 
 /** 协议的补充说明，用于供应商表单。 */
@@ -39,7 +38,6 @@ export const PROTOCOL_HINTS: Record<string, string> = {
   gemini: '原生 Gemini API（默认 v1beta），使用 API Key，不是 OpenAI 兼容端点',
   anthropic: '官方 Anthropic 端点，推理是「thinking 开关 + output_config.effort」',
   'codex-cli': '普通会话由 Codex 执行前台工具、计划与上下文压缩；Lathe 负责审批、提问、后台任务、子代理、生成工具和 MCP。需支持 App Server 动态工具与技能扩展',
-  'claude-cli': '使用 Claude Code，工具通过专用 MCP 交给 Lathe；客户端会补充系统指令',
 }
 
 /** 推理级别：空串表示跟随模型默认；取值与后端 config.ReasoningLevels() 一致。 */

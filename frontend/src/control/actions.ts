@@ -55,6 +55,7 @@ function audioTarget(p: ProviderView, modelName: string, capabilities: string): 
 }
 
 function audioIssue(p: ProviderView, capabilities: string) {
+  if (p.protocol === 'codex-cli') return ''
   if (p.name === 'mock' || !['openai-chat', 'openai-responses', 'gemini'].includes(p.protocol)) return '当前供应商协议不支持音频直发，请切换模型或选择听写。'
   if (!capabilities?.split(',').some(cap => cap.trim() === 'audio')) return '当前模型未声明音频输入能力，请选择支持音频输入的模型或改用听写。'
   if (!isVoiceEndpoint(p.baseURL)) return '供应商地址须为 HTTPS 或本机回环 HTTP，不含凭据或查询参数。'

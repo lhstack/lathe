@@ -77,11 +77,11 @@ func ValidateCLIModel(protocol, name string, maxOutput int, capabilities string)
 		return nil
 	}
 	for _, cap := range config.SplitCapabilities(capabilities) {
-		if protocol == config.ProtocolCodexCLI && (cap == config.CapabilityWebSearch || cap == config.CapabilityAudio) {
+		if cap == config.CapabilityWebSearch || cap == config.CapabilityAudio {
 			continue
 		}
 		if cap != config.CapabilityText && cap != config.CapabilityImage {
-			return errors.New("CLI 支持文本和图片输入，仅 Codex 可声明音频输入和原生联网搜索，不支持视频")
+			return errors.New("Codex CLI 支持文本、图片、音频输入和原生联网搜索，不支持视频")
 		}
 	}
 	return cli.ValidateModel(name, maxOutput)

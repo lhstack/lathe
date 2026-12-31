@@ -37,6 +37,12 @@ func (a *ControlAudio) validate(m store.Model, creds provider.Credentials) error
 		a.BaseURL != creds.BaseURL || a.Protocol != creds.Protocol {
 		return errors.New("录音接收方已变更，未上传，请重新选择模型并录音")
 	}
+	if creds.Protocol == config.ProtocolCodexCLI {
+		if a.MimeType != "audio/wav" || !validControlWAV(a.Base64Data) {
+			return errors.New("录音无效或超过 60 秒，请重新录制单声道 WAV")
+		}
+		return nil
+	}
 	if strings.TrimSpace(creds.BaseURL) == "" || config.ValidateResponsesURL(creds.BaseURL) != nil {
 		return errors.New("音频直发需要不含凭据和参数的 HTTPS 或本机回环 HTTP 供应商地址")
 	}
@@ -62,35 +68,29 @@ func (a *ControlAudio) validate(m store.Model, creds provider.Credentials) error
 // 猜测纯录音中的意图。只把成功读取的音频放入首个用户消息，不构造模型调用历史。
 func (t *controlDispatch) readInitialAudio(ctx context.Context, msg *schema.Message) error {
 	files := t.files
-	if files == nil || len(files.audioPaths) == 0 {
-		return nil
-	}
 	defer files.loader.Reset()
 	if strings.TrimSpace(msg.Content) != "" {
 		msg.UserInputMultiContent = []schema.MessageInputPart{{Type: schema.ChatMessagePartTypeText, Text: msg.Content}}
 	}
 	msg.Content = ""
-	for i, path := range files.audioPaths {
-		args, err := json.Marshal(map[string]string{"path": path})
-		if err != nil {
-			return fmt.Errorf("准备主控音频路径失败：%w", err)
-		}
-		call := schema.ToolCall{ID: fmt.Sprintf("initial-audio-%d", i), Type: "function",
-			Function: schema.FunctionCall{Name: media.ToolReadAudio, Arguments: string(args)}}
-		results, err := t.node.Invoke(ctx, schema.AssistantMessage("", []schema.ToolCall{call}))
-		if err != nil {
-			return fmt.Errorf("主控读取音频失败：%w", err)
-		}
-		parts := files.loader.Peek(call.ID)
-		if len(parts) != 1 || parts[0].Type != schema.ChatMessagePartTypeAudioURL {
-			if len(results) == 1 && results[0] != nil {
-				return fmt.Errorf("主控未发送音频：%s", results[0].Content)
-			}
-			return errors.New("主控未读取到音频，请检查格式和模型能力")
-		}
-		msg.UserInputMultiContent = append(msg.UserInputMultiContent, parts[0])
-		delete(files.data, path) // 清单保留；后续即使模型再次调用也不能再上传。
+	args, err := json.Marshal(map[string]string{"path": controlRecordingName})
+	if err != nil {
+		return fmt.Errorf("准备主控录音路径失败：%w", err)
 	}
+	call := schema.ToolCall{ID: "initial-audio-0", Type: "function",
+		Function: schema.FunctionCall{Name: media.ToolReadAudio, Arguments: string(args)}}
+	results, err := t.node.Invoke(ctx, schema.AssistantMessage("", []schema.ToolCall{call}))
+	if err != nil {
+		return fmt.Errorf("主控读取录音失败：%w", err)
+	}
+	parts := files.loader.Peek(call.ID)
+	if len(parts) != 1 || parts[0].Type != schema.ChatMessagePartTypeAudioURL {
+		if len(results) == 1 && results[0] != nil {
+			return fmt.Errorf("主控未发送录音：%s", results[0].Content)
+		}
+		return errors.New("主控未读取到录音，请检查格式和模型能力")
+	}
+	msg.UserInputMultiContent = append(msg.UserInputMultiContent, parts[0])
 	return nil
 }
 

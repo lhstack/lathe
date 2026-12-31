@@ -104,17 +104,13 @@ esac
 			if err := Check(t.Context(), options); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.Mkdir(filepath.Join(home, "config"), 0700); err != nil {
+			client, err := env.locate("codex")
+			if err != nil {
 				t.Fatal(err)
 			}
-			fixtureFile(t, filepath.Join(home, "config", "config.toml"), `base_url="http://127.0.0.1:1/v1"
-env_key="LATHE_PROFILE_FIXTURE_API_KEY"`)
-			local, _, err := prepare(t.Context(), Options{CommandShell: tc.id, Protocol: config.ProtocolCodexCLI, Source: config.CLIAuthLocal})
-			if err != nil || local.APIKey != "test-only-value" {
-				t.Fatal("configured profile variable was not resolved", err)
-			}
-			if _, err := env.localKey(t.Context(), "unapproved name"); !errors.Is(err, errSource) {
-				t.Fatal("accepted bad env_key")
+			profile := client.clientEnv(true, t.TempDir())
+			if !slices.Contains(profile, "CODEX_HOME="+filepath.Join(home, "config")) || strings.Contains(strings.Join(profile, " "), "test-only-value") {
+				t.Fatal("native profile did not preserve CODEX_HOME or copied gateway credentials")
 			}
 			fixtureFile(t, filepath.Join(home, tc.profile), "printf 'fixture-secret'\nexit 1\n")
 			if _, err := resolveEnvironment(t.Context(), tc.id); err == nil || errors.Is(err, errMissing) || strings.Contains(err.Error(), "fixture-secret") {
@@ -171,11 +167,10 @@ case "$*" in
   *) exit 1 ;;
 esac
 `)
-	fixtureFile(t, filepath.Join(dir, "claude"), "#!/bin/sh\necho 'fixture-secret'\n")
 	resolves := 0
 	m := &Manager{ctx: t.Context(), detect: detectVersion, install: installPackage, environment: func(ctx context.Context) (commandEnv, error) { resolves++; return resolveEnvironment(ctx, shell.IDSh) }}
 	view, err := m.Status(false)
-	if err != nil || resolves != 1 || !view.Clients[0].Missing || view.Clients[1].Missing || view.Clients[1].Problem == "" || view.Managers[2].Command != "npm install -g bun@latest" {
+	if err != nil || resolves != 1 || len(view.Clients) != 1 || !view.Clients[0].Missing || view.Managers[2].Command != "npm install -g bun@latest" {
 		t.Fatal(view, err)
 	}
 	if data, err := json.Marshal(view); err != nil || strings.Contains(string(data), dir) || strings.Contains(string(data), "fixture-secret") {
@@ -191,7 +186,12 @@ esac
 	if _, err = m.Install(config.ProtocolCodexCLI, "npm", "install"); err == nil || !strings.Contains(err.Error(), "复检") {
 		t.Fatal(err)
 	}
-	if _, err = m.Install(config.ProtocolClaudeCLI, "npm", "install"); err == nil || !strings.Contains(err.Error(), "无法确认") {
+	fixtureFile(t, filepath.Join(dir, "codex"), "#!/bin/sh\necho 'fixture-secret'\n")
+	view, err = m.Status(false)
+	if err != nil || view.Clients[0].Missing || view.Clients[0].Problem == "" || strings.Contains(view.Clients[0].Problem, "fixture-secret") {
+		t.Fatal("invalid version was not isolated", err)
+	}
+	if _, err = m.Install(config.ProtocolCodexCLI, "npm", "install"); err == nil || !strings.Contains(err.Error(), "无法确认") {
 		t.Fatal(err)
 	}
 }
@@ -225,7 +225,6 @@ func TestCLIWindowsShimEntries(t *testing.T) {
 	fixtureFile(t, node, "")
 	for _, tc := range []struct{ name, entry string }{
 		{"npm", "npm/bin/npm-cli.js"}, {"pnpm", "corepack/dist/pnpm.js"}, {"pnpm", "pnpm/bin/pnpm.cjs"},
-		{"claude", "@anthropic-ai/claude-code/cli.js"}, {"claude", "@anthropic-ai/claude-code/bin/claude.exe"},
 		{"codex", "@openai/codex/bin/codex.js"}, {"bun", "bun/bin/bun.exe"},
 	} {
 		file := filepath.Join(bin, "node_modules", filepath.FromSlash(tc.entry))

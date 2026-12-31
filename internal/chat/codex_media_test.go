@@ -39,6 +39,71 @@ func TestCodexNativeAudioOnly(t *testing.T) {
 	f.wait("main", "audio-only")
 }
 
+func TestCodexWorkspaceAudioReplay(t *testing.T) {
+	f := newCodexFixture(t)
+	f.selectAudio()
+	clip := Attachment{Name: "sample.mp3", MimeType: "audio/mpeg", Base64Data: "YXVkaW8="}
+	f.check(f.s.Send(f.ctx, "main", "audio-save", "", []Attachment{clip}))
+	f.wait("main", "audio-save")
+	rows, err := f.db.ListMessages(f.ctx, "main")
+	f.check(err)
+	if len(rows) != 4 || len(rows[0].Attachments) != 1 || len(rows[1].ToolCalls) != 1 || rows[2].ToolName != media.ToolReadAudio {
+		t.Fatal("missing first audio read")
+	}
+	path := rows[0].Attachments[0].WorkspacePath
+	if !strings.Contains(rows[1].ToolCalls[0].Arguments, path) {
+		t.Fatal("workspace path not saved in tool arguments")
+	}
+	// 原件仍是 audio；续聊应按之前工具记录中的路径读到修改后的副本。
+	f.check(os.WriteFile(filepath.Join(f.work, path), []byte("new"), 0600))
+	f.run("main", "audio-again")
+	f.check(os.Mkdir(filepath.Join(f.work, "音乐"), 0700))
+	f.check(os.WriteFile(filepath.Join(f.work, "音乐", "clip.mp3"), []byte("disk"), 0600))
+	f.run("main", "audio-disk")
+	rows, err = f.db.ListMessages(f.ctx, "main")
+	f.check(err)
+	if len(rows) != 12 || len(rows[4].Attachments) != 0 || len(rows[8].Attachments) != 0 {
+		t.Fatal("workspace read created a new attachment or lost a tool result")
+	}
+	for _, row := range rows {
+		if strings.Contains(row.Content, "data:audio/") || strings.Contains(row.Content, clip.Base64Data) {
+			t.Fatal("stored an audio payload in chat history")
+		}
+	}
+}
+
+func TestCodexWorkspaceAudioFailures(t *testing.T) {
+	f := newCodexFixture(t)
+	f.check(os.WriteFile(filepath.Join(f.work, "clip.flac"), []byte("unsupported"), 0600))
+	f.check(os.WriteFile(filepath.Join(f.work, "empty.mp3"), nil, 0600))
+	large := filepath.Join(f.work, "large.mp3")
+	f.check(os.WriteFile(large, nil, 0600))
+	f.check(os.Truncate(large, config.MaxAudioBytes+1))
+	for _, name := range []string{"audio-missing", "audio-outside", "audio-format", "audio-empty", "audio-large"} {
+		f.run("main", name)
+	}
+}
+
+func TestCodexAudioDirectRecording(t *testing.T) {
+	creds := provider.Credentials{Protocol: config.ProtocolCodexCLI, ModelName: "test", ProviderName: "test"}
+	creds.Responses.CacheTTL, creds.Responses.Diagnostics = "12h", true
+	audio := &ControlAudio{ProviderID: "p1", ProviderName: "test", Protocol: creds.Protocol, ModelName: "test",
+		MimeType: "audio/wav", Base64Data: controlSilence(864)}
+	msg := schema.UserMessage("补充文字")
+	s, _, _, _ := newTestService(t)
+	defer s.Close()
+	in := ControlRequest{personal: &personalTurn{}, Audio: audio}
+	files, err := s.prepareControlInput(t.Context(), in, msg, &creds, store.Model{ProviderID: "p1"})
+	if err != nil || files == nil || len(files.items) != 0 || creds.Responses.CacheTTL != "" || creds.Responses.Diagnostics {
+		t.Fatal("recording should not create a file manifest or use diagnostics", err)
+	}
+	defer files.close()
+	if msg.Content != "补充文字" || len(msg.UserInputMultiContent) != 1 || msg.UserInputMultiContent[0].Audio == nil ||
+		msg.UserInputMultiContent[0].Audio.Base64Data == nil || *msg.UserInputMultiContent[0].Audio.Base64Data != audio.Base64Data {
+		t.Fatal("explicit recording should remain a direct input")
+	}
+}
+
 func TestCodexAudioOnFirstReceipt(t *testing.T) {
 	f := newCodexFixture(t)
 	f.selectAudio()
@@ -56,7 +121,7 @@ func TestCodexAudioOnFirstReceipt(t *testing.T) {
 	f.run("main", "audio-live")
 }
 
-func TestCodexIsolatedDebugNativeAudio(t *testing.T) {
+func TestCodexIsolatedDebugAudioOnDemand(t *testing.T) {
 	f := newCodexFixture(t)
 	f.selectAudio()
 	agent, err := f.s.SaveSubAgent(f.ctx, store.SubAgent{Name: "audio-debug", ProviderID: "p1", ModelID: "cap-audio", Instruction: "Listen"})
@@ -71,16 +136,17 @@ func TestCodexIsolatedDebugNativeAudio(t *testing.T) {
 	start, err := f.s.StartSubagentDebug(f.ctx, "main", req)
 	f.check(err)
 	last := waitForDebug(t, bus, start.ID, "success", "native audio")
-	if len(last.Tools) != 0 {
-		t.Fatal("native debug audio produced tool cards")
+	if len(last.Tools) != 1 || last.Tools[0].ToolName != media.ToolReadAudio || last.Tools[0].Status != "ok" || strings.Contains(last.Tools[0].Content, "YXVkaW8=") {
+		t.Fatal("debug audio must have exactly one tool card without the original audio")
 	}
 	req.Files = []Attachment{codexPicture(), codexRecording()}
 	start, err = f.s.StartSubagentDebug(f.ctx, "main", req)
 	f.check(err)
 	last = waitForDebug(t, bus, start.ID, "success", "native audio")
-	if len(last.Tools) != 1 || last.Tools[0].CallID != "debug-img" || last.Tools[0].ToolName != media.ToolReadImage ||
-		last.Tools[0].Status != "ok" || strings.Contains(last.Tools[0].Content, codexPicture().Base64Data) {
-		t.Fatal("debug did not use exactly one isolated image reader")
+	if len(last.Tools) != 2 || last.Tools[0].ToolName != media.ToolReadAudio || last.Tools[0].Status != "ok" ||
+		last.Tools[1].CallID != "debug-img" || last.Tools[1].ToolName != media.ToolReadImage ||
+		last.Tools[1].Status != "ok" || strings.Contains(last.Tools[1].Content, codexPicture().Base64Data) {
+		t.Fatal("debug did not isolate audio and image reads")
 	}
 }
 
@@ -164,8 +230,8 @@ func TestCodexUnsupportedAudioReportedByClient(t *testing.T) {
 				}
 				rows, err := f.db.ListMessages(f.ctx, "main")
 				f.check(err)
-				if len(rows) != 1 || rows[0].Error != v.Error || len(rows[0].Attachments) != 1 {
-					t.Fatal("Codex rejection must be attached to the original message")
+				if len(rows) != 3 || len(rows[0].Attachments) != 1 || rows[2].Role != "tool" || rows[2].ToolName != media.ToolReadAudio {
+					t.Fatal("Codex rejection must retain the original message and the paired read")
 				}
 				return
 			}
@@ -246,8 +312,8 @@ func TestCodexQueuedAudioAndRegeneration(t *testing.T) {
 	f.wait("main", "redone")
 	rows, err = f.db.ListMessages(f.ctx, "main")
 	f.check(err)
-	if len(rows) != 4 || rows[3].Content != "ok-redone" {
-		t.Fatal("native audio regeneration did not replace the reply")
+	if len(rows) != 6 || rows[4].ToolName != media.ToolReadAudio || rows[5].Content != "ok-redone" {
+		t.Fatal("audio regeneration did not read the original and replace the reply")
 	}
 	path, err := f.s.AttachmentPath(file.Path)
 	f.check(err)
@@ -257,7 +323,7 @@ func TestCodexQueuedAudioAndRegeneration(t *testing.T) {
 	}
 	after, err := f.db.ListMessages(f.ctx, "main")
 	f.check(err)
-	if len(after) != len(rows) || after[3].ID != rows[3].ID {
+	if len(after) != len(rows) || after[5].ID != rows[5].ID {
 		t.Fatal("failed preparation lost the old reply")
 	}
 }
@@ -274,8 +340,8 @@ func TestCodexAudioFormatsAndDebugTools(t *testing.T) {
 	}
 	creds := provider.Credentials{Protocol: config.ProtocolCodexCLI}
 	tools := modelMediaTools(creds, "text", media.Options{}, nil)
-	if len(tools) != 1 || tools[0].Name != media.ToolReadImage {
-		t.Fatal("isolated Codex debug should only supply image reading")
+	if len(tools) != 2 || tools[0].Name != media.ToolReadImage || tools[1].Name != media.ToolReadAudio {
+		t.Fatal("isolated Codex debug should supply image and audio readers")
 	}
 	msg := schema.UserMessage("draft")
 	clip := codexRecording()
@@ -314,21 +380,32 @@ func TestCodexAudioFileTypes(t *testing.T) {
 	}
 }
 
-func TestCodexAudioPartsOrderAndIsolation(t *testing.T) {
+func TestCodexAudioMetadataOrderAndIsolation(t *testing.T) {
 	f := newCodexFixture(t)
 	one := codexRecording()
+	one.MimeType = "audio/x-wav"
 	two := Attachment{Name: "other.ogg", MimeType: "audio/ogg", Base64Data: "b3RoZXI="}
 	files, err := f.s.saveAttachments([]Attachment{one, two})
 	f.check(err)
-	parts, err := f.s.codexAudioParts(f.ctx, codexMediaFor(config.ProtocolCodexCLI), files)
+	before := slices.Clone(files)
+	normalized, err := codexMediaFor(config.ProtocolCodexCLI).toolItems(files)
 	f.check(err)
-	if len(parts) != 2 || *parts[0].Audio.Base64Data != "YXVkaW8=" || *parts[1].Audio.Base64Data != two.Base64Data {
-		t.Fatal("audio input order changed")
+	if len(normalized) != 2 || normalized[0].MimeType != "audio/wav" || normalized[1].MimeType != "audio/ogg" || !slices.Equal(before, files) {
+		t.Fatal("audio input order changed or stored metadata modified")
 	}
-	parts, err = f.s.codexAudioParts(f.ctx, codexMediaFor(config.ProtocolOpenAIResponses), files)
-	f.check(err)
-	if len(parts) != 0 {
-		t.Fatal("injected recordings into another provider")
+	normalized[0].WorkspacePath = ".lathe/attachments/work.wav"
+	reader := codexToolFiles{&turnAttachments{files: f.s.files, items: normalized[:1]}}
+	if _, ok := reader.AttachmentByPath(files[0].Path); ok {
+		t.Fatal("the private storage path was accepted as a Codex audio path")
+	}
+	if item, ok := reader.AttachmentByPath(normalized[0].WorkspacePath); !ok || item.Path != files[0].Path {
+		t.Fatal("workspace path did not select the stored original")
+	}
+	if _, ok := reader.AttachmentByPath(files[0].Name); ok {
+		t.Fatal("audio must be addressed by the exact manifest path, not by file name")
+	}
+	if _, ok := reader.AttachmentByPath(files[1].Path); ok {
+		t.Fatal("reader accepted an attachment from a different turn")
 	}
 	meta, err := json.Marshal(files)
 	f.check(err)

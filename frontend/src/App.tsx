@@ -1108,7 +1108,8 @@ function AppShell() {
       {/* 主区：随视图切换 */}
       <ControlCenter active={view === 'control'} sessions={sessions} providers={providers}
         navigate={setView} selectSession={handleSelectSession} createSession={() => void handleCreate()}
-        deleteSession={handleDelete} onChanged={handleSessionChanged} />
+        deleteSession={handleDelete} onChanged={handleSessionChanged}
+        onAdminChanged={() => { handleSessionChanged(); void refreshProviders() }} />
       {view === 'control' ? null : view === 'chat' ? (
         activeSession ? (
           <ChatPanel commands={commands}

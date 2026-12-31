@@ -427,21 +427,25 @@ func (b *Browser) ReadRaw(rawPath string) (RawFile, error) {
 	if err != nil {
 		return RawFile{}, err
 	}
-	info, err := os.Stat(abs)
-	if err != nil {
-		return RawFile{}, err
-	}
-	if info.IsDir() {
-		return RawFile{}, fmt.Errorf("%s is a directory", rawPath)
-	}
-
 	rel, err := b.relOf(abs)
 	if err != nil {
 		return RawFile{}, err
 	}
+	root, err := os.OpenRoot(b.workspace.root)
+	if err != nil {
+		return RawFile{}, err
+	}
+	defer root.Close()
+	info, err := root.Stat(filepath.FromSlash(rel))
+	if err != nil {
+		return RawFile{}, err
+	}
+	if !info.Mode().IsRegular() {
+		return RawFile{}, fmt.Errorf("%s 不是普通文件", rawPath)
+	}
 	out := RawFile{Path: rel, MimeType: mimeOf(abs), Size: info.Size()}
 
-	handle, err := os.Open(abs)
+	handle, err := root.Open(filepath.FromSlash(rel))
 	if err != nil {
 		return RawFile{}, err
 	}
@@ -452,11 +456,11 @@ func (b *Browser) ReadRaw(rawPath string) (RawFile, error) {
 	if strings.HasPrefix(out.MimeType, "video/") {
 		limit = config.MaxVideoBytes
 	}
-	buf := make([]byte, limit+1)
-	n, readErr := io.ReadFull(handle, buf)
-	if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+	buf, readErr := io.ReadAll(io.LimitReader(handle, int64(limit)+1))
+	if readErr != nil {
 		return RawFile{}, readErr
 	}
+	n := len(buf)
 	if n > limit {
 		n = limit
 		out.Truncated = true

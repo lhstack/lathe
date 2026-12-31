@@ -100,14 +100,15 @@ func accountProcess(ctx context.Context, exe executable, profile CodexProfile, l
 		return nil, nil, errors.New("无法创建 Codex 授权工作目录，请检查临时目录权限")
 	}
 	opts := Options{Protocol: config.ProtocolCodexCLI, Source: config.CLIAuthOfficial, CodexProfile: profile}
-	p, _, err := codexProcess(ctx, opts, exe, dir)
+	// Login must be able to initialize before there is an account to read.
+	p, err := startCodex(ctx, opts, exe, dir, nil, 0)
 	if err != nil {
 		os.RemoveAll(dir)
 		return nil, nil, err
 	}
 	p.loginFlow = login
 	cleanup := func() { p.close(); os.RemoveAll(dir) }
-	if err := codexHandshake(ctx, p, true); err != nil {
+	if _, err := codexHandshake(ctx, p, opts.Source); err != nil {
 		cleanup()
 		return nil, nil, err
 	}

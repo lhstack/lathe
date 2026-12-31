@@ -21,7 +21,7 @@ import (
 
 type fields = map[string]any
 
-// One process, one ephemeral isolated thread. The client keeps the agent loop;
+// One process, one ephemeral thread. The client keeps the agent loop;
 // send no user text until the server has acknowledged the actual policy.
 func (t *turn) codex(o Options, exe executable, dir string, req request) error {
 	p, provider, err := codexProcess(t.ctx, o, exe, dir)
@@ -29,20 +29,33 @@ func (t *turn) codex(o Options, exe executable, dir string, req request) error {
 		return err
 	}
 	defer p.close()
-	if err := codexInit(t.ctx, p, o.Source == config.CLIAuthOfficial); err != nil {
-		return err
-	}
 	tools := make([]fields, 0, len(t.catalog.specs))
 	for _, spec := range t.catalog.specs {
 		tools = append(tools, fields{"type": "function", "name": spec.Name, "description": spec.Description, "inputSchema": spec.Input, "deferLoading": false})
 	}
-	params := fields{"cwd": dir, "model": o.Model, "modelProvider": provider, "allowProviderModelFallback": false, "approvalPolicy": "never", "sandbox": "read-only", "ephemeral": true, "isolatedDynamicTools": true, "environments": []any{}, "baseInstructions": req.system, "developerInstructions": t.catalog.instructions(""), "dynamicTools": tools}
+	params := fields{
+		"cwd": dir, "model": o.Model, "modelProvider": provider, "allowProviderModelFallback": false,
+		"approvalPolicy": "never", "sandbox": "read-only", "ephemeral": true, "environments": []any{},
+		"baseInstructions": req.system, "dynamicTools": tools, "isolatedDynamicTools": o.controlSearch == nil,
+	}
+	if o.controlSearch != nil {
+		if err := t.configureControlSearch(p, dir, params, tools); err != nil {
+			return err
+		}
+	} else {
+		params["developerInstructions"] = t.catalog.instructions("")
+	}
 	r, err := p.exchange(t.ctx, 3, "thread/start", params)
 	if err != nil {
 		return err
 	}
 	thread := r.Get("thread.id").String()
-	if thread == "" || !r.Get("isolatedDynamicTools").Bool() || r.Get("modelProvider").String() != provider || r.Get("model").String() != o.Model || r.Get("approvalPolicy").String() != "never" || r.Get("sandbox.type").String() != "readOnly" || !r.Get("instructionSources").IsArray() || len(r.Get("instructionSources").Array()) != 0 {
+	if o.controlSearch != nil {
+		if err := verifyControlSearchThread(r, dir, provider, o.Model); err != nil {
+			return err
+		}
+		t.controlSearch = o.controlSearch
+	} else if thread == "" || !r.Get("isolatedDynamicTools").Bool() || r.Get("modelProvider").String() != provider || r.Get("model").String() != o.Model || r.Get("approvalPolicy").String() != "never" || r.Get("sandbox.type").String() != "readOnly" || !r.Get("instructionSources").IsArray() || len(r.Get("instructionSources").Array()) != 0 {
 		return errIsolation
 	}
 	startArgs := fields{"threadId": thread, "input": req.codexInput}
@@ -61,30 +74,36 @@ func (t *turn) codex(o Options, exe executable, dir string, req request) error {
 }
 
 func codexProcess(ctx context.Context, o Options, exe executable, dir string) (*process, string, error) {
-	return startCodex(ctx, o, exe, dir, nil, 0)
+	p, err := startCodex(ctx, o, exe, dir, nil, 0)
+	if err != nil {
+		return nil, "", err
+	}
+	provider, err := codexInit(ctx, p, o)
+	if err != nil {
+		p.close()
+		return nil, "", err
+	}
+	return p, provider, nil
 }
 
-func startCodex(ctx context.Context, o Options, exe executable, dir string, native *CodexSession, retries int) (*process, string, error) {
-	official := o.Source == config.CLIAuthOfficial
-	env := exe.clientEnv(o.Protocol, official, dir)
+func startCodex(ctx context.Context, o Options, exe executable, dir string, native *CodexSession, retries int) (*process, error) {
+	env := exe.clientEnv(o.Source != config.CLIAuthKey, dir)
 	args := codexArgs(o)
-	if official && o.CodexProfile.home != "" {
+	if o.Source == config.CLIAuthOfficial && o.CodexProfile.home != "" {
 		if !privateProfileDir(o.CodexProfile.home) {
-			return nil, "", errProfileMissing
+			return nil, errProfileMissing
 		}
 		env = append(env, "CODEX_HOME="+o.CodexProfile.home)
 		args = append(args, "-c", `cli_auth_credentials_store="file"`)
 	}
-	provider := "openai"
 	if native != nil {
 		args = native.args(args)
 	}
-	if !official {
-		provider = "lathe"
+	if o.Source == config.CLIAuthKey {
 		// Only the variable name, never its value, is written to this private file.
 		url, err := json.Marshal(strings.TrimRight(o.BaseURL, "/"))
 		if err != nil {
-			return nil, "", errSource
+			return nil, errSource
 		}
 		cfg := `model_provider = "lathe"
 [model_providers.lathe]
@@ -98,20 +117,23 @@ request_max_retries = 0
 stream_max_retries = 0
 `
 		if native == nil {
+			if o.controlSearch != nil {
+				cfg += "supports_standalone_web_search = true\n"
+			}
 			if err := os.WriteFile(filepath.Join(dir, "config.toml"), []byte(cfg), 0600); err != nil {
-				return nil, "", fmt.Errorf("创建临时 Codex 配置失败：%w", err)
+				return nil, fmt.Errorf("创建临时 Codex 配置失败：%w", err)
 			}
 		} else {
 			// Only the rollout store survives. Never rewrite a user's config.toml.
 			if err := os.MkdirAll(native.Home, 0700); err != nil {
-				return nil, "", fmt.Errorf("创建 Codex 线程目录失败：%w", err)
+				return nil, fmt.Errorf("创建 Codex 线程目录失败：%w", err)
 			}
 			env = append(env, "CODEX_HOME="+native.Home)
 			// Responses Lite needs the provider's standalone web.run endpoint;
 			// web_search="live" alone only selects the search mode. Do not
 			// impersonate the built-in OpenAI provider or change shell networking.
 			search := ""
-			if native.searchEnabled() && (o.standaloneWebSearch == nil || *o.standaloneWebSearch) {
+			if native.searchEnabled() {
 				search = ",supports_standalone_web_search=true"
 			}
 			// Only the sampling loop can safely reconnect after a tool result.
@@ -125,11 +147,16 @@ stream_max_retries = 0
 	if err == nil {
 		p.expectedOwner = o.CodexProfile.owner
 	}
-	return p, provider, err
+	return p, err
 }
 
 func codexArgs(o Options) []string {
-	args := []string{"app-server", "--listen", "stdio://", "--disable", "hooks", "-c", "check_for_update_on_startup=false", "-c", "analytics.enabled=false", "-c", `web_search="disabled"`}
+	args := []string{"app-server", "--listen", "stdio://", "--disable", "hooks", "-c", "check_for_update_on_startup=false", "-c", "analytics.enabled=false"}
+	if o.controlSearch != nil {
+		args = controlSearchArgs(args)
+	} else {
+		args = append(args, "-c", `web_search="disabled"`)
+	}
 	// Pass the configured total only. Codex applies the model cap and reserves its own headroom.
 	if o.ContextWindow > 0 {
 		args = append(args, "-c", fmt.Sprintf("model_context_window=%d", o.ContextWindow))
@@ -138,39 +165,67 @@ func codexArgs(o Options) []string {
 		// A forced login policy can sign out users with a different login method.
 		// Inspect account/read instead. Never replace a custom model endpoint.
 		args = append(args, "-c", `model_provider="openai"`, "-c", "notify=[]", "-c", `chatgpt_base_url="https://chatgpt.com/backend-api/"`)
+	} else if o.Source == config.CLIAuthLocal {
+		args = append(args, "-c", "notify=[]")
 	}
 	return args
 }
 
-func codexInit(ctx context.Context, p *process, official bool) error {
-	if err := codexHandshake(ctx, p, official); err != nil {
-		return err
+func codexInit(ctx context.Context, p *process, o Options) (string, error) {
+	provider, err := codexHandshake(ctx, p, o.Source)
+	if err != nil {
+		return "", err
 	}
-	if !official {
-		return nil
+	if o.Source == config.CLIAuthOfficial {
+		_, err = readCodexAccount(ctx, p)
 	}
-	_, err := readCodexAccount(ctx, p)
-	return err
+	if o.Source == config.CLIAuthLocal && o.localProvider != "" && o.localProvider != provider {
+		return "", errors.New("本地 Codex 默认提供商已变更，未发送输入，请重新发起请求")
+	}
+	return provider, err
 }
 
-func codexHandshake(ctx context.Context, p *process, official bool) error {
+func codexHandshake(ctx context.Context, p *process, source string) (string, error) {
 	_, err := p.exchange(ctx, 1, "initialize", fields{"clientInfo": fields{"name": "lathe", "title": "Lathe", "version": "0.1.0"}, "capabilities": fields{"experimentalApi": true, "requestAttestation": false}})
 	if err != nil {
-		return err
+		return "", err
 	}
 	if err = p.send(fields{"method": "initialized", "params": fields{}}); err != nil {
-		return err
+		return "", err
 	}
-	if official {
-		providers, err := p.exchange(ctx, 5, "modelProvider/list", fields{})
-		if err != nil {
-			return err
-		}
+	if source == config.CLIAuthKey {
+		return "lathe", nil
+	}
+	providers, err := p.exchange(ctx, 5, "modelProvider/list", fields{})
+	if err != nil {
+		return "", err
+	}
+	switch source {
+	case config.CLIAuthOfficial:
 		if !officialCodexProvider(providers) {
-			return errors.New("Codex 当前端点不是内置 OpenAI 默认端点，请检查自定义地址或显式选择 API 配置")
+			return "", errors.New("Codex 当前端点不是内置 OpenAI 默认端点，请检查自定义地址或显式选择 API 配置")
+		}
+		return "openai", nil
+	case config.CLIAuthLocal:
+		return localCodexProvider(providers)
+	}
+	return "", errSource
+}
+
+// Trust Codex's resolved default, not the first entry or a locally parsed TOML
+// field. Retain only its ID, not the provider settings in the response frame.
+func localCodexProvider(providers gjson.Result) (string, error) {
+	id := providers.Get("defaultProviderId").Str
+	data := providers.Get("data")
+	if id == "" || strings.TrimSpace(id) != id || strings.ContainsAny(id, "\x00\r\n") || !data.IsArray() {
+		return "", errors.New("Codex 未返回有效的本地默认提供商，请检查本地配置和 CLI 版本")
+	}
+	for _, entry := range data.Array() {
+		if entry.Get("id").Str == id {
+			return strings.Clone(id), nil
 		}
 	}
-	return nil
+	return "", errors.New("Codex 的本地默认提供商不在可用列表中，请检查本地配置")
 }
 
 func officialCodexProvider(providers gjson.Result) bool {
@@ -448,7 +503,7 @@ func (t *turn) codexEvents(p *process, thread, id string) (err error) {
 				// This is a distinct, optional App Server prompt, not approval
 				// or a Lathe tool. Reject it without inventing an answer or grant.
 				if method == "item/tool/requestUserInput" && !manual && v.Get("itemId").Str != "" && v.Get("questions").IsArray() {
-					if err := p.send(fields{"id": json.RawMessage(msg.Get("id").Raw), "error": fields{"code": -32601, "message": "Native questions are disabled; use ask_user"}}); err != nil {
+					if err := p.send(fields{"id": json.RawMessage(msg.Get("id").Raw), "error": fields{"code": -32601, "message": "Native questions are disabled; use " + codexAskPath}}); err != nil {
 						return err
 					}
 					if t.native.Warning != nil {
@@ -506,8 +561,8 @@ func (t *turn) codexEvents(p *process, thread, id string) (err error) {
 			case "item/tool/call":
 				rpc := json.RawMessage(msg.Get("id").Raw)
 				call := v.Get("callId").String()
-				name := t.catalog.names[v.Get("tool").String()]
-				if (msg.Get("id").Type != gjson.Number && msg.Get("id").Type != gjson.String) || name == "" || pending[call] || v.Get("namespace").String() != "" || v.Get("threadId").String() != thread || v.Get("turnId").String() != id {
+				name := t.codexToolName(v)
+				if (msg.Get("id").Type != gjson.Number && msg.Get("id").Type != gjson.String) || name == "" || pending[call] || v.Get("threadId").String() != thread || v.Get("turnId").String() != id {
 					return errPair
 				}
 				c := &invocation{id: call, name: name, args: json.RawMessage(v.Get("arguments").Raw), answer: make(chan result, 1)}
@@ -518,7 +573,11 @@ func (t *turn) codexEvents(p *process, thread, id string) (err error) {
 				go c.waitCodex(wait, rpc, answers)
 			case "item/started", "item/completed":
 				switch v.Get("item.type").String() {
-				case "commandExecution", "fileChange", "mcpToolCall", "collabToolCall", "collabAgentToolCall", "subAgentActivity", "webSearch", "imageView", "imageGeneration":
+				case "webSearch":
+					if err := items.observeControlSearch(method, v, thread, id); err != nil {
+						return err
+					}
+				case "commandExecution", "fileChange", "mcpToolCall", "collabToolCall", "collabAgentToolCall", "subAgentActivity", "imageView", "imageGeneration":
 					return codexIsolation("临时隔离线程返回了未授权的原生工具事件")
 				}
 			case "item/agentMessage/delta", "item/reasoning/summaryTextDelta":
@@ -677,7 +736,27 @@ func (r result) codex() fields {
 	for _, img := range r.images {
 		items = append(items, fields{"type": "inputImage", "imageUrl": img.url()})
 	}
+	for _, audio := range r.audio {
+		items = append(items, fields{"type": "inputAudio", "audioUrl": audio.url()})
+	}
 	return fields{"success": !r.failed, "contentItems": items}
+}
+
+// Accept only the exact namespace registered for the active thread.
+func (t *turn) codexToolName(params gjson.Result) string {
+	wire := params.Get("tool").Str
+	namespace := ""
+	if t.controlSearch != nil {
+		namespace = controlNamespace
+	} else if t.native != nil && wire == codexAskTool {
+		namespace = codexAskNamespace
+	} else if t.native != nil && wire == codexAudioTool {
+		namespace = codexMediaNamespace
+	}
+	if params.Get("namespace").String() != namespace {
+		return ""
+	}
+	return t.catalog.names[wire]
 }
 
 func (c catalog) instructions(prefix string) string {

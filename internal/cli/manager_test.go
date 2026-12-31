@@ -30,8 +30,8 @@ func TestCLIDailyCheckAndManualInstall(t *testing.T) {
 			versions[config.ProtocolCodexCLI] = "0.10.0"
 			return nil
 		}
-		if manager == "pnpm" && slices.Equal(args, []string{"add", "-g", "@anthropic-ai/claude-code@latest"}) {
-			versions[config.ProtocolClaudeCLI] = "0.10.0"
+		if manager == "pnpm" && slices.Equal(args, []string{"add", "-g", "@openai/codex@latest"}) {
+			versions[config.ProtocolCodexCLI] = "0.10.0"
 			return nil
 		}
 		return errors.New("unexpected installer")
@@ -45,10 +45,10 @@ func TestCLIDailyCheckAndManualInstall(t *testing.T) {
 		t.Fatal("missing restart cache")
 	}
 	list, err := m.Status(false)
-	if err != nil || !list.Clients[0].Update || !list.Clients[1].Missing || checks.Load() != 5 || installs != 0 {
+	if err != nil || len(list.Clients) != 1 || list.Clients[0].Protocol != config.ProtocolCodexCLI || !list.Clients[0].Update || checks.Load() != 4 || installs != 0 {
 		t.Fatal(list, err)
 	}
-	for _, bad := range [][3]string{{"other", "npm", "install"}, {config.ProtocolCodexCLI, "sh", "update"}, {config.ProtocolCodexCLI, "npm", "uninstall"}, {config.ProtocolClaudeCLI, "pnpm", "update"}, {config.ProtocolCodexCLI, "npm", "install"}} {
+	for _, bad := range [][3]string{{"other", "npm", "install"}, {config.ProtocolCodexCLI, "sh", "update"}, {config.ProtocolCodexCLI, "npm", "uninstall"}, {"claude-cli", "pnpm", "update"}, {"claude-cli", "pnpm", "install"}, {config.ProtocolCodexCLI, "npm", "install"}} {
 		if _, err := m.Install(bad[0], bad[1], bad[2]); err == nil {
 			t.Error("accepted", bad)
 		}
@@ -59,10 +59,11 @@ func TestCLIDailyCheckAndManualInstall(t *testing.T) {
 	if list, err = m.Install(config.ProtocolCodexCLI, "npm", "update"); err != nil || list.Clients[0].Update || list.Clients[0].Installed != "0.10.0" {
 		t.Fatal(list, err)
 	}
-	if list, err = m.Install(config.ProtocolClaudeCLI, "pnpm", "install"); err != nil || list.Clients[1].Installed != "0.10.0" || installs != 2 {
+	delete(versions, config.ProtocolCodexCLI)
+	if list, err = m.Install(config.ProtocolCodexCLI, "pnpm", "install"); err != nil || list.Clients[0].Installed != "0.10.0" || installs != 2 {
 		t.Fatal(list, err)
 	}
-	if args, err := installArgs(config.ProtocolClaudeCLI, "bun", "install"); err != nil || !slices.Equal(args, []string{"add", "-g", "@anthropic-ai/claude-code@latest"}) {
+	if args, err := installArgs(config.ProtocolCodexCLI, "bun", "install"); err != nil || !slices.Equal(args, []string{"add", "-g", "@openai/codex@latest"}) {
 		t.Fatal(args, err)
 	}
 	if !hasUpdate("1.0.0-beta.1", "1.0.0") || hasUpdate("1.10.0", "1.9.0") || hasUpdate("1.10.0+build", "1.10.0") || hasUpdate("fault", "2.0.0") {

@@ -20,13 +20,14 @@ import (
 
 // 只向发起窗口交付展示字段，不转发供应商对象、会话事件或媒体数据。
 type ControlProgress struct {
-	Revision  int                   `json:"revision"`
-	Reasoning string                `json:"reasoning,omitempty"`
-	Text      string                `json:"text,omitempty"`
-	Searches  []events.SearchRecord `json:"searches,omitempty"`
-	Tools     []ControlTool         `json:"tools,omitempty"`
-	Ask       *events.Ask           `json:"ask,omitempty"`
-	Limited   bool                  `json:"limited,omitempty"`
+	Revision      int                   `json:"revision"`
+	Reasoning     string                `json:"reasoning,omitempty"`
+	Text          string                `json:"text,omitempty"`
+	Searches      []events.SearchRecord `json:"searches,omitempty"`
+	Tools         []ControlTool         `json:"tools,omitempty"`
+	Ask           *events.Ask           `json:"ask,omitempty"`
+	ProviderInput *ControlProviderInput `json:"providerInput,omitempty"`
+	Limited       bool                  `json:"limited,omitempty"`
 }
 
 type ControlTool struct {
@@ -44,12 +45,14 @@ type ControlTool struct {
 type controlProgress struct {
 	mu                            sync.Mutex
 	closed, live                  bool
+	personal                      bool
 	view                          ControlProgress
 	text, reasoning               strings.Builder
 	previewText, previewReasoning int
 	mediaPrefixes                 []string
 	asker                         *asker
 	stop                          context.CancelCauseFunc
+	providerKey                   chan string
 }
 
 // ControlProgress 没有列举入口；尚未注册、结束和无变动均返回空。
@@ -92,7 +95,7 @@ func (s *Service) startControlProgress(in ControlRequest, files *controlFiles) (
 }
 
 func newControlProgress(in ControlRequest, files *controlFiles) *controlProgress {
-	p := &controlProgress{live: in.ProgressID != ""}
+	p := &controlProgress{live: in.ProgressID != "", personal: in.Personal}
 	if p.live {
 		p.asker = newAsker(p)
 	}
@@ -100,6 +103,7 @@ func newControlProgress(in ControlRequest, files *controlFiles) *controlProgress
 		p.protectMedia(in.Audio.Base64Data)
 	}
 	if files != nil {
+		files.progress = p
 		for _, data := range files.media {
 			p.protectMedia(data)
 		}
@@ -308,7 +312,7 @@ func (p *controlProgress) commitStep(out *schema.Message) {
 
 func (t *controlDispatch) requestControl(ctx context.Context, cm model.ToolCallingChatModel, input []*schema.Message, tools []*schema.ToolInfo) (*schema.Message, error) {
 	// 未订阅过程的同步调用保留原契约；绝不在流式失败后重发请求。
-	if t.bash != nil && !t.timed {
+	if (t.bash != nil || t.personal != nil) && !t.timed {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, 2*time.Minute)
 		defer cancel()

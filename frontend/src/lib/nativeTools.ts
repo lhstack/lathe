@@ -6,6 +6,12 @@ export function modelTools(model?: ProviderModel): NativeTool[] {
   return model ? model.supportedNativeTools ?? ['web_search'] : []
 }
 
+// 输入框只提供协议、远端模型支持且已在模型上声明的工具。
+export function availableNativeTools(model?: ProviderModel): NativeTool[] {
+  const declared = model?.capabilities?.split(',') ?? []
+  return modelTools(model).filter(tool => declared.includes(tool))
+}
+
 export function supportedCapabilities(values: string[], supported: NativeTool[]) {
   return values.filter(item => item !== 'web_search' && item !== 'read_url' || supported.includes(item))
 }

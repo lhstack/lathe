@@ -17,7 +17,6 @@ const OPTIONS = ['image', 'video', 'audio'] as const
 
 export default function CapabilityPicker({ value, tools, onChange, protocol }: Props) {
   const codex = protocol === 'codex-cli'
-  const claude = protocol === 'claude-cli'
   if (codex && tools.length === 0) return null
   const toggle = (name: string, checked: boolean) => {
     if (checked) {
@@ -43,8 +42,7 @@ export default function CapabilityPicker({ value, tools, onChange, protocol }: P
     <Space direction="vertical" size={4} style={{ width: '100%' }}>
       {!codex && <Typography.Text style={{ fontSize: 12.5 }}>输入模态</Typography.Text>}
       {!codex && <Checkbox checked disabled>{CAPABILITY_LABELS.text}</Checkbox>}
-      {!codex && OPTIONS.filter(name => !claude || name === 'image').map(option)}
-      {claude && <Typography.Text type="secondary">仅为支持的模型勾选图片。普通会话中客户端可能重复发送媒体；主控不接收私密附件或录音。</Typography.Text>}
+      {!codex && OPTIONS.map(option)}
       {tools.length > 0 && <Typography.Text style={{ fontSize: 12.5 }}>供应商原生工具</Typography.Text>}
       {tools.map(option)}
     </Space>

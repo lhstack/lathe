@@ -24,8 +24,6 @@ func program(protocol string) string {
 	switch protocol {
 	case config.ProtocolCodexCLI:
 		return "codex"
-	case config.ProtocolClaudeCLI:
-		return "claude"
 	}
 	return ""
 }
@@ -38,7 +36,7 @@ type executable struct {
 // Windows npm shims are batch scripts. Use the published entry point directly;
 // neither prompts, tool names nor user input may be interpreted by cmd.exe.
 func (e commandEnv) locate(name string) (executable, error) {
-	if e.managedBin != "" && (name == "codex" || name == "claude") {
+	if e.managedBin != "" && name == "codex" {
 		if managed, err := (commandEnv{path: e.managedBin}).lookup(name); err == nil {
 			if runtime.GOOS == "windows" && !strings.EqualFold(filepath.Ext(managed), ".exe") {
 				return e.windowsEntry(name, managed)
@@ -61,13 +59,13 @@ func (e commandEnv) locate(name string) (executable, error) {
 func (e commandEnv) windowsEntry(name, path string) (executable, error) {
 	dir := filepath.Dir(path)
 	entries := map[string][]string{
-		"codex":  {"@openai/codex/bin/codex.js"},
-		"claude": {"@anthropic-ai/claude-code/bin/claude.exe", "@anthropic-ai/claude-code/cli.js"},
-		"npm":    {"npm/bin/npm-cli.js"},
-		"pnpm":   {"pnpm/bin/pnpm.cjs", "corepack/dist/pnpm.js"},
-		"bun":    {"bun/bin/bun.exe"},
+		"codex": {"@openai/codex/bin/codex.js"},
+
+		"npm":  {"npm/bin/npm-cli.js"},
+		"pnpm": {"pnpm/bin/pnpm.cjs", "corepack/dist/pnpm.js"},
+		"bun":  {"bun/bin/bun.exe"},
 	}
-	if dir == e.managedBin && (name == "codex" || name == "claude") {
+	if dir == e.managedBin && name == "codex" {
 		// pnpm places its published package under global/<layout>/node_modules.
 		// Never execute the cmd shim or guess between multiple global layouts.
 		layouts, err := os.ReadDir(filepath.Join(dir, "global"))
@@ -133,29 +131,14 @@ func baseEnv() []string {
 	return env
 }
 
-func (x executable) clientEnv(protocol string, official bool, dir string) []string {
-	env := append(baseEnv(), "NO_COLOR=1", "NO_PROXY=127.0.0.1,localhost", "DISABLE_AUTOUPDATER=1", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1", "CLAUDE_CODE_DISABLE_AUTO_MEMORY=1", "ENABLE_TOOL_SEARCH=false")
-	if !official {
+func (x executable) clientEnv(useProfile bool, dir string) []string {
+	env := append(baseEnv(), "NO_COLOR=1", "NO_PROXY=127.0.0.1,localhost", "DISABLE_AUTOUPDATER=1")
+	if !useProfile {
 		// Keep static-key clients and version probes away from user profiles.
 		env = append(env, "HOME="+dir, "USERPROFILE="+dir, "APPDATA="+dir, "LOCALAPPDATA="+dir,
-			"XDG_CONFIG_HOME="+dir, "CODEX_HOME="+dir, "CLAUDE_CONFIG_DIR="+filepath.Join(dir, "config"))
-	}
-	if official {
-		key := "CODEX_HOME"
-		if protocol == config.ProtocolClaudeCLI {
-			key = "CLAUDE_CONFIG_DIR"
-		}
-		if v := x.env.profiles[key]; filepath.IsAbs(v) {
-			env = append(env, key+"="+v)
-		}
-	}
-	if runtime.GOOS == "windows" && protocol == config.ProtocolClaudeCLI {
-		if git, err := x.env.lookup("git.exe"); err == nil {
-			bash := filepath.Join(filepath.Dir(filepath.Dir(git)), "bin", "bash.exe")
-			if st, err := os.Stat(bash); err == nil && st.Mode().IsRegular() {
-				env = append(env, "CLAUDE_CODE_GIT_BASH_PATH="+bash)
-			}
-		}
+			"XDG_CONFIG_HOME="+dir, "CODEX_HOME="+dir)
+	} else if home := x.env.profiles["CODEX_HOME"]; filepath.IsAbs(home) {
+		env = append(env, "CODEX_HOME="+home)
 	}
 	return env
 }

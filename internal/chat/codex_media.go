@@ -2,17 +2,15 @@ package chat
 
 import (
 	"context"
-	"encoding/base64"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
+	"slices"
 	"strings"
-
-	"github.com/cloudwego/eino/schema"
 
 	"lathe/internal/attachments"
 	"lathe/internal/config"
-	"lathe/internal/media"
 	"lathe/internal/store"
 )
 
@@ -58,20 +56,46 @@ func (p codexMediaPolicy) validate(items []store.Attachment) error {
 		return nil
 	}
 	for _, item := range items {
-		mime := codexAttachmentMIME(item)
-		switch attachments.KindOf(mime) {
-		case config.CapabilityVideo:
-			return fmt.Errorf("Codex CLI 不支持视频输入，请移除「%s」或切换模型", item.Name)
-		case config.CapabilityAudio:
-			if _, err := codexAudioMIME(mime); err != nil {
-				return fmt.Errorf("附件「%s」：%w", item.Name, err)
-			}
-			if item.Bytes > config.MaxAudioBytes {
-				return fmt.Errorf("音频「%s」超过单文件 %d MiB 上限", item.Name, config.MaxAudioBytes>>20)
-			}
+		if _, err := codexToolMIME(item); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+// 只规范工具视图的 MIME，不改写持久化元数据或提前读取音频。
+func (p codexMediaPolicy) toolItems(items []store.Attachment) ([]store.Attachment, error) {
+	if !p.native {
+		return items, nil
+	}
+	out := slices.Clone(items)
+	for i, item := range items {
+		mime, err := codexToolMIME(item)
+		if err != nil {
+			return nil, err
+		}
+		out[i].MimeType = mime
+	}
+	return out, nil
+}
+
+func codexToolMIME(item store.Attachment) (string, error) {
+	mime := codexAttachmentMIME(item)
+	switch attachments.KindOf(mime) {
+	case config.CapabilityVideo:
+		return "", fmt.Errorf("Codex CLI 不支持视频输入，请移除「%s」或切换模型", item.Name)
+	case config.CapabilityAudio:
+		normalized, err := codexAudioMIME(mime)
+		if err != nil {
+			return "", fmt.Errorf("附件「%s」：%w", item.Name, err)
+		}
+		if item.Bytes > config.MaxAudioBytes {
+			return "", fmt.Errorf("音频「%s」超过单文件 %d MiB 上限", item.Name, config.MaxAudioBytes>>20)
+		}
+		return normalized, nil
+	default:
+		return mime, nil
+	}
 }
 
 // 不同系统的 MIME 数据库并不一致。显式 audio/webm 等音频声明优先于扩展名。
@@ -96,6 +120,11 @@ func codexAttachmentMIME(item store.Attachment) string {
 	return item.MimeType
 }
 
+func validateCodexAudio(mime string) error {
+	_, err := codexAudioMIME(mime)
+	return err
+}
+
 func codexAudioMIME(mime string) (string, error) {
 	switch mime {
 	case "audio/wav", "audio/wave", "audio/x-wav", "audio/vnd.wave":
@@ -111,40 +140,53 @@ func codexAudioMIME(mime string) (string, error) {
 	}
 }
 
-// 只在新输入、明确重做和本轮引导进入请求前调用。历史回放不读附件，
-// 也不信任用户或工具可以改写的工作区副本。
-func (s *Service) codexAudioParts(ctx context.Context, policy codexMediaPolicy, items []store.Attachment) ([]schema.MessageInputPart, error) {
-	if !policy.native {
-		return nil, nil
+// 重做删除原回复前仍须确认原件可用。这里只查路径和状态，不加载内容。
+func (s *Service) checkCodexAudioReplay(items []store.Attachment) error {
+	files, err := codexMediaFor(config.ProtocolCodexCLI).toolItems(items)
+	if err != nil {
+		return err
 	}
-	if err := policy.validate(items); err != nil {
-		return nil, err
-	}
-	var parts []schema.MessageInputPart
-	for _, item := range items {
-		mime := codexAttachmentMIME(item)
-		if attachments.KindOf(mime) != config.CapabilityAudio {
+	for _, item := range files {
+		if attachments.KindOf(item.MimeType) != config.CapabilityAudio {
 			continue
 		}
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		mime, err := codexAudioMIME(mime)
+		path, err := s.files.AbsolutePath(item.Path)
 		if err != nil {
-			return nil, err
+			return fmt.Errorf("读取音频附件「%s」失败：%w", item.Name, err)
 		}
-		data, err := s.files.Read(item)
+		info, err := os.Lstat(path)
 		if err != nil {
-			return nil, fmt.Errorf("读取音频附件「%s」失败：%w", item.Name, err)
+			return fmt.Errorf("检查音频附件「%s」失败：%w", item.Name, err)
 		}
-		if len(data) == 0 || int64(len(data)) != item.Bytes {
-			return nil, fmt.Errorf("音频附件「%s」为空或已变化，请重新发送", item.Name)
+		if !info.Mode().IsRegular() || item.Bytes <= 0 || info.Size() != item.Bytes {
+			return fmt.Errorf("音频附件「%s」为空或已变化，请重新发送", item.Name)
 		}
-		part, err := media.DirectInput(media.KindAudio, mime, base64.StdEncoding.EncodeToString(data))
-		if err != nil {
-			return nil, err
-		}
-		parts = append(parts, part)
 	}
-	return parts, nil
+	return nil
+}
+
+// codexToolFiles 只负责匹配本轮原件。普通会话的工作区寻址由媒体工具独立处理。
+type codexToolFiles struct{ *turnAttachments }
+
+func (f codexToolFiles) AttachmentByPath(path string) (store.Attachment, bool) {
+	item, ok := f.turnAttachments.AttachmentByPath(path)
+	// 只用精确的音频附件路径选中原件，不让同名附件遮住工作区文件。
+	if !ok || attachments.KindOf(item.MimeType) == config.CapabilityAudio && (item.WorkspacePath == "" || path != item.WorkspacePath) {
+		return store.Attachment{}, false
+	}
+	return item, true
+}
+
+func (f codexToolFiles) ReadAttachmentBytes(item store.Attachment) ([]byte, error) {
+	if _, err := f.files.AbsolutePath(item.Path); err != nil {
+		return nil, fmt.Errorf("附件「%s」不可用：%w", item.Name, err)
+	}
+	data, err := f.files.Read(item)
+	if err != nil {
+		return nil, fmt.Errorf("读取附件「%s」失败：%w", item.Name, err)
+	}
+	if len(data) == 0 || int64(len(data)) != item.Bytes {
+		return nil, fmt.Errorf("附件「%s」为空或已变化，请重新发送", item.Name)
+	}
+	return data, nil
 }

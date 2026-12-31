@@ -126,7 +126,7 @@ export interface AttachmentInput {
   base64Data: string
 }
 
-export type CLIProtocol = 'codex-cli' | 'claude-cli'
+export type CLIProtocol = 'codex-cli'
 export type CLIManager = 'npm' | 'pnpm' | 'bun'
 export type CLIAction = 'install' | 'update'
 interface CLIVersion {
@@ -496,7 +496,16 @@ export interface ControlAudioTarget {
   protocol: string
   baseURL: string
 }
+export interface ControlMemory {
+  id: string; kind: 'preference' | 'fact' | 'procedure' | 'episode'; scope: string
+  topic: string; content: string; pinned: boolean; source: number; updated: number
+}
+export interface ControlRecord {
+  seq: number; id: string; question: string; answer: string; status: string; created: number
+  receipts?: { name: string; target: string; status: string; summary: string; callId: string }[]
+}
 export interface ControlRequest {
+  personal?: boolean
   modelId: string
   reasoning?: string
   runId?: string
@@ -510,6 +519,7 @@ export interface ControlRequest {
 export interface ControlBashGrant { id: string; workDir: string; shell: string }
 export interface ControlReference { ref: string; sessionId: string; task?: ControlTask }
 export interface ControlProgress {
+  providerInput?: { requestId: string; name: string; protocol: string; baseURL: string }
   revision: number
   text?: string
   reasoning?: string
@@ -519,6 +529,8 @@ export interface ControlProgress {
   limited?: boolean
 }
 export interface ControlReply {
+  receipts?: ControlRecord['receipts']
+  warnings?: string[]
   progress?: ControlProgress
   failure?: string
   stopped?: boolean
@@ -1041,6 +1053,12 @@ declare global {
           PolishControlDraft(request: PolishRequest): Promise<string[]>
           ControlProgress(id: string, after: number): Promise<ControlProgress | null>
           ResolveControlAsk(progressId: string, requestId: string, answer: string): Promise<void>
+          SubmitControlProviderKey(progressId: string, requestId: string, key: string): Promise<void>
+          ControlMemorySource(id: string): Promise<string>
+          ControlHistory(before: number): Promise<ControlRecord[]>
+          NewControlThread(): Promise<void>
+          ControlMemories(): Promise<ControlMemory[]>
+          ChangeControlMemory(item: ControlMemory, forget: boolean): Promise<ControlMemory>
           ControlChat(request: ControlRequest): Promise<ControlReply>
           StopControlReasoning(runId: string): Promise<void>
           EnableControlBash(modelId: string): Promise<ControlBashGrant>
@@ -1458,6 +1476,12 @@ export const backend = {
   polishControlDraft: (request: PolishRequest) => app().PolishControlDraft(request),
   controlProgress: (id: string, after: number) => app().ControlProgress(id, after),
   resolveControlAsk: (progressId: string, requestId: string, answer: string) => app().ResolveControlAsk(progressId, requestId, answer),
+  submitControlProviderKey: (progressId: string, requestId: string, key: string) => app().SubmitControlProviderKey(progressId, requestId, key),
+  controlMemorySource: (id: string) => app().ControlMemorySource(id),
+  controlHistory: (before = 0) => app().ControlHistory(before),
+  newControlThread: () => app().NewControlThread(),
+  controlMemories: () => app().ControlMemories(),
+  changeControlMemory: (item: ControlMemory, forget: boolean) => app().ChangeControlMemory(item, forget),
   controlChat: (request: ControlRequest) => app().ControlChat(request),
   stopControlReasoning: (runId: string) => app().StopControlReasoning(runId),
   enableControlBash: (modelId: string) => app().EnableControlBash(modelId),

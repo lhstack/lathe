@@ -157,18 +157,21 @@ func testControlBashStop(t *testing.T, cause string) {
 func TestControlFilesScope(t *testing.T) {
 	var calls atomic.Int32
 	const secret = "fixture ordinary text"
+	var filePath atomic.Value
 	s, session, _ := contextGateway(t, config.ProtocolOpenAIChat, 64000, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		data, _ := io.ReadAll(r.Body)
 		req := gjson.ParseBytes(data)
 		if calls.Add(1) == 1 {
-			if strings.Contains(string(data), secret) || req.Get("tools.12.function.name").String() != "read" || strings.Contains(string(data), "read_attachment") || !strings.Contains(req.Get("messages.1.content").String(), "attachments/1/test.txt") {
+			if strings.Contains(string(data), secret) || req.Get("tools.12.function.name").String() != "read" || strings.Contains(string(data), "read_attachment") {
 				t.Error("unexpected initial file data")
 			}
-			writeControlCall(w, "read", `{"path":"attachments/1/test.txt","offset":2,"limit":1}`)
+			path := controlTestPath(t, req.Get("messages.1.content").Raw, "test.txt")
+			filePath.Store(path)
+			writeControlCall(w, "read", fmt.Sprintf(`{"path":%q,"offset":2,"limit":1}`, path))
 			return
 		}
-		if output := req.Get("messages.3.content").String(); !strings.Contains(output, "2:"+secret) || !strings.HasPrefix(output, "[attachments/1/test.txt#") || strings.Contains(output, "not-selected") {
+		if output := req.Get("messages.3.content").String(); !strings.Contains(output, "2:"+secret) || !strings.HasPrefix(output, "["+filePath.Load().(string)+"#") || strings.Contains(output, "not-selected") {
 			t.Error("missing selected content")
 		}
 		io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"read"},"finish_reason":"stop"}]}`)
@@ -182,7 +185,7 @@ func TestControlFilesScope(t *testing.T) {
 		t.Fatal("project history changed", err)
 	}
 	turn := controlDispatch{service: s}
-	if _, err := turn.dispatch(t.Context(), []schema.ToolCall{menuTool("other", "read", `{"path":"attachments/1/test.txt"}`)}); err == nil {
+	if _, err := turn.dispatch(t.Context(), []schema.ToolCall{menuTool("other", "read", controlTestArgs(filePath.Load().(string)))}); err == nil {
 		t.Fatal("previous file accessible")
 	}
 	for _, file := range []Attachment{{Name: "../x", Base64Data: "dGVzdA=="}, {Name: "x.pdf", MimeType: "application/pdf", Base64Data: "dGVzdA=="}, {Name: "x.png", MimeType: "image/png", Base64Data: "dGVzdA=="}} {
@@ -309,6 +312,7 @@ func TestControlBashRepeatAndInvalidFollowup(t *testing.T) {
 }
 
 func TestControlMediaAttachmentNotReplayed(t *testing.T) {
+	var audioArgs atomic.Value
 	var calls atomic.Int32
 	wav := controlSilence(3244)
 	s, in := controlAudioGateway(t, config.ProtocolOpenAIChat, func(w http.ResponseWriter, r *http.Request) {
@@ -316,27 +320,31 @@ func TestControlMediaAttachmentNotReplayed(t *testing.T) {
 		data, _ := io.ReadAll(r.Body)
 		switch calls.Add(1) {
 		case 1:
-			if strings.Count(string(data), wav) != 1 || !strings.Contains(string(data), "input_audio") || !strings.Contains(string(data), "attachments/1/sample.wav") {
-				t.Error("first request must contain the audio read once")
+			if strings.Contains(string(data), wav) || strings.Contains(string(data), "input_audio") ||
+				!gjson.GetBytes(data, `tools.#(function.name=="read_audio")`).Exists() {
+				t.Error("first request must contain metadata and the audio reader only")
 			}
-			writeControlCall(w, "read_audio", `{"path":"attachments/1/sample.wav"}`)
+			args := controlTestArgs(controlTestPath(t, string(data), "recording.wav"))
+			audioArgs.Store(args)
+			writeControlCall(w, "read_audio", args)
 			return
 		case 2:
-			if strings.Contains(string(data), wav) || strings.Contains(string(data), "input_audio") || !strings.Contains(string(data), "不重复发送") {
-				t.Error("repeated read_audio must not resend the WAV")
+			if strings.Count(string(data), wav) != 1 || !strings.Contains(string(data), "input_audio") || !strings.Contains(string(data), "已读取") {
+				t.Error("missing requested audio or wrong number of copies")
 			}
-			io.WriteString(w, `{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"two","type":"function","function":{"name":"control","arguments":"{\"command\":\"help\"}"}}]},"finish_reason":"tool_calls"}]}`)
+			fmt.Fprintf(w, `{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"two","type":"function","function":{"name":"read_audio","arguments":%q}}]},"finish_reason":"tool_calls"}]}`, audioArgs.Load().(string))
 			return
 		}
-		if strings.Contains(string(data), wav) || strings.Contains(string(data), "input_audio") {
+		if strings.Contains(string(data), wav) || strings.Contains(string(data), "input_audio") || !strings.Contains(string(data), "不重复发送") {
 			t.Error("replayed media on followup")
 		}
 		io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`)
 	})
 	in.Audio = nil
-	in.Files = []Attachment{{Name: "sample.wav", MimeType: "audio/wav", Base64Data: "data:audio/wav;base64," + wav}}
+	in.Personal = true
+	in.Files = []Attachment{{Name: "recording.wav", MimeType: "audio/wav", Base64Data: "data:audio/wav;base64," + wav}}
 	reply, err := s.ControlChat(t.Context(), in)
-	if err != nil || reply.Text != "ok" || calls.Load() != 3 || reply.Progress == nil || len(reply.Progress.Tools) != 3 || reply.Progress.Tools[0].Name != "read_audio" || reply.Progress.Tools[1].Status != "error" {
+	if err != nil || reply.Text != "ok" || calls.Load() != 3 || reply.Progress == nil || len(reply.Progress.Tools) != 2 || reply.Progress.Tools[0].Name != "read_audio" || reply.Progress.Tools[0].Status != "ok" || reply.Progress.Tools[1].Status != "error" {
 		t.Fatal(reply, err)
 	}
 }

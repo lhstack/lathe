@@ -3,6 +3,7 @@ package chat
 import (
 	"encoding/base64"
 	"encoding/binary"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -140,6 +141,78 @@ func TestControlAudioProtocols(t *testing.T) {
 				if data, err := os.ReadFile(file); err != nil || strings.Contains(string(data), wav) {
 					t.Fatal("unexpected recording in log or read failure", err)
 				}
+			}
+		})
+	}
+}
+
+func TestControlAudioAttachmentOnDemand(t *testing.T) {
+	for _, protocol := range []string{config.ProtocolOpenAIResponses, config.ProtocolGemini} {
+		t.Run(protocol, func(t *testing.T) {
+			var calls atomic.Int32
+			first, second := controlSilence(864), controlSilence(3244)
+			s, in := controlAudioGateway(t, protocol, func(w http.ResponseWriter, r *http.Request) {
+				raw, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				req := gjson.ParseBytes(raw)
+				if strings.Contains(req.Raw, first) {
+					t.Error("sent an unrequested attachment")
+				}
+				w.Header().Set("Content-Type", "application/json")
+				isGemini := protocol == config.ProtocolGemini
+				if !isGemini && (req.Get("store").Raw != "false" || strings.Contains(req.Raw, "prompt_cache")) {
+					t.Error("unexpected storage or cache setting")
+				}
+				switch calls.Add(1) {
+				case 1:
+					tools := req.Get("tools")
+					if isGemini {
+						tools = tools.Get("#(functionDeclarations).functionDeclarations")
+					}
+					if !tools.Get(`#(name=="read_audio")`).Exists() || tools.Get(`#(name=="read_img")`).Exists() ||
+						controlTestPath(t, req.Raw, "skip.wav") == "" ||
+						strings.Contains(req.Raw, second) || strings.Contains(req.Raw, "inlineData") || strings.Contains(req.Raw, "input_audio") {
+						t.Error("expected a metadata-only request and the matching reader")
+					}
+					args := controlTestArgs(controlTestPath(t, req.Raw, "listen.wav"))
+					if isGemini {
+						fmt.Fprintf(w, `{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"read_audio","args":%s}}]},"finishReason":"STOP"}]}`, args)
+					} else {
+						fmt.Fprintf(w, `{"id":"resp_1","status":"completed","output":[{"type":"function_call","call_id":"audio_1","name":"read_audio","arguments":%q}]}`, args)
+					}
+				case 2:
+					if strings.Count(req.Raw, second) != 1 {
+						t.Error("expected one copy of the selected attachment")
+					}
+					if isGemini {
+						if !strings.Contains(req.Raw, "functionResponse") || !strings.Contains(req.Raw, "inlineData") || !strings.Contains(req.Raw, "audio/wav") {
+							t.Error("missing Gemini audio tool response")
+						}
+						io.WriteString(w, `{"candidates":[{"content":{"role":"model","parts":[{"text":"heard"}]},"finishReason":"STOP"}]}`)
+					} else {
+						output := req.Get(`input.#(call_id=="audio_1")#`).Array()
+						if len(output) != 2 || output[1].Get("type").String() != "function_call_output" ||
+							output[1].Get(`output.#(type=="input_audio").audio_url`).String() != "data:audio/wav;base64,"+second {
+							t.Error("missing Responses audio tool output")
+						}
+						io.WriteString(w, `{"id":"resp_2","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"heard"}]}]}`)
+					}
+				default:
+					t.Error("unexpected retry or follow-up")
+					w.WriteHeader(http.StatusBadRequest)
+				}
+			})
+			in.Audio, in.Personal = nil, true
+			in.Files = []Attachment{
+				{Name: "skip.wav", MimeType: "audio/wav", Base64Data: first},
+				{Name: "listen.wav", MimeType: "audio/wav", Base64Data: second},
+			}
+			reply, err := s.ControlChat(t.Context(), in)
+			if err != nil || calls.Load() != 2 || reply.Text != "heard" || len(reply.Receipts) != 1 || reply.Receipts[0].Name != "read_audio" {
+				t.Fatalf("unexpected reply: requests=%d receipts=%d err=%v", calls.Load(), len(reply.Receipts), err)
 			}
 		})
 	}

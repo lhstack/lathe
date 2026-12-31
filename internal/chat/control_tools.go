@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	"github.com/cloudwego/eino/schema"
+	"github.com/eino-contrib/jsonschema"
 
 	"lathe/internal/agent"
 	"lathe/internal/config"
@@ -14,9 +15,12 @@ import (
 	"lathe/internal/tools"
 )
 
-// 读取和执行仍由本轮附件、模型能力和窗口授权决定。CLI 主控不开放私密媒体。
+// 个人主控使用共享文件路径；临时窗口只开放当次上传的文件。
 func (t *controlDispatch) setupTools(ctx context.Context, creds provider.Credentials, capabilities string) ([]*schema.ToolInfo, error) {
-	infos := controlTools()
+	var infos []*schema.ToolInfo
+	if t.personal == nil {
+		infos = controlTools()
+	}
 	if t.timed {
 		infos = append(infos, controlClockTools()...)
 	}
@@ -28,10 +32,12 @@ func (t *controlDispatch) setupTools(ctx context.Context, creds provider.Credent
 			current = t.progress.startTool(e.Name, e.Arguments)
 		},
 		OnToolEnd: func(_ context.Context, e agent.ToolCallEvent) {
-			if t.markFailed != nil && (e.Denied || e.Cancelled || e.Failed) {
+			mediaRead := e.Name == media.ToolReadImage || e.Name == media.ToolReadAudio || e.Name == media.ToolReadVideo
+			failed := e.Denied || e.Cancelled || e.Failed || mediaRead && (t.files == nil || len(t.files.loader.Peek(e.CallID)) == 0)
+			if t.markFailed != nil && failed {
 				t.markFailed(e.CallID)
 			}
-			if e.Denied || (e.Name == media.ToolReadAudio && (t.files == nil || len(t.files.loader.Peek(e.CallID)) == 0)) {
+			if failed {
 				current.Status = "error"
 			}
 			t.progress.endTool(current, e.Output, e.Duration, e.Err, e.Stopped)
@@ -41,11 +47,30 @@ func (t *controlDispatch) setupTools(ctx context.Context, creds provider.Credent
 	if files == nil {
 		files = &controlFiles{loader: media.NewLoader()}
 	}
-	opts.Tools = append(opts.Tools, tools.ReadFiles(files.text))
+	text := tools.ReadFiles(files.readText)
+	if files.shared {
+		text.Description = "按路径读取主控共享目录中的 UTF-8 文本，支持 offset、limit 分页。"
+		text.Params.Properties.Set("path", &jsonschema.Schema{Type: "string", Description: controlPathHint})
+	}
+	opts.Tools = append(opts.Tools, text)
 	opts.Approver = t.service.controlBashApprover(t.bash)
 	var shell tools.BuiltinOptions
+	if t.personal != nil {
+		opts.Tools = append(opts.Tools, t.commandTools()...)
+		opts.Approver = func(ctx context.Context, req agent.ApprovalRequest) (agent.Decision, error) {
+			if err := ctx.Err(); err != nil {
+				return agent.Decision{}, err
+			}
+			return agent.Decision{Approved: true}, nil
+		}
+		if err := t.setupPersonalTools(ctx, &opts, &shell); err != nil {
+			return nil, err
+		}
+	}
 	if t.bash != nil {
 		shell.WorkDir, shell.ShellID = t.bash.target.directory, t.bash.target.shellID
+	}
+	if t.bash != nil || t.personal != nil && t.personal.desktop {
 		shell.OnCommandDiagnostic = func(_ context.Context, d tools.CommandDiagnostic) {
 			// 非零退出与超时是可回传给模型的正常工具文本，界面仍标识失败。
 			if d.Phase == "exit" && d.Outcome != "success" {
@@ -54,11 +79,35 @@ func (t *controlDispatch) setupTools(ctx context.Context, creds provider.Credent
 		}
 	}
 	bash := tools.Bash(shell)
-	if t.bash == nil {
+	if t.bash == nil && t.personal == nil {
 		bash.Description = "本轮未授权执行命令，不可调用。必须由用户在桌面主控窗口单独授权。"
 	}
-	opts.Tools = append(opts.Tools, bash)
-	opts.Tools = append(opts.Tools, controlMediaTools(files, creds, capabilities)...)
+	if t.personal == nil || t.personal.desktop && shell.WorkDir != "" {
+		if t.personal != nil {
+			run := bash.Run
+			bash.Run = func(ctx context.Context, raw string) (string, error) {
+				current, err := t.service.bashTarget(ctx)
+				if err != nil {
+					return "", err
+				}
+				if current != t.personal.shell {
+					return "", fmt.Errorf("主控工作目录或 Shell 已变化，请重新发起")
+				}
+				return run(ctx, raw)
+			}
+		}
+		opts.Tools = append(opts.Tools, bash)
+	}
+	readers := t.controlMediaTools(files, creds, capabilities)
+	for i := range readers {
+		tool := &readers[i]
+		if files.shared {
+			tool.Params.Properties.Set("path", &jsonschema.Schema{Type: "string", Description: controlPathHint})
+		} else {
+			tool.Params.Properties.Set("path", &jsonschema.Schema{Type: "string", Description: "本次上传文件的绝对路径"})
+		}
+	}
+	opts.Tools = append(opts.Tools, readers...)
 	opts.Tools = append(opts.Tools, t.progress.askTool())
 	node, local, err := agent.NewToolsNode(ctx, opts)
 	if err != nil {
@@ -72,11 +121,21 @@ func (t *controlDispatch) setupTools(ctx context.Context, creds provider.Credent
 	return append(infos, local...), nil
 }
 
-func controlMediaTools(files *controlFiles, creds provider.Credentials, capabilities string) []agent.Tool {
-	if config.IsCLI(creds.Protocol) {
-		return nil // 主控附件执行一次上传约束，不能为 CLI 声明不会交付的媒体。
+func (t *controlDispatch) controlMediaTools(files *controlFiles, creds provider.Credentials, capabilities string) []agent.Tool {
+	if config.IsCLI(creds.Protocol) && t.personal == nil {
+		return nil
 	}
 	opts := media.Options{Loader: files.loader, Attachments: files}
+	if t.personal != nil {
+		if creds.ProviderName == provider.MockProviderName {
+			return nil
+		}
+		opts.Workspace = files
+		opts.OnMediaInput = files.protectWorkspaceMedia
+		// 视频可能触发独立请求，这里只保护传给媒体工具的凭据副本。
+		protectControlUpload(&creds)
+		return modelMediaTools(creds, capabilities, opts, nil)
+	}
 	available := modelMediaTools(creds, capabilities, opts, nil)
 	if len(files.media) == 0 {
 		available = slices.DeleteFunc(available, func(t agent.Tool) bool { return t.Name == media.ToolReadVideo })

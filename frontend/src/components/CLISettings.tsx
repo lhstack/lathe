@@ -7,7 +7,7 @@ import { EVENT_CLI_CHECKED, onEvent } from '../api/events'
 import { actionError } from '../lib/errors'
 import { protocolLabel } from './labels'
 
-const packages = { 'codex-cli': '@openai/codex', 'claude-cli': '@anthropic-ai/claude-code' }
+const packages = { 'codex-cli': '@openai/codex' }
 const host = isWeb ? '服务器' : '本机'
 
 function versionLabel(row: CLIStatus | CLIManagerStatus) {
@@ -211,7 +211,7 @@ export default function CLISettings() {
       okButtonProps={{ disabled: (plan.needsDir && !privateDir) || !!request }} cancelButtonProps={{ disabled: request === 'start' }}
       onOk={() => void start()} onCancel={() => { if (request !== 'start') setPlan(undefined) }}>
       <p>将以{host}上的 Lathe 运行账号执行。{isWeb && '更改发生在服务器上，不影响浏览器所在设备。'}</p>
-      {plan.target === 'codex-cli' || plan.target === 'claude-cli'
+      {plan.target === 'codex-cli'
         ? <p>使用 {plan.installer} 全局{verb} {packages[plan.target]}@latest。请先结束正在运行的客户端会话。</p>
         : <p>{plan.target === 'npm' && plan.action === 'install' ? '将安装 Node.js（含 npm）。' : `将全局${verb} ${plan.target}。`}不会同时安装 CLI。<br />
           <code style={{ overflowWrap: 'anywhere' }}>{plan.command}</code></p>}

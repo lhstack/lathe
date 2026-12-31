@@ -262,14 +262,14 @@ func readTool(w *workspace, snapshots *hashline.Store, sessionID string) agent.T
 }
 
 // ReadFiles 是只读文件集上的 read，不解析宿主路径，也不登记可编辑快照。
-func ReadFiles(files map[string][]byte) agent.Tool {
-	return newReadTool("按清单中的 path 读取本轮文本文件，返回 [path#TAG] 和带绝对行号的内容。可用 offset、limit 分页。", "清单中的文本文件路径", func(ctx context.Context, in readArgs) (string, error) {
+func ReadFiles(read func(string) ([]byte, error)) agent.Tool {
+	return newReadTool("按清单中的绝对路径读取文本文件，返回 [path#TAG] 和带绝对行号的内容。可用 offset、limit 分页。", "清单中的文本文件绝对路径", func(ctx context.Context, in readArgs) (string, error) {
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
-		raw, ok := files[in.Path]
-		if !ok {
-			return "", errors.New("只能读取本轮清单中的文本文件，请核对 path")
+		raw, err := read(in.Path)
+		if err != nil {
+			return "", err
 		}
 		return readWindow(in.Path, in.Path, hashline.NormalizeFile(raw), in.Offset, in.Limit, nil, ""), nil
 	})

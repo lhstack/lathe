@@ -72,6 +72,26 @@ func TestControlPolishOnlyGlobalInput(t *testing.T) {
 }
 
 // 用真实 SDK 在本机暂停 SSE；取快照时请求还没有收到 completed。
+func TestControlCodexSearchValidation(t *testing.T) {
+	f := newCodexFixture(t)
+	m, err := f.db.GetModel(f.ctx, "fixture")
+	f.check(err)
+	m.Capabilities = "text"
+	f.check(f.s.UpdateModel(f.ctx, m))
+	for _, tc := range []struct {
+		tools config.NativeTools
+		want  string
+	}{
+		{config.NativeSearch, "未声明联网搜索"},
+		{config.NativeReadURL, "不支持所选原生工具"},
+	} {
+		in := ControlRequest{Personal: true, ModelID: m.ID, Text: "查询", NativeTools: tc.tools}
+		if _, err = f.s.ControlChat(f.ctx, in); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("expected %s, got %v", tc.want, err)
+		}
+	}
+}
+
 func TestControlProgressNativeStream(t *testing.T) {
 	ctx := t.Context()
 	resume := make(chan struct{})
@@ -276,7 +296,7 @@ func TestControlProgressFileAndAudioIsolation(t *testing.T) {
 		t.Fatal("audio not protected", err, n.Load())
 	}
 	creds := provider.Credentials{BaseURL: "http://127.0.0.1", Protocol: config.ProtocolOpenAIChat}
-	files, err := prepareControlFiles([]Attachment{{Name: "note.txt", MimeType: "text/plain", Base64Data: base64.StdEncoding.EncodeToString([]byte("fixture text"))}}, schema.UserMessage(""), &creds, nil)
+	files, path, err := controlTestUpload(t, []Attachment{{Name: "note.txt", MimeType: "text/plain", Base64Data: base64.StdEncoding.EncodeToString([]byte("fixture text"))}}, &creds, "text")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -284,7 +304,7 @@ func TestControlProgressFileAndAudioIsolation(t *testing.T) {
 	if _, err := turn.setupTools(t.Context(), creds, "text"); err != nil {
 		t.Fatal(err)
 	}
-	args := `{"path":"attachments/1/note.txt"}`
+	args := controlTestArgs(path)
 	results, err := turn.dispatch(t.Context(), []schema.ToolCall{menuTool("private-id", "read", args), menuTool("other", "read", `{"path":"../note.txt"}`)})
 	if err != nil || len(results) != 2 || !strings.Contains(results[0].Content, "fixture text") || !strings.Contains(results[1].Content, "只能读取本轮") {
 		t.Fatal("incorrect file scope", err, results)

@@ -1027,7 +1027,7 @@ for (const transport of ['wails', 'web']) {
     expect(await page.evaluate(() => (window as any).revoked)).not.toContain(url)
     const audio = { providerId: 'provider-1', providerName: 'E2E Provider', modelName: 'e2e-model', protocol: 'openai-chat',
       baseURL: 'https://api.example.test/v1', mimeType: 'audio/wav', riff: 'RIFF', rate: 16000, size: 32044 }
-    expect(await sent(page)).toEqual([{ progressId: expect.stringMatching(/^[0-9a-f]{32}$/), modelId: 'model-1', text: '', history: [], audio }])
+    expect(await sent(page)).toEqual([{ progressId: expect.stringMatching(/^[0-9a-f]{32}$/), modelId: 'model-1', text: '', personal: true, history: [], audio }])
     await record(page)
     await input(page).fill('执行命令 echo no')
     await input(page).press('Enter')
@@ -1043,7 +1043,7 @@ for (const transport of ['wails', 'web']) {
     expect(calls[1]).toMatchObject({ audio, text: '执行命令 echo no' })
     expect(calls[2]).not.toHaveProperty('audio')
     expect(calls[2].history).toEqual([])
-    await button(page, '清空主控记录').click()
+    await button(page, '新建主控对话').click()
     await expect(replay).toHaveCount(0)
     await expect.poll(() => page.evaluate(() => (window as any).revoked)).toContain(url)
     expect(await page.evaluate(() => JSON.stringify([localStorage, sessionStorage, document.body.innerText]))).not.toMatch(/UklGR|base64Data|blob:/)
@@ -1072,7 +1072,7 @@ test('待发录音在重录、删除、禁用、清空及离开时释放，窄�
   await button(page, '删除录音').click()
   await released(second)
   const third = await record(page)
-  await button(page, '清空主控记录').click()
+  await button(page, '新建主控对话').click()
   await released(third)
   const fourth = await record(page)
   await toggle(page, '语音对话').click()
@@ -1513,7 +1513,7 @@ test('常驻音频直发：两段加上点击时在说的部分，下一条独�
   await page.evaluate(final => { Object.assign((window as any).listening, { activeMs: 1000, final }) }, phrase(5555))
   await send.click()
   await expect.poll(() => detail(page)).toEqual([[1111, 2222, 3333], [5555]])
-  expect(await sent(page)).toMatchObject([{ history: [], text: '附言', audio: { size: 96044 } }, { history: [], text: '', audio: { size: 32044 } }])
+  expect(await sent(page)).toMatchObject([{ personal: true, history: [], text: '附言', audio: { size: 96044 } }, { personal: true, history: [], text: '', audio: { size: 32044 } }])
   await button(page, '关闭常驻麦克风').click()
   const actions = await liveCalls(page)
   expect(actions.filter(([name]: string[]) => name !== 'ReadControlListening')).toEqual([['StartControlListening', 'direct', 'zh-CN'], ['CancelControlVoice', 1]])
@@ -1845,27 +1845,21 @@ test('常驻直发显示接收方、窄屏可关闭和手动发送；切换模�
   expect(await sent(page)).toEqual([])
 })
 
-test('常驻听写和录音仅手动发送时携带已开启的 Bash，语音不会自动提交命令申请', async ({ page }) => {
+test('常驻听写和录音仅手动发送触发主控，不自动执行命令', async ({ page }) => {
   await start(page, 'wails', 'controlAudio')
   await macListening(page)
   await page.evaluate(() => {
-    const w = window as any
-    w.__e2eHandlers.EnableControlBash = async () => ({ shell: 'zsh', workDir: '/mock', id: 'mock-only' })
-    w.__e2eHandlers.DisableControlBash = async () => {}
-    w.__e2eHandlers.ControlChatWithBash = async () => ({ text: '已收到' })
+    ;(window as any).__e2eHandlers.ControlChat = async () => ({ text: '已收到' })
   })
-  await toggle(page, '主控 Bash').click()
-  await button(page, '开启免审批 Bash').click()
-  await expect(toggle(page, '主控 Bash')).toBeChecked()
   await toggle(page, '语音对话').click()
   await startLive(page)
   await segments(page, { text: '执行命令 printf test' })
   await expect(input(page)).toHaveValue('执行命令 printf test')
-  const requests = () => page.evaluate(() => (window as any).__e2eCalls.filter((c: any) => c.method === 'ControlChatWithBash').map((c: any) => c.args))
+  const requests = () => page.evaluate(() => (window as any).__e2eCalls.filter((c: any) => c.method === 'ControlChat').map((c: any) => c.args))
   await expect(page.locator('.cc-core')).not.toContainText('听写草稿')
   expect(await requests()).toEqual([])
   await button(page, '发送主控消息').click()
-  await expect.poll(requests).toMatchObject([['mock-only', { text: '执行命令 printf test' }]])
+  await expect.poll(requests).toMatchObject([[{ personal: true, text: '执行命令 printf test' }]])
   await button(page, '关闭常驻麦克风').click()
   await page.locator('.cc-source .ant-select').click()
   await page.locator('.ant-select-item-option:visible').filter({ hasText: '音频直发' }).click()
@@ -1874,10 +1868,10 @@ test('常驻听写和录音仅手动发送时携带已开启的 Bash，语音不
   expect(await requests()).toHaveLength(1)
   await button(page, '发送录音').click()
   await expect.poll(requests).toHaveLength(2)
-  const [grant, req] = (await requests())[1]
-  expect(grant).toBe('mock-only')
+  const [req] = (await requests())[1]
+  expect(req.personal).toBe(true)
   expect(Buffer.from(req.audio.base64Data, 'base64').readInt16LE(44)).toBe(2299)
-  expect(await page.evaluate(() => (window as any).__e2eCalls.filter((c: any) => /^(ControlChat|RequestControlCommand)$/.test(c.method)))).toEqual([])
+  expect(await page.evaluate(() => (window as any).__e2eCalls.filter((c: any) => /^(ControlChatWithBash|RequestControlCommand)$/.test(c.method)))).toEqual([])
 })
 
 test('常驻试听封存说话中的尾段，不打断播放；暂停后试听和发送均含新段', async ({ page }) => {

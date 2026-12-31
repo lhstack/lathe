@@ -180,83 +180,80 @@ for (const [mode, width] of [['wails', 1440], ['web', 390]] as const) {
     expect(errors).toEqual([])
   })
 
-  for (const [protocol, label] of [['codex-cli', 'Codex CLI'], ['claude-cli', 'Claude Code']] as const) {
-    test(`${mode}: ${label} manages output budget without losing the Responses limit`, async ({ page }) => {
-      await page.setViewportSize({ width, height: 860 })
-      await page.goto(`/e2e/app.html?fourTurns=short&transport=${mode}`)
-      await expect(page.locator('.msg-assistant').first()).toBeVisible()
-      await page.evaluate(async () => {
-        const api = window.__e2eHandlers
-        const [provider] = await api.ListProviders() as ProviderView[]
-        provider.protocol = 'openai-responses'
-        const model = provider.models![0]
-        model.maxOutputTokens = 32768
-        // 故意保留旧数字，确保即使拿到切换前的模型副本，CLI 也不会展示或提交 HTTP 上限。
-        api.ListProviders = async () => [{ ...provider, models: [{ ...model }] }]
-        api.UpdateProviderWithOptions = async (_id, _name, baseURL, _key, protocol, responses) => {
-          Object.assign(provider, { baseURL, protocol, responses })
-        }
-        api.UpdateModel = async (_id, label, _ctx, limit) => {
-          model.label = String(label)
-          if (provider.protocol === 'openai-responses') model.maxOutputTokens = Number(limit)
-        }
-      })
-      await openPage(page, '供应商')
-      const row = page.locator('.provider-row').first()
-      const output = row.locator('.model-out')
-      const dialog = page.getByRole('dialog')
-      const field = dialog.getByRole('spinbutton', { name: '最大输出 tokens' })
-      const save = async () => {
-        await dialog.getByRole('button', { name: /保\s*存/ }).click()
-        await expect(dialog).toBeHidden()
+  test(`${mode}: Codex CLI manages output budget without losing the Responses limit`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 860 })
+    await page.goto(`/e2e/app.html?fourTurns=short&transport=${mode}`)
+    await expect(page.locator('.msg-assistant').first()).toBeVisible()
+    await page.evaluate(async () => {
+      const api = window.__e2eHandlers
+      const [provider] = await api.ListProviders() as ProviderView[]
+      provider.protocol = 'openai-responses'
+      const model = provider.models![0]
+      model.maxOutputTokens = 32768
+      // 故意保留旧数字，确保即使拿到切换前的模型副本，CLI 也不会展示或提交 HTTP 上限。
+      api.ListProviders = async () => [{ ...provider, models: [{ ...model }] }]
+      api.UpdateProviderWithOptions = async (_id, _name, baseURL, _key, protocol, responses) => {
+        Object.assign(provider, { baseURL, protocol, responses })
       }
-      const changeProtocol = async (name: string) => {
-        await editProvider(page, row, mode)
-        await dialog.locator('.ant-select-selector').first().click()
-        await page.getByRole('option', { name, exact: true }).click()
-        if (name === 'OpenAI Responses') {
-          await dialog.getByPlaceholder(/^Base URL/).fill('https://example.test/v1')
-          await dialog.getByPlaceholder('API Key').fill('fixture-only')
-        }
-        await save()
+      api.UpdateModel = async (_id, label, _ctx, limit) => {
+        model.label = String(label)
+        if (provider.protocol === 'openai-responses') model.maxOutputTokens = Number(limit)
       }
-      const checkDetail = async (text: string) => {
-        if (mode === 'web') {
-          await row.getByRole('button', { name: 'e2e-model 操作' }).click()
-          await page.getByRole('menuitem', { name: '模型详情' }).click()
-        } else await row.getByRole('button', { name: '模型详情' }).click()
-        await expect(dialog.locator('.detail-row').filter({ hasText: '输出预算' })).toContainText(text)
-        await dialog.getByRole('button', { name: /关\s*闭/ }).click()
-        await expect(dialog).toBeHidden()
-      }
-
-      await expect(output).toContainText('32,768')
-      await changeProtocol(label)
-      await expect(output).toContainText('由客户端管理')
-      await expect(output).not.toContainText('32,768')
-      expect(await output.evaluate(el => el.scrollWidth <= el.clientWidth + 1 && el.getBoundingClientRect().right <= innerWidth + 1)).toBe(true)
-      await checkDetail('由客户端管理')
-      await editModel(page, row, mode)
-      await expect(field).toBeDisabled()
-      await expect(field).toHaveValue('')
-      await expect(dialog).toContainText('输出预算由客户端管理')
-      await expect(dialog).toContainText('切回 HTTP')
-      await dialog.getByPlaceholder('显示名称').fill('CLI label')
-      await save()
-      await expect(row.locator('.model-label')).toHaveText('CLI label')
-      expect(await page.evaluate(() => window.__e2eCalls.find(c => c.method === 'UpdateModel')?.args.slice(0, 4))).toEqual(['model-1', 'CLI label', 64000, 0])
-      await changeProtocol('OpenAI Responses')
-      await expect(output).toContainText('32,768')
-      await checkDetail('32,768 tokens')
-      await editModel(page, row, mode)
-      await expect(field).toBeEnabled()
-      await expect(field).toHaveValue('32768')
-      await field.fill('0')
-      await save()
-      await expect(output).toContainText('默认')
-      expect(await page.evaluate(() => window.__e2eCalls.filter(c => c.method === 'UpdateProviderWithOptions').map(c => c.args[4]))).toEqual([protocol, 'openai-responses'])
     })
-  }
+    await openPage(page, '供应商')
+    const row = page.locator('.provider-row').first()
+    const output = row.locator('.model-out')
+    const dialog = page.getByRole('dialog')
+    const field = dialog.getByRole('spinbutton', { name: '最大输出 tokens' })
+    const save = async () => {
+      await dialog.getByRole('button', { name: /保\s*存/ }).click()
+      await expect(dialog).toBeHidden()
+    }
+    const changeProtocol = async (name: string) => {
+      await editProvider(page, row, mode)
+      await dialog.locator('.ant-select-selector').first().click()
+      await page.getByRole('option', { name, exact: true }).click()
+      if (name === 'OpenAI Responses') {
+        await dialog.getByPlaceholder(/^Base URL/).fill('https://example.test/v1')
+        await dialog.getByPlaceholder('API Key').fill('fixture-only')
+      }
+      await save()
+    }
+    const checkDetail = async (text: string) => {
+      if (mode === 'web') {
+        await row.getByRole('button', { name: 'e2e-model 操作' }).click()
+        await page.getByRole('menuitem', { name: '模型详情' }).click()
+      } else await row.getByRole('button', { name: '模型详情' }).click()
+      await expect(dialog.locator('.detail-row').filter({ hasText: '输出预算' })).toContainText(text)
+      await dialog.getByRole('button', { name: /关\s*闭/ }).click()
+      await expect(dialog).toBeHidden()
+    }
+    await expect(output).toContainText('32,768')
+    await changeProtocol('Codex CLI')
+    await expect(output).toContainText('由客户端管理')
+    await expect(output).not.toContainText('32,768')
+    expect(await output.evaluate(el => el.scrollWidth <= el.clientWidth + 1 && el.getBoundingClientRect().right <= innerWidth + 1)).toBe(true)
+    await checkDetail('由客户端管理')
+    await editModel(page, row, mode)
+    await expect(field).toBeDisabled()
+    await expect(field).toHaveValue('')
+    await expect(dialog).toContainText('输出预算由客户端管理')
+    await expect(dialog).toContainText('切回 HTTP')
+    await dialog.getByPlaceholder('显示名称').fill('CLI label')
+    await save()
+    await expect(row.locator('.model-label')).toHaveText('CLI label')
+    expect(await page.evaluate(() => window.__e2eCalls.find(c => c.method === 'UpdateModel')?.args.slice(0, 4))).toEqual(['model-1', 'CLI label', 64000, 0])
+    await changeProtocol('OpenAI Responses')
+    await expect(output).toContainText('32,768')
+    await checkDetail('32,768 tokens')
+    await editModel(page, row, mode)
+    await expect(field).toBeEnabled()
+    await expect(field).toHaveValue('32768')
+    await field.fill('0')
+    await save()
+    await expect(output).toContainText('默认')
+    expect(await page.evaluate(() => window.__e2eCalls.filter(c => c.method === 'UpdateProviderWithOptions').map(c => c.args[4]))).toEqual(['codex-cli', 'openai-responses'])
+  })
 
   test(`${mode}: video capability stays aligned when adding and editing a model`, async ({ page }, testInfo) => {
     const errors: string[] = []

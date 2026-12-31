@@ -97,13 +97,13 @@ func TestWebCLIOutputBudgetRoundTrip(t *testing.T) {
 		}
 	}
 	check("original", "32768")
-	for _, protocol := range []string{config.ProtocolCodexCLI, config.ProtocolClaudeCLI} {
-		call("UpdateProviderWithOptions", p.ID, p.Name, "", "", protocol, config.ResponsesOptions{CLIAuth: config.CLIAuthOfficial})
-		call("UpdateModel", model.ID, protocol, 96000, 0, "", []string{"text"})
-		check(protocol, "0")
-		call("UpdateProviderWithOptions", p.ID, p.Name, url, key, config.ProtocolOpenAIResponses, config.ResponsesOptions{})
-		check(protocol, "32768")
-	}
+
+	const protocol = config.ProtocolCodexCLI
+	call("UpdateProviderWithOptions", p.ID, p.Name, "", "", protocol, config.ResponsesOptions{CLIAuth: config.CLIAuthOfficial})
+	call("UpdateModel", model.ID, protocol, 96000, 0, "", []string{"text"})
+	check(protocol, "0")
+	call("UpdateProviderWithOptions", p.ID, p.Name, url, key, config.ProtocolOpenAIResponses, config.ResponsesOptions{})
+	check(protocol, "32768")
 }
 
 func TestWebCodexSandboxRoundTrip(t *testing.T) {
@@ -143,9 +143,9 @@ func TestWebCodexSandboxRoundTrip(t *testing.T) {
 	assertState(false)
 	call("SetCodexSandbox", session.ID, p.ID, true)
 	assertState(true)
-	call("UpdateProviderWithOptions", p.ID, p.Name, "", "", config.ProtocolClaudeCLI, opts)
+	call("UpdateProviderWithOptions", p.ID, p.Name, "https://example.org", "fixture-never-return-key", config.ProtocolAnthropic, config.ResponsesOptions{})
 	if strings.Contains(string(call("RuntimeInfo", session.ID)), "codexSandbox") {
-		t.Fatal("sandbox switch exposed to Claude Code")
+		t.Fatal("sandbox switch exposed to Anthropic API")
 	}
 }
 

@@ -98,11 +98,13 @@ esac
 	call(origin, bearer, "CLIInstallStatus", `[]`, 200)
 	call(origin, bearer, "ListCodexModels", `["id"]`+strings.Repeat(" ", 1024), 413)
 	call(origin, bearer, "CLIStatus", `[false]`+strings.Repeat(" ", 1024), 413)
-	for _, p := range []string{config.ProtocolClaudeCLI, config.ProtocolCodexCLI} {
-		if !strings.Contains(call(origin, bearer, "Protocols", `[]`, 200), p) {
-			t.Fatal("missing CLI protocol", p)
-		}
+	protocols := call(origin, bearer, "Protocols", `[]`, 200)
+	if !strings.Contains(protocols, config.ProtocolCodexCLI) || !strings.Contains(protocols, config.ProtocolAnthropic) || strings.Contains(protocols, "claude-cli") {
+		t.Fatal("unexpected Web protocol list", protocols)
 	}
+	call(origin, bearer, "CreateProviderWithOptions", `["legacy","","","","claude-cli",{"cliAuth":"official"}]`, 400)
+	call(origin, bearer, "InstallCLI", `["claude-cli","npm","install"]`, 400)
+	call(origin, bearer, "StartCLIInstall", `["claude-cli","npm","install",false]`, 400)
 	status := func(method, body string) cli.Snapshot {
 		var snap cli.Snapshot
 		if err := json.Unmarshal([]byte(call(origin, bearer, method, body, http.StatusOK)), &snap); err != nil {
@@ -111,7 +113,7 @@ esac
 		return snap
 	}
 	s := status("CLIStatus", `[false]`)
-	if !strings.Contains(s.Shell, "sh") || len(s.Clients) != 2 || len(s.Managers) != 3 || !s.Clients[0].Missing || s.Managers[0].Installed != "10.0.0" || !s.Managers[2].Missing {
+	if !strings.Contains(s.Shell, "sh") || len(s.Clients) != 1 || s.Clients[0].Protocol != config.ProtocolCodexCLI || len(s.Managers) != 3 || !s.Clients[0].Missing || s.Managers[0].Installed != "10.0.0" || !s.Managers[2].Missing {
 		t.Fatal(s)
 	}
 	s = status("InstallCLIManager", `["bun","npm","install"]`)

@@ -12,7 +12,7 @@ import {
   StopOutlined,
 } from '@ant-design/icons'
 import { backend, type Message, type NativeTool, type ProviderView, type Session, type TurnToolSelection } from '../api/backend'
-import { modelTools } from '../lib/nativeTools'
+import { availableNativeTools } from '../lib/nativeTools'
 import NativeToolsButton from '../components/NativeToolsButton'
 import {
   EVENT_APPROVAL,
@@ -398,10 +398,7 @@ export default function ChatPanel({
   const persistentMode = running ? Boolean(persistent) : activeProvider?.protocol === 'openai-responses'
     && activeModel?.reasoningLevels.includes('persistent')
     && (session.reasoning || activeModel?.reasoning) === 'persistent'
-  const availableTools = useMemo(() => {
-    const declared = activeModel?.capabilities?.split(',') ?? []
-    return modelTools(activeModel).filter(tool => declared.includes(tool))
-  }, [activeModel])
+  const availableTools = useMemo(() => availableNativeTools(activeModel), [activeModel])
   const enabledTools = useMemo(() => {
     const selected = pendingTools ?? session.enabledNativeTools ?? (session.webSearch ? ['web_search'] : [])
     return availableTools.filter(tool => selected.includes(tool))

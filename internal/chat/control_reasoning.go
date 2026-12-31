@@ -33,7 +33,7 @@ func (s *Service) StopControlReasoning(runID string) error {
 	if p := s.controlProgress[runID]; p != nil {
 		p.mu.Lock()
 		defer p.mu.Unlock()
-		if p.stop != nil && !p.closed && p.view.Ask != nil {
+		if p.stop != nil && !p.closed && (p.personal || p.view.Ask != nil) {
 			p.stop(errControlStopped)
 			return nil
 		}
@@ -107,7 +107,7 @@ func (*controlClock) Complete(bool) {}
 func controlClockTools() []*schema.ToolInfo {
 	return []*schema.ToolInfo{
 		{Name: provider.ClockTimeTool, Desc: "Return the current time in UTC.", ParamsOneOf: schema.NewParamsOneOfByJSONSchema(mustSchema(`{"type":"object","properties":{},"additionalProperties":false}`))},
-		{Name: provider.ClockSleepTool, Desc: "Pause this turn until elapsed or stopped. Call separately.", ParamsOneOf: schema.NewParamsOneOfByJSONSchema(mustSchema(`{"type":"object","properties":{"duration_ms":{"type":"integer","minimum":1,"maximum":43200000}},"required":["duration_ms"],"additionalProperties":false}`))},
+		{Name: provider.ClockSleepTool, Desc: "Pause until elapsed, stopped, or a background command started in this turn finishes. Call separately.", ParamsOneOf: schema.NewParamsOneOfByJSONSchema(mustSchema(`{"type":"object","properties":{"duration_ms":{"type":"integer","minimum":1,"maximum":43200000}},"required":["duration_ms"],"additionalProperties":false}`))},
 	}
 }
 
@@ -115,7 +115,7 @@ func isControlClock(name string) bool {
 	return name == provider.ClockTimeTool || name == provider.ClockSleepTool
 }
 
-func runControlClock(ctx context.Context, call schema.ToolCall) ([]*schema.Message, error) {
+func runControlClock(ctx context.Context, call schema.ToolCall, completed <-chan string) ([]*schema.Message, error) {
 	if call.Type != "function" || strings.TrimSpace(call.ID) == "" || len(call.ID) > 256 || len(call.Function.Arguments) > 512 {
 		return nil, errControlAction
 	}
@@ -151,6 +151,8 @@ func runControlClock(ctx context.Context, call schema.ToolCall) ([]*schema.Messa
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
+		case result := <-completed:
+			value = fmt.Sprintf("Wall time: %.4f seconds\nSleep interrupted by background command: %s. Use control_background_list for output.", time.Since(start).Seconds(), result)
 		case <-timer.C:
 			value = fmt.Sprintf("Wall time: %.4f seconds\nSleep completed.", time.Since(start).Seconds())
 		}

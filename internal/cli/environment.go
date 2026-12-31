@@ -18,7 +18,6 @@ import (
 // A CLI and its interpreter (e.g. #!/usr/bin/env node) must see the same PATH.
 type commandEnv struct {
 	shell      string
-	shellID    string
 	path       string
 	tools      []string
 	managedBin string            // Only explicit Lathe-managed client lookups may use this directory.
@@ -26,7 +25,7 @@ type commandEnv struct {
 }
 
 var toolDirs = []string{"PNPM_HOME", "BUN_INSTALL", "NPM_CONFIG_PREFIX", "VOLTA_HOME", "NVM_BIN", "FNM_MULTISHELL_PATH"}
-var profileDirs = []string{"CODEX_HOME", "CLAUDE_CONFIG_DIR"}
+var profileDirs = []string{"CODEX_HOME"}
 
 // Use the same shell, login flags and Windows dialect as the command tool.
 // Only this fixed probe runs through a shell, never prompts, keys or RPC input.
@@ -39,9 +38,7 @@ func resolveEnvironment(parent context.Context, configured string) (commandEnv, 
 	if err != nil {
 		return commandEnv{}, err
 	}
-	env, err := parseEnvironment(effective.Label, out)
-	env.shellID = effective.ID
-	return env, err
+	return parseEnvironment(effective.Label, out)
 }
 
 func runProbe(parent context.Context, program string, effective shell.Option, script string) (string, error) {
@@ -70,40 +67,6 @@ func runProbe(parent context.Context, program string, effective shell.Option, sc
 		return "", fmt.Errorf("%s 环境检测失败，请检查命令 Shell 的启动配置：%w", effective.Label, err)
 	}
 	return out, nil
-}
-
-// Read exactly the static config's env_key, only for an opted-in local
-// provider. Do not include it in the version/installer snapshot or argv.
-func (e commandEnv) localKey(ctx context.Context, key string) (string, error) {
-	if !envKeyPattern.MatchString(key) {
-		return "", errSource
-	}
-	if value, ok := os.LookupEnv(key); ok {
-		return value, nil
-	}
-	if e.shellID != shell.IDBash && e.shellID != shell.IDZsh {
-		return "", nil
-	}
-	program, err := shell.Resolve(e.shellID)
-	if err != nil {
-		return "", err
-	}
-	// The identifier is restricted to upper-case ASCII letters, digits and
-	// underscores. Only expanded data inside double quotes reaches printf.
-	script := `printf '\nLATHE_KEY_BEGIN\n%s\nLATHE_KEY_END\n' "${` + key + `-}"`
-	out, err := runProbe(ctx, program, shell.Option{ID: e.shellID, Label: e.shell}, script)
-	if err != nil {
-		return "", err
-	}
-	_, raw, ok := strings.Cut("\n"+out, "\nLATHE_KEY_BEGIN\n")
-	if !ok {
-		return "", errSource
-	}
-	value, _, ok := strings.Cut(raw+"\n", "\nLATHE_KEY_END\n")
-	if !ok || strings.ContainsAny(value, "\x00\r\n") {
-		return "", errSource
-	}
-	return value, nil
 }
 
 // Delimit the result so arbitrary startup messages are neither interpreted as

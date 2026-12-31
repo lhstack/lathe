@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+
+	"lathe/internal/config"
 )
 
 func TestCodexErrorDetail(t *testing.T) {
@@ -56,11 +58,28 @@ func TestCodexErrorDetail(t *testing.T) {
 	}
 }
 
+func TestCodexLocalDiagnostics(t *testing.T) {
+	for _, tc := range []struct{ method, message, want string }{
+		{"modelProvider/list", "failed to read providers: /private-fixture/config.toml:2:25: unclosed table", "无法加载 Codex 配置"},
+		{"回合执行", "Missing environment variable: private-fixture", "env_key"},
+	} {
+		err := codexFailure(tc.method, fmt.Sprintf(`{"code":-32603,"message":%q}`, tc.message))
+		if !strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), "private-fixture") {
+			t.Fatal("misleading or unsafe native profile error", err)
+		}
+	}
+}
+
 func TestCodexLocalErrorCredentials(t *testing.T) {
 	err := codexFailure("回合执行", `{"message":"Forbidden from custom-gateway.invalid: userDefinedKey","code":"userDefinedKey","request_id":"userDefinedKey"}`)
-	redactCodexSource(fmt.Errorf("wrapped: %w", err), Options{APIKey: "userDefinedKey", BaseURL: "https://custom-gateway.invalid/v1"})
+	redactCodexSource(fmt.Errorf("wrapped: %w", err), Options{Source: config.CLIAuthKey, APIKey: "userDefinedKey", BaseURL: "https://custom-gateway.invalid/v1"})
 	d := err.RequestDetail()
 	if d.Message != "Forbidden from [redacted]: [redacted]" || d.Code != "[redacted]" || d.RequestID != "[redacted]" {
-		t.Fatalf("local source not redacted: %+v", d)
+		t.Fatalf("explicit key not redacted: %+v", d)
+	}
+	err = codexFailure("回合执行", `{"message":"unexpected status 403 Forbidden: userDefinedKey","code":"userDefinedKey","request_id":"userDefinedKey"}`)
+	redactCodexSource(err, Options{Source: config.CLIAuthLocal})
+	if d := err.RequestDetail(); d != (CodexDetail{Method: "回合执行", Status: 403, Message: err.Error()}) || strings.Contains(d.Message, "userDefinedKey") {
+		t.Fatal("native provider leaked unredactable metadata")
 	}
 }

@@ -241,7 +241,8 @@ func serveCodexRetryFixture(work, input, args, method, thread string, turn gjson
 	if name == "native-question" {
 		send(frame{"id": "prompt", "method": "item/tool/requestUserInput", "params": params(frame{"itemId": "q", "questions": []frame{{"id": "a"}}})})
 		answer := read("")
-		check(answer.Get("id").Str == "prompt" && answer.Get("error.code").Int() == -32601 && !answer.Get("result").Exists(), "accepted unauthorized prompt")
+		check(answer.Get("id").Str == "prompt" && answer.Get("error.code").Int() == -32601 &&
+			strings.Contains(answer.Get("error.message").Str, "lathe_ui.ask_user") && !answer.Get("result").Exists(), "wrong native prompt rejection")
 	}
 	if name == "early-reconnect" || name == "native-question" || name == "placeholder" || n == 2 && name != "exhausted" {
 		notify("item/completed", frame{"item": frame{"type": "agentMessage", "id": "text", "text": "ok"}})
@@ -259,7 +260,7 @@ func serveCodexRetryFixture(work, input, args, method, thread string, turn gjson
 	case "command":
 		notify("item/completed", frame{"item": frame{"id": "cmd", "type": "commandExecution", "command": "fixture", "status": "completed", "exitCode": 0}})
 	case "dynamic":
-		send(frame{"id": 77, "method": "item/tool/call", "params": params(frame{"callId": "ask_once", "tool": "ask_user", "arguments": frame{"question": "confirm?"}})})
+		send(frame{"id": 77, "method": "item/tool/call", "params": params(frame{"callId": "ask_once", "namespace": "lathe_ui", "tool": "ask_user", "arguments": frame{"question": "confirm?"}})})
 		check(read("").Get("result.success").Bool(), "missing tool reply")
 	case "approval":
 		send(frame{"id": 77, "method": "item/commandExecution/requestApproval", "params": params(frame{"itemId": "cmd", "command": "fixture"})})

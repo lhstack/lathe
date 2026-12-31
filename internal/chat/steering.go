@@ -175,6 +175,7 @@ func (d *steeringDelivery) appendInputs(ctx context.Context, seq int64, batch []
 	}
 	s := d.service
 	rows := make([]store.Message, 0, len(batch))
+	var toolItems []store.Attachment
 	files := outgoingAttachments{service: s, sessionID: d.id}
 	defer func() {
 		if err != nil {
@@ -198,10 +199,13 @@ func (d *steeringDelivery) appendInputs(ctx context.Context, seq int64, batch []
 		}
 		if d.codexMedia.native {
 			useCodexAttachments(input)
-			input.UserInputMultiContent, err = s.codexAudioParts(ctx, d.codexMedia, saved)
+		}
+		if d.files != nil {
+			items, err := d.codexMedia.toolItems(saved)
 			if err != nil {
 				return nil, err
 			}
+			toolItems = append(toolItems, items...)
 		}
 		inputs = append(inputs, input)
 	}
@@ -211,10 +215,10 @@ func (d *steeringDelivery) appendInputs(ctx context.Context, seq int64, batch []
 	}
 	d.batchStartSeq = stored[0].Seq
 	d.searches.advanceSegment(len(stored))
+	if d.files != nil {
+		d.files.add(toolItems)
+	}
 	for i, row := range stored {
-		if d.files != nil {
-			d.files.add(row.Attachments)
-		}
 		receipt := events.User{SessionID: d.id, InTurnSeq: seq, Seq: row.Seq, MessageID: row.ID, LocalID: batch[i].LocalID, Content: row.Content}
 		receipt.CreatedAt = row.CreatedAt
 		if d.turn != nil {

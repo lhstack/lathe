@@ -16,8 +16,10 @@ import (
 	"testing"
 
 	"github.com/tidwall/gjson"
+	"lathe/internal/agent"
 	"lathe/internal/config"
 	"lathe/internal/generation"
+	"lathe/internal/tools"
 )
 
 func TestGenerationConversation(t *testing.T) {
@@ -160,5 +162,97 @@ func TestGenerationConversation(t *testing.T) {
 	}
 	if _, err = tools[0].Run(ctx, `{"prompt":"stale"}`); err == nil || submitted.Load() != 1 {
 		t.Fatal("stale tool submitted")
+	}
+}
+
+func TestPersonalGenerationSharedReferences(t *testing.T) {
+	ctx := t.Context()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	s, db, _, model := newTestService(t)
+	defer s.Close()
+	id := newSession(t, db, model).ID
+	prefs, err := s.Settings(ctx)
+	must(err)
+	prefs.WorkDir = t.TempDir()
+	must(s.SaveSettings(ctx, prefs))
+	dir, err := s.controlAttachmentDir()
+	must(err)
+	refs := []string{filepath.Join(dir, ".lathe", "attachments", "ref.png"), filepath.Join(prefs.WorkDir, "ref.png"), "ref.png"}
+	must(os.MkdirAll(filepath.Dir(refs[0]), 0700))
+	var data [2]bytes.Buffer
+	for i := range data {
+		must(png.Encode(&data[i], image.NewRGBA(image.Rect(0, 0, 2+i, 2+i))))
+		must(os.WriteFile(refs[i], data[i].Bytes(), 0600))
+	}
+	var submitted atomic.Int32
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		submitted.Add(1)
+		if r.URL.Path != "/images/edits" || r.ParseMultipartForm(1<<20) != nil || len(r.MultipartForm.File["image[]"]) != len(refs) {
+			t.Error("invalid reference upload")
+			w.WriteHeader(400)
+			return
+		}
+		for i, file := range r.MultipartForm.File["image[]"] {
+			handle, err := file.Open()
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			b, err := io.ReadAll(handle)
+			handle.Close()
+			if err != nil || !bytes.Equal(b, data[min(i, 1)].Bytes()) {
+				t.Error("wrong reference bytes", i, err)
+			}
+		}
+		json.NewEncoder(w).Encode(map[string]any{"data": []map[string]any{{"b64_json": data[0].Bytes()}}})
+	}))
+	defer gateway.Close()
+	must(s.SaveGenerationProvider(ctx, "", "fixture", gateway.URL, "test-generation-key", false))
+	view, err := s.GenerationSettings(ctx, "")
+	must(err)
+	for _, preset := range view.Presets {
+		if preset.Protocol == generation.OpenAI && preset.Caps.References >= len(refs) {
+			preset.ID, preset.ProviderID = "", view.Providers[0].ID
+			must(s.SaveGenerationModel(ctx, preset))
+			break
+		}
+	}
+	view, err = s.GenerationSettings(ctx, "")
+	must(err)
+	if len(view.Models) != 1 {
+		t.Fatal("missing image editing model")
+	}
+	must(s.SaveGenerationSelection(ctx, "", map[string]string{"image": view.Models[0].ID}))
+	edit := func(list []agent.Tool, paths []string) error {
+		t.Helper()
+		for _, tool := range list {
+			if tool.Name == generation.ImageEdit {
+				args, err := json.Marshal(map[string]any{"images": paths, "prompt": "fixture"})
+				must(err)
+				_, err = tool.Run(ctx, string(args))
+				return err
+			}
+		}
+		t.Fatal("missing image edit tool")
+		return nil
+	}
+	ordinary, err := s.generationTools(ctx, id, prefs.WorkDir, nil)
+	must(err)
+	turn := controlDispatch{service: s, personal: &personalTurn{}, files: &controlFiles{shared: true, dir: dir}}
+	var opts agent.Options
+	must(turn.setupPersonalTools(ctx, &opts, &tools.BuiltinOptions{}))
+	outside := filepath.Join(t.TempDir(), "outside.png")
+	must(os.WriteFile(outside, data[0].Bytes(), 0600))
+	if edit(ordinary, refs[:1]) == nil || edit(ordinary, refs[1:2]) == nil || edit(opts.Tools, []string{outside}) == nil || submitted.Load() != 0 {
+		t.Fatal("reference outside allowed roots was submitted")
+	}
+	must(edit(opts.Tools, refs))
+	if submitted.Load() != 1 {
+		t.Fatal("expected exactly one generation request")
 	}
 }

@@ -40,17 +40,18 @@ type run struct {
 }
 
 type turn struct {
-	ctx      context.Context
-	cancel   context.CancelFunc
-	finished chan struct{}
-	events   chan event
-	catalog  catalog
-	waiting  []*invocation
-	seen     map[string]bool
-	failed   sync.Map // tool ID -> struct{}; host outcomes, never inferred from tool text
-	usage    *schema.TokenUsage
-	native   *CodexSession
-	retry    codexRetries // owned by the App Server reader, not the ADK tool consumer
+	ctx           context.Context
+	cancel        context.CancelFunc
+	finished      chan struct{}
+	events        chan event
+	catalog       catalog
+	waiting       []*invocation
+	seen          map[string]bool
+	failed        sync.Map // tool ID -> struct{}; host outcomes, never inferred from tool text
+	usage         *schema.TokenUsage
+	native        *CodexSession
+	controlSearch controlSearchObserver
+	retry         codexRetries // owned by the App Server reader, not the ADK tool consumer
 }
 
 type event struct {
@@ -75,8 +76,7 @@ type result struct {
 type image struct{ mime, data string }
 type audioPart struct{ mime, data string }
 type request struct {
-	system, text              string
-	images                    []image
+	system                    string
 	codexInput                []fields
 	threadMethod, fingerprint string
 	threadParams              fields
@@ -118,7 +118,7 @@ func (m *Model) BindCodex(session *CodexSession) error {
 	r := m.state
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.options.Protocol != config.ProtocolCodexCLI || r.busy || r.closed || r.live != nil || session == nil || session.WorkDir == "" || session.Bind == nil || session.Usage == nil {
+	if r.options.Protocol != config.ProtocolCodexCLI || r.options.controlSearch != nil || r.busy || r.closed || r.live != nil || session == nil || session.WorkDir == "" || session.Bind == nil || session.Usage == nil {
 		return errProtocol
 	}
 	r.native = session
@@ -230,21 +230,15 @@ func (t *turn) stop() { t.cancel(); <-t.finished }
 
 func (t *turn) drive(o Options, exe executable, req request) {
 	defer close(t.finished)
-	// HTTP handlers can still be unwinding at shutdown. Only close finished;
-	// never close a channel to which an MCP handler might still be sending.
 	dir, err := os.MkdirTemp("", "lathe-turn-*")
 	if err == nil {
-		if o.Protocol == config.ProtocolCodexCLI {
-			if t.native != nil {
-				err = t.nativeCodex(o, exe, dir, req)
-			} else {
-				err = t.codex(o, exe, dir, req)
-			}
-			if err != nil {
-				redactCodexSource(err, o)
-			}
+		if t.native != nil {
+			err = t.nativeCodex(o, exe, dir, req)
 		} else {
-			err = t.claude(o, exe, dir, req)
+			err = t.codex(o, exe, dir, req)
+		}
+		if err != nil {
+			redactCodexSource(err, o)
 		}
 		if cleanup := removeTurnDir(dir); cleanup != nil && err == nil {
 			err = errors.New("无法清理 CLI 的临时回合目录")
@@ -377,7 +371,8 @@ func (t *turn) resume(input []*schema.Message, cat catalog) error {
 		if _, ok := results[c.id]; ok {
 			return errPair
 		}
-		r, err := parts(m, false)
+		// 音频只能来自本批次中已配对的 read_audio，不允许其他工具或追加消息夹带。
+		r, err := parts(m, c.name == codexAudioTool)
 		if err != nil {
 			return err
 		}
@@ -435,15 +430,14 @@ func MarkCodexInput(m *schema.Message) {
 	m.Extra["lathe.codex.input"] = true
 }
 
-func makeRequest(input []*schema.Message) (request, error) {
-	return prepareRequest(input, nil, catalog{}, Options{})
-}
-
 // History is untrusted user-side data, not executable assistant calls. A
 // resumed thread gets only new input, including batched steering and answers
 // recovered after a restart (the previous RPC no longer exists).
 func prepareRequest(input []*schema.Message, session *CodexSession, cat catalog, o Options) (request, error) {
 	var req request
+	if o.Protocol != config.ProtocolCodexCLI {
+		return req, errSource
+	}
 	native := session != nil
 	if native {
 		var err error
@@ -483,7 +477,7 @@ func prepareRequest(input []*schema.Message, session *CodexSession, cat catalog,
 			continue
 		}
 		if i >= start && (m.Role == schema.User || native && m.Role == schema.Tool) {
-			r, err := parts(m, o.Protocol == config.ProtocolCodexCLI && m.Role == schema.User)
+			r, err := parts(m, m.Role == schema.User)
 			if err != nil {
 				return req, err
 			}
@@ -514,14 +508,9 @@ func prepareRequest(input []*schema.Message, session *CodexSession, cat catalog,
 			req.history = ""
 		}
 	}
-	if o.Protocol == config.ProtocolCodexCLI {
-		req.singleUser = len(fresh) == 1 && !recoveredTool
-		req.codexInput = codexInput(fresh)
-	} else {
-		// Without a native session only the last message is new.
-		req.text, req.images = fresh[0].text, fresh[0].images
-	}
-	if req.text == "" && len(req.images) == 0 && len(req.codexInput) == 0 {
+	req.singleUser = len(fresh) == 1 && !recoveredTool
+	req.codexInput = codexInput(fresh)
+	if len(req.codexInput) == 0 {
 		return req, errors.New("CLI 输入为空")
 	}
 	return req, nil

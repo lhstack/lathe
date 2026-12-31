@@ -1,15 +1,14 @@
 import { expect, test, type Page } from '@playwright/test'
 import type { ProviderView } from '../src/api/backend'
 
-async function open(page: Page, web = false) {
+async function open(page: Page, web = false, codexMissing = false) {
   await page.setViewportSize({ width: 1350, height: 940 })
   await page.goto('/e2e/app.html?fourTurns=short' + (web ? '&transport=web' : ''))
   await expect(page.locator('.msg-assistant').first()).toBeVisible()
-  await page.evaluate(() => {
+  await page.evaluate((missing) => {
     const api = window.__e2eHandlers
     const state = [
-      { protocol: 'codex-cli', installed: '0.9.0', latest: '0.10.0', update: true, missing: false },
-      { protocol: 'claude-cli', installed: '', latest: '2.0.0', update: false, missing: true },
+      { protocol: 'codex-cli', installed: missing ? '' : '0.9.0', latest: '0.10.0', update: !missing, missing },
     ]
     const managers = [
       { name: 'npm', installed: '10.0.0', missing: false, latest: '10.1.0', update: true },
@@ -29,7 +28,7 @@ async function open(page: Page, web = false) {
       job = { target, installer, action, privateDir, id: `job-${target}`, phase: 'succeeded' }
       return { ...job, phase: 'running' }
     }
-  })
+  }, codexMissing)
 }
 
 async function protocolForm(page: Page) {
@@ -45,20 +44,18 @@ test('desktop shows versions, checks only, and installs explicitly via selected 
   await page.getByRole('button', { name: '设置', exact: true }).click()
   const card = page.getByRole('region', { name: '本机 CLI 客户端' })
   await expect(card.getByText('0.9.0', { exact: true })).toBeVisible()
-  await expect(card.getByText('未安装', { exact: true })).toBeVisible()
+  await expect(card.getByText('Claude Code')).toHaveCount(0)
   await card.getByRole('button', { name: '检查版本' }).click()
   await expect.poll(() => page.evaluate(() => window.__e2eCalls.filter(c => c.method === 'CLIStatus').some(c => c.args[0]))).toBe(true)
   expect(await page.evaluate(() => window.__e2eCalls.some(c => c.method === 'StartCLIInstall'))).toBe(false)
   await card.locator('.ant-select').click()
   await page.locator('.ant-select-item-option-content').filter({ hasText: /^pnpm · 9.1.0$/ }).click()
-  for (const name of [/更\s*新/, /安\s*装$/]) {
-    await card.getByRole('button', { name }).filter({ hasNotText: '已安装' }).click()
-    await page.getByRole('dialog').getByRole('button', { name }).click()
-    await expect(page.getByRole('dialog')).toBeHidden()
-  }
-  await expect(card.getByText('已安装', { exact: true })).toHaveCount(2)
+  await card.getByRole('button', { name: /^更\s*新$/ }).click()
+  await page.getByRole('dialog').getByRole('button', { name: /更\s*新/ }).click()
+  await expect(page.getByRole('dialog')).toBeHidden()
+  await expect(card.getByText('已安装', { exact: true })).toHaveCount(1)
   expect(await page.evaluate(() => window.__e2eCalls.filter(c => c.method === 'StartCLIInstall').map(c => c.args))).toEqual([
-    ['codex-cli', 'pnpm', 'update', false], ['claude-cli', 'pnpm', 'install', false],
+    ['codex-cli', 'pnpm', 'update', false],
   ])
   expect(await card.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true)
 })
@@ -71,19 +68,18 @@ test('daily check refreshes an open settings page without another registry check
   await page.evaluate(() => {
     window.__e2eHandlers.CLIStatus = async () => ({ shell: 'sh', managers: [{ name: 'npm', installed: '10.0.0' }], clients: [
       { protocol: 'codex-cli', installed: '0.9.0', latest: '0.11.0', update: true },
-      { protocol: 'claude-cli', installed: '2.0.0', latest: '2.1.0', update: true },
     ] })
     window.__e2eEmit('cli:checked', null)
   })
   await expect(card.getByText('最新 0.11.0')).toBeVisible()
-  await expect(card.getByRole('button', { name: /更\s*新/ })).toHaveCount(2)
+  await expect(card.getByRole('button', { name: /更\s*新/ })).toHaveCount(1)
   expect(await page.evaluate(() => window.__e2eCalls.filter(c =>
     c.method === 'StartCLIInstall' || (c.method === 'CLIStatus' && c.args[0]),
   ))).toEqual([])
 })
 
 test('Web confirms a server manager install separately from CLI installation and exposes CLI providers', async ({ page }) => {
-  await open(page, true)
+  await open(page, true, true)
   await page.getByRole('button', { name: '设置', exact: true }).click()
   await expect(page.getByText('新建会话的默认模型', { exact: true })).toBeVisible()
   const card = page.getByRole('region', { name: '服务器 CLI 客户端' })
@@ -116,10 +112,11 @@ test('Web confirms a server manager install separately from CLI installation and
   await expect(confirm.getByText(/使用 bun 全局安装/)).toBeVisible()
   await confirm.getByRole('button', { name: /安\s*装/ }).click()
   await expect(confirm).toBeHidden()
-  expect(await page.evaluate(() => window.__e2eCalls.filter(c => c.method === 'StartCLIInstall').map(c => c.args))).toEqual([['bun', 'npm', 'install', false], ['claude-cli', 'bun', 'install', false]])
+  expect(await page.evaluate(() => window.__e2eCalls.filter(c => c.method === 'StartCLIInstall').map(c => c.args))).toEqual([['bun', 'npm', 'install', false], ['codex-cli', 'bun', 'install', false]])
   await protocolForm(page)
   await expect(page.getByRole('option', { name: 'Google Gemini' })).toBeVisible()
-  await expect(page.getByRole('option', { name: /Codex CLI|Claude Code/ })).toHaveCount(2)
+  await expect(page.getByRole('option', { name: 'Claude Code' })).toHaveCount(0)
+  await expect(page.getByRole('option', { name: 'Codex CLI' })).toHaveCount(1)
   await page.getByRole('option', { name: 'Codex CLI' }).click()
   await expect(page.getByText(/授权保存在服务器/)).toBeVisible()
   await expect(page.getByRole('radio', { name: '跟随服务器 Codex 登录' })).toBeChecked()
@@ -141,64 +138,59 @@ test('manager updates are explicit and a failed shell probe invalidates stale in
   await expect(card.getByRole('button', { name: /安\s*装/ })).toHaveCount(0)
 })
 
-for (const [label, protocol] of [['Codex CLI', 'codex-cli'], ['Claude Code', 'claude-cli']]) {
-  test(`${label}: switch sources, clear credentials and limit media`, async ({ page }) => {
-    await open(page)
-    await page.evaluate(() => {
-      const api = window.__e2eHandlers
-      const original = api.ListProviders
-      api.CreateProviderWithOptions = async (name, baseURL, _key, _model, protocol, responses) => {
-        const provider = { name, id: 'cli-provider', baseURL, protocol, responses, models: [] }
-        api.ListProviders = async () => [...await original() as object[], provider]
-        return provider
-      }
-      api.TestProvider = async () => []
-      api.ListCodexModels = async () => ['gpt-6-astra', 'gpt-6.3-astra', 'gpt-6.3-astra']
-      api.SyncModels = async () => []
-    })
-    const dialog = await protocolForm(page)
-    await page.getByRole('option', { name: label, exact: true }).click()
-    await dialog.getByPlaceholder(/^名称/).fill('fixture')
-    await expect(dialog.getByPlaceholder(/^Base URL/)).toHaveCount(0)
-    await dialog.getByText('API Key', { exact: true }).click()
-    await dialog.getByPlaceholder(/^Base URL/).fill('https://example.org')
-    await dialog.getByPlaceholder('API Key').fill('unused-synthetic-key')
-    await dialog.getByText('本地配置', { exact: true }).click()
-    await expect(dialog.getByPlaceholder('API Key')).toHaveCount(0)
-    await dialog.getByRole('button', { name: /创\s*建/ }).click()
-    await expect(dialog).toBeHidden()
-    expect(await page.evaluate(() => window.__e2eCalls.find(c => c.method === 'CreateProviderWithOptions')?.args)).toEqual([
-      'fixture', '', '', '', protocol, expect.objectContaining({ cliAuth: 'local' }),
-    ])
-    const row = page.locator('.provider-row').filter({ hasText: 'fixture' })
-    await row.getByRole('button', { name: '检查客户端' }).click()
-    await expect(page.getByText(/已检查本机客户端/)).toBeVisible()
-    const fetch = row.getByRole('button', { name: '获取远端模型' })
-    expect(await page.evaluate(() => window.__e2eCalls.some(c => c.method === 'ListCodexModels'))).toBe(false)
-    if (protocol === 'codex-cli') {
-      await fetch.click()
-      await expect(dialog.getByText('gpt-6.3-astra')).toHaveCount(1)
-      await dialog.getByText('gpt-6-astra', { exact: true }).click()
-      await dialog.getByRole('button', { name: '导入 1 个' }).click()
-      await expect(dialog).toBeHidden()
-      expect(await page.evaluate(() => window.__e2eCalls.filter(c => ['ListCodexModels', 'SyncModels'].includes(c.method)).map(c => c.args))).toEqual([
-        ['cli-provider'], ['cli-provider', ['gpt-6.3-astra']],
-      ])
-    } else {
-      await expect(fetch).toHaveCount(0)
+test('Codex CLI: switch sources, clear credentials and limit media', async ({ page }) => {
+  await open(page)
+  await page.evaluate(() => {
+    const api = window.__e2eHandlers
+    const original = api.ListProviders
+    api.CreateProviderWithOptions = async (name, baseURL, _key, _model, protocol, responses) => {
+      const provider = { name, id: 'cli-provider', baseURL, protocol, responses, models: [] }
+      api.ListProviders = async () => [...await original() as object[], provider]
+      return provider
     }
-    await row.getByRole('button', { name: '添加模型', exact: true }).click()
-    await expect(dialog.getByText('输入模态')).toHaveCount(protocol === 'codex-cli' ? 0 : 1)
-    await expect(dialog.getByText(/重复发送/)).toHaveCount(protocol === 'codex-cli' ? 0 : 1)
-    await expect(dialog.getByRole('checkbox', { name: /图片/ })).toHaveCount(protocol === 'codex-cli' ? 0 : 1)
-    await expect(dialog.getByRole('checkbox', { name: /视频/ })).toHaveCount(0)
-    await expect(dialog.getByRole('checkbox', { name: /音频/ })).toHaveCount(0)
-    const output = dialog.getByRole('spinbutton', { name: '最大输出 tokens' })
-    await expect(output).toBeDisabled()
-    await expect(output).toHaveValue('')
-    await expect(dialog).toContainText('输出预算由客户端管理')
+    api.TestProvider = async () => []
+    api.ListCodexModels = async () => ['gpt-6-astra', 'gpt-6.3-astra', 'gpt-6.3-astra']
+    api.SyncModels = async () => []
   })
-}
+  const dialog = await protocolForm(page)
+  await expect(page.getByRole('option', { name: 'Claude Code' })).toHaveCount(0)
+  await page.getByRole('option', { name: 'Codex CLI', exact: true }).click()
+  await dialog.getByPlaceholder(/^名称/).fill('fixture')
+  await expect(dialog.getByPlaceholder(/^Base URL/)).toHaveCount(0)
+  await dialog.getByText('API Key', { exact: true }).click()
+  await dialog.getByPlaceholder(/^Base URL/).fill('https://example.org')
+  await dialog.getByPlaceholder('API Key').fill('unused-synthetic-key')
+  await dialog.getByText('本地配置', { exact: true }).click()
+  await expect(dialog.getByPlaceholder('API Key')).toHaveCount(0)
+  await dialog.getByRole('button', { name: /创\s*建/ }).click()
+  await expect(dialog).toBeHidden()
+  expect(await page.evaluate(() => window.__e2eCalls.find(c => c.method === 'CreateProviderWithOptions')?.args)).toEqual([
+    'fixture', '', '', '', 'codex-cli', expect.objectContaining({ cliAuth: 'local' }),
+  ])
+  const row = page.locator('.provider-row').filter({ hasText: 'fixture' })
+  await row.getByRole('button', { name: '检查客户端' }).click()
+  await expect(page.getByText(/已检查本机客户端/)).toBeVisible()
+  const fetch = row.getByRole('button', { name: '获取远端模型' })
+  expect(await page.evaluate(() => window.__e2eCalls.some(c => c.method === 'ListCodexModels'))).toBe(false)
+  await fetch.click()
+  await expect(dialog.getByText('gpt-6.3-astra')).toHaveCount(1)
+  await dialog.getByText('gpt-6-astra', { exact: true }).click()
+  await dialog.getByRole('button', { name: '导入 1 个' }).click()
+  await expect(dialog).toBeHidden()
+  expect(await page.evaluate(() => window.__e2eCalls.filter(c => ['ListCodexModels', 'SyncModels'].includes(c.method)).map(c => c.args))).toEqual([
+    ['cli-provider'], ['cli-provider', ['gpt-6.3-astra']],
+  ])
+  await row.getByRole('button', { name: '添加模型', exact: true }).click()
+  await expect(dialog.getByText('输入模态')).toHaveCount(0)
+  await expect(dialog.getByText(/重复发送/)).toHaveCount(0)
+  await expect(dialog.getByRole('checkbox', { name: /图片/ })).toHaveCount(0)
+  await expect(dialog.getByRole('checkbox', { name: /视频/ })).toHaveCount(0)
+  await expect(dialog.getByRole('checkbox', { name: /音频/ })).toHaveCount(0)
+  const output = dialog.getByRole('spinbutton', { name: '最大输出 tokens' })
+  await expect(output).toBeDisabled()
+  await expect(output).toHaveValue('')
+  await expect(dialog).toContainText('输出预算由客户端管理')
+})
 
 for (const source of ['official', 'key', 'local'] as const) {
   test(`Codex ${source}: only native tools are displayed and editing preserves stored modalities`, async ({ page }) => {
@@ -257,7 +249,7 @@ for (const source of ['official', 'key', 'local'] as const) {
 }
 
 test('missing npm requires a separate Node.js confirmation or manual setup', async ({ page }) => {
-  await open(page)
+  await open(page, false, true)
   await page.evaluate(() => {
     const api = window.__e2eHandlers
     const original = api.CLIStatus

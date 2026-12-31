@@ -23,15 +23,30 @@ var generationDescriptions = map[string]string{
 // Only a human-initiated main conversation gets paid tools, never summary,
 // debug, sub-agent, polish or automatic task continuations.
 func (s *Service) generationTools(ctx context.Context, session, dir string, attachments *turnAttachments) ([]agent.Tool, error) {
+	browser := tools.NewBrowser(dir)
+	read := func(path string) ([]byte, error) {
+		if attachments != nil {
+			if item, ok := attachments.AttachmentByPath(path); ok {
+				if item.Bytes > 32<<20 {
+					return nil, errors.New("参考文件不能超过 32 MiB")
+				}
+				return attachments.ReadAttachmentBytes(item)
+			}
+		}
+		return browser.ReadGenerationInput(path)
+	}
+	return s.assembleGeneration(ctx, session, dir, read, nil, func(err error) {
+		s.emitter.Emit(events.NameGenerationWarning, events.Error{SessionID: session, Message: err.Error()})
+	})
+}
+
+func (s *Service) assembleGeneration(ctx context.Context, session, dir string, read, readAbsolute func(string) ([]byte, error), warn func(error)) ([]agent.Tool, error) {
 	state, err := s.store.GenerationState(ctx, session, false)
 	if err != nil {
 		return nil, err
 	}
 	var result []agent.Tool
 	browser := tools.NewBrowser(dir)
-	warn := func(err error) {
-		s.emitter.Emit(events.NameGenerationWarning, events.Error{SessionID: session, Message: err.Error()})
-	}
 	for _, kind := range generation.Kinds {
 		p, m, err := resolveGeneration(state, kind)
 		if err != nil {
@@ -44,19 +59,23 @@ func (s *Service) generationTools(ctx context.Context, session, dir string, atta
 		}
 		client := generation.Client{Provider: p, Model: m, Warn: warn, CheckOutput: func() error {
 			return browser.CheckGenerationOutput(kind)
-		}, Read: func(path string) ([]byte, error) {
-			if attachments != nil {
-				if item, ok := attachments.AttachmentByPath(path); ok {
-					if item.Bytes > 32<<20 {
-						return nil, errors.New("参考文件不能超过 32 MiB")
-					}
-					return attachments.ReadAttachmentBytes(item)
+		}, Read: read, ReadAbsolute: readAbsolute}
+		for _, name := range m.Caps.Tools {
+			parameters := m.Parameters(name)
+			if client.ReadAbsolute != nil {
+				if images, ok := parameters.Properties["images"]; ok {
+					images.Items.Description = controlPathHint
+				}
+				if video, ok := parameters.Properties["video"]; ok {
+					video.Description = controlPathHint
+					parameters.Properties["video"] = video
+				}
+				if mask, ok := parameters.Properties["mask"]; ok {
+					mask.Description += "。" + controlPathHint
+					parameters.Properties["mask"] = mask
 				}
 			}
-			return browser.ReadGenerationInput(path)
-		}}
-		for _, name := range m.Caps.Tools {
-			schema, err := json.Marshal(m.Parameters(name))
+			schema, err := json.Marshal(parameters)
 			if err != nil {
 				return nil, err
 			}

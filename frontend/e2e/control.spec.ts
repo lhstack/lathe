@@ -46,7 +46,7 @@ for (const transport of ['wails', 'web']) {
     await send(page, '尝试给个建议')
     await expect(home(page).getByRole('log')).toContainText('尚未执行')
     await expect(home(page)).not.toContainText('不应显示')
-    expect((await calls(page, 'ControlChat'))[1][0]).toEqual({ progressId, modelId: 'model-1', text: '尝试给个建议', history: [{ question: '你好', answer: '主控回答：你好' }] })
+    expect((await calls(page, 'ControlChat'))[1][0]).toEqual({ progressId, modelId: 'model-1', text: '尝试给个建议', personal: true, history: [] })
     await expect(page.getByRole('dialog')).toHaveCount(0)
     await home(page).getByRole('button', { name: /删除会话/ }).click()
     await expect(button(page, '查看删除影响')).toBeDisabled()
@@ -209,9 +209,9 @@ test('主控信号环在转动时保持同心，减少动态效果时静止', as
   await expect(rotor).toHaveCSS('animation-name', 'none')
 })
 
-test('清空主控记录只在右上角，清空保留草稿，字面命令仍须确认', async ({ page }) => {
+test('新建主控对话只在右上角，清空保留草稿，字面命令仍须确认', async ({ page }) => {
   await open(page, 'switchSessions')
-  const clear = home(page).locator('header').getByRole('button', { name: '清空主控记录' })
+  const clear = home(page).locator('header').getByRole('button', { name: '新建主控对话' })
   await expect(clear).toBeDisabled()
   await expect(button(page, '主控操作')).toHaveCount(0)
   await expect(home(page).locator('.cc-shortcuts')).toHaveCount(0)
@@ -276,7 +276,7 @@ test('主控布局随桌面、平板、手机及低高度缩放，内容无横�
       const pane = el.getBoundingClientRect()
       const console = el.querySelector('.cc-console')!
       const compose = el.querySelector('.composer')!.getBoundingClientRect()
-      const clear = el.querySelector('[aria-label="清空主控记录"]')!.getBoundingClientRect()
+      const clear = el.querySelector('[aria-label="新建主控对话"]')!.getBoundingClientRect()
       const sides = Array.from(el.querySelectorAll('.cc-side')).filter(s => s.getBoundingClientRect().width > 0)
       return pane.left >= 0 && pane.right <= innerWidth + 1 && pane.bottom <= innerHeight + 1 &&
         console.scrollWidth <= console.clientWidth + 1 && compose.left >= pane.left && compose.right <= pane.right + 1 && compose.bottom <= pane.bottom + 1 &&
@@ -319,7 +319,7 @@ test('低高度下运行概览和待办分别滚动，不挤压主控输入框',
       el.scrollWidth <= el.clientWidth + 1 && getComputedStyle(el).overflowY === 'auto'
   }))).toBe(true)
   await expect(input(page)).toBeInViewport({ ratio: 1 })
-  await expect(button(page, '清空主控记录')).toBeInViewport({ ratio: 1 })
+  await expect(button(page, '新建主控对话')).toBeInViewport({ ratio: 1 })
   await page.screenshot({ path: info.outputPath('control-busy.png') })
   for (const side of await sides.all()) {
     const last = side.locator('section > button').last()
@@ -332,8 +332,25 @@ test('低高度下运行概览和待办分别滚动，不挤压主控输入框',
 })
 
 for (const transport of ['wails', 'web']) {
-  test(`${transport} 主控命令只从本人输入进入原地审批，不发给模型，拒绝后不执行`, async ({ page }) => {
+  test(`${transport} 主控命令按宿主分流，桌面直执合并回执，Web 拒绝审批后不执行`, async ({ page }) => {
     await open(page, `transport=${transport}`)
+    if (transport === 'wails') {
+      await page.evaluate(() => {
+        const w = window as any
+        w.__e2eHandlers.ControlChat = async (req: any) => {
+          const receipt = { turnId: req.progressId, name: 'run_command_background', callId: 'background:t1', target: 't1', status: 'ok', summary: 'exitCode=0' }
+          w.__e2eEmit('control:background', receipt)
+          return { text: '命令已启动', receipts: [receipt] }
+        }
+      })
+      await send(page, '执行命令：echo hello')
+      await expect(home(page).getByRole('log')).toContainText('命令已启动')
+      expect(await calls(page, 'ControlChat')).toMatchObject([[{ text: '执行命令：echo hello', personal: true, history: [] }]])
+      expect(await calls(page, 'RequestControlCommand')).toEqual([])
+      await page.getByText('执行记录 · 1', { exact: true }).click()
+      await expect(page.locator('.cc-log details')).toContainText('exitCode=0')
+      return
+    }
     await page.evaluate(() => {
       const w = window as any
       const request = { once: true, requestId: 'once-1', sessionId: 'e2e-session', policy: 'exec', toolName: 'run_command_background', arguments: '工作目录：/workspace/e2e\nShell：zsh\necho hello' }
@@ -418,7 +435,7 @@ for (const transport of ['wails', 'web']) {
       { name: 'drop.txt', mimeType: 'text/plain', base64Data: 'data:text/plain;base64,aGVsbG8=' },
       { name: 'paste.png', mimeType: 'image/png', base64Data: expect.stringMatching(/^data:image\/png;base64,/) },
     ]))
-    expect(sent[1][0]).toEqual({ progressId, modelId: 'model-1', text: '第二次', history: [] })
+    expect(sent[1][0]).toEqual({ progressId, modelId: 'model-1', text: '第二次', personal: true, history: [] })
     expect(await calls(page, 'ReadWorkspaceBinary')).toEqual([])
     expect(await calls(page, 'ReadAttachment')).toEqual([])
     expect(external).toEqual([])
@@ -530,29 +547,19 @@ test('主控快照晚到不跨页弹通知，返回时同一待办不会重复�
   await expect(home(page).locator('.cc-right small').filter({ hasText: '有问题待回答' })).toHaveCount(1)
 })
 
-test('桌面主控 Bash 共用工具卡显示多次执行结果，撤销中止在途命令', async ({ page }) => {
+test('桌面主控 Bash 直接执行，按主控进度标识中止在途命令', async ({ page }) => {
   await open(page)
   await page.evaluate(() => {
     const w = window as any
     const api = w.__e2eHandlers
-    const env = { shell: 'zsh', workDir: '/mock-home' }
-    api.EnableControlBash = async () => ({ ...env, id: 'window-grant' })
-    api.DisableControlBash = async () => { w.cancel?.() }
-    api.ControlChatWithBash = async (id: string, req: { text: string }) => {
+    api.StopControlReasoning = async () => { w.cancel?.() }
+    api.ControlChat = async (req: { text: string }) => {
       const bash = { name: 'bash', arguments: '{"command":"printf test","timeout_seconds":5}', callId: 'c1', index: 0, durationMs: 10, error: '', status: 'ok', content: 'chosen SECRET-LOCAL' }
       if (req.text === '等待中') return new Promise(resolve => { w.cancel = () => resolve({ progress: { revision: 2, tools: [{ ...bash, status: 'interrupted', content: '' }] }, failure: '后续请求已取消。', bashRevoked: true }) })
       return { progress: { revision: 5, tools: [bash, { ...bash, callId: 'c2', index: 1, status: 'error', arguments: '{"command":"exit 7"}', content: '[命令失败：exit status 7]' }] }, text: '已执行两条命令' }
     }
   })
-  const grant = toggle(page, '主控 Bash')
-  await expect(grant).not.toBeChecked()
-  await grant.click()
-  await expect(page.getByRole('dialog')).toContainText('不是沙箱')
-  await button(page, '开启免审批 Bash').click()
-  await expect(grant).toBeChecked()
-  await expect(page.locator('.cc-grant')).toHaveCount(0)
-  await grant.hover()
-  await expect(page.getByRole('tooltip')).toContainText('zsh · /mock-home')
+  await expect(toggle(page, '主控 Bash')).toHaveCount(0)
   await send(page, '执行命令 printf test')
   await expect(page.getByRole('log')).toContainText('已执行两条命令')
   await page.locator('.cc-log .tool-group-head').click()
@@ -568,32 +575,30 @@ test('桌面主控 Bash 共用工具卡显示多次执行结果，撤销中止�
   await expect(cards.last()).toContainText('exit status 7')
   await expect(page.locator('.cc-bash-card')).toHaveCount(0)
   expect(await calls(page, 'RequestControlCommand')).toEqual([])
-  expect(await calls(page, 'ControlChatWithBash')).toEqual([['window-grant', { progressId, modelId: 'model-1', text: '执行命令 printf test', history: [] }]])
-  expect(await calls(page, 'ControlChat')).toEqual([])
-  await expect(page.locator('.cc-orbit')).toContainText('待机')
+  expect(await calls(page, 'ControlChat')).toEqual([[{ progressId, modelId: 'model-1', text: '执行命令 printf test', personal: true, history: [] }]])
+  expect(await calls(page, 'EnableControlBash')).toEqual([])
   await send(page, '等待中')
-  await grant.click()
+  await page.waitForFunction(() => typeof (window as any).cancel === 'function')
+  await button(page, '停止推理').click()
   await expect(input(page)).toHaveValue('')
   await expect(page.getByRole('log')).toContainText('后续请求已取消')
-  await expect(grant).not.toBeChecked()
-  expect((await calls(page, 'ControlChatWithBash'))[1][1].history).toEqual([])
-  expect(await calls(page, 'DisableControlBash')).toEqual([['window-grant']])
-  expect(JSON.stringify(await calls(page, 'ControlChatWithBash'))).not.toMatch(/SECRET-LOCAL|chosen/)
+  const sent = await calls(page, 'ControlChat')
+  expect(sent[1][0].history).toEqual([])
+  expect(await calls(page, 'StopControlReasoning')).toEqual([[sent[1][0].progressId]])
+  expect(JSON.stringify(sent)).not.toMatch(/SECRET-LOCAL|chosen/)
   expect(await page.evaluate(() => JSON.stringify([sessionStorage, localStorage]))).not.toMatch(/SECRET-LOCAL|window-grant/)
 })
 
-test('桌面更换主控模型时撤销 Bash，切换后仍走普通入口', async ({ page }) => {
+test('主控切换模型不再复制本地历史或申请第二份命令权限', async ({ page }) => {
   await open(page, 'defaultSessionModel')
-  await page.evaluate(() => { (window as any).__e2eHandlers.EnableControlBash = async () => ({ shell: 'zsh', workDir: '/mock', id: 'old' }) })
   await chooseControlModel(page, 'Claude 测试')
-  await toggle(page, '主控 Bash').click()
-  await button(page, '开启免审批 Bash').click()
-  await expect(toggle(page, '主控 Bash')).toBeChecked()
+  await send(page, '第一轮')
+  await expect(home(page).getByRole('log')).toContainText('主控回答：第一轮')
   await chooseControlModel(page, 'E2E Model')
-  await expect(toggle(page, '主控 Bash')).not.toBeChecked()
-  expect(await calls(page, 'DisableControlBash')).toEqual([['old']])
-  await send(page, '普通文字')
-  await expect.poll(() => calls(page, 'ControlChat')).toHaveLength(1)
+  await send(page, '第二轮')
+  await expect.poll(() => calls(page, 'ControlChat')).toHaveLength(2)
+  expect((await calls(page, 'ControlChat'))[1][0]).toMatchObject({ personal: true, history: [] })
+  expect(await calls(page, 'EnableControlBash')).toEqual([])
   expect(await calls(page, 'ControlChatWithBash')).toEqual([])
 })
 
@@ -616,25 +621,57 @@ test('长对话占满剩余空间独立滚动，麦克风在上、输入框贴�
   }
 })
 
-test('窗口离开时作废尚未返回的桌面 Bash 授权', async ({ page }) => {
+test('窗口离开中止当前主控请求，不取消其他会话', async ({ page }) => {
   await open(page)
   await page.evaluate(() => {
-    const w = window as any
-    w.__e2eHandlers.EnableControlBash = async () => new Promise(resolve => {
-      w.finishEnable = () => resolve({ id: 'late-approval', shell: 'zsh', workDir: '/mock' })
-    })
+    const api = (window as any).__e2eHandlers
+    api.ControlChat = async () => new Promise(() => {})
+    api.StopControlReasoning = async () => {}
   })
-  await toggle(page, '主控 Bash').click()
-  await button(page, '开启免审批 Bash').click()
-  await page.waitForFunction(() => typeof (window as any).finishEnable === 'function')
-  await page.evaluate(() => {
-    window.dispatchEvent(new Event('pagehide'))
-    ;(window as any).finishEnable()
-  })
-  await expect.poll(() => calls(page, 'DisableControlBash')).toEqual([['late-approval']])
-  await expect(toggle(page, '主控 Bash')).not.toBeChecked()
-  await expect(page.locator('.cc-grant')).toHaveCount(0)
+  await send(page, '长时间命令')
+  await expect(button(page, '停止推理')).toBeVisible()
+  await page.evaluate(() => window.dispatchEvent(new Event('pagehide')))
+  const id = (await calls(page, 'ControlChat'))[0][0].progressId
+  await expect.poll(() => calls(page, 'StopControlReasoning')).toEqual([[id]])
+  expect(await calls(page, 'Stop')).toEqual([])
 })
+
+for (const transport of ['wails', 'web']) {
+  test(transport + ' 主控长期记忆可查看、固定和忘记，新对话独立', async ({ page }) => {
+    await open(page, 'transport=' + transport)
+    await page.evaluate(() => {
+      const api = (window as any).__e2eHandlers
+      let memories: any[] = []
+      api.ControlMemories = async () => memories
+      api.ChangeControlMemory = async (m: any, forget: boolean) => {
+        memories = forget ? [] : [{ ...m, id: 'memo1', updated: 123 }]
+        return m
+      }
+    })
+    await send(page, '记住我的偏好')
+    await expect(home(page).getByRole('log')).toContainText('主控回答')
+    await button(page, '长期记忆').click()
+    await button(page, '添加记忆').click()
+    await page.getByRole('textbox', { name: '主题', exact: true }).fill('测试偏好')
+    await page.getByRole('textbox', { name: '记忆内容' }).fill('只运行相关测试')
+    await button(page, '保存').click()
+    await expect(page.getByText('只运行相关测试', { exact: true })).toBeVisible()
+    await button(page, '固定').click()
+    await expect(button(page, '取消固定')).toBeVisible()
+    await expect(button(page, '取消固定')).toBeEnabled()
+    await page.getByRole('dialog').locator('.ant-drawer-close').click()
+    await expect(page.getByRole('dialog')).toHaveCount(0)
+    await button(page, '新建主控对话').click()
+    await expect.poll(() => calls(page, 'NewControlThread')).toHaveLength(1)
+    await expect(button(page, '新建主控对话')).toBeDisabled()
+    await expect(home(page).getByText('记住我的偏好', { exact: true })).toHaveCount(0)
+    await button(page, '长期记忆').click()
+    await expect(page.getByText('只运行相关测试', { exact: true })).toBeVisible()
+    await button(page, '忘记').click()
+    await expect(page.getByText('只运行相关测试', { exact: true })).toHaveCount(0)
+    expect((await calls(page, 'ChangeControlMemory'))[2]).toMatchObject([{ id: 'memo1', pinned: true }, true])
+  })
+}
 
 test('主控模型拒收附件后明确提示、保留草稿，不静默改成纯文字发送', async ({ page }) => {
   await open(page)
@@ -832,7 +869,7 @@ for (const transport of ['wails', 'web']) {
     await expect(trigger).toHaveText('E2E Model·中')
     await send(page, '有效覆盖')
     await expect(home(page).getByRole('log')).toContainText('主控回答：有效覆盖')
-    expect(await calls(page, 'ControlChat')).toEqual([[{ progressId, modelId: 'model-1', reasoning: 'medium', history: [], text: '有效覆盖' }]])
+    expect(await calls(page, 'ControlChat')).toEqual([[{ progressId, modelId: 'model-1', reasoning: 'medium', personal: true, history: [], text: '有效覆盖' }]])
     await trigger.click()
     await pickControlOption(page, '主控推理级别', '持久化推理')
     await trigger.click()
@@ -850,9 +887,9 @@ for (const transport of ['wails', 'web']) {
     for (const question of ['推理一', '推理二']) {
       await send(page, question)
       await expect(trigger).toBeDisabled()
-      await expect(button(page, '清空主控记录')).toBeDisabled()
+      await expect(button(page, '新建主控对话')).toBeDisabled()
       const request = (await calls(page, 'ControlChat')).at(-1)[0]
-      expect(request).toMatchObject({ text: question, reasoning: 'persistent', runId: expect.stringMatching(/^[0-9a-f]{32}$/), history: [{ question: '有效覆盖', answer: '主控回答：有效覆盖' }] })
+      expect(request).toMatchObject({ text: question, reasoning: 'persistent', runId: expect.stringMatching(/^[0-9a-f]{32}$/), personal: true, history: [] })
       expect(request.progressId).toEqual(progressId)
       expect(request.progressId).not.toBe(request.runId)
       await expect(page.locator('.cc-head .cc-model + .cc-running')).toContainText('持久化推理中')
@@ -867,7 +904,7 @@ for (const transport of ['wails', 'web']) {
       await button(page, '停止推理').click()
       await expect(home(page).getByRole('log').getByText('主控推理已停止', { exact: true })).toHaveCount(ids.length)
       await expect(trigger).toBeEnabled()
-      await expect(button(page, '清空主控记录')).toBeEnabled()
+      await expect(button(page, '新建主控对话')).toBeEnabled()
     }
     expect(await calls(page, 'StopControlReasoning')).toEqual(ids.map(id => [id]))
     for (const method of ['SetSessionModel', 'SaveDefaultSessionModel', 'SetSessionApproval', 'ResolveApproval', 'StopPersistentReasoning']) expect(await calls(page, method)).toEqual([])
@@ -898,7 +935,7 @@ test('主控模型失效不能换成仅剩的模型，失效档位拦截并允�
   expect(await calls(page, 'ControlChat')).toEqual([])
   await button(page, '发送主控消息').click()
   await expect(home(page).getByRole('log')).toContainText('主控回答：不能静默降级')
-  expect((await calls(page, 'ControlChat'))[0][0]).toEqual({ progressId, modelId: 'model-1', history: [], text: '不能静默降级', runId: expect.stringMatching(/^[0-9a-f]{32}$/) })
+  expect((await calls(page, 'ControlChat'))[0][0]).toEqual({ progressId, modelId: 'model-1', personal: true, history: [], text: '不能静默降级', runId: expect.stringMatching(/^[0-9a-f]{32}$/) })
 })
 
 test('主控模型切换不兼容档位时提示，窄屏胶囊与弹层不越界', async ({ page }, info) => {

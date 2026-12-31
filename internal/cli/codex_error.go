@@ -9,6 +9,8 @@ import (
 	"strings"
 
 	"github.com/tidwall/gjson"
+
+	"lathe/internal/config"
 )
 
 // CodexError is safe to display and persist as a chat error. Only the request
@@ -38,11 +40,15 @@ func (e *CodexError) RequestDetail() CodexDetail {
 	return d
 }
 
-// A local TOML provider's resolved key and host are not available to the
-// request logger. Strip them before handing the error to the event channel.
+// Native profile credentials are opaque to Lathe. Do not forward arbitrary
+// gateway text that the request logger cannot reliably redact.
 func redactCodexSource(err error, o Options) {
 	var failure *CodexError
 	if !errors.As(err, &failure) {
+		return
+	}
+	if o.Source == config.CLIAuthLocal {
+		failure.detail = CodexDetail{Method: failure.detail.Method, Status: failure.detail.Status}
 		return
 	}
 	var host string

@@ -135,6 +135,9 @@ func (p *codexProgress) reserveTasks(rows []store.Message) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	run, q := s.sessions[id], s.queue[id]
+	if _, held := s.held[id]; held {
+		return false
+	}
 	if run == nil || run != p.run || run.activeUserSeq != p.input.Seq || run.stopped || run.sealed || run.ended ||
 		run.finalizing || run.deferredTask != nil || len(q) < len(rows) {
 		return false
@@ -355,6 +358,13 @@ func (p *codexProgress) tool(card events.Tool) error {
 func (s *Service) emitRunTool(card events.Tool) {
 	s.mu.Lock()
 	run := s.sessions[card.SessionID]
+	if run != nil && run.activeTools != nil && !run.ended && run.activeUserSeq == card.UserSeq && card.CallID != "" {
+		if card.Status == events.ToolStatusRunning {
+			run.activeTools[card.CallID] = card
+		} else {
+			delete(run.activeTools, card.CallID)
+		}
+	}
 	if run != nil && run.codexTools != nil && !run.ended && run.activeUserSeq == card.UserSeq && card.CallID != "" {
 		i := slices.IndexFunc(run.codexTools, func(t events.Tool) bool { return t.CallID == card.CallID })
 		if i < 0 {

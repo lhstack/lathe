@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -119,6 +120,76 @@ func TestCodexNativePolicy(t *testing.T) {
 				t.Fatal("manual compaction inherited full access")
 			}
 		})
+	}
+}
+
+func TestCodexAskRequiresExactRoute(t *testing.T) {
+	native := &CodexSession{}
+	cat := catalog{names: map[string]string{"ask_user": "ask_user", "read_audio": "read_audio", "lathe_x": "mcp__fixture__tool"}}
+	for _, tc := range []struct {
+		session *CodexSession
+		params  string
+		want    string
+	}{
+		{native, `{"namespace":"lathe_ui","tool":"ask_user"}`, "ask_user"},
+		{native, `{"namespace":"lathe_media","tool":"read_audio"}`, "read_audio"},
+		{native, `{"namespace":"lathe_ui","tool":"read_audio"}`, ""},
+		{native, `{"tool":"read_audio"}`, ""},
+		{nil, `{"namespace":"lathe_media","tool":"read_audio"}`, ""},
+		{nil, `{"tool":"read_audio"}`, "read_audio"},
+		{native, `{"tool":"ask_user"}`, ""},
+		{native, `{"namespace":"unknown","tool":"ask_user"}`, ""},
+		{native, `{"namespace":"lathe_ui","tool":"lathe_x"}`, ""},
+		{native, `{"namespace":"lathe_ui","tool":"unknown"}`, ""},
+		{native, `{"namespace":null,"tool":"lathe_x"}`, "mcp__fixture__tool"},
+		{nil, `{"namespace":"lathe_ui","tool":"ask_user"}`, ""},
+		{nil, `{"tool":"ask_user"}`, "ask_user"},
+	} {
+		run := turn{native: tc.session, catalog: cat}
+		if got := run.codexToolName(gjson.Parse(tc.params)); got != tc.want {
+			t.Errorf("native=%v %s: got %q, want %q", tc.session != nil, tc.params, got, tc.want)
+		}
+	}
+}
+
+func TestCodexAskKeepsCodeModePolicy(t *testing.T) {
+	for _, enabled := range []bool{true, false} {
+		overrides := fields{}
+		if err := addCodexDirectOverrides(overrides, gjson.Parse(fmt.Sprint(enabled)), codexAskNamespace, codexMediaNamespace); err != nil || overrides["features.code_mode.enabled"] != enabled {
+			t.Fatalf("changed enabled=%v: %v %v", enabled, overrides, err)
+		}
+	}
+	overrides := fields{}
+	mode := gjson.Parse(`{"direct_only_tool_namespaces":["existing","lathe_ui"]}`)
+	if err := addCodexDirectOverrides(overrides, mode, codexAskNamespace, codexMediaNamespace); err != nil || fmt.Sprint(overrides["features.code_mode.direct_only_tool_namespaces"]) != "[existing lathe_ui lathe_media]" {
+		t.Fatalf("changed configured namespaces: %v %v", overrides, err)
+	}
+	if err := addCodexDirectOverrides(fields{}, gjson.Parse(`{"direct_only_tool_namespaces":"other"}`), codexAskNamespace); err == nil {
+		t.Fatal("invalid namespace list overridden")
+	}
+}
+
+func TestCodexAskReplacesFlatCatalogOnce(t *testing.T) {
+	s := CodexSession{WorkDir: t.TempDir(), ProviderID: "p", ThreadID: "old", ForkThrough: "before"}
+	o := Options{Model: "model", Source: config.CLIAuthKey, BaseURL: "http://127.0.0.1:1/v1"}
+	cat := catalog{specs: []function{{Name: "ask_user", Input: json.RawMessage(`{"type":"object"}`)}}, names: map[string]string{"ask_user": "ask_user"}}
+	// The flat catalog used the same Go tool name and input schema.
+	old, err := json.Marshal([]any{s.WorkDir, s.ProviderID, o.Source, o.BaseURL, o.Model, cat.specs, cat.names})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Fingerprint = fmt.Sprintf("%x", sha256.Sum256(old))
+	params := fields{}
+	method, fp, err := s.attachCatalog(params, cat, o)
+	if err != nil || method != "thread/start" || fp == s.Fingerprint || params["threadId"] != nil || params["lastTurnId"] != nil {
+		t.Fatalf("old tools reused: %s %v", method, err)
+	}
+	if !strings.Contains(params["developerInstructions"].(string), "lathe_ui.ask_user") {
+		t.Fatal("missing direct question instruction")
+	}
+	s.ThreadID, s.ForkThrough, s.Fingerprint = "fresh", "", fp
+	if method, _, err = s.attachCatalog(fields{}, cat, o); err != nil || method != "thread/resume" {
+		t.Fatalf("new tools not reused: %s %v", method, err)
 	}
 }
 

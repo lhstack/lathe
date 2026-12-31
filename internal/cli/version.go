@@ -29,7 +29,7 @@ func installedVersion(parent context.Context, x executable, protocol string) (st
 		return "", errors.New("无法创建版本检测目录，请检查临时目录权限")
 	}
 	defer os.RemoveAll(dir)
-	env := x.clientEnv(protocol, false, dir)
+	env := x.clientEnv(false, dir)
 	if isManager(protocol) {
 		// Use the running account's Corepack cache, but never bootstrap a
 		// missing package manager or check for upgrades during --version.
@@ -47,8 +47,6 @@ func installedVersion(parent context.Context, x executable, protocol string) (st
 		} else {
 			v, _ = strings.CutPrefix(out, "codex-cli ")
 		}
-	case config.ProtocolClaudeCLI:
-		v, _ = strings.CutSuffix(out, " (Claude Code)")
 	case "npm", "pnpm", "bun":
 		v = out
 	}

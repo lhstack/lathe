@@ -2,7 +2,7 @@ package media
 
 import (
 	"context"
-	"errors"
+	"io/fs"
 	"strings"
 	"testing"
 )
@@ -17,7 +17,7 @@ func (f *fakeWorkspace) ReadRaw(path string) (RawFile, error) {
 	if file, ok := f.files[path]; ok {
 		return file, nil
 	}
-	return RawFile{}, errors.New("no such file")
+	return RawFile{}, fs.ErrNotExist
 }
 
 // TestReadImageReadsWorkspaceFile 验证 read_img 能读工作区里的图片。

@@ -117,14 +117,27 @@ func (s *Service) controlModelIdentity(ctx context.Context, id string) (bashMode
 }
 
 func (s *Service) bashTarget(ctx context.Context) (commandTarget, error) {
-	dir, err := s.createWorkDirSnapshot(ctx, "")
+	_, dir, err := s.controlWorkDir(ctx)
 	if err != nil {
 		return commandTarget{}, err
 	}
-	dir, err = filepath.EvalSymlinks(dir)
+	return s.commandTargetForDir(ctx, dir)
+}
+
+// 命令、生成输出和共享文件读取使用同一个默认目录快照。读文件不依赖 Shell 可用。
+func (s *Service) controlWorkDir(ctx context.Context) (dir, real string, err error) {
+	dir, err = s.createWorkDirSnapshot(ctx, "")
 	if err != nil {
-		return commandTarget{}, fmt.Errorf("主控工作目录已失效：%w", err)
+		return "", "", err
 	}
+	real, err = filepath.EvalSymlinks(dir)
+	if err != nil {
+		return "", "", fmt.Errorf("主控工作目录已失效：%w", err)
+	}
+	return dir, real, nil
+}
+
+func (s *Service) commandTargetForDir(ctx context.Context, dir string) (commandTarget, error) {
 	settings, err := s.store.LoadSettings(ctx)
 	if err != nil {
 		return commandTarget{}, fmt.Errorf("无法读取主控命令环境：%w", err)

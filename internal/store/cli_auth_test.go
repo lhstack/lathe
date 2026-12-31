@@ -1,6 +1,7 @@
 package store
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/google/uuid"
@@ -40,10 +41,63 @@ func TestCLIAuthRoundTripAndKeyIsolation(t *testing.T) {
 	update(config.CLIAuthKey, p.BaseURL, "new", "new")
 	update(config.CLIAuthLocal, p.BaseURL, "", "")
 	update(config.CLIAuthOfficial, "https://example.org", "discard", "")
-	p.Protocol = config.ProtocolClaudeCLI
 	update(config.CLIAuthKey, "https://example.net", "other", "other")
 	p.Protocol = config.ProtocolAnthropic
 	update("", p.BaseURL, "", "")
+}
+
+func TestRetiredCLIProviderPreservesHistory(t *testing.T) {
+	ctx, s := t.Context(), newTestStore(t)
+	retired := Provider{ID: "old", Name: "legacy", Protocol: "claude-cli"}
+	if _, err := s.CreateProvider(ctx, retired); !errors.Is(err, ErrProviderRetired) {
+		t.Fatalf("create retired provider: %v", err)
+	}
+	// 模拟升级前的已有数据，不在应用路径执行迁移。
+	for _, id := range []string{"old", "api"} {
+		_, err := s.CreateProvider(ctx, Provider{ID: id, Name: id, Protocol: config.ProtocolAnthropic})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.CreateModel(ctx, Model{ID: "m-" + id, ProviderID: id, Name: "test"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.CreateSession(ctx, Session{ID: "chat", Title: "old chat", ProviderID: "old", ModelID: "m-old"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AppendMessage(ctx, Message{ID: "turn", SessionID: "chat", Role: "user", Content: "history"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.ExecContext(ctx, "UPDATE providers SET protocol = ? WHERE id = ?", retired.Protocol, retired.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.GetProvider(ctx, retired.ID); !errors.Is(err, ErrProviderRetired) {
+		t.Fatalf("lookup retired provider: %v", err)
+	}
+	if err := s.UpdateProvider(ctx, retired); !errors.Is(err, ErrProviderRetired) {
+		t.Fatalf("update retired provider: %v", err)
+	}
+	if ps, err := s.ListProviders(ctx); err != nil || len(ps) != 1 || ps[0].Protocol != config.ProtocolAnthropic {
+		t.Fatalf("visible providers: %d, %v", len(ps), err)
+	}
+	if n, err := s.CountProviders(ctx); err != nil || n != 1 {
+		t.Fatalf("visible count: %d, %v", n, err)
+	}
+	if models, err := s.ListAllModels(ctx); err != nil || len(models) != 1 || models[0].ID != "m-api" {
+		t.Fatalf("visible models: %d, %v", len(models), err)
+	}
+	if models, err := s.ListModels(ctx, retired.ID); err != nil || len(models) != 0 {
+		t.Fatalf("retired models: %d, %v", len(models), err)
+	}
+	if session, err := s.GetSession(ctx, "chat"); err != nil || session.ProviderID != "old" || session.ModelID != "m-old" {
+		t.Fatal("session references changed", err)
+	}
+	if rows, err := s.ListMessages(ctx, "chat"); err != nil || len(rows) != 1 || rows[0].Content != "history" {
+		t.Fatal("history unavailable", err)
+	}
+	if m, err := s.GetModel(ctx, "m-old"); err != nil || m.ProviderID != "old" {
+		t.Fatal("legacy model lost", err)
+	}
 }
 
 func TestCLIAuthLegacyProviderTable(t *testing.T) {
@@ -149,7 +203,7 @@ func TestCodexPerProviderSelection(t *testing.T) {
 			t.Fatal(id, "wrong account after restart", err)
 		}
 	}
-	for _, tc := range [][2]string{{config.ProtocolCodexCLI, config.CLIAuthKey}, {config.ProtocolCodexCLI, config.CLIAuthLocal}, {config.ProtocolClaudeCLI, config.CLIAuthOfficial}, {config.ProtocolOpenAIResponses, ""}} {
+	for _, tc := range [][2]string{{config.ProtocolCodexCLI, config.CLIAuthKey}, {config.ProtocolCodexCLI, config.CLIAuthLocal}, {config.ProtocolOpenAIResponses, ""}} {
 		p.Protocol, p.Responses.CLIAuth = tc[0], tc[1]
 		if err := reopened.UpdateProvider(ctx, p); err != nil {
 			t.Fatal(err)

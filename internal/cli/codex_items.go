@@ -131,21 +131,26 @@ func emptySearchStart(item gjson.Result) bool {
 	return true
 }
 
+func codexItemStatus(item gjson.Result, completed bool) string {
+	if !completed {
+		return events.ToolStatusRunning
+	}
+	switch item.Get("status").String() {
+	case "failed", "error":
+		return events.ToolStatusError
+	case "declined", "denied":
+		return events.ToolStatusDenied
+	case "cancelled", "interrupted":
+		return events.ToolStatusInterrupted
+	default:
+		return events.ToolStatusOK
+	}
+}
+
 func (c *codexItems) item(id string, item gjson.Result, completed bool) error {
 	s := c.t.native
 	kind := item.Get("type").String()
-	status := events.ToolStatusRunning
-	if completed {
-		status = events.ToolStatusOK
-		switch item.Get("status").String() {
-		case "failed", "error":
-			status = events.ToolStatusError
-		case "declined", "denied":
-			status = events.ToolStatusDenied
-		case "cancelled", "interrupted":
-			status = events.ToolStatusInterrupted
-		}
-	}
+	status := codexItemStatus(item, completed)
 	switch kind {
 	case "dynamicToolCall": // the ADK callback owns both live and stored cards
 		return nil

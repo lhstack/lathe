@@ -87,7 +87,6 @@ func TestOutputBudgetByProtocol(t *testing.T) {
 		{config.ProtocolOpenAIChat, 200000, 0, 0},
 		{config.ProtocolOpenAIResponses, 200000, 0, 0},
 		{config.ProtocolCodexCLI, 200000, 32768, 0},
-		{config.ProtocolClaudeCLI, 200000, 32768, 0},
 	}
 	for _, item := range cases {
 		for _, sync := range []bool{false, true} {
@@ -171,7 +170,6 @@ func TestFromStoreOutputBudgetFollowsProtocol(t *testing.T) {
 	}{
 		{config.ProtocolOpenAIResponses, 32768},
 		{config.ProtocolCodexCLI, 0},
-		{config.ProtocolClaudeCLI, 0},
 		{config.ProtocolOpenAIResponses, 32768},
 	} {
 		p.Protocol = tc.protocol
@@ -204,10 +202,24 @@ func TestResponsesOutputBudgetOnWire(t *testing.T) {
 }
 
 func TestNewChatModelRejectsExplicitCLIOutputBudget(t *testing.T) {
-	for _, protocol := range []string{config.ProtocolCodexCLI, config.ProtocolClaudeCLI} {
-		_, err := NewChatModel(t.Context(), Credentials{Protocol: protocol, ModelName: "fixture", MaxOutputTokens: 42})
-		if err == nil || !strings.Contains(err.Error(), "回复预算由客户端管理") {
-			t.Fatalf("%s: expected CLI budget validation, got %v", protocol, err)
+
+	const protocol = config.ProtocolCodexCLI
+	_, err := NewChatModel(t.Context(), Credentials{Protocol: protocol, ModelName: "fixture", MaxOutputTokens: 42})
+	if err == nil || !strings.Contains(err.Error(), "回复预算由客户端管理") {
+		t.Fatalf("%s: expected CLI budget validation, got %v", protocol, err)
+	}
+}
+
+func TestNewChatModelRejectsUnscopedCLISearch(t *testing.T) {
+	for _, purpose := range []string{"", "summary", "subagent", "polish", "control"} {
+		creds := Credentials{Protocol: config.ProtocolCodexCLI, ModelName: "fixture", PromptPurpose: purpose, WebSearch: true}
+		want := "仅在 Codex 主会话和主控中支持原生搜索"
+		if purpose == "control" {
+			want = "进度回调"
+		}
+		// No search observer, credentials, executable or network needed.
+		if _, err := NewChatModel(t.Context(), creds); err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("purpose %q: %v", purpose, err)
 		}
 	}
 }

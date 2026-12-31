@@ -1,13 +1,9 @@
 package cli
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
-	"net/http"
-	"net/http/httptest"
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -18,90 +14,30 @@ import (
 	"lathe/internal/config"
 )
 
-func TestCLIStaticSources(t *testing.T) {
-	for _, test := range []struct{ p, dir, file, body string }{
-		{config.ProtocolClaudeCLI, "CLAUDE_CONFIG_DIR", "settings.json", `{"env":{"ANTHROPIC_BASE_URL":"https://example.org","ANTHROPIC_API_KEY":"test-key"}}`},
-		{config.ProtocolCodexCLI, "CODEX_HOME", "config.toml", `model_provider="mine"
-[model_providers.mine]
-base_url="https://example.org"
-env_key="DEMO_API_KEY"
-wire_api="responses"`},
-	} {
-		dir := t.TempDir()
-		env := commandEnv{profiles: map[string]string{test.dir: dir}}
-		t.Setenv("DEMO_API_KEY", "test-key")
-		path := filepath.Join(dir, test.file)
-		if err := os.WriteFile(path, []byte(test.body), 0600); err != nil {
-			t.Fatal(err)
-		}
-		o := Options{Protocol: test.p, Source: config.CLIAuthLocal}
-		got, err := env.localConfig(t.Context(), o)
-		if err != nil || got.BaseURL != "https://example.org" || got.APIKey != "test-key" {
-			t.Fatal("local config", err)
-		}
-		raw, _ := json.Marshal(got)
-		if strings.Contains(string(raw), "test-key") || strings.Contains(string(raw), "example.org") {
-			t.Fatal("resolved credentials serialized")
-		}
-		if err := os.WriteFile(path, []byte("malformed test-key"), 0600); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := env.localConfig(t.Context(), o); err == nil || strings.Contains(err.Error(), "test-key") {
-			t.Fatal("expected redacted error")
-		}
-		if err := ValidateProvider(got, false); err == nil {
-			t.Fatal("local mode accepted explicit details")
-		}
-		got.Source = config.CLIAuthOfficial
-		if err := ValidateProvider(got, false); err == nil {
-			t.Fatal("official mode accepted explicit details")
-		}
-		got.Source = config.CLIAuthKey
-		for _, url := range []string{"", "http://example.org", "https://u:p@example.org", "https://example.org/?token=a", "https://example.org/#secret"} {
-			got.BaseURL = url
-			if err := ValidateProvider(got, false); err == nil {
-				t.Error("invalid endpoint accepted")
-			}
-		}
-	}
-}
-
-func TestCLIIsolationAndMCPPairing(t *testing.T) {
-	cat := catalog{specs: []function{{Name: "read"}}, names: map[string]string{"read": "read"}}
-	for _, unexpected := range []string{`["Bash"]`, `["mcp__lathe__read","mcp__lathe__read"]`, `[]`} {
-		if err := cat.validateInit(gjson.Parse(`{"permissionMode":"dontAsk","tools":` + unexpected + `,"mcp_servers":[{"name":"lathe","status":"connected"}]}`)); !errors.Is(err, errIsolation) {
-			t.Fatal("accepted extra, duplicate or missing tools", err)
-		}
-	}
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	turn := &turn{ctx: ctx, catalog: cat, events: make(chan event, 4)}
-	bridge, err := turn.openMCP(t.TempDir())
-	if err != nil {
+func TestCLIAuthSourceBoundaries(t *testing.T) {
+	o := Options{Protocol: config.ProtocolCodexCLI, Source: config.CLIAuthKey, BaseURL: "https://example.org", APIKey: "test-key"}
+	if err := ValidateProvider(o, false); err != nil {
 		t.Fatal(err)
 	}
-	defer bridge.close()
-	req := httptest.NewRequest(http.MethodPost, "http://"+bridge.address+"/mcp", nil)
-	res := httptest.NewRecorder()
-	bridge.ServeHTTP(res, req)
-	if res.Code != 403 {
-		t.Fatal("accepted unauthenticated request")
+	raw, err := json.Marshal(o)
+	if err != nil || strings.Contains(string(raw), "test-key") || strings.Contains(string(raw), "example.org") {
+		t.Fatal("credentials serialized")
 	}
-	close(bridge.ready)
-	if !bridge.expect("a", "read", `{"b":2,"a":1}`) || bridge.expect("a", "read", `{}`) {
-		t.Fatal("duplicate assistant event")
+	for _, source := range []string{config.CLIAuthLocal, config.CLIAuthOfficial} {
+		profile := o
+		profile.Source = source
+		if !errors.Is(ValidateProvider(profile, false), errSource) {
+			t.Fatal("profile accepted explicit credentials")
+		}
+		if _, err := gatewayModels(t.Context(), profile); !errors.Is(err, errSource) {
+			t.Fatal("profile reached direct gateway")
+		}
 	}
-	if err := bridge.claim(ctx, "a", "read", []byte(`{"b":3}`)); !errors.Is(err, errPair) {
-		t.Fatal("mismatched arguments")
-	}
-	if err := bridge.claim(ctx, "a", "read", []byte(`{"a":1,"b":2}`)); err != nil {
-		t.Fatal(err)
-	}
-	if err := bridge.claim(ctx, "a", "read", []byte(`{"a":1,"b":2}`)); !errors.Is(err, errPair) {
-		t.Fatal("duplicate MCP call")
-	}
-	if len(turn.events) != 0 {
-		t.Fatal("unexpected execution")
+	for _, url := range []string{"", "http://example.org", "https://u:p@example.org", "https://example.org/?token=a", "https://example.org/#secret"} {
+		o.BaseURL = url
+		if err := ValidateProvider(o, false); err == nil {
+			t.Error("invalid endpoint accepted")
+		}
 	}
 }
 
@@ -125,8 +61,12 @@ func TestCLIResultsByIDAndHistory(t *testing.T) {
 	if first.text != "1" || !strings.Contains(second.text, "2\n\n[Lathe：本轮新增输入]\nsteer") {
 		t.Fatal("lost steering or reordered replies")
 	}
-	in, err := makeRequest([]*schema.Message{schema.SystemMessage("system"), schema.UserMessage("old"), schema.AssistantMessage("done", nil), schema.UserMessage("new")})
-	if err != nil || in.system != "system" || !strings.Contains(in.text, "done") || !strings.HasSuffix(in.text, "new") {
+	in, err := prepareRequest([]*schema.Message{schema.SystemMessage("system"), schema.UserMessage("old"), schema.AssistantMessage("done", nil), schema.UserMessage("new")}, nil, catalog{}, Options{Protocol: config.ProtocolCodexCLI})
+	if err != nil || in.system != "system" || len(in.codexInput) != 1 {
+		t.Fatal("invalid Codex request", err)
+	}
+	text, ok := in.codexInput[0]["text"].(string)
+	if !ok || !strings.Contains(text, "done") || !strings.HasSuffix(text, "new") {
 		t.Fatal("history not reconstructed")
 	}
 	if _, err := parts(&schema.Message{UserInputMultiContent: []schema.MessageInputPart{{Type: schema.ChatMessagePartTypeAudioURL}}}, true); !errors.Is(err, errMedia) {
@@ -144,38 +84,19 @@ func TestCLIReservedNamesAndManagedSettings(t *testing.T) {
 			t.Fatal("lost original tool name")
 		}
 	}
-	if err := checkClaudeSettings(gjson.Parse(restrictedSettings)); err != nil {
-		t.Fatal(err)
-	}
-	for _, raw := range []string{`{}`, `{"disableAllHooks":true,"env":{"ANTHROPIC_BASE_URL":"https://example.org"}}`, `{"disableAllHooks":true,"hooks":{"SessionStart":[]}}`, `{"disableAllHooks":true,"enabledPlugins":{"external":true}}`} {
-		if !errors.Is(checkClaudeSettings(gjson.Parse(raw)), errIsolation) {
-			t.Fatal("accepted managed overrides")
-		}
-	}
 	providers := `{"defaultProviderId":"openai","data":[{"id":"openai","settings":{"type":"openai"},"baseUrl":null}]}`
 	if !officialCodexProvider(gjson.Parse(providers)) || officialCodexProvider(gjson.Parse(strings.Replace(providers, "null", `"https://example.org"`, 1))) {
 		t.Fatal("wrong Codex provider origin")
 	}
 }
 
-func TestCLIClaudeAccountSources(t *testing.T) {
-	for _, tc := range []struct {
-		account       string
-		official, key bool
-	}{
-		{`{"apiProvider":"firstParty","apiKeySource":"none","tokenSource":"claude.ai"}`, true, false},
-		{`{"apiProvider":"firstParty","subscriptionType":"pro"}`, true, false},
-		{`{"apiProvider":"firstParty","apiKeySource":"ANTHROPIC_API_KEY"}`, false, true},
-		{`{"apiProvider":"firstParty","tokenSource":"other","subscriptionType":"pro"}`, false, false},
-		{`{"apiProvider":"firstParty","tokenSource":"none","subscriptionType":"pro"}`, false, false},
-		{`{"apiProvider":"firstParty","tokenSource":"claude.ai","apiKeySource":"ANTHROPIC_API_KEY"}`, false, false},
-		{`{"apiProvider":"other","tokenSource":"claude.ai"}`, false, false},
-		{`{"apiProvider":"firstParty"}`, false, false},
-	} {
-		account := gjson.Parse(tc.account)
-		if (checkClaudeAccount(account, true) == nil) != tc.official || (checkClaudeAccount(account, false) == nil) != tc.key {
-			t.Fatal("unexpected Claude credential source decision", tc.account)
-		}
+func TestCLIRetiredProtocolRejected(t *testing.T) {
+	opts := Options{Protocol: "claude-cli", Source: config.CLIAuthOfficial}
+	if !errors.Is(ValidateProvider(opts, false), errSource) || !errors.Is(Check(t.Context(), opts), errSource) {
+		t.Fatal("retired client reached executable selection")
+	}
+	if program(opts.Protocol) != "" || packageName(opts.Protocol) != "" {
+		t.Fatal("retired client still has an executable or installer")
 	}
 }
 
@@ -221,7 +142,7 @@ func TestCLICodexReadOnlyLoginCheck(t *testing.T) {
 		p.frames <- []byte(`{"id":2,"result":` + tc.account + `}`)
 		p.frames <- []byte(`{"method":"account/updated","params":{"authMode":"apikey"}}`)
 		close(p.frames)
-		err = codexInit(t.Context(), p, true)
+		_, err = codexInit(t.Context(), p, Options{Source: config.CLIAuthOfficial})
 		if closeErr := in.Close(); closeErr != nil || (err == nil) != tc.ok {
 			t.Fatalf("unexpected auth result: %v, %v", err, closeErr)
 		}

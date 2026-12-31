@@ -81,6 +81,9 @@ func (d *taskDelivery) BeforeModelRewriteState(ctx context.Context, state *adk.C
 func (s *Service) hasReadyTask(id string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if _, held := s.held[id]; held {
+		return false
+	}
 	q := s.queue[id]
 	return len(q) > 0 && q[0].readyTask()
 }
@@ -93,6 +96,9 @@ func (m *QueuedMessage) readyTask() bool {
 func (s *Service) taskPrefix(id string) []QueuedMessage {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if _, held := s.held[id]; held {
+		return nil
+	}
 	q := s.queue[id]
 	n := 0
 	for n < len(q) && q[n].readyTask() {
@@ -191,6 +197,9 @@ func (s *Service) commitTaskBatch(ctx context.Context, id string, seq int64, bat
 func (s *Service) taskBatchCurrent(id string, seq int64, batch []QueuedMessage) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if _, held := s.held[id]; held {
+		return false
+	}
 	run := s.sessions[id]
 	if s.closed.Load() || run == nil || run.stopped || run.ended || run.activeUserSeq != seq {
 		return false

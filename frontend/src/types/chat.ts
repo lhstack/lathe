@@ -263,6 +263,11 @@ export const GENERATION_TOOLS: Record<string, string> = {
 
 /** 工具名到中文动词的映射，未知工具直接显示原名。 */
 const TOOL_LABELS: Record<string, string> = {
+  control_attachments: '主控历史附件', control_memory: '主控记忆', control_admin: '管理应用', control_background_list: '主控后台任务',
+  session_list: '查找会话', session_inspect: '查看会话状态', session_history: '读取会话时间线',
+  session_search: '搜索消息', session_append: '追加消息', session_enqueue: '排队消息',
+  session_answer: '回答会话提问', session_approve: '处理会话审批', session_queue: '管理消息队列',
+  session_cancel: '取消执行项', session_stop: '停止会话', session_resume: '恢复会话',
   codex_command: 'Codex · 前台命令',
   codex_patch: 'Codex · 文件修改',
   codex_diff: 'Codex · 本轮变更',

@@ -14,9 +14,11 @@ import (
 )
 
 type Client struct {
-	Provider     Provider
-	Model        Model
-	Read         func(path string) ([]byte, error)
+	Provider Provider
+	Model    Model
+	Read     func(path string) ([]byte, error)
+	// 默认拒绝绝对路径；仅由能独立校验目录边界的宿主提供。
+	ReadAbsolute func(path string) ([]byte, error)
 	Warn         func(error)
 	CheckOutput  func() error
 	pollInterval time.Duration
@@ -85,10 +87,16 @@ func (c Client) readInputs(ctx context.Context, a arguments) ([]mediaInput, erro
 			return err
 		}
 		path := value.(string)
-		if c.Read == nil || !filepath.IsLocal(path) || strings.Contains(path, ":") || strings.HasPrefix(path, `\`) {
-			return errors.New("请使用本轮附件或工作区相对路径，不能传入外部路径或 URL")
+		load := c.Read
+		if filepath.IsAbs(path) {
+			load = c.ReadAbsolute
+		} else if !filepath.IsLocal(path) || strings.Contains(path, ":") || strings.HasPrefix(path, `\`) {
+			return errors.New("参考文件不能使用外部路径、网址或内联数据")
 		}
-		b, err := c.Read(path)
+		if load == nil {
+			return errors.New("请使用允许的工作区文件路径")
+		}
+		b, err := load(path)
 		if err != nil {
 			return fmt.Errorf("无法读取参考文件：%w", err)
 		}

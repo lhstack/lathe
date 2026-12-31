@@ -185,7 +185,7 @@ func TestControlClockStrictAndInterruptible(t *testing.T) {
 	}
 	read := call(provider.ClockTimeTool, `{}`)
 	for _, args := range []string{`{}`, `null`, `{"duration_ms":null}`, `{"duration_ms":0}`, `{"duration_ms":43200001}`, `{"duration_ms":-1}`, `{"duration_ms":1.5}`, `{"duration_ms":"1"}`, `{"duration_ms":1,"duration_ms":2}`, `{"duration_ms":1,"more":1}`, `{"duration_ms":1} {}`} {
-		if _, err := runControlClock(t.Context(), call(provider.ClockSleepTool, args)); !errors.Is(err, errControlAction) {
+		if _, err := runControlClock(t.Context(), call(provider.ClockSleepTool, args), nil); !errors.Is(err, errControlAction) {
 			t.Fatalf("accepted %s: %v", args, err)
 		}
 	}
@@ -201,7 +201,7 @@ func TestControlClockStrictAndInterruptible(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
 	defer cancel()
-	if _, err := runControlClock(ctx, call(provider.ClockSleepTool, `{"duration_ms":43200000}`)); !errors.Is(err, context.DeadlineExceeded) {
+	if _, err := runControlClock(ctx, call(provider.ClockSleepTool, `{"duration_ms":43200000}`), nil); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatal("sleep did not respect cancellation", err)
 	}
 }

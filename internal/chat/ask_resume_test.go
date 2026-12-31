@@ -17,13 +17,14 @@ import (
 )
 
 func TestSessionAskRestartsAndContinues(t *testing.T) {
-	for _, mode := range []string{"close", "host-cancel-before-close", "live-answer", "cancel-one", "stop"} {
+	for _, mode := range []string{"close", "host-cancel-before-close", "live-answer", "cancel-one", "stop", "personal"} {
 		t.Run(mode, func(t *testing.T) { testResumeAsks(t, mode) })
 	}
 }
 
 func testResumeAsks(t *testing.T, mode string) {
 	ctx := t.Context()
+	resume := make(chan struct{})
 	var requests atomic.Int32
 	s, id, _ := contextGateway(t, config.ProtocolOpenAIChat, 64000, func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
@@ -31,6 +32,13 @@ func testResumeAsks(t *testing.T, mode string) {
 			w.Header().Set("Content-Type", "text/event-stream")
 			fmt.Fprint(w, `data: {"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"q-one","type":"function","function":{"name":"ask_user","arguments":"{\"question\":\"选择\",\"options\":[\"A\",\"B\"],\"multiple\":true}"}},{"index":1,"id":"q-two","type":"function","function":{"name":"ask_user","arguments":"{\"question\":\"补充\"}"}}]},"finish_reason":"tool_calls"}]}`+"\n\ndata: [DONE]\n\n")
 			return
+		}
+		if mode == "personal" {
+			select {
+			case <-resume:
+			case <-r.Context().Done():
+				return
+			}
 		}
 		outputs := map[string]string{}
 		for _, msg := range gjson.GetBytes(body, "messages").Array() {
@@ -90,8 +98,13 @@ func testResumeAsks(t *testing.T, mode string) {
 		}
 	}
 	s.Close()
-	restart := func() *Service { svc := NewService(s.store, newEventBus(), s.cfg); t.Cleanup(svc.Close); return svc }
-	next := restart()
+	restart := func() (*Service, *eventBus) {
+		bus := newEventBus()
+		svc := NewService(s.store, bus, s.cfg)
+		t.Cleanup(svc.Close)
+		return svc, bus
+	}
+	next, _ := restart()
 	saved := next.PendingInteractions(id).Asks
 	if mode == "stop" {
 		if len(saved) != 0 || requests.Load() != 1 {
@@ -120,15 +133,26 @@ func testResumeAsks(t *testing.T, mode string) {
 		t.Fatal("duplicate accepted")
 	}
 	next.Close()
-	final := restart()
+	final, bus := restart()
 	left := final.PendingInteractions(id).Asks
 	if len(left) != 1 || left[0].CallID != "q-two" {
 		t.Fatal(left)
 	}
-	if err := final.ResolveAsk(ctx, left[0].RequestID, "其他"); err != nil {
+	if mode == "personal" {
+		// 目标会话必须在主控工具返回、其调用上下文被释放之后仍能续答。
+		d := controlDispatch{service: final}
+		args := controlArgs{SessionID: id, RequestID: left[0].RequestID, Action: "answer", Text: "其他"}
+		toolCtx, finishTool := context.WithCancel(ctx)
+		_, err := d.executePersonal(toolCtx, "session_answer", args)
+		finishTool()
+		close(resume)
+		if err != nil {
+			t.Fatal(err)
+		}
+	} else if err := final.ResolveAsk(ctx, left[0].RequestID, "其他"); err != nil {
 		t.Fatal(err)
 	}
-	final.emitter.(*eventBus).wait(t)
+	bus.wait(t)
 	final.Close()
 	rows, err := s.store.ListMessages(ctx, id)
 	if err != nil {

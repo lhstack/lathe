@@ -110,6 +110,12 @@ func (s *Service) subAgentTools(ctx context.Context, target taskTarget, workDir,
 				progress, result := s.subagents.Start(runCtx, subagent.Request{
 					SessionID: target.sessionID, OriginID: target.originID, AgentName: def.Name, Prompt: prompt,
 				}, run, s.emitSubagent)
+				if s.closed.Load() || s.sessionHeld(target.sessionID) {
+					if err := s.subagents.Stop(progress.ID()); err != nil {
+						return "", fmt.Errorf("停止子代理失败：%w", err)
+					}
+					return "", context.Canceled
+				}
 				if !in.Background {
 					wait := defaultSubAgentWait
 					if in.WaitSeconds > 0 {
@@ -326,11 +332,11 @@ func (s *Service) runSubAgentInput(ctx context.Context, def store.SubAgent, work
 	}
 	inputMessage := schema.UserMessage(withAttachmentList(prompt, files))
 	if creds.Protocol == config.ProtocolCodexCLI && len(files) != 0 {
-		inputMessage.Content = attachmentList(prompt, files, codexIsolatedAttachments)
-		inputMessage.UserInputMultiContent, err = s.codexAudioParts(ctx, codexMediaFor(creds.Protocol), files)
+		files, err = codexMediaFor(creds.Protocol).toolItems(files)
 		if err != nil {
 			return "", err
 		}
+		inputMessage.Content = attachmentList(prompt, files, codexIsolatedAttachments)
 	}
 	// 同一主会话可以并发运行多个子任务，不能用主会话 ID 共享续接链。
 	if creds.Responses.Transport == config.TransportWS {
@@ -383,7 +389,12 @@ func (s *Service) runSubAgentInput(ctx context.Context, def store.SubAgent, work
 	if len(files) > 0 {
 		// 调试只能读取本次明确上传的媒体；不开通额外工作区、历史或联网能力。
 		loader := media.NewLoader()
-		input := media.Options{Loader: loader, Attachments: &turnAttachments{files: s.files, items: files}}
+		attachments := &turnAttachments{files: s.files, items: files}
+		input := media.Options{Loader: loader, Attachments: attachments}
+		if creds.Protocol == config.ProtocolCodexCLI {
+			input.Attachments = codexToolFiles{attachments}
+			input.DeduplicateAttachments = true
+		}
 		opts.Tools = append(opts.Tools, modelMediaTools(creds, model.Capabilities, input, nil)...)
 		opts.PendingMedia = loader.Peek
 		opts.Middlewares = []adk.ChatModelAgentMiddleware{media.NewInjectionHandler(loader)}

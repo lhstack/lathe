@@ -32,8 +32,7 @@ const (
 
 // IsCLI 在桌面与 Web 宿主上均将 CLI 协议与 HTTP 供应商分开。
 func IsCLI(protocol string) bool {
-	p := Protocol(protocol)
-	return p == ProtocolCodexCLI || p == ProtocolClaudeCLI
+	return Protocol(protocol) == ProtocolCodexCLI
 }
 
 // MaxOutputTokensFor 返回当前协议可用的模型配置值。CLI 自管预算，切换协议不改写 HTTP 配置。

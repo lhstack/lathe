@@ -88,17 +88,21 @@ type ControlReference struct {
 }
 
 type controlDispatch struct {
-	service    *Service
-	reply      ControlReply
-	seen       map[string]bool
-	bash       *controlBashWindow
-	node       *compose.ToolsNode
-	registered map[string]bool
-	files      *controlFiles
-	timed      bool
-	progress   *controlProgress
-	markFailed func(string)
+	personal       *personalTurn
+	backgroundDone chan string
+	service        *Service
+	reply          ControlReply
+	seen           map[string]bool
+	bash           *controlBashWindow
+	node           *compose.ToolsNode
+	registered     map[string]bool
+	files          *controlFiles
+	timed          bool
+	progress       *controlProgress
+	markFailed     func(string)
 }
+
+const personalCallLimit = 48
 
 var errControlAction = errors.New("主控模型返回的操作无效，已拦截本次调用")
 
@@ -109,7 +113,11 @@ type controlCall struct {
 }
 
 func (t *controlDispatch) dispatch(ctx context.Context, calls []schema.ToolCall) ([]*schema.Message, error) {
-	if len(calls) == 0 || len(calls) > 4 || len(calls)+len(t.seen) > 12 {
+	limit := 12
+	if t.personal != nil {
+		limit = personalCallLimit
+	}
+	if len(calls) == 0 || len(calls) > 4 || len(calls)+len(t.seen) > limit {
 		return nil, errControlAction
 	}
 	if t.seen == nil {
@@ -122,7 +130,7 @@ func (t *controlDispatch) dispatch(ctx context.Context, calls []schema.ToolCall)
 		}
 		t.seen[calls[0].ID] = true
 		return t.trackControlTool(ctx, calls[0], func() ([]*schema.Message, error) {
-			return runControlClock(ctx, calls[0])
+			return runControlClock(ctx, calls[0], t.backgroundDone)
 		})
 	}
 	batch := make([]controlCall, len(calls))
@@ -133,6 +141,9 @@ func (t *controlDispatch) dispatch(ctx context.Context, calls []schema.ToolCall)
 		t.seen[raw.ID] = true
 		if t.registered[raw.Function.Name] {
 			continue
+		}
+		if t.personal != nil {
+			return nil, errControlAction
 		}
 		call, err := parseControlCall(raw)
 		if err != nil || (call.cmd.action != "" && len(calls) != 1) {
@@ -148,7 +159,7 @@ func (t *controlDispatch) dispatch(ctx context.Context, calls []schema.ToolCall)
 		}
 		raw := calls[i]
 		if t.registered[raw.Function.Name] {
-			messages, err := t.node.Invoke(ctx, schema.AssistantMessage("", []schema.ToolCall{raw}))
+			messages, err := t.invokePersonal(ctx, raw)
 			if err != nil {
 				if ctx.Err() != nil {
 					return nil, fmt.Errorf("主控工具调用已中止：%w", ctx.Err())

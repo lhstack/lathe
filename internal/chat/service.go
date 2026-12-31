@@ -67,6 +67,14 @@ type Emitter interface {
 
 // Service 是对话用例的入口。
 type Service struct {
+	controlCatalog ControlCatalog
+	timeline       *controlTimeline
+	personalMu     sync.Mutex
+	personalDone   chan struct{}
+	memoryJobs     sync.WaitGroup
+	personalProcs  *process.Manager
+	held           map[string]bool
+
 	controlBash      *controlBashWindow          // 仅桌面窗口授权，受 mu 保护，不属于项目会话。
 	controlClocks    map[string]*controlClock    // 主控持久化推理按本轮随机标识隔离，受 mu 保护。
 	controlProgress  map[string]*controlProgress // 仅本轮存活，不进入会话或公共事件。
@@ -134,7 +142,8 @@ type runningSession struct {
 	codexMedia   codexMediaPolicy // 当前轮的输入协议，不随下一轮的模型选择改变
 	codexCancels cli.CodexCancels
 	codexCards   map[string]events.CodexControl // 仅当前执行中的原生卡片，受 s.mu 保护
-	codexTools   []events.Tool                  // 本轮显示快照，不参与授权
+	activeTools  map[string]events.Tool
+	codexTools   []events.Tool // 本轮显示快照，不参与授权
 	cancel       context.CancelFunc
 	// cancels 记录本轮正在执行的工具调用，供界面按 callID 单独取消。
 	//
@@ -155,8 +164,13 @@ type runningSession struct {
 
 // NewService 构造对话服务。
 func NewService(st *store.Store, emitter Emitter, cfg *config.Config) *Service {
+	timeline := &controlTimeline{store: st, next: emitter}
+	emitter = timeline
 	return &Service{
+		timeline:       timeline,
 		store:          st,
+		personalProcs:  process.NewManager(),
+		held:           make(map[string]bool),
 		emitter:        emitter,
 		cfg:            cfg,
 		approver:       newApprovalRequester(emitter, st),
@@ -188,8 +202,14 @@ func (s *Service) Close() {
 	}
 	s.asker.shutdown()
 	s.DisableControlBash("")
+	if s.personalProcs != nil {
+		s.personalProcs.StopAll()
+	}
 	s.mu.Lock()
 	var runs []<-chan struct{}
+	if s.personalDone != nil {
+		runs = append(runs, s.personalDone)
+	}
 	for _, clock := range s.controlClocks {
 		clock.cancel(context.Canceled)
 		runs = append(runs, clock.done)
@@ -215,6 +235,8 @@ func (s *Service) Close() {
 	}
 	clear(s.queue)
 	s.mu.Unlock()
+	// 所有写入任务都在锁内检查 closed 后登记；退出后不会再增加。
+	s.memoryJobs.Wait()
 	if s.subagents != nil {
 		s.subagents.StopAll()
 	}
@@ -247,6 +269,9 @@ func (s *Service) Close() {
 		managers = append(managers, manager)
 	}
 	s.mu.Unlock()
+	if s.personalProcs != nil {
+		managers = append(managers, s.personalProcs)
+	}
 	for _, manager := range managers {
 		manager.StopAll()
 	}
@@ -379,7 +404,7 @@ func (s *Service) SetSessionModel(ctx context.Context, sessionID, providerID, mo
 // DeleteSession 删除会话。
 func (s *Service) DeleteSession(ctx context.Context, sessionID string) error {
 	s.mu.Lock()
-	if s.closed.Load() || s.sessions[sessionID] != nil {
+	if s.closed.Load() || s.sessions[sessionID] != nil || s.held[sessionID] {
 		s.mu.Unlock()
 		return errors.New("会话正在执行或关闭，请先停止并等待结束再删除")
 	}
@@ -400,6 +425,14 @@ func (s *Service) DeleteSession(ctx context.Context, sessionID string) error {
 		s.emitError(sessionID, err)
 	}
 	s.draftLocks.Delete(sessionID)
+	s.mu.Lock()
+	delete(s.held, sessionID)
+	delete(s.queue, sessionID)
+	s.mu.Unlock()
+	if s.timeline != nil {
+		s.timeline.heads.Delete(sessionID)
+		s.timeline.failures.Delete(sessionID)
+	}
 	s.clearTaskRuns(sessionID)
 	s.clearRetries(sessionID)
 	s.approver.forgetSession(sessionID)
@@ -1116,7 +1149,7 @@ type Attachment struct {
 // Send 发起一轮对话。方法在后台执行，事件通过 Emitter 推送。
 //
 // 供应商与模型取自会话设置；reasoning 非空时覆盖会话级设置。
-// 普通附件默认只发送清单。Codex 音频随新输入原生提交，视频在入队前拒绝。
+// 附件只发送清单，音频由模型按需读取。Codex 视频在入队前拒绝。
 func (s *Service) Send(ctx context.Context, sessionID, content, reasoning string, files []Attachment) error {
 	return s.send(ctx, sessionID, content, reasoning, "", files, false, TurnOptions{})
 }
@@ -1180,6 +1213,9 @@ func (s *Service) SendWithOptions(ctx context.Context, sessionID, content, reaso
 }
 
 func (s *Service) send(ctx context.Context, sessionID, content, reasoning, localID string, files []Attachment, steer bool, opts TurnOptions) error {
+	return s.sendTracked(ctx, sessionID, content, reasoning, localID, files, steer, opts, nil)
+}
+func (s *Service) sendTracked(ctx context.Context, sessionID, content, reasoning, localID string, files []Attachment, steer bool, opts TurnOptions, receipt *controlDelivery) error {
 	content = strings.TrimSpace(content)
 	if content == "" && len(files) == 0 {
 		return errors.New("消息内容不能为空")
@@ -1197,6 +1233,7 @@ func (s *Service) send(ctx context.Context, sessionID, content, reasoning, local
 		return err
 	}
 	message := QueuedMessage{
+		delivery:  receipt,
 		Options:   opts,
 		Content:   content,
 		Reasoning: strings.TrimSpace(reasoning),
@@ -1242,6 +1279,7 @@ func (s *Service) send(ctx context.Context, sessionID, content, reasoning, local
 
 // QueuedMessage 是一条已通过校验、等待执行的消息。
 type QueuedMessage struct {
+	delivery    *controlDelivery // 仅同步提交时回填；不得交给后续执行轮。
 	continueSeq int64
 	// Codex 已尝试接收的通知：除非明确拒收，后续交接只能补记到原轮，不能重新发送。
 	codexTaskSeq int64
@@ -1277,6 +1315,31 @@ func (s *Service) enqueueOrClaim(ctx context.Context, sessionID string, message 
 		s.mu.Unlock()
 		return nil, nil
 	}
+	if _, held := s.held[sessionID]; held {
+		if message.task == nil {
+			s.mu.Unlock()
+			return nil, errors.New("该会话已整体停止，请先恢复会话")
+		}
+		s.queue[sessionID] = append(s.queue[sessionID], message)
+		s.queueRevision++
+		s.mu.Unlock()
+		s.emitQueue(sessionID, false)
+		return nil, nil
+	}
+	receipt := message.delivery
+	message.delivery = nil
+	if receipt != nil {
+		if err := ctx.Err(); err != nil {
+			s.mu.Unlock()
+			return nil, err
+		}
+		// 主控工具调用结束不会连带取消已发起的目标会话。
+		ctx = context.WithoutCancel(ctx)
+		if message.Steer && busy && run.target.RunID == 0 {
+			s.mu.Unlock()
+			return nil, errors.New("当前正在执行非对话操作，请使用排队")
+		}
+	}
 	if message.Options.SteerRunID != 0 {
 		if !message.Steer || run == nil || run.target.RunID != message.Options.SteerRunID {
 			s.mu.Unlock()
@@ -1286,8 +1349,15 @@ func (s *Service) enqueueOrClaim(ctx context.Context, sessionID string, message 
 	}
 	if !busy && len(s.queue[sessionID]) == 0 {
 		runCtx := s.claimRunLocked(ctx, sessionID, &message.Options, nil)
+		if receipt != nil {
+			receipt.Delivery = "started"
+			receipt.RunID = s.sessions[sessionID].target.RunID
+		}
 		s.mu.Unlock()
 		return runCtx, nil
+	}
+	if !busy && receipt != nil {
+		message.Steer = false
 	}
 	if !busy {
 		// 只有上一次任务交接失败才会留下空闲队列。下一次真实输入唤醒原队头，
@@ -1307,6 +1377,13 @@ func (s *Service) enqueueOrClaim(ctx context.Context, sessionID string, message 
 		s.queue[sessionID] = append(s.queue[sessionID], message)
 		if message.task != nil && len(s.queue[sessionID]) == 1 {
 			s.wakeInputLocked(sessionID)
+		}
+	}
+	if receipt != nil {
+		receipt.Delivery = "queued"
+		if message.Steer {
+			receipt.Delivery = "appended"
+			receipt.RunID = run.target.RunID
 		}
 	}
 	s.queueRevision++
@@ -1443,10 +1520,6 @@ func (s *Service) persistAndStart(ctx, runCtx context.Context, session store.Ses
 	if err != nil {
 		return err
 	}
-	audio, err := s.codexAudioParts(ctx, policy, saved)
-	if err != nil {
-		return err
-	}
 	history, err := s.loadHistory(ctx, sessionID)
 	if err != nil {
 		return err
@@ -1484,7 +1557,6 @@ func (s *Service) persistAndStart(ctx, runCtx context.Context, session store.Ses
 	if err != nil {
 		return err
 	}
-	userMessage.UserInputMultiContent = audio
 	history = append(history, userMessage)
 
 	// 首个用户消息是天然的会话标题：标题仍为默认值时自动改名，
@@ -1503,6 +1575,9 @@ func (s *Service) setActiveInput(input store.Message) {
 	defer s.mu.Unlock()
 	if run := s.sessions[input.SessionID]; run != nil {
 		run.activeUserSeq = input.Seq
+		if s.timeline != nil {
+			s.timeline.heads.Store(input.SessionID, input.Seq)
+		}
 		s.queueRevision++
 	}
 }
@@ -1533,6 +1608,9 @@ func (s *Service) claimRunWithOptions(ctx context.Context, sessionID string, opt
 	if s.closed.Load() {
 		return nil, errors.New("服务已关闭")
 	}
+	if _, held := s.held[sessionID]; held {
+		return nil, errors.New("该会话已整体停止，请先恢复会话")
+	}
 	if _, busy := s.sessions[sessionID]; busy {
 		return nil, errors.New("这个会话上一轮还没结束，请等它完成或先停止")
 	}
@@ -1544,7 +1622,7 @@ func (s *Service) claimRunLocked(ctx context.Context, sessionID string, opts *Tu
 	runCtx, cancel := context.WithCancel(ctx)
 	s.queueRevision++
 	delete(s.clocks, sessionID)
-	run := &runningSession{cancel: cancel, done: make(chan struct{}), cancels: agent.NewToolCancels(), compacting: progress}
+	run := &runningSession{cancel: cancel, done: make(chan struct{}), cancels: agent.NewToolCancels(), compacting: progress, activeTools: map[string]events.Tool{}}
 	if opts != nil {
 		run.target = events.SteeringTarget{RunID: s.queueRevision, WebSearch: opts.tools()&config.NativeSearch != 0, NativeTools: opts.tools()}
 	}
@@ -1563,13 +1641,16 @@ func (s *Service) finishRun(sessionID string, base context.Context) {
 		// 不能让它抢占刚取出的队头，也不能让引导取消到别的回合。
 		s.mu.Lock()
 		previous := s.sessions[sessionID]
+		if s.timeline != nil {
+			s.timeline.heads.Delete(sessionID)
+		}
 		s.queueRevision++
 		delete(s.sessions, sessionID)
 		var next QueuedMessage
 		var runCtx context.Context
 		if queue := s.queue[sessionID]; s.closed.Load() || len(queue) == 0 {
 			delete(s.queue, sessionID)
-		} else if previous.canHandOff(queue) {
+		} else if _, held := s.held[sessionID]; !held && previous.canHandOff(queue) {
 			next = queue[0]
 			if previous != nil {
 				next.continueSeq = previous.continueSeq
@@ -2095,14 +2176,12 @@ func (s *Service) RegenerateWithOptions(ctx context.Context, sessionID string, o
 		return err
 	}
 	if prepared.creds.Protocol == config.ProtocolCodexCLI && question.Role == string(schema.User) {
-		audio, err := s.codexAudioParts(runCtx, prepared.codexMedia(), question.Attachments)
-		if err != nil {
+		if err := s.checkCodexAudioReplay(question.Attachments); err != nil {
 			return err
 		}
 		if len(history) == 0 || history[len(history)-1].Role != schema.User {
 			return errors.New("无法定位需要重做的 Codex 用户消息")
 		}
-		history[len(history)-1].UserInputMultiContent = audio
 	}
 	if err := s.initTurnModel(runCtx, sessionID, prepared); err != nil {
 		return err
@@ -2167,6 +2246,9 @@ func (s *Service) StopCodexTurn(sessionID, turnID, callID string) error {
 }
 
 func (s *Service) stop(sessionID, turnID, callID string) error {
+	return s.stopActive(sessionID, turnID, callID, 0)
+}
+func (s *Service) stopActive(sessionID, turnID, callID string, expected uint64) error {
 	// 与恢复、注册提问共用同一锁顺序。显式停止立即丢弃快照；正常退出则保留。
 	if s.asker != nil {
 		s.asker.mu.Lock()
@@ -2174,6 +2256,10 @@ func (s *Service) stop(sessionID, turnID, callID string) error {
 	}
 	s.mu.Lock()
 	run := s.sessions[sessionID]
+	if expected != 0 && (run == nil || run.target.RunID != expected) {
+		s.mu.Unlock()
+		return errSteeringTurnChanged
+	}
 	if turnID != "" && (run == nil || run.codexCards[callID] != (events.CodexControl{TurnID: turnID, Action: events.CodexStopTurn})) {
 		s.mu.Unlock()
 		return errors.New("这次 Codex 调用已结束或状态已变化，未停止当前回合")
@@ -2208,6 +2294,9 @@ func (s *Service) stop(sessionID, turnID, callID string) error {
 //
 // Lathe 工具取消自己的 context；Codex 命令由所属回合的协议循环核对并终止。
 func (s *Service) CancelTool(sessionID, callID string) error {
+	return s.cancelActiveTool(sessionID, callID, 0)
+}
+func (s *Service) cancelActiveTool(sessionID, callID string, expected uint64) error {
 	// 原生标识必须逐字匹配；不能把另一个（含首尾空白的）ID 规范化到活动命令。
 	if trimmed := strings.TrimSpace(callID); !strings.HasPrefix(trimmed, "codex:") {
 		callID = trimmed
@@ -2218,7 +2307,7 @@ func (s *Service) CancelTool(sessionID, callID string) error {
 
 	s.mu.Lock()
 	entry := s.sessions[sessionID]
-	if entry == nil || entry.ended || entry.finalizing || entry.stopped {
+	if entry == nil || (expected != 0 && expected != entry.target.RunID) || entry.ended || entry.finalizing || entry.stopped {
 		s.mu.Unlock()
 		return errors.New("本轮对话已经结束或正在停止，这次工具调用不需要再取消")
 	}
@@ -3411,10 +3500,21 @@ func (s *Service) buildAgent(ctx context.Context, session store.Session, reasoni
 	//
 	// 还要再按协议收窄：Anthropic 适配器只处理图片（ImageURL）部分，
 	// 视频与音频部分它不认识，注进去只会换来一个请求失败。
-	mediaOptions := media.Options{Loader: loader, Workspace: workspaceReader{workDir: workDir}, DeduplicateAttachments: true}
-	steering.files = &turnAttachments{files: s.files, items: input.Attachments}
-	mediaOptions.Attachments = steering.files
-	if !native {
+	items, err := prepared.codexMedia().toolItems(input.Attachments)
+	if err != nil {
+		return nil, err
+	}
+	steering.files = &turnAttachments{files: s.files, items: items}
+	mediaOptions := media.Options{
+		Loader: loader, Attachments: steering.files, DeduplicateAttachments: true,
+		Workspace: workspaceReader{workDir: workDir},
+	}
+	if native {
+		// 图片用原生 view_image。音频优先用本轮原件，其他路径与普通会话一样读工作区。
+		mediaOptions.Attachments = codexToolFiles{steering.files}
+		mediaOptions.ValidateAudio = validateCodexAudio
+		agentTools = append(agentTools, media.Tools([]string{config.CapabilityAudio}, mediaOptions)...)
+	} else {
 		agentTools = enabledSystemTools(agentTools, prefs)
 		agentTools = append(agentTools, modelMediaTools(creds, model.Capabilities, mediaOptions, &prepared.videoUsage)...)
 	}
@@ -3494,10 +3594,10 @@ func (s *Service) buildAgent(ctx context.Context, session store.Session, reasoni
 
 // 普通会话与调试共用协议限制。只有普通会话会把视频子请求的用量随工具消息落库。
 func modelMediaTools(creds provider.Credentials, capabilities string, opts media.Options, usage *sync.Map) []agent.Tool {
-	// 仅隔离调试会走这里：没有原生 view_image，只给本次附件提供图片读取。
-	// 不查本地模态声明，音频与主会话一样直接随用户输入发送。
+	// 主控和隔离调试没有原生 view_image，图像和音频均通过宿主工具交付。
 	if creds.Protocol == config.ProtocolCodexCLI {
-		return media.Tools([]string{config.CapabilityImage}, opts)
+		opts.ValidateAudio = validateCodexAudio
+		return media.Tools([]string{config.CapabilityImage, config.CapabilityAudio}, opts)
 	}
 	if creds.Protocol == config.ProtocolOpenAIResponses {
 		opts.ValidateAudio = provider.ValidateResponseAudio
@@ -3542,7 +3642,15 @@ func (s *Service) processManagerFor(sessionID string) *process.Manager {
 	if manager, ok := s.procs[sessionID]; ok {
 		return manager
 	}
-	manager := process.NewObservedManager(func(task process.Task) {
+	var manager *process.Manager
+	manager = process.NewObservedManager(func(task process.Task) {
+		// 首个运行快照在登记后同步发出，覆盖整体停止恰好错过登记的窗口。
+		if task.Status == process.StatusRunning && (s.closed.Load() || s.sessionHeld(sessionID)) {
+			if _, err := manager.RequestStop(task.ID); err != nil {
+				s.emitError(sessionID, fmt.Errorf("停止后台命令失败：%w", err))
+			}
+			return
+		}
 		if !s.closed.Load() {
 			s.emitter.Emit(events.NameAgentCommand, commandSnapshot(sessionID, task))
 		}
@@ -3989,7 +4097,8 @@ func (s *Service) RuntimeInfo(ctx context.Context, sessionID string) (RuntimeInf
 		}
 		if session.ProviderID != "" {
 			p, err := s.store.GetProvider(ctx, session.ProviderID)
-			if err != nil && !errors.Is(err, store.ErrNotFound) {
+			// 保留旧会话的历史与上下文信息；发起推理时由 credentials 明确报错。
+			if err != nil && !errors.Is(err, store.ErrNotFound) && !errors.Is(err, store.ErrProviderRetired) {
 				return RuntimeInfo{}, err
 			}
 			native = p.Protocol == config.ProtocolCodexCLI
@@ -4211,9 +4320,9 @@ func attachmentList(content string, items []store.Attachment, mode attachmentMod
 	}
 	switch mode {
 	case codexNativeAttachments:
-		b.WriteString("附件（路径相对会话工作目录；文本用原生文件工具，图片用 view_image。音频随新消息直接提供，无需再读取文件）：\n")
+		b.WriteString("附件（仅元数据；路径相对会话工作目录，后续轮次可复用。文本用原生文件工具，图片用 view_image，音频用 read_audio）：\n")
 	case codexIsolatedAttachments:
-		b.WriteString("附件（图片和文本按提供的工具读取；音频随消息直接提供，无需再读取文件）：\n")
+		b.WriteString("附件（仅元数据；路径均相对会话工作目录。文本按提供的工具读取，图片用 read_img，音频用 read_audio，只读本次附件，原样传入 path）：\n")
 	default:
 		b.WriteString("附件（普通文件仅提供元数据，文本可用 read 读取；.lathe/attachments/ 下的路径相对会话工作目录，后续轮次可复用；图片、音频和视频按当前模型能力用对应工具读取）：\n")
 	}
@@ -4224,7 +4333,11 @@ func attachmentList(content string, items []store.Attachment, mode attachmentMod
 		}
 		fmt.Fprintf(&b, "- %s（%s，%s）", name, item.MimeType, humanSize(item.Bytes))
 		if mode != toolAttachments && attachments.KindOf(codexAttachmentMIME(item)) == config.CapabilityAudio {
-			b.WriteByte('\n')
+			if item.WorkspacePath == "" {
+				b.WriteString("，没有工作区副本，如需读取请用户重新发送\n")
+				continue
+			}
+			fmt.Fprintf(&b, "，path=%s，工具=%s\n", item.WorkspacePath, media.ToolReadAudio)
 			continue
 		}
 		tool := toolNameForMime(item.MimeType)

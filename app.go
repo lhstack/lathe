@@ -58,6 +58,9 @@ func NewApp(cfg *config.Config, st *store.Store) *App {
 // 服务需要 App 作为事件出口，因此必须在本结构创建之后再装配。
 func (a *App) AttachService(service *chat.Service) {
 	a.service = service
+	if service != nil {
+		service.AttachControlCatalog(controlCatalog{a})
+	}
 }
 
 // SetQuitHandler 注入宿主的退出入口（Windows 下是托盘退出，其他平台是直接退出）。
@@ -1612,6 +1615,13 @@ func (a *App) polishControlDraft(ctx context.Context, in chat.PolishRequest) ([]
 }
 
 func (a *App) ControlChat(in chat.ControlRequest) (chat.ControlReply, error) {
+	if in.Personal {
+		s, err := a.chatService()
+		if err != nil {
+			return chat.ControlReply{}, err
+		}
+		return controlResponse(s.DesktopControl(a.ctx, in))
+	}
 	return a.controlChat(a.ctx, in)
 }
 

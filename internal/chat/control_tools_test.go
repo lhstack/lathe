@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"image"
 	"image/png"
 	"io"
@@ -46,11 +47,13 @@ func TestControlToolsMixedBatch(t *testing.T) {
 			}
 		}
 		if requests.Add(1) == 1 {
-			if strings.Contains(string(body), encoded) || strings.Contains(string(body), "fixture-body") || !strings.Contains(string(body), "attachments/1/shot.png") {
+			if strings.Contains(string(body), encoded) || strings.Contains(string(body), "fixture-body") {
 				t.Error("first request was not metadata-only")
 			}
-			controlSSE(w, `{"type":"function_call","id":"fc_img","call_id":"img","name":"read_img","arguments":"{\"path\":\"attachments/1/shot.png\"}"},`+
-				`{"type":"function_call","id":"fc_txt","call_id":"txt","name":"read","arguments":"{\"path\":\"attachments/2/note.txt\"}"},`+
+			imgArg := controlTestArgs(controlTestPath(t, req.Raw, "shot.png"))
+			txtArg := controlTestArgs(controlTestPath(t, req.Raw, "note.txt"))
+			controlSSE(w, fmt.Sprintf(`{"type":"function_call","id":"fc_img","call_id":"img","name":"read_img","arguments":%q},`, imgArg)+
+				fmt.Sprintf(`{"type":"function_call","id":"fc_txt","call_id":"txt","name":"read","arguments":%q},`, txtArg)+
 				`{"type":"function_call","id":"fc_cmd","call_id":"cmd","name":"bash","arguments":"{\"command\":\"printf ok\",\"timeout_seconds\":5}"}`)
 			return
 		}
@@ -88,7 +91,7 @@ func TestControlToolsMixedBatch(t *testing.T) {
 		t.Fatal("mixed batch did not finish", requests.Load(), err, reply.Progress)
 	}
 	cards := reply.Progress.Tools
-	if cards[0].Name != "read_img" || cards[1].Name != "read" || cards[2].Name != "bash" || cards[2].Content != "ok" || !strings.Contains(cards[0].Arguments, "attachments/1/shot.png") {
+	if cards[0].Name != "read_img" || cards[1].Name != "read" || cards[2].Name != "bash" || cards[2].Content != "ok" || !filepath.IsAbs(gjson.Get(cards[0].Arguments, "path").String()) {
 		t.Fatal("missing tool details", cards)
 	}
 	public, err := json.Marshal(reply)
@@ -97,14 +100,125 @@ func TestControlToolsMixedBatch(t *testing.T) {
 	}
 }
 
+func TestControlToolsImageOnDemand(t *testing.T) {
+	for _, protocol := range []string{config.ProtocolAnthropic, config.ProtocolGemini} {
+		for _, mode := range []string{"sync", "stream"} {
+			t.Run(protocol+"/"+mode, func(t *testing.T) {
+				img := codexPicture()
+				var calls atomic.Int32
+				stream := mode == "stream"
+				s, _, _ := contextGateway(t, protocol, 64000, func(w http.ResponseWriter, r *http.Request) {
+					raw, err := io.ReadAll(r.Body)
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					req := gjson.ParseBytes(raw)
+					switch calls.Add(1) {
+					case 1:
+						tools := req.Get("tools")
+						if protocol == config.ProtocolGemini {
+							tools = tools.Get("#(functionDeclarations).functionDeclarations")
+						}
+						if !tools.Get(`#(name=="read_img")`).Exists() || tools.Get(`#(name=="read_audio")`).Exists() != (protocol == config.ProtocolGemini) ||
+							tools.Get(`#(name=="read_video")`).Exists() || strings.Contains(req.Raw, img.Base64Data) {
+							t.Error("expected metadata only and readers matching the model and protocol")
+						}
+						writeControlImageCall(w, protocol, stream, controlTestArgs(controlTestPath(t, req.Raw, "pic.png")))
+					case 2:
+						data := req.Get(`messages.@reverse.0.content.#(tool_use_id=="img").content.#(type=="image").source.data`)
+						if protocol == config.ProtocolGemini {
+							data = req.Get(`contents.@reverse.0.parts.#(functionResponse.name=="read_img").functionResponse.parts.0.inlineData.data`)
+						}
+						if strings.Count(req.Raw, img.Base64Data) != 1 || data.String() != img.Base64Data {
+							t.Error("image not paired with the reader's tool result")
+						}
+						writeCacheReply(w, protocol, "", stream)
+					default:
+						t.Error("unexpected follow-up")
+						w.WriteHeader(http.StatusBadRequest)
+					}
+				})
+				ctx := t.Context()
+				model, err := s.store.GetModel(ctx, "m1")
+				if err != nil {
+					t.Fatal(err)
+				}
+				model.Capabilities = "text,image,audio"
+				if err := s.store.UpdateModel(ctx, model); err != nil {
+					t.Fatal(err)
+				}
+				in := ControlRequest{ModelID: model.ID, Personal: true, Files: []Attachment{img}}
+				if stream {
+					in.ProgressID = controlProgressID
+				}
+				out, err := s.ControlChat(ctx, in)
+				if err != nil || calls.Load() != 2 || out.Text != "ok" || len(out.Receipts) != 1 || out.Receipts[0].Name != "read_img" {
+					t.Fatalf("image tool: requests=%d receipts=%d err=%v", calls.Load(), len(out.Receipts), err)
+				}
+			})
+		}
+	}
+}
+
+func writeControlImageCall(w http.ResponseWriter, protocol string, stream bool, args string) {
+	geminiCall := fmt.Sprintf(`{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"read_img","args":%s}}]},"finishReason":"STOP"}]}`, args)
+	if !stream {
+		w.Header().Set("Content-Type", "application/json")
+		if protocol == config.ProtocolGemini {
+			io.WriteString(w, geminiCall)
+			return
+		}
+		fmt.Fprintf(w, `{"type":"message","role":"assistant","content":[{"type":"tool_use","id":"img","name":"read_img","input":%s}],"stop_reason":"tool_use"}`, args)
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	if protocol == config.ProtocolGemini {
+		io.WriteString(w, "data: "+geminiCall+"\n\n")
+		return
+	}
+	for _, event := range []string{
+		`{"type":"message_start","message":{"type":"message","role":"assistant","content":[]}}`,
+		`{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"img","name":"read_img","input":{}}}`,
+		fmt.Sprintf(`{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":%q}}`, args),
+		`{"type":"content_block_stop","index":0}`,
+		`{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":5}}`,
+		`{"type":"message_stop"}`,
+	} {
+		io.WriteString(w, "event: "+gjson.Get(event, "type").String()+"\ndata: "+event+"\n\n")
+	}
+}
+
+func TestControlToolsRejectInvalidCallsAfterMapping(t *testing.T) {
+	for _, protocol := range []string{config.ProtocolGemini, config.ProtocolAnthropic, config.ProtocolOpenAIChat} {
+		t.Run(protocol, func(t *testing.T) {
+			call := menuTool("a", "control", `{"command":"help"}`)
+			call.Type = ""
+			invalid, missing, unknown := call, call, call
+			invalid.Type, missing.ID, unknown.Function.Name = "other", "", "unknown"
+			batches := [][]schema.ToolCall{{invalid}, {missing}, {unknown}, {call, call}}
+			if protocol == config.ProtocolOpenAIChat {
+				batches = append(batches, []schema.ToolCall{call})
+			}
+			for i, calls := range batches {
+				provider.NormalizeToolCallTypes(protocol, calls)
+				turn := controlDispatch{}
+				if _, err := turn.dispatch(t.Context(), calls); err != errControlAction {
+					t.Fatalf("invalid batch %d: %v", i, err)
+				}
+			}
+		})
+	}
+}
+
 func TestControlToolsVideoOnDemand(t *testing.T) {
 	var calls, uploads, reads, deletes atomic.Int32
 	const video = "c2FtcGxlLW1wNA=="
-	s, _, _ := contextGateway(t, config.ProtocolOpenAIResponses, 64000, func(w http.ResponseWriter, r *http.Request) {
+	s, _, work := contextGateway(t, config.ProtocolOpenAIResponses, 64000, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.Method + " " + r.URL.Path {
 		case "POST /main/files":
-			if calls.Load() != 1 {
+			if calls.Load() != 1 && calls.Load() != 3 {
 				t.Error("video uploaded before tool call")
 			}
 			file, header, err := r.FormFile("file")
@@ -142,11 +256,16 @@ func TestControlToolsVideoOnDemand(t *testing.T) {
 			io.WriteString(w, `{"id":"resp_video","status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"fixture-observation"}]}]}`)
 			return
 		}
-		if calls.Add(1) == 1 {
+		if n := calls.Add(1); n == 1 || n == 3 {
 			if !req.Get(`tools.#(name=="read_video").parameters.properties.focus`).Exists() {
 				t.Error("missing read_video focus")
 			}
-			controlSSE(w, `{"type":"function_call","id":"fc_vid","call_id":"vid","name":"read_video","arguments":"{\"path\":\"attachments/1/movie.mp4\",\"focus\":\"inspect\"}"}`)
+			path := "local.mp4"
+			if n == 1 {
+				path = controlTestPath(t, req.Raw, "movie.mp4")
+			}
+			args := fmt.Sprintf(`{"path":%q,"focus":"inspect"}`, path)
+			controlSSE(w, fmt.Sprintf(`{"type":"function_call","id":"fc_vid","call_id":"vid","name":"read_video","arguments":%q}`, args))
 			return
 		}
 		if !strings.Contains(string(body), "fixture-observation") {
@@ -167,6 +286,13 @@ func TestControlToolsVideoOnDemand(t *testing.T) {
 	data, _ := json.Marshal(out)
 	if err != nil || out.Text != "完成" || calls.Load() != 2 || uploads.Load() != 1 || reads.Load() != 1 || deletes.Load() != 1 || strings.Contains(string(data), "fixture-observation") || strings.Contains(string(data), video) {
 		t.Fatal(err, calls.Load(), uploads.Load(), reads.Load(), deletes.Load())
+	}
+	if err = os.WriteFile(filepath.Join(work, "local.mp4"), []byte("sample-mp4"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	out, err = s.ControlChat(ctx, ControlRequest{Personal: true, ModelID: m.ID, ProgressID: controlProgressID, Text: "inspect local.mp4"})
+	if err != nil || out.Text != "完成" || calls.Load() != 4 || uploads.Load() != 2 || reads.Load() != 2 || deletes.Load() != 2 || len(out.Receipts) != 1 || out.Receipts[0].Target != `path="local.mp4"` || out.Receipts[0].Summary != "" {
+		t.Fatal("workspace video read", err, calls.Load(), uploads.Load(), reads.Load(), deletes.Load())
 	}
 }
 
@@ -197,7 +323,7 @@ func TestControlToolsCapabilityAndScope(t *testing.T) {
 		t.Run(protocol, func(t *testing.T) {
 			creds := provider.Credentials{Protocol: protocol, BaseURL: "http://127.0.0.1"}
 			const caps = "text,image,video,audio"
-			files, err := prepareControlFiles([]Attachment{{Name: "pic.png", MimeType: "image/png", Base64Data: "dGVzdA=="}}, schema.UserMessage(""), &creds, narrowCapabilities(protocol, caps))
+			files, path, err := controlTestUpload(t, []Attachment{{Name: "pic.png", MimeType: "image/png", Base64Data: "dGVzdA=="}}, &creds, caps)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -212,11 +338,11 @@ func TestControlToolsCapabilityAndScope(t *testing.T) {
 			if err != nil || !strings.Contains(res[0].Content, "本轮清单") || len(files.loader.Peek("unsafe")) != 0 {
 				t.Fatal("unexpected external access", err)
 			}
-			res, err = turn.dispatch(t.Context(), []schema.ToolCall{menuTool("audio", "read_audio", `{"path":"attachments/1/pic.png"}`)})
+			res, err = turn.dispatch(t.Context(), []schema.ToolCall{menuTool("audio", "read_audio", controlTestArgs(path))})
 			if err != nil || !strings.Contains(res[0].Content, "不支持") || len(files.loader.Peek("audio")) != 0 {
 				t.Fatal("unsupported modality not rejected", err)
 			}
-			if _, err := prepareControlFiles([]Attachment{{Name: "sample.wav", MimeType: "audio/wav", Base64Data: controlSilence(3244)}}, schema.UserMessage(""), &creds, narrowCapabilities(protocol, caps)); err == nil {
+			if _, _, err := controlTestUpload(t, []Attachment{{Name: "sample.wav", MimeType: "audio/wav", Base64Data: controlSilence(3244)}}, &creds, caps); err == nil {
 				t.Fatal("unsupported audio accepted")
 			}
 		})
