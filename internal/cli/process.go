@@ -33,8 +33,8 @@ type executable struct {
 	env          commandEnv
 }
 
-// Windows npm shims are batch scripts. Use the published entry point directly;
-// neither prompts, tool names nor user input may be interpreted by cmd.exe.
+// Clients receive arbitrary user data and must never run via batch scripts.
+// Only fixed package commands can use a manager's native shell entry point.
 func (e commandEnv) locate(name string) (executable, error) {
 	if e.managedBin != "" && name == "codex" {
 		if managed, err := (commandEnv{path: e.managedBin}).lookup(name); err == nil {
@@ -50,7 +50,7 @@ func (e commandEnv) locate(name string) (executable, error) {
 	if err != nil {
 		return executable{}, err
 	}
-	if runtime.GOOS != "windows" || strings.EqualFold(filepath.Ext(path), ".exe") {
+	if runtime.GOOS != "windows" || strings.EqualFold(filepath.Ext(path), ".exe") || isManager(name) || isManagerInstaller(name) {
 		return executable{path: path, env: e}, nil
 	}
 	return e.windowsEntry(name, path)
@@ -60,10 +60,6 @@ func (e commandEnv) windowsEntry(name, path string) (executable, error) {
 	dir := filepath.Dir(path)
 	entries := map[string][]string{
 		"codex": {"@openai/codex/bin/codex.js"},
-
-		"npm":  {"npm/bin/npm-cli.js"},
-		"pnpm": {"pnpm/bin/pnpm.cjs", "corepack/dist/pnpm.js"},
-		"bun":  {"bun/bin/bun.exe"},
 	}
 	if dir == e.managedBin && name == "codex" {
 		// pnpm places its published package under global/<layout>/node_modules.
@@ -114,6 +110,10 @@ func (x executable) command(dir string, env []string, args ...string) *exec.Cmd 
 		args = append([]string{x.script}, args...)
 	}
 	cmd := exec.Command(x.path, args...)
+	return x.configureCommand(cmd, dir, env)
+}
+
+func (x executable) configureCommand(cmd *exec.Cmd, dir string, env []string) *exec.Cmd {
 	cmd.Dir = dir
 	cmd.Env = append(append(env, x.env.tools...), "PATH="+x.env.path)
 	return cmd
@@ -169,7 +169,7 @@ func runCommand(ctx context.Context, cmd *exec.Cmd, out io.Writer) error {
 	}
 	p, err := winproc.StartCommand(cmd, out)
 	if err != nil {
-		return errProcess
+		return errors.New("无法启动命令，请检查可执行文件和运行权限")
 	}
 	var exit winproc.Exit
 	select {
@@ -183,8 +183,14 @@ func runCommand(ctx context.Context, cmd *exec.Cmd, out io.Writer) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	if exit.Err != nil || closeErr != nil {
-		return errProcess
+	if exit.Err != nil {
+		if exit.Code < 0 {
+			return errors.New("命令进程意外终止")
+		}
+		return fmt.Errorf("命令执行失败（退出码 %d）", exit.Code)
+	}
+	if closeErr != nil {
+		return errors.New("命令进程回收失败")
 	}
 	return nil
 }

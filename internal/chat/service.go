@@ -3850,6 +3850,15 @@ func (s *Service) credentials(ctx context.Context, providerID, modelID, reasonin
 	}
 	creds := provider.FromStore(p, m, reasoning)
 	if config.IsCLI(p.Protocol) {
+		if p.Protocol == config.ProtocolCodexCLI {
+			presets, err := s.store.ListModelCapabilityPresets(ctx)
+			if err != nil {
+				return provider.Credentials{}, store.Model{}, fmt.Errorf("读取 Codex 模型能力库失败：%w", err)
+			}
+			if preset := matchModelPreset(m.Name, presets); preset != nil {
+				creds.CodexInputModalities = importModalities(*preset, config.NativeToolsFor(p.Protocol, p.BaseURL))
+			}
+		}
 		settings, err := s.store.LoadSettings(ctx)
 		if err != nil {
 			return provider.Credentials{}, store.Model{}, fmt.Errorf("读取命令 Shell 设置失败：%w", err)

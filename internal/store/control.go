@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"github.com/google/uuid"
@@ -27,7 +28,7 @@ CREATE TABLE IF NOT EXISTS control_attachments (
 );
 CREATE TABLE IF NOT EXISTS control_receipts (
  turn_id TEXT NOT NULL, call_id TEXT NOT NULL, name TEXT NOT NULL, target TEXT NOT NULL,
- status TEXT NOT NULL, summary TEXT NOT NULL, created INTEGER NOT NULL,
+ status TEXT NOT NULL, summary TEXT NOT NULL, created INTEGER NOT NULL, tool_detail TEXT NOT NULL DEFAULT '',
  PRIMARY KEY(turn_id,call_id)
 );
 CREATE TABLE IF NOT EXISTS control_memories (
@@ -54,17 +55,30 @@ type ControlRecord struct {
 	Created     int64            `json:"created"`
 	Digest      string           `json:"digest,omitempty"`
 	Receipts    []ControlReceipt `json:"receipts,omitempty"`
-	Attachments []Attachment     `json:"-"` // 仅恢复原消息里的文件路径，不作为读取权限。
+	Attachments []Attachment     `json:"attachments,omitempty"`
+}
+
+// ControlTool 与实时工具卡共用同一个展示结构。历史只接收脱敏副本。
+type ControlTool struct {
+	CallID     string `json:"callId"`
+	Index      int    `json:"index"`
+	Name       string `json:"name"`
+	Arguments  string `json:"arguments"`
+	Content    string `json:"content"`
+	Status     string `json:"status"`
+	DurationMs int64  `json:"durationMs"`
+	Error      string `json:"error"`
 }
 
 type ControlReceipt struct {
-	TurnID  string `json:"turnId"`
-	CallID  string `json:"callId"`
-	Name    string `json:"name"`
-	Target  string `json:"target"`
-	Status  string `json:"status"`
-	Summary string `json:"summary"`
-	Created int64  `json:"created"`
+	Tool    *ControlTool `json:"tool,omitempty"`
+	TurnID  string       `json:"turnId"`
+	CallID  string       `json:"callId"`
+	Name    string       `json:"name"`
+	Target  string       `json:"target"`
+	Status  string       `json:"status"`
+	Summary string       `json:"summary"`
+	Created int64        `json:"created"`
 }
 
 type ControlMemory struct {
@@ -131,11 +145,29 @@ func (s *Store) BeginControlAction(ctx context.Context, r ControlReceipt) error 
 }
 
 func (s *Store) EndControlAction(ctx context.Context, r ControlReceipt) error {
-	return controlChanged(s.db.ExecContext(ctx, `UPDATE control_receipts SET status=?,summary=? WHERE turn_id=? AND call_id=? AND status='running'`, r.Status, r.Summary, r.TurnID, r.CallID))
+	var detail string
+	if r.Tool != nil {
+		raw, err := json.Marshal(r.Tool)
+		if err != nil {
+			return fmt.Errorf("store: encode control tool: %w", err)
+		}
+		detail = string(raw)
+	}
+	return controlChanged(s.db.ExecContext(ctx, `UPDATE control_receipts SET status=?,summary=?,tool_detail=? WHERE turn_id=? AND call_id=? AND status='running'`, r.Status, r.Summary, detail, r.TurnID, r.CallID))
+}
+
+func (r *ControlReceipt) decodeTool(raw string) error {
+	if raw == "" {
+		return nil
+	}
+	if err := json.Unmarshal([]byte(raw), &r.Tool); err != nil {
+		return fmt.Errorf("store: decode control tool: %w", err)
+	}
+	return nil
 }
 
 func (s *Store) ControlReceipts(ctx context.Context, id string) ([]ControlReceipt, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT turn_id,call_id,name,target,status,summary,created
+	rows, err := s.db.QueryContext(ctx, `SELECT turn_id,call_id,name,target,status,summary,created,tool_detail
  FROM control_receipts WHERE turn_id=? ORDER BY rowid`, id)
 	if err != nil {
 		return nil, err
@@ -144,7 +176,11 @@ func (s *Store) ControlReceipts(ctx context.Context, id string) ([]ControlReceip
 	var receipts []ControlReceipt
 	for rows.Next() {
 		var r ControlReceipt
-		if err := rows.Scan(&r.TurnID, &r.CallID, &r.Name, &r.Target, &r.Status, &r.Summary, &r.Created); err != nil {
+		var detail string
+		if err := rows.Scan(&r.TurnID, &r.CallID, &r.Name, &r.Target, &r.Status, &r.Summary, &r.Created, &detail); err != nil {
+			return nil, err
+		}
+		if err := r.decodeTool(detail); err != nil {
 			return nil, err
 		}
 		receipts = append(receipts, r)
@@ -165,9 +201,10 @@ func (s *Store) ControlRecords(ctx context.Context, before int64, limit int, rec
  WHERE epoch=(SELECT epoch FROM control_state WHERE id=1) AND (?=0 OR seq<?)
  AND (?=0 OR (status!='running' AND hidden=0))
  ORDER BY seq DESC LIMIT ?)
- SELECT t.*,coalesce(r.call_id,''),coalesce(r.name,''),coalesce(r.target,''),coalesce(r.status,''),coalesce(r.summary,''),coalesce(r.created,0),coalesce(a.attachments,'')
+ SELECT t.*,coalesce(r.call_id,''),coalesce(r.name,''),coalesce(r.target,''),coalesce(r.status,''),coalesce(r.summary,''),coalesce(r.created,0),coalesce(a.attachments,''),
+ CASE WHEN ? THEN '' ELSE coalesce(r.tool_detail,'') END
  FROM recent t LEFT JOIN control_receipts r ON r.turn_id=t.id
- LEFT JOIN control_attachments a ON a.turn_id=t.id AND ?=1 ORDER BY t.seq,r.rowid`, before, before, recall, limit, recall)
+ LEFT JOIN control_attachments a ON a.turn_id=t.id ORDER BY t.seq,r.rowid`, before, before, recall, limit, recall)
 	if err != nil {
 		return nil, err
 	}
@@ -176,8 +213,8 @@ func (s *Store) ControlRecords(ctx context.Context, before int64, limit int, rec
 	for rows.Next() {
 		var t ControlRecord
 		var r ControlReceipt
-		var uploads string
-		if err = rows.Scan(&t.Seq, &t.ID, &t.Question, &t.Answer, &t.Status, &t.Created, &t.Digest, &r.CallID, &r.Name, &r.Target, &r.Status, &r.Summary, &r.Created, &uploads); err != nil {
+		var uploads, detail string
+		if err = rows.Scan(&t.Seq, &t.ID, &t.Question, &t.Answer, &t.Status, &t.Created, &t.Digest, &r.CallID, &r.Name, &r.Target, &r.Status, &r.Summary, &r.Created, &uploads, &detail); err != nil {
 			return nil, err
 		}
 		if len(out) == 0 || out[len(out)-1].Seq != t.Seq {
@@ -185,9 +222,18 @@ func (s *Store) ControlRecords(ctx context.Context, before int64, limit int, rec
 			if err != nil {
 				return nil, fmt.Errorf("store: control turn %d: %w", t.Seq, err)
 			}
+			if !recall {
+				// 与对话共用原件预览。工作区副本位置只供服务端回放。
+				for j := range t.Attachments {
+					t.Attachments[j].WorkspacePath = ""
+				}
+			}
 			out = append(out, t)
 		}
 		if r.CallID != "" {
+			if err := r.decodeTool(detail); err != nil {
+				return nil, err
+			}
 			r.TurnID = t.ID
 			last := &out[len(out)-1]
 			last.Receipts = append(last.Receipts, r)

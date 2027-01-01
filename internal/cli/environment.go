@@ -17,18 +17,21 @@ import (
 // commandEnv is a per-operation snapshot, never a process-wide PATH change.
 // A CLI and its interpreter (e.g. #!/usr/bin/env node) must see the same PATH.
 type commandEnv struct {
-	shell      string
-	path       string
-	tools      []string
-	managedBin string            // Only explicit Lathe-managed client lookups may use this directory.
-	profiles   map[string]string // only for the explicitly selected local/official source
+	shell        string
+	shellID      string
+	shellProgram string
+	path         string
+	tools        []string
+	managedBin   string            // Only explicit Lathe-managed client lookups may use this directory.
+	profiles     map[string]string // only for the explicitly selected local/official source
 }
 
 var toolDirs = []string{"PNPM_HOME", "BUN_INSTALL", "NPM_CONFIG_PREFIX", "VOLTA_HOME", "NVM_BIN", "FNM_MULTISHELL_PATH"}
 var profileDirs = []string{"CODEX_HOME"}
 
 // Use the same shell, login flags and Windows dialect as the command tool.
-// Only this fixed probe runs through a shell, never prompts, keys or RPC input.
+// Keep the resolved program and ID alongside the filtered environment so
+// package operations don't reload profiles or silently switch shells.
 func resolveEnvironment(parent context.Context, configured string) (commandEnv, error) {
 	program, effective, err := shell.ResolveEffective(configured)
 	if err != nil {
@@ -38,7 +41,12 @@ func resolveEnvironment(parent context.Context, configured string) (commandEnv, 
 	if err != nil {
 		return commandEnv{}, err
 	}
-	return parseEnvironment(effective.Label, out)
+	env, err := parseEnvironment(effective.Label, out)
+	if err != nil {
+		return commandEnv{}, err
+	}
+	env.shellID, env.shellProgram = effective.ID, program.Program
+	return env, nil
 }
 
 func runProbe(parent context.Context, program string, effective shell.Option, script string) (string, error) {

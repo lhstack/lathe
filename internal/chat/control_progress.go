@@ -16,6 +16,7 @@ import (
 	"github.com/cloudwego/eino/schema"
 
 	"lathe/internal/events"
+	"lathe/internal/store"
 )
 
 // 只向发起窗口交付展示字段，不转发供应商对象、会话事件或媒体数据。
@@ -30,16 +31,7 @@ type ControlProgress struct {
 	Limited       bool                  `json:"limited,omitempty"`
 }
 
-type ControlTool struct {
-	CallID     string `json:"callId"`
-	Index      int    `json:"index"`
-	Name       string `json:"name"`
-	Arguments  string `json:"arguments"`
-	Content    string `json:"content"`
-	Status     string `json:"status"`
-	DurationMs int64  `json:"durationMs"`
-	Error      string `json:"error"`
-}
+type ControlTool = store.ControlTool
 
 // controlProgress 与主控请求同寿命。轮询只复制变动的快照，不排队保存 token。
 type controlProgress struct {
@@ -47,6 +39,7 @@ type controlProgress struct {
 	closed, live                  bool
 	personal                      bool
 	view                          ControlProgress
+	lastCallID                    string
 	text, reasoning               strings.Builder
 	previewText, previewReasoning int
 	mediaPrefixes                 []string
@@ -354,7 +347,7 @@ func (t *controlDispatch) trackControlTool(ctx context.Context, raw schema.ToolC
 	if t.progress == nil {
 		return invoke()
 	}
-	tool := t.progress.startTool(raw.Function.Name, raw.Function.Arguments)
+	tool := t.progress.startTool(raw.ID, raw.Function.Name, raw.Function.Arguments)
 	started := time.Now()
 	results, err := invoke()
 	var content string
@@ -367,9 +360,10 @@ func (t *controlDispatch) trackControlTool(ctx context.Context, raw schema.ToolC
 	return results, err
 }
 
-func (p *controlProgress) startTool(name, arguments string) ControlTool {
+func (p *controlProgress) startTool(callID, name, arguments string) ControlTool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.lastCallID = callID
 	i := len(p.view.Tools)
 	if p.hasMedia(arguments) {
 		arguments = "已拦截原始媒体数据"
@@ -401,4 +395,15 @@ func (p *controlProgress) endTool(tool ControlTool, content string, duration tim
 		p.view.Ask = nil
 	}
 	p.view.Revision++
+}
+
+// 每次只向 ToolsNode 提交一次调用。核对真实调用 ID，界面仍使用本轮的展示 ID。
+func (p *controlProgress) completedTool(id string) (ControlTool, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.lastCallID != id || len(p.view.Tools) == 0 {
+		return ControlTool{}, false
+	}
+	tool := p.view.Tools[len(p.view.Tools)-1]
+	return tool, tool.Status != "running"
 }

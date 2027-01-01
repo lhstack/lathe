@@ -74,7 +74,16 @@ export interface DeltaPayload {
   contextUsed?: number
 }
 
+/** 轮内输入之前的累计位置，文字按 JS 字符串长度计数。 */
+export interface SteeringBoundary {
+  content: number
+  reasoning: number
+  tools: number
+  searches: number
+}
+
 export interface UserPayload {
+  steeringBefore?: SteeringBoundary
   /** 当前轮内的用户补充输入，不重置助手、审批或计时。 */
   inTurnSeq?: number
   /** 只在引导落库时附带前一片段的已确认文字和落库时间。 */

@@ -72,7 +72,7 @@ export ANTHROPIC_API_KEY='fixture-secret'
 export LATHE_PROFILE_FIXTURE_API_KEY='test-only-value'
 `)
 			fixtureFile(t, filepath.Join(bin, "node"), `#!/bin/sh
-[ "$2" = --version ] && [ -z "$LATHE_WEB_TOKEN$ANTHROPIC_API_KEY$NODE_OPTIONS" ] || exit 2
+[ "$2" = --version ] && [ -z "$LATHE_WEB_TOKEN$ANTHROPIC_API_KEY$LATHE_PROFILE_FIXTURE_API_KEY$NODE_OPTIONS" ] || exit 2
 [ "$PNPM_HOME" = "${PATH%/*}/pnpm" ] && [ "$NPM_CONFIG_PREFIX" = "${PATH%/*}/npm" ] || exit 3
 case "$1" in
   "$PATH/npm") [ "$COREPACK_ENABLE_NETWORK" = 0 ] && printf '10.2.1\n' ;;
@@ -157,11 +157,11 @@ func TestCLIIsolatedInstallAndRecheck(t *testing.T) {
 	t.Setenv("ZDOTDIR", dir)
 	t.Setenv("NPM_CONFIG_PREFIX", dir)
 	t.Setenv("LATHE_WEB_TOKEN", "fixture-secret")
-	fixtureFile(t, filepath.Join(dir, "npm"), `#!/bin/sh
+	fixtureFile(t, filepath.Join(dir, "npm"), `# Deliberately no shebang: the selected shell must run the installer.
 [ "$PATH" = "$HOME" ] && [ "$NPM_CONFIG_PREFIX" = "$HOME" ] && [ -z "$LATHE_WEB_TOKEN" ] || exit 1
 case "$*" in
   --version) echo 10.0.1 ;;
-  'install -g bun@latest') printf '#!/bin/sh\necho 1.2.3\n' > "$HOME/bun" && /bin/chmod 700 "$HOME/bun" ;;
+  'install -g bun@latest') printf 'echo 1.2.3\n' > "$HOME/bun" && /bin/chmod 700 "$HOME/bun" ;;
   'install -g pnpm@latest') echo 'EACCES: fixture-secret' >&2; exit 1 ;;
   'install -g @openai/codex@latest') exit 0 ;;
   *) exit 1 ;;
@@ -223,27 +223,17 @@ func TestCLIWindowsShimEntries(t *testing.T) {
 	env := commandEnv{path: bin}
 	node := filepath.Join(bin, "node.exe")
 	fixtureFile(t, node, "")
-	for _, tc := range []struct{ name, entry string }{
-		{"npm", "npm/bin/npm-cli.js"}, {"pnpm", "corepack/dist/pnpm.js"}, {"pnpm", "pnpm/bin/pnpm.cjs"},
-		{"codex", "@openai/codex/bin/codex.js"}, {"bun", "bun/bin/bun.exe"},
-	} {
-		file := filepath.Join(bin, "node_modules", filepath.FromSlash(tc.entry))
-		if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
-			t.Fatal(err)
-		}
-		fixtureFile(t, file, "")
-		x, err := env.windowsEntry(tc.name, filepath.Join(bin, tc.name+".cmd"))
-		if err != nil {
-			t.Fatal(tc.name, err)
-		}
-		cmd := x.command(bin, nil, "--version")
-		want := []string{node, file, "--version"}
-		if filepath.Ext(file) == ".exe" {
-			want = []string{file, "--version"}
-		}
-		if !slices.Equal(cmd.Args, want) {
-			t.Fatal(tc.name, cmd.Args)
-		}
+	file := filepath.Join(bin, "node_modules", "@openai", "codex", "bin", "codex.js")
+	if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
+		t.Fatal(err)
+	}
+	fixtureFile(t, file, "")
+	x, err := env.windowsEntry("codex", filepath.Join(bin, "codex.cmd"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cmd := x.command(bin, nil, "--version"); !slices.Equal(cmd.Args, []string{node, file, "--version"}) {
+		t.Fatal("native client did not bypass the batch shim", cmd.Args)
 	}
 	if _, err := env.windowsEntry("unknown", filepath.Join(bin, "unknown.cmd")); err == nil {
 		t.Fatal("unknown batch shim accepted")

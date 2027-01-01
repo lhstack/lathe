@@ -184,6 +184,18 @@ func TestBuildInvocationUsesEachDialectContract(t *testing.T) {
 	}
 }
 
+func TestIsolatedInvocationDoesNotReloadProfile(t *testing.T) {
+	for id, want := range map[string]string{
+		IDBash: "--noprofile --norc -c probe", IDGitBash: "--noprofile --norc -c probe",
+		IDZsh: "-f -c probe", IDSh: "-c probe",
+	} {
+		inv, err := BuildIsolatedInvocation("/bin/"+id, id, "probe")
+		if err != nil || strings.Join(inv.Args, " ") != want {
+			t.Errorf("%s: got %v, %v; want %q", id, inv.Args, err, want)
+		}
+	}
+}
+
 // TestBuildInvocationRejectsNUL 验证 NUL 字节被拒绝。
 func TestBuildInvocationRejectsNUL(t *testing.T) {
 	if _, err := BuildInvocation("/bin/bash", IDBash, "echo\x00bad"); err == nil {

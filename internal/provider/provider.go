@@ -41,17 +41,18 @@ type Credentials struct {
 	Comparisons *CacheComparisons
 	Sockets     *ResponseSockets // 仅对话链共享，独立任务使用自己的连接。
 	// Clock 仅绑定到本轮对话客户端，不能传给摘要、子代理或媒体请求。
-	Clock        PersistentClock
-	OutputSchema *OutputSchema // 仅用于要求原生结构化输出的独立请求。
-	Responses    config.ResponsesOptions
-	ProviderName string
-	CommandShell string           `json:"-"` // configured host shell for local CLI clients
-	CLIDataDir   string           `json:"-"`
-	CodexProfile cli.CodexProfile `json:"-"`
-	BaseURL      string
-	APIKey       string
-	ModelName    string
-	Reasoning    string
+	Clock                PersistentClock
+	OutputSchema         *OutputSchema // 仅用于要求原生结构化输出的独立请求。
+	Responses            config.ResponsesOptions
+	ProviderName         string
+	CommandShell         string           `json:"-"` // configured host shell for local CLI clients
+	CLIDataDir           string           `json:"-"`
+	CodexProfile         cli.CodexProfile `json:"-"`
+	CodexInputModalities string           `json:"-"`
+	BaseURL              string
+	APIKey               string
+	ModelName            string
+	Reasoning            string
 	// ContextWindow 是模型登记的输入容量，Anthropic 用它给 max_tokens 封顶。
 	ContextWindow int
 	// MaxOutputTokens 是模型登记的单次回复输出预算，0 表示不指定。
@@ -189,7 +190,8 @@ func cliClient(cm model.ToolCallingChatModel) *cli.Model {
 func (c Credentials) CLIOptions() cli.Options {
 	return cli.Options{Protocol: config.Protocol(c.Protocol), Source: c.Responses.CLIAuth,
 		CodexAccountID: c.Responses.CodexAccountID, CodexProfile: c.CodexProfile, DataDir: c.CLIDataDir,
-		Model: c.ModelName, ContextWindow: c.ContextWindow, Effort: strings.TrimSpace(c.Reasoning),
+		InputModalities: c.CodexInputModalities,
+		Model:           c.ModelName, ContextWindow: c.ContextWindow, Effort: strings.TrimSpace(c.Reasoning),
 		BaseURL: c.BaseURL, APIKey: c.APIKey, CommandShell: c.CommandShell}
 }
 

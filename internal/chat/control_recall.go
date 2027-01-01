@@ -76,6 +76,33 @@ func redactControlFields(v any, depth int) any {
 	return v
 }
 
+// 界面详情随回执一次写入。只保存脱敏的展示字段，不复制文件正文、凭据和交互内容。
+func controlToolForHistory(tool ControlTool) *ControlTool {
+	switch tool.Name {
+	case "control_admin", "control_memory", "ask_user":
+		tool.Arguments, tool.Content = "", ""
+	case "read", "read_img", "read_audio", "read_video", "session_history", "session_search", "session_inspect":
+		tool.Content = ""
+	}
+	tool.Arguments = controlDisplayField(tool.Arguments)
+	tool.Content = controlDisplayField(tool.Content)
+	tool.Error = controlDisplayField(tool.Error)
+	return &tool
+}
+
+func controlDisplayField(value string) string {
+	safe := redactControlFields(value, 0).(string)
+	const maxBytes = 16 << 10
+	if len(safe) <= maxBytes {
+		return safe
+	}
+	end := maxBytes
+	for !utf8.RuneStart(safe[end]) {
+		end--
+	}
+	return safe[:end] + "…（仅保留部分内容）"
+}
+
 func controlBrief(s string, n int) string {
 	s = strings.Join(strings.Fields(controlSafe(s)), " ")
 	if utf8.RuneCountInString(s) <= n {
@@ -278,6 +305,9 @@ func (s *Service) recallControl(ctx context.Context, input []*schema.Message, to
 func receiptText(items []store.ControlReceipt) string {
 	var parts []string
 	for _, v := range items {
+		if isControlClock(v.Name) {
+			continue
+		}
 		parts = append(parts, v.Name+" "+v.Target+" "+v.Status+" "+v.Summary)
 	}
 	return strings.Join(parts, "; ")

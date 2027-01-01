@@ -689,3 +689,117 @@ for (const transport of ['wails', 'web']) {
     expect(errors).toEqual([])
   })
 }
+
+for (const transport of ['wails', 'web']) {
+  test(`${transport}: Codex 追加在流式、切回、结束重开时保持相同分段`, async ({ page }) => {
+    const errors: string[] = []
+    page.on('pageerror', err => errors.push(err.message))
+    await page.goto(`/e2e/app.html?switchSessions&fourTurns=1&nativeCodex&transport=${transport}`)
+    await expect(page.locator('.msg-assistant')).toHaveCount(4)
+    await page.evaluate(() => {
+      const api = window.__e2eHandlers
+      const list = api.ListMessagePage
+      const sessionId = 'second-session'
+      const turn = { sessionId, userSeq: 7 }
+      const cmd = { ...turn, callId: 'codex:t:cmd', index: 0, toolName: 'codex_command', status: 'running' }
+      const plan = { ...turn, callId: 'codex:t:plan', index: 1, toolName: 'codex_plan', status: 'ok', content: '新计划' }
+      const cuts = [
+        { id: 'first-guide', seq: 8, role: 'steer', content: '补充一', steeringBefore: { content: 4, reasoning: 4, tools: 1, searches: 0 } },
+        { id: 'second-guide', seq: 9, role: 'steer', content: '补充二', steeringBefore: { content: 6, reasoning: 4, tools: 2, searches: 0 } },
+      ]
+      const reply = { content: '开头🧩中段结尾', reasoning: '计划🧰' }
+      const done = { ...cmd, status: 'ok', content: '命令结果' }
+      let stage = 0
+      const cards = () => stage === 0 ? [cmd] : [done, plan]
+      api.SessionRunState = async id => {
+        if (id !== sessionId || stage === 2) return { running: false, activeUserSeq: 0, queueRevision: 4, pending: 0 }
+        return { running: true, activeUserSeq: 7, queueRevision: 2, pending: 0, codexTools: cards(),
+          preview: { ...turn, ...reply, revision: stage ? 3 : 1, content: stage ? reply.content : '开头' } }
+      }
+      api.ListMessagePage = async (...args) => {
+        const result = await list(...args) as { messages: Record<string, unknown>[] }
+        if (args[0] !== sessionId) return result
+        const row = { ...result.messages[6], sessionId }
+        result.messages.splice(6, 2, { ...row, nativeItems: cards() })
+        if (stage) result.messages.push(...cuts.map(guide => ({ ...row, ...guide })))
+        if (stage === 2) result.messages.push({ ...row, ...reply, role: 'assistant', id: 'final', seq: 10 })
+        return result
+      }
+      window.addEventListener('test-guide', () => {
+        stage = 1
+        const emit = window.__e2eEmit
+        const guide = (i: number) => emit('agent:user', { ...cuts[i], sessionId, inTurnSeq: 7, messageId: cuts[i].id })
+        // 分界可能比打字机和增量先到。旧卡片在追加后才结束，仍属于第一段。
+        guide(0)
+        emit('agent:delta', { ...turn, revision: 2, content: '🧩中段' })
+        emit('agent:tool', done)
+        emit('agent:tool', plan)
+        guide(1)
+        emit('agent:delta', { ...turn, revision: 3, content: '结尾' })
+      }, { once: true })
+      window.addEventListener('test-finish', () => {
+        stage = 2
+        window.__e2eEmit('agent:done', { ...turn, ...reply, messageId: 'final', seq: 10, queueRevision: 4 })
+      }, { once: true })
+    })
+    const target = page.locator('.session-row-title').filter({ hasText: '另一段长对话' })
+    const other = page.locator('.session-row-title').filter({ hasNotText: '另一段长对话' }).first()
+    const reply = page.locator('.msg-assistant[data-turn="4"]')
+    const verify = async () => {
+      await expect(reply).toHaveCount(1)
+      await expectTimeline(reply, [/思考/, /1 次工具调用.*codex_command/, '开头🧩', '补充一', /1 次工具调用.*codex_plan/, '中段', '补充二', '结尾'])
+      await expect(reply.locator('.msg-steering')).toHaveCount(2)
+    }
+    await target.click()
+    await expect(reply.locator('.md-body')).toHaveText('开头')
+    await page.evaluate(() => window.dispatchEvent(new Event('test-guide')))
+    await verify()
+    await other.click()
+    await expect(reply.locator('.msg-steering')).toHaveCount(0)
+    await target.click()
+    await verify()
+    await expect(reply.locator('.caret')).toHaveCount(1)
+    await page.evaluate(() => window.dispatchEvent(new Event('test-finish')))
+    await expect(reply.locator('.caret')).toHaveCount(0)
+    await other.click()
+    await expect(reply.locator('.msg-steering')).toHaveCount(0)
+    await target.click()
+    await verify()
+    await expect(reply.locator('.msg-actions')).toHaveCount(1)
+    expect(errors).toEqual([])
+  })
+
+  test(`${transport}: Codex 混合工具回放按追加前后分组`, async ({ page }) => {
+    await page.goto(`/e2e/app.html?switchSessions&fourTurns=1&nativeCodex&transport=${transport}`)
+    await expect(page.locator('.msg-assistant')).toHaveCount(4)
+    await page.evaluate(() => {
+      const api = window.__e2eHandlers
+      const list = api.ListMessagePage
+      api.ListMessagePage = async (...args) => {
+        const result = await list(...args) as { messages: Record<string, unknown>[] }
+        const sessionId = 'second-session'
+        if (args[0] !== sessionId) return result
+        const row = { ...result.messages[6], sessionId }
+        const card = { sessionId, userSeq: 7, status: 'ok' }
+        result.messages.splice(6, 2,
+          { ...row, nativeItems: [
+            { ...card, index: 0, callId: 'codex:t:cmd', toolName: 'codex_command' },
+            { ...card, index: 2, callId: 'codex:t:plan', toolName: 'codex_plan' },
+          ] },
+          { ...row, id: 'call', seq: 8, role: 'assistant', content: '之前', toolCalls: [{ id: 'read-1', name: 'read', arguments: '{}' }] },
+          { ...row, id: 'result', seq: 9, role: 'tool', content: '读取完成', toolCallId: 'read-1', toolName: 'read' },
+          { ...row, id: 'guide', seq: 10, role: 'steer', content: '补充要求', steeringBefore: { content: 2, reasoning: 0, tools: 2, searches: 0 } },
+          { ...row, id: 'end', seq: 11, role: 'assistant', content: '之后' },
+        )
+        return result
+      }
+    })
+    await page.locator('.session-row-title').filter({ hasText: '另一段长对话' }).click()
+    const reply = page.locator('.msg-assistant[data-turn="4"]')
+    await expectTimeline(reply, [/2 次工具调用.*read/, '之前', '补充要求', /1 次工具调用.*codex_plan/, '之后'])
+    await reply.locator('.tool-group-head').first().click()
+    await expect(reply.locator('.tool-card')).toHaveCount(2)
+    await reply.locator('.tool-head').last().click()
+    await expect(reply).toContainText('读取完成')
+  })
+}

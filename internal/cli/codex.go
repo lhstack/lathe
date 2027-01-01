@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf16"
 
 	"github.com/cloudwego/eino/schema"
 	"github.com/tidwall/gjson"
@@ -20,6 +21,20 @@ import (
 )
 
 type fields = map[string]any
+
+func (t *turn) runCodex(o Options, exe executable, dir string, req request) error {
+	if o.InputModalities != "" {
+		path, err := codexModelCatalog(t.ctx, exe, dir, o, t.native)
+		if err != nil {
+			return err
+		}
+		o.modelCatalog = path
+	}
+	if t.native != nil {
+		return t.nativeCodex(o, exe, dir, req)
+	}
+	return t.codex(o, exe, dir, req)
+}
 
 // One process, one ephemeral thread. The client keeps the agent loop;
 // send no user text until the server has acknowledged the actual policy.
@@ -87,14 +102,17 @@ func codexProcess(ctx context.Context, o Options, exe executable, dir string) (*
 }
 
 func startCodex(ctx context.Context, o Options, exe executable, dir string, native *CodexSession, retries int) (*process, error) {
-	env := exe.clientEnv(o.Source != config.CLIAuthKey, dir)
+	env, err := codexEnv(exe, dir, o)
+	if err != nil {
+		return nil, err
+	}
 	args := codexArgs(o)
-	if o.Source == config.CLIAuthOfficial && o.CodexProfile.home != "" {
-		if !privateProfileDir(o.CodexProfile.home) {
-			return nil, errProfileMissing
+	if o.modelCatalog != "" {
+		path, err := json.Marshal(o.modelCatalog)
+		if err != nil {
+			return nil, fmt.Errorf("编码 Codex 模型目录路径失败：%w", err)
 		}
-		env = append(env, "CODEX_HOME="+o.CodexProfile.home)
-		args = append(args, "-c", `cli_auth_credentials_store="file"`)
+		args = append(args, "-c", "model_catalog_json="+string(path))
 	}
 	if native != nil {
 		args = native.args(args)
@@ -129,19 +147,8 @@ stream_max_retries = 0
 				return nil, fmt.Errorf("创建 Codex 线程目录失败：%w", err)
 			}
 			env = append(env, "CODEX_HOME="+native.Home)
-			// Responses Lite needs the provider's standalone web.run endpoint;
-			// web_search="live" alone only selects the search mode. Do not
-			// impersonate the built-in OpenAI provider or change shell networking.
-			search := ""
-			if native.searchEnabled() {
-				search = ",supports_standalone_web_search=true"
-			}
-			// Only the sampling loop can safely reconnect after a tool result.
-			// Keep HTTP retries off so the two budgets cannot multiply.
-			limits := fmt.Sprintf(",request_max_retries=0,stream_max_retries=%d", retries)
-			args = append(args, "-c", `model_provider="lathe"`, "-c", `model_providers.lathe={name="Lathe",base_url=`+string(url)+`,wire_api="responses",env_key="LATHE_MODEL_API_KEY",requires_openai_auth=false,supports_websockets=false`+limits+search+`}`)
+			args = codexProviderArgs(args, string(url), retries, native.searchEnabled())
 		}
-		env = append(env, "LATHE_MODEL_API_KEY="+o.APIKey)
 	}
 	p, err := start(ctx, exe.command(dir, env, args...))
 	if err == nil {
@@ -150,8 +157,36 @@ stream_max_retries = 0
 	return p, err
 }
 
+// Discovery and app-server must use the same account and provider. Only an
+// explicit API key uses the turn directory as its private client profile.
+func codexEnv(exe executable, dir string, o Options) ([]string, error) {
+	env := exe.clientEnv(o.Source != config.CLIAuthKey, dir)
+	if o.Source == config.CLIAuthOfficial && o.CodexProfile.home != "" {
+		if !privateProfileDir(o.CodexProfile.home) {
+			return nil, errProfileMissing
+		}
+		env = append(env, "CODEX_HOME="+o.CodexProfile.home)
+	}
+	if o.Source == config.CLIAuthKey {
+		env = append(env, "LATHE_MODEL_API_KEY="+o.APIKey)
+	}
+	return env, nil
+}
+
+func codexProviderArgs(args []string, url string, retries int, searchEnabled bool) []string {
+	// Responses Lite needs the standalone web.run endpoint in addition to web_search="live".
+	search := ""
+	if searchEnabled {
+		search = ",supports_standalone_web_search=true"
+	}
+	// Only the sampling loop can safely reconnect after a tool result.
+	// Keep HTTP retries off so the two budgets cannot multiply.
+	limits := fmt.Sprintf(",request_max_retries=0,stream_max_retries=%d", retries)
+	return append(args, "-c", `model_provider="lathe"`, "-c", `model_providers.lathe={name="Lathe",base_url=`+url+`,wire_api="responses",env_key="LATHE_MODEL_API_KEY",requires_openai_auth=false,supports_websockets=false`+limits+search+`}`)
+}
+
 func codexArgs(o Options) []string {
-	args := []string{"app-server", "--listen", "stdio://", "--disable", "hooks", "-c", "check_for_update_on_startup=false", "-c", "analytics.enabled=false"}
+	args := codexClientArgs(o, "app-server", "--listen", "stdio://", "--disable", "hooks")
 	if o.controlSearch != nil {
 		args = controlSearchArgs(args)
 	} else {
@@ -161,10 +196,18 @@ func codexArgs(o Options) []string {
 	if o.ContextWindow > 0 {
 		args = append(args, "-c", fmt.Sprintf("model_context_window=%d", o.ContextWindow))
 	}
+	return args
+}
+
+func codexClientArgs(o Options, args ...string) []string {
+	args = append(args, "-c", "check_for_update_on_startup=false", "-c", "analytics.enabled=false")
 	if o.Source == config.CLIAuthOfficial {
 		// A forced login policy can sign out users with a different login method.
 		// Inspect account/read instead. Never replace a custom model endpoint.
 		args = append(args, "-c", `model_provider="openai"`, "-c", "notify=[]", "-c", `chatgpt_base_url="https://chatgpt.com/backend-api/"`)
+		if o.CodexProfile.home != "" {
+			args = append(args, "-c", `cli_auth_credentials_store="file"`)
+		}
 	} else if o.Source == config.CLIAuthLocal {
 		args = append(args, "-c", "notify=[]")
 	}
@@ -569,6 +612,9 @@ func (t *turn) codexEvents(p *process, thread, id string) (err error) {
 				if !t.emit(event{call: c}) {
 					return t.ctx.Err()
 				}
+				if t.native != nil {
+					t.native.emitted.Tools++
+				}
 				go c.waitCodex(wait, rpc, answers)
 			case "item/started", "item/completed":
 				switch v.Get("item.type").String() {
@@ -662,7 +708,7 @@ func (t *turn) sendCodexSteer(p *process, thread, turnID string, rpc int) (*code
 	if err := t.ctx.Err(); err != nil {
 		return nil, err
 	}
-	next, err := t.native.NextSteer()
+	next, err := t.native.NextSteer(t.native.emitted)
 	if err != nil || len(next.Messages) == 0 {
 		return nil, err // a dynamic tool boundary may have consumed the whole queue
 	}
@@ -781,5 +827,15 @@ func (t *turn) emitText(text string, reasoning bool) {
 	} else {
 		m.Content = text
 	}
-	t.emit(event{chunk: m})
+	if !t.emit(event{chunk: m}) || t.native == nil {
+		return
+	}
+	// turn/steer 与这些输出在同一循环内有序。下游流有缓冲，不能用接收方预览猜分界。
+	position := &t.native.emitted.Content
+	if reasoning {
+		position = &t.native.emitted.Reasoning
+	}
+	for _, r := range text {
+		*position += utf16.RuneLen(r)
+	}
 }

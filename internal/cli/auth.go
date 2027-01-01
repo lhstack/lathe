@@ -16,15 +16,19 @@ import (
 // Options is private to the backend. Never serialize resolved credentials to RPC or diagnostics.
 type Options struct {
 	Protocol, Source, Model, Effort string
-	ContextWindow                   int          `json:"-"`
-	CommandShell                    string       `json:"-"`
-	DataDir                         string       `json:"-"`
-	CodexAccountID                  string       `json:"-"`
-	CodexProfile                    CodexProfile `json:"-"`
-	BaseURL                         string       `json:"-"`
-	APIKey                          string       `json:"-"`
+	// Empty keeps the CLI catalog unchanged. A matched preset always includes text.
+	InputModalities string       `json:"-"`
+	ContextWindow   int          `json:"-"`
+	CommandShell    string       `json:"-"`
+	DataDir         string       `json:"-"`
+	CodexAccountID  string       `json:"-"`
+	CodexProfile    CodexProfile `json:"-"`
+	BaseURL         string       `json:"-"`
+	APIKey          string       `json:"-"`
 	// Pin only the native provider ID, never its endpoint or credentials.
 	localProvider string
+	// Private to the current turn, shared by native reconnect attempts.
+	modelCatalog string
 	// Set only after provider resolution and the login probe, for a single control turn.
 	controlSearch controlSearchObserver
 }

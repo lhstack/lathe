@@ -65,7 +65,7 @@ func TestControlAttachmentIndexUpgradeAndScope(t *testing.T) {
 	if page, e := s.ControlRecords(ctx, seq, 5, true); e != nil || len(page) != 1 || len(page[0].Attachments) != 0 {
 		t.Fatal("invalid cursor", page, e)
 	}
-	if page, e := s.ControlRecords(ctx, 0, 5, false); e != nil || len(page) != 2 || len(page[1].Attachments) != 0 {
+	if page, e := s.ControlRecords(ctx, 0, 5, false); e != nil || len(page) != 2 || len(page[1].Attachments) != 1 || page[1].Attachments[0].Path != file.Path || page[1].Attachments[0].WorkspacePath != "" {
 		t.Fatal("exposed private storage metadata in UI history", page, e)
 	}
 	if err = s.NewControlThread(ctx); err != nil {
@@ -167,5 +167,71 @@ func TestControlReopenAndForget(t *testing.T) {
 	}
 	if items, err = s.ControlMemories(ctx); err != nil || len(items) != 0 {
 		t.Fatal(items, err)
+	}
+}
+
+func TestControlToolDetailUpgradeAndRecallIsolation(t *testing.T) {
+	ctx, dir := t.Context(), t.TempDir()
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.BeginControl(ctx, "before", "旧记录"); err != nil {
+		t.Fatal(err)
+	}
+	legacy := ControlReceipt{TurnID: "before", CallID: "old", Name: "read", Status: "ok", Target: "a.txt"}
+	if err = s.BeginControlAction(ctx, legacy); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.EndControlAction(ctx, legacy); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.FinishControl(ctx, "before", "ok", "ok", ""); err != nil {
+		t.Fatal(err)
+	}
+	// 在隔离夹具中模拟只有摘要的旧版回执。
+	if _, err = s.db.ExecContext(ctx, "ALTER TABLE control_receipts DROP COLUMN tool_detail"); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err = Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.BeginControl(ctx, "after", "新记录"); err != nil {
+		t.Fatal(err)
+	}
+	tool := ControlTool{CallID: "control-1", Name: "bash", Status: "error", DurationMs: 10, Arguments: "{}", Content: "测试输出"}
+	r := ControlReceipt{TurnID: "after", CallID: "call", Name: "bash", Status: "error", Tool: &tool}
+	if err = s.BeginControlAction(ctx, r); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.EndControlAction(ctx, r); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.FinishControl(ctx, "after", "error", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err = Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	rows, err := s.ControlRecords(ctx, 0, 40, false)
+	if err != nil || len(rows) != 2 || len(rows[0].Receipts) != 1 || len(rows[1].Receipts) != 1 {
+		t.Fatal(rows, err)
+	}
+	old, saved := rows[0].Receipts[0], rows[1].Receipts[0].Tool
+	if old.Target != "a.txt" || old.Tool != nil || saved == nil || *saved != tool {
+		t.Fatal(rows)
+	}
+	replay, err := s.ControlRecords(ctx, 0, 40, true)
+	if err != nil || len(replay) != 2 || len(replay[1].Receipts) != 1 || replay[1].Receipts[0].Tool != nil {
+		t.Fatal(replay, err)
 	}
 }

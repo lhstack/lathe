@@ -288,6 +288,119 @@ func newLiveCodexSession(t *testing.T, ctx context.Context, url, model string, s
 	return s, session
 }
 
+// A local API-key profile with a text-only catalog must keep its own routing
+// and instructions, but pick up changes to the Flash preset on thread resume.
+func TestLiveCodexLocalInputCatalog(t *testing.T) {
+	if os.Getenv("LATHE_TEST_CLI") != "1" {
+		t.Skip("requires local Codex CLI and loopback fixture")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	defer cancel()
+	const model = "deepseek-flash"
+	home, work := t.TempDir(), t.TempDir()
+	for _, key := range []string{"HOME", "USERPROFILE", "ZDOTDIR", "XDG_CONFIG_HOME", "CODEX_HOME"} {
+		t.Setenv(key, home)
+	}
+	var imageData bytes.Buffer
+	if err := png.Encode(&imageData, image.NewRGBA(image.Rect(0, 0, 8, 8))); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(work, "sample.png")
+	if err := os.WriteFile(path, imageData.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+	args, err := json.Marshal(cliJSON{"path": path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 4<<20))
+		if err != nil || r.URL.Path != "/v1/responses" || r.Header.Get("Authorization") != "Bearer fixture-local-only" ||
+			gjson.GetBytes(body, "model").Str != model || !bytes.Contains(body, []byte("lathe-local-catalog-marker")) {
+			t.Error("local endpoint, auth, model or catalog instructions not preserved")
+			w.WriteHeader(400)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		n := calls.Add(1)
+		switch n {
+		case 1, 3:
+			cliSSE(w, model, fmt.Sprintf("photo%d", n), "view_image", string(args))
+		case 2, 4:
+			result := cliOutput(gjson.ParseBytes(body), fmt.Sprintf("photo%d", n-1))
+			if n == 2 && !strings.Contains(result, "do not support image inputs") {
+				t.Error("text-only preset did not reject the native image tool")
+			}
+			if n == 4 && (!strings.Contains(result, "input_image") || !strings.Contains(result, "data:image/")) {
+				t.Error("native view_image did not return image data on resume")
+			}
+			cliSSE(w, model, fmt.Sprintf("done%d", n), "", "finished")
+		default:
+			t.Error("unexpected request")
+			w.WriteHeader(400)
+		}
+	}))
+	defer server.Close()
+	catalog := `{"models":[{"slug":"deepseek-flash","display_name":"Flash","supported_reasoning_levels":[],
+		"shell_type":"unified_exec","visibility":"list","supported_in_api":true,"priority":1,
+		"base_instructions":"lathe-local-catalog-marker","support_verbosity":false,
+		"truncation_policy":{"mode":"tokens","limit":10000},"context_window":128000,
+		"experimental_supported_tools":[],"input_modalities":["text"]}]}`
+	profile := fmt.Sprintf(`model_provider = "test"
+model_catalog_json = %q
+cli_auth_credentials_store = "file"
+[model_providers.test]
+name = "Fixture"
+base_url = %q
+wire_api = "responses"
+experimental_bearer_token = "fixture-local-only"
+requires_openai_auth = false
+supports_websockets = false
+`, filepath.Join(home, "models.json"), server.URL+"/v1")
+	files := map[string]string{"config.toml": profile, "models.json": catalog}
+	for name, data := range files {
+		if err := os.WriteFile(filepath.Join(home, name), []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s, session := newLiveCodexSession(t, ctx, server.URL, model, store.Session{ID: "catalog", WorkDir: work})
+	defer s.Close()
+	if err := s.store.UpdateProvider(ctx, store.Provider{ID: session.ProviderID, Name: "local", Protocol: config.ProtocolCodexCLI,
+		Responses: config.ResponsesOptions{CLIAuth: config.CLIAuthLocal}}); err != nil {
+		t.Fatal(err)
+	}
+	bus := newEventBus()
+	s.emitter = bus
+	presets, err := s.store.ListModelCapabilityPresets(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	preset := matchModelPreset(model, presets)
+	if preset == nil || preset.Capabilities != "text,image" {
+		t.Fatal("missing Flash image preset")
+	}
+	for i, caps := range []string{"text", preset.Capabilities} {
+		preset.Capabilities = caps
+		if err := s.UpdateModelCapabilityPreset(ctx, *preset); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Send(ctx, session.ID, "inspect sample.png", "", nil); err != nil {
+			t.Fatal(err)
+		}
+		waitIdleSession(t, s, session.ID)
+		end, _ := bus.last(events.NameAgentDone)
+		if done, ok := end.(events.Done); !ok || done.Error != "" || done.Content != "finished" || calls.Load() != int32(2*(i+1)) {
+			t.Fatalf("local turn %d failed after %d requests: %s", i+1, calls.Load(), done.Error)
+		}
+	}
+	for name, data := range files {
+		if got, err := os.ReadFile(filepath.Join(home, name)); err != nil || string(got) != data {
+			t.Fatalf("changed local %s", name)
+		}
+	}
+}
+
 // Exercise both persistent Code Mode and the isolated debug tool catalog.
 // The server only requests the second file, and never receives the first.
 func TestLiveCodexAudioOnDemand(t *testing.T) {

@@ -55,7 +55,14 @@ func (c *codexItems) observe(method string, v gjson.Result) error {
 			}
 			todos = append(todos, events.TodoItem{ID: strconv.Itoa(i + 1), Content: step.Get("step").String(), Status: status})
 		}
-		return s.Plan(todos)
+		if err := s.Plan(todos); err != nil {
+			return err
+		}
+		raw, err := json.MarshalIndent(todos, "", "  ")
+		if err != nil {
+			return err
+		}
+		return c.publish("steps", events.Tool{CallID: "codex:steps", ToolName: "codex_plan", Status: events.ToolStatusOK, Content: string(raw)})
 	case "turn/diff/updated":
 		return c.card("diff", "codex_diff", "", v.Get("diff").String(), events.ToolStatusOK, 0)
 	case "item/commandExecution/terminalInteraction":
@@ -248,7 +255,7 @@ func (c *codexItems) card(id, name, args, output, status string, duration int64)
 func (c *codexItems) snapshot(id, name, args, output, status string, duration int64) (events.Tool, error) {
 	card, exists := c.cards[id]
 	if !exists {
-		card = events.Tool{CallID: "codex:" + id, Index: len(c.cards), ToolName: name}
+		card = events.Tool{CallID: "codex:" + id, ToolName: name}
 	}
 	if card.ToolName != name {
 		return events.Tool{}, errPair
@@ -271,6 +278,13 @@ func (c *codexItems) snapshot(id, name, args, output, status string, duration in
 }
 
 func (c *codexItems) publish(id string, card events.Tool) error {
+	// 原生卡片与动态调用共用首次出现的顺序，后续更新不能移动分段。
+	if previous, ok := c.cards[id]; ok {
+		card.Index = previous.Index
+	} else {
+		card.Index = c.t.native.emitted.Tools
+		c.t.native.emitted.Tools++
+	}
 	c.cards[id] = card
 	c.last[id] = time.Now()
 	return c.t.native.Tool(card)

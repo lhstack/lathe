@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -55,7 +56,8 @@ func missingPNPMBin(text string) bool {
 }
 
 func pnpmPathMismatch(text string) bool {
-	return strings.Contains(text, "configured global bin directory") && strings.Contains(text, "is not in path")
+	return strings.Contains(text, "err_pnpm_global_bin_dir_not_in_path") ||
+		(strings.Contains(text, "configured global bin directory") && strings.Contains(text, "is not in path"))
 }
 
 // Return the actual directory for the install-time check, not for the UI.
@@ -74,8 +76,12 @@ func probePNPM(parent context.Context, env commandEnv) (string, error) {
 	ctx, cancel := context.WithTimeout(parent, 8*time.Second)
 	defer cancel()
 	vars := append(baseEnv(), "CI=1", "COREPACK_ENABLE_NETWORK=0", "COREPACK_DEFAULT_TO_LATEST=0", "NO_COLOR=1", "NPM_CONFIG_UPDATE_NOTIFIER=false", "npm_config_offline=true")
+	cmd, err := x.packageCommand(dir, vars, "bin", "-g")
+	if err != nil {
+		return "", err
+	}
 	var out bounded
-	err = runCommand(ctx, x.command(dir, vars, "bin", "-g"), &out)
+	err = runCommand(ctx, cmd, &out)
 	if ctx.Err() != nil {
 		return "", ctx.Err()
 	}
@@ -90,10 +96,12 @@ func probePNPM(parent context.Context, env commandEnv) (string, error) {
 		case missingPNPMBin(text):
 			return "", nil
 		}
-	} else if bin == "" {
+		return "", fmt.Errorf("pnpm bin -g 检测失败：%w，请检查全局目录配置", err)
+	}
+	if bin == "" {
 		return "", nil
 	}
-	if err != nil || !filepath.IsAbs(bin) || strings.ContainsAny(bin, "\r\n\x00") {
+	if !filepath.IsAbs(bin) || strings.ContainsAny(bin, "\r\n\x00") {
 		return "", errors.New("pnpm 全局命令目录检测失败，请在运行账号的命令 Shell 中检查 pnpm bin -g 和目录权限")
 	}
 	for _, entry := range filepath.SplitList(env.path) {

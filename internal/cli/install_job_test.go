@@ -89,7 +89,7 @@ func TestCLIPrivatePNPMInstall(t *testing.T) {
 	t.Setenv("PATH", tools)
 	t.Setenv("PNPM_HOME", "")
 	t.Setenv("ZDOTDIR", base)
-	fixtureFile(t, filepath.Join(tools, "pnpm"), `#!/bin/sh
+	fixtureFile(t, filepath.Join(tools, "pnpm"), `# No shebang, including for bin -g and add -g.
 case "$*" in
   --version) echo '10.26.2' ;;
   'bin -g') printf '%s\n' "$PNPM_HOME" ;;
@@ -135,6 +135,7 @@ esac
 	}
 	for _, tc := range []struct{ output, want string }{
 		{"The configured global bin directory fixture-secret is not in PATH", "未加入 PATH"},
+		{"ERR_PNPM_GLOBAL_BIN_DIR_NOT_IN_PATH fixture-secret", "未加入 PATH"},
 		{"EACCES fixture-secret", "权限不足"},
 	} {
 		fixtureFile(t, filepath.Join(tools, "pnpm"), "#!/bin/sh\necho '"+tc.output+"' >&2; exit 1\n")
@@ -152,8 +153,8 @@ esac
 		t.Fatal("accepted a different directory on PATH", err)
 	}
 	fixtureFile(t, filepath.Join(tools, "pnpm"), "#!/bin/sh\necho 'unexpected fixture-secret' >&2; exit 1\n")
-	if _, err := probePNPM(t.Context(), exe.env); err == nil || strings.Contains(err.Error(), "fixture-secret") {
-		t.Fatal("unredacted probe", err)
+	if _, err := probePNPM(t.Context(), exe.env); err == nil || !strings.Contains(err.Error(), "退出码 1") || strings.Contains(err.Error(), "fixture-secret") {
+		t.Fatal("missing exit code or unredacted probe", err)
 	}
 }
 
@@ -169,7 +170,8 @@ echo started > "$HOME/started"
 wait
 `)
 	m := fixtureManager(t, map[string]string{"npm": "10.0.0"})
-	m.environment = func(context.Context) (commandEnv, error) { return commandEnv{path: dir}, nil }
+	t.Setenv("PATH", dir)
+	m.environment = func(ctx context.Context) (commandEnv, error) { return resolveEnvironment(ctx, shell.IDSh) }
 	m.install = installPackage
 	job, err := m.StartInstall("bun", "npm", "install", false)
 	if err != nil {

@@ -58,12 +58,18 @@ func (m *Manager) execute(job *installJob) (Snapshot, error) {
 		npm := before
 		if target != "npm" {
 			npm = m.version(ctx, env, "npm")
+			if npm.Problem != "" {
+				return Snapshot{}, fmt.Errorf("无法使用 npm 安装：%s", npm.Problem)
+			}
 		}
 		plan = managerPlan(env, target, npm.Installed != "")
 		if plan.program != confirmed.program {
 			return Snapshot{}, errors.New("安装方式不可用或已改变，请重新检测并确认")
 		}
 	} else if manager := m.version(ctx, env, plan.program); manager.Installed == "" {
+		if manager.Problem != "" {
+			return Snapshot{}, fmt.Errorf("无法使用 %s 安装：%s", plan.program, manager.Problem)
+		}
 		return Snapshot{}, fmt.Errorf("%s 不可用，请先检查或安装该包管理器", plan.program)
 	}
 	if err := ctx.Err(); err != nil {
@@ -93,18 +99,21 @@ func (m *Manager) execute(job *installJob) (Snapshot, error) {
 		}
 		return Snapshot{}, fmt.Errorf("安装命令已完成，但重新检测 Shell 失败：%w", err)
 	}
-	var installed string
+	var checked Version
 	for _, c := range after.Clients {
 		if c.Protocol == target {
-			installed = c.Installed
+			checked = c.Version
 		}
 	}
 	for _, pm := range after.Managers {
 		if pm.Name == target {
-			installed = pm.Installed
+			checked = pm.Version
 		}
 	}
-	if installed == "" || (action == "update" && !hasUpdate(before.Installed, installed)) {
+	if checked.Problem != "" {
+		return Snapshot{}, fmt.Errorf("安装命令已完成，但复检失败：%s", checked.Problem)
+	}
+	if checked.Installed == "" || (action == "update" && !hasUpdate(before.Installed, checked.Installed)) {
 		return Snapshot{}, errors.New("安装命令已完成，但复检未找到新版本。请检查运行账号的全局安装目录和 PATH 顺序，必要时重启 Lathe 后重新检测")
 	}
 	return after, nil
@@ -164,8 +173,12 @@ func installPackage(parent context.Context, env commandEnv, name string, args []
 	ctx, cancel := context.WithTimeout(parent, 5*time.Minute)
 	defer cancel()
 	vars := append(baseEnv(), "CI=1", "NONINTERACTIVE=1", "DEBIAN_FRONTEND=noninteractive", "HOMEBREW_NO_AUTO_UPDATE=1", "NPM_CONFIG_UPDATE_NOTIFIER=false")
+	cmd, err := x.packageCommand(dir, vars, args...)
+	if err != nil {
+		return err
+	}
 	var output bounded
-	if err := runCommand(ctx, x.command(dir, vars, args...), &output); err != nil {
+	if err := runCommand(ctx, cmd, &output); err != nil {
 		if ctx.Err() != nil {
 			return fmt.Errorf("%s 安装中止：%w", name, ctx.Err())
 		}
@@ -182,7 +195,7 @@ func installPackage(parent context.Context, env commandEnv, name string, args []
 		if strings.Contains(text, "enotfound") || strings.Contains(text, "etimedout") || strings.Contains(text, "econnreset") || strings.Contains(text, "err_pnpm_meta_fetch_fail") {
 			return fmt.Errorf("%s 无法连接软件源，请检查网络和源地址", name)
 		}
-		return fmt.Errorf("%s 安装失败，请检查网络、软件源、运行环境及全局安装目录", name)
+		return fmt.Errorf("%s 安装失败：%w，请检查软件源、运行环境及全局安装目录", name, err)
 	}
 	return nil
 }

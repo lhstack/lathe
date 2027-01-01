@@ -29,7 +29,7 @@ func (t *controlDispatch) setupTools(ctx context.Context, creds provider.Credent
 	var current ControlTool
 	opts := agent.Options{
 		OnToolStart: func(_ context.Context, e agent.ToolCallEvent) {
-			current = t.progress.startTool(e.Name, e.Arguments)
+			current = t.progress.startTool(e.CallID, e.Name, e.Arguments)
 		},
 		OnToolEnd: func(_ context.Context, e agent.ToolCallEvent) {
 			mediaRead := e.Name == media.ToolReadImage || e.Name == media.ToolReadAudio || e.Name == media.ToolReadVideo

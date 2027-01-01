@@ -163,6 +163,7 @@ CREATE TABLE IF NOT EXISTS messages (
 	attachments       TEXT NOT NULL DEFAULT '[]',
 	searches          TEXT NOT NULL DEFAULT '[]',
 	task_notice       TEXT NOT NULL DEFAULT '',
+	steering_before   TEXT NOT NULL DEFAULT '',
 	feedback          TEXT NOT NULL DEFAULT '',
 	-- stopped 标记这条助手消息所属的回合是被用户主动停止的。
 	-- 它是数据库事实而不是界面状态：切会话后回合登记已消失，
@@ -266,6 +267,7 @@ type columnAddition struct {
 //
 // 新库由 schema 直接建出这些列，旧库靠这里补齐，两边结果一致。
 var columnAdditions = []columnAddition{
+	{table: "control_receipts", column: "tool_detail", def: "TEXT NOT NULL DEFAULT ''"},
 	{table: "generation_models", column: "aliases", def: "TEXT NOT NULL DEFAULT ''"},
 	{table: "providers", column: "responses_transport", def: "TEXT NOT NULL DEFAULT 'sse'"},
 	{table: "providers", column: "responses_cache_ttl", def: "TEXT NOT NULL DEFAULT ''"},
@@ -282,6 +284,7 @@ var columnAdditions = []columnAddition{
 	{table: "model_capability_catalog", column: "native_tools", def: "TEXT NOT NULL DEFAULT ''"},
 	{table: "messages", column: "searches", def: "TEXT NOT NULL DEFAULT '[]'"},
 	{table: "messages", column: "task_notice", def: "TEXT NOT NULL DEFAULT ''"},
+	{table: "messages", column: "steering_before", def: "TEXT NOT NULL DEFAULT ''"},
 	{table: "subagents", column: "allow_bash", def: "INTEGER NOT NULL DEFAULT 0"},
 	{table: "messages", column: "attachments", def: "TEXT NOT NULL DEFAULT '[]'"},
 	// 旧库的供应商全部是 OpenAI 兼容协议，补列默认空串正好表示这一点。
@@ -736,6 +739,8 @@ type Message struct {
 	Searches []events.SearchRecord `json:"searches,omitempty"`
 	// Codex 原生执行已完成，不能合成可回放的 tool_calls。
 	NativeItems []events.Tool `json:"nativeItems,omitempty"`
+	// 流中途追加时，助手行可能晚于引导落库。分界只供显示，不参与模型回放。
+	SteeringBefore *events.SteeringBoundary `json:"steeringBefore,omitempty"`
 	// Task 仅用于 role=task。输出放在 Content，元数据区分任务结局与后续模型回合的结局。
 	Task *events.TaskNotice `json:"task,omitempty"`
 	// Stopped 标记这条助手消息所属的回合是被用户主动停止的。
@@ -1523,6 +1528,17 @@ func (s *Store) appendMessageTx(ctx context.Context, tx *sql.Tx, msg Message) (M
 		}
 		tail = string(encoded)
 	}
+	var before string
+	if msg.SteeringBefore != nil {
+		if msg.Role != RoleSteer {
+			return Message{}, fmt.Errorf("store: steering boundary on role %q", msg.Role)
+		}
+		raw, err := json.Marshal(msg.SteeringBefore)
+		if err != nil {
+			return Message{}, fmt.Errorf("store: encode steering boundary: %w", err)
+		}
+		before = string(raw)
+	}
 	var notice string
 	if msg.Task != nil {
 		encoded, err := json.Marshal(msg.Task)
@@ -1543,13 +1559,13 @@ func (s *Store) appendMessageTx(ctx context.Context, tx *sql.Tx, msg Message) (M
 		`INSERT INTO messages (id, session_id, seq, role, content, reasoning, tool_name, tool_call_id,
 		                       tool_calls, attachments, searches, task_notice, feedback, stopped, continued, error, prompt_tokens, completion_tokens, context_tokens, cached_tokens,
 		                       cache_write_tokens, cache_write_30m, cache_write_12h, web_search_requests, web_fetch_requests, image_search_requests,
-		                       cache_diagnostic, usage_inherited, response_tail, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		                       cache_diagnostic, usage_inherited, response_tail, steering_before, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		msg.ID, msg.SessionID, msg.Seq, msg.Role, msg.Content, msg.Reasoning,
 		msg.ToolName, msg.ToolCallID, encodedToolCalls, encodedAttachments, searches, notice, msg.Feedback, msg.Stopped, msg.Continued,
 		msg.Error, msg.PromptTokens, msg.CompletionTokens, msg.ContextTokens, cached,
 		msg.CacheWriteTokens, msg.CacheWrite30m, msg.CacheWrite12h, msg.WebSearchRequests, msg.WebFetchRequests, msg.ImageSearchRequests,
-		msg.CacheDiagnostic.encode(), msg.inheritedUsage, tail, msg.CreatedAt); err != nil {
+		msg.CacheDiagnostic.encode(), msg.inheritedUsage, tail, before, msg.CreatedAt); err != nil {
 		return Message{}, fmt.Errorf("store: append message: %w", err)
 	}
 	// 直到新输入确实落库才作废上一轮的恢复入口；工具结果本身不能清除并行提问。
@@ -1789,7 +1805,7 @@ func (s *Store) ListMessagesPage(ctx context.Context, sessionID string, beforeSe
 const messageColumns = `id, session_id, seq, role, content, reasoning, tool_name, tool_call_id, tool_calls,
  attachments, searches, task_notice, feedback, stopped, continued, error, prompt_tokens, completion_tokens, context_tokens, cached_tokens,
  cache_write_tokens, cache_write_30m, cache_write_12h, web_search_requests, web_fetch_requests, image_search_requests,
- cache_diagnostic, usage_inherited, response_tail, created_at,
+ cache_diagnostic, usage_inherited, response_tail, steering_before, created_at,
  CASE WHEN role IN ('user','task') THEN (SELECT payload FROM session_extras WHERE session_id=messages.session_id AND kind='codex:items:'||messages.id) END`
 
 func scanMessageRows(rows *sql.Rows) ([]Message, error) {
@@ -1802,16 +1818,21 @@ func scanMessageRows(rows *sql.Rows) ([]Message, error) {
 		)
 		var cached sql.NullInt64
 		var native sql.NullString
-		var diagnosis, tail string
+		var diagnosis, tail, before string
 		if err := rows.Scan(&msg.ID, &msg.SessionID, &msg.Seq, &msg.Role, &msg.Content,
 			&msg.Reasoning, &msg.ToolName, &msg.ToolCallID, &toolCall, &attachments, &searches, &notice, &msg.Feedback,
 			&msg.Stopped, &msg.Continued, &msg.Error, &msg.PromptTokens, &msg.CompletionTokens, &msg.ContextTokens, &cached,
 			&msg.CacheWriteTokens, &msg.CacheWrite30m, &msg.CacheWrite12h, &msg.WebSearchRequests, &msg.WebFetchRequests, &msg.ImageSearchRequests,
-			&diagnosis, &msg.inheritedUsage, &tail, &msg.CreatedAt, &native); err != nil {
+			&diagnosis, &msg.inheritedUsage, &tail, &before, &msg.CreatedAt, &native); err != nil {
 			return nil, fmt.Errorf("store: scan message: %w", err)
 		}
 		msg.CachedTokens, msg.cacheUnknown = cached.Int64, !cached.Valid
 		msg.CacheDiagnostic = decodeDiagnostic(diagnosis)
+		if before != "" {
+			if err := json.Unmarshal([]byte(before), &msg.SteeringBefore); err != nil {
+				return nil, fmt.Errorf("store: decode steering boundary: %w", err)
+			}
+		}
 		if native.Valid {
 			if err := json.Unmarshal([]byte(native.String), &msg.NativeItems); err != nil {
 				return nil, fmt.Errorf("store: decode Codex items: %w", err)

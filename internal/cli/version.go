@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"regexp"
 	"strings"
@@ -29,13 +30,7 @@ func installedVersion(parent context.Context, x executable, protocol string) (st
 		return "", errors.New("无法创建版本检测目录，请检查临时目录权限")
 	}
 	defer os.RemoveAll(dir)
-	env := x.clientEnv(false, dir)
-	if isManager(protocol) {
-		// Use the running account's Corepack cache, but never bootstrap a
-		// missing package manager or check for upgrades during --version.
-		env = append(baseEnv(), "COREPACK_ENABLE_NETWORK=0", "COREPACK_DEFAULT_TO_LATEST=0", "COREPACK_ENABLE_DOWNLOAD_PROMPT=0", "NO_UPDATE_NOTIFIER=1", "NPM_CONFIG_UPDATE_NOTIFIER=false", "NO_COLOR=1")
-	}
-	out, err := capture(ctx, x.command(dir, env, "--version"))
+	out, err := x.versionOutput(ctx, dir, protocol)
 	if err != nil {
 		return "", err
 	}
@@ -51,7 +46,32 @@ func installedVersion(parent context.Context, x executable, protocol string) (st
 		v = out
 	}
 	if !releasePattern.MatchString(v) || len(v) > 80 {
+		if isManager(protocol) {
+			return "", fmt.Errorf("无法识别 %s --version 的输出，请检查命令 Shell 中的版本", protocol)
+		}
 		return "", errors.New("无法识别 CLI 版本，请检查 PATH 中的客户端")
 	}
 	return v, nil
+}
+
+func (x executable) versionOutput(ctx context.Context, dir, protocol string) (string, error) {
+	if !isManager(protocol) {
+		out, err := capture(ctx, x.command(dir, x.clientEnv(false, dir), "--version"))
+		if err != nil && ctx.Err() == nil {
+			return "", errProcess
+		}
+		return out, err
+	}
+	// Use the running account's Corepack cache, but never bootstrap a missing
+	// package manager or check for upgrades during --version.
+	env := append(baseEnv(), "COREPACK_ENABLE_NETWORK=0", "COREPACK_DEFAULT_TO_LATEST=0", "COREPACK_ENABLE_DOWNLOAD_PROMPT=0", "NO_UPDATE_NOTIFIER=1", "NPM_CONFIG_UPDATE_NOTIFIER=false", "NO_COLOR=1")
+	cmd, err := x.packageCommand(dir, env, "--version")
+	if err != nil {
+		return "", err
+	}
+	out, err := capture(ctx, cmd)
+	if err != nil {
+		return "", fmt.Errorf("%s --version 在 %s 中运行失败：%w", protocol, x.env.shell, err)
+	}
+	return out, nil
 }

@@ -127,6 +127,15 @@ type Delta struct {
 	ContextUsed int64 `json:"contextUsed,omitempty"`
 }
 
+// SteeringBoundary 标记轮内输入到达时已经发出的内容。文字位置按前端的 UTF-16
+// 码元计算，工具按第一次出现计数。零值也表示有效分界。
+type SteeringBoundary struct {
+	Content   int `json:"content"`
+	Reasoning int `json:"reasoning"`
+	Tools     int `json:"tools"`
+	Searches  int `json:"searches"`
+}
+
 // AssistantSegment 只含上次引导后已确认的助手文字。切回会话时可能漏收部分预览，
 // 在下一次引导处补全这一段，无需反复发送整轮前缀。
 type AssistantSegment struct {
@@ -140,9 +149,10 @@ type AssistantSegment struct {
 // 没有这个回执就无法写库操作（评价、删除、分支）并为「还没落库」误拒。
 type User struct {
 	// 非零时是当前轮内的真实用户引导，不是下一轮轮首。
-	InTurnSeq int64             `json:"inTurnSeq,omitempty"`
-	Preceding *AssistantSegment `json:"preceding,omitempty"`
-	CreatedAt int64             `json:"createdAt,omitempty"`
+	InTurnSeq      int64             `json:"inTurnSeq,omitempty"`
+	Preceding      *AssistantSegment `json:"preceding,omitempty"`
+	SteeringBefore *SteeringBoundary `json:"steeringBefore,omitempty"`
+	CreatedAt      int64             `json:"createdAt,omitempty"`
 	// ContinuedSeq 非零表示前一轮已与本条提问一起成功提交接续标记。
 	ContinuedSeq int64  `json:"continuedSeq,omitempty"`
 	SessionID    string `json:"sessionId"`

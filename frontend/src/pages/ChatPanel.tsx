@@ -165,11 +165,13 @@ function CompactionStatus({ progress }: { progress: CompactingPayload }) {
 /** 同轮的实时工具快照可能先于历史返回。按调用标识更新，保留历史中的参数和顺序。 */
 function mergeToolSnapshots(stored: ToolCallView[], incoming: ToolCallView[], segmentStart = 0): ToolCallView[] {
   if (!incoming.length) return stored
+  // 同一份快照内的调用已经按段配对，不能在 done 时再次按 ID 合并它们。
+  if (!stored.length) return incoming
   const tools = [...stored]
   for (const next of incoming) {
     // 有的模型（含离线 Mock）在引导后复用调用 ID。从后往前配对；只有明确的新启动
     // 才能与前段已结束的同名调用分开，跨段仍在运行的调用继续原位更新。
-    let index = tools.length - 1
+    let index = stored.length - 1
     for (; index >= 0; index--) {
       const tool = tools[index]
       if (next.callId ? tool.callId === next.callId : tool.index === next.index && tool.name === next.name) break
@@ -2341,7 +2343,7 @@ function receiveSteering(items: ChatItem[], payload: UserPayload, createdAt: num
   if (owner?.steering?.some(input => input.id === payload.messageId)) return items
   const reply = items.find(it => it.role === 'assistant' && it.turnUserSeq === payload.inTurnSeq)
   // 开屏时轮首还在查询中，旧片段会随已提交的引导一起读回，只保留之后的增量。
-  if (!owner) return reply ? items.map(it => it === reply
+  if (!owner) return reply && !payload.steeringBefore ? items.map(it => it === reply
     ? { ...it, content: '', reasoning: '', fullPreview: false } : it) : items
   const prior = owner.steering?.[owner.steering.length - 1]?.before
   const confirmed = payload.preceding
@@ -2352,7 +2354,7 @@ function receiveSteering(items: ChatItem[], payload: UserPayload, createdAt: num
   } : reply
   const input: SteeringInput = {
     id: payload.messageId, seq: payload.seq, createdAt, content: payload.content ?? '',
-    attachments: payload.attachments ?? [], before: replyBoundary(completed),
+    attachments: payload.attachments ?? [], before: payload.steeringBefore ?? replyBoundary(completed),
   }
   return items.map(it => {
     if (it === owner) return addSteering(it, [input])
@@ -2404,13 +2406,14 @@ function groupHistory(history: Message[], activeUserSeq = 0): ChatItem[] {
   // 它们必须合成一个气泡，否则删除时看起来只删掉了一段。
   let bubbleIndex = -1
   let inputIndex = -1
+  const nativeCounts = new Map<number, number>()
 
   for (const msg of history) {
     if (msg.role === 'steer' && inputIndex >= 0) {
       const owner = items[inputIndex]
       owner.steering ??= []
       owner.steering.push({ id: msg.id, seq: msg.seq, content: msg.content, createdAt: msg.createdAt,
-        attachments: msg.attachments ?? [], before: replyBoundary(items[bubbleIndex]) })
+        attachments: msg.attachments ?? [], before: msg.steeringBefore ?? replyBoundary(items[bubbleIndex]) })
       continue
     }
     if (msg.role === 'task_result' && msg.task && inputIndex >= 0) {
@@ -2559,6 +2562,7 @@ function groupHistory(history: Message[], activeUserSeq = 0): ChatItem[] {
     }
 
     bubbleIndex = items.length
+    if (native.length) nativeCounts.set(bubbleIndex, native.length)
     items.push({
       id: msg.id,
       seq: msg.seq,
@@ -2588,6 +2592,15 @@ function groupHistory(history: Message[], activeUserSeq = 0): ChatItem[] {
       owner.tools = []
       owner.promptTokens = owner.completionTokens = 0
     }
+  }
+
+  // 结果按 callId 回填完毕后，才将轮首的原生卡插回它们在全部调用中的位置。
+  // 这样普通工具不会被后续原生卡挤到下一条引导之后。
+  for (const [index, count] of nativeCounts) {
+    const tools = items[index].tools
+    if (tools.length === count) continue
+    const native = tools.splice(0, count)
+    for (const card of native) tools.splice(card.index, 0, card)
   }
 
   // Codex 先于助手文字发出工具卡。切回来时即使还没有助手行，也要接回同一个流气泡。

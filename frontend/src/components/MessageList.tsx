@@ -46,8 +46,16 @@ import {
   type ToolStatus,
 } from '../types/chat'
 
+/** 消息专属控件跟随气泡，列表统一负责排版、分页和滚动。 */
+export type MessageListItem = ChatItem & { extra?: ReactNode }
+
 interface Props {
-  items: ChatItem[]
+  items: MessageListItem[]
+  className?: string
+  role?: 'log'
+  textOnly?: boolean
+  /** 无项目会话的记录也可以读取已发送的附件，不能据此访问工作区。 */
+  attachmentScope?: string
   commands?: Commands
   pendingTasks?: TaskNotice[]
   subagents?: ReadonlyMap<string, SubagentRun>
@@ -546,7 +554,8 @@ function hasActivity(part: ReplySegment) {
 }
 
 const AssistantMessage = memo(function AssistantMessage(props: {
-  item: ChatItem
+  item: MessageListItem
+  textOnly?: boolean
   steering?: SteeringInput[]
   taskCards?: TaskCard[]
   renderTasks?: (cards: TaskCard[]) => ReactNode
@@ -598,13 +607,14 @@ const AssistantMessage = memo(function AssistantMessage(props: {
             onCancelTool={onCancelTool} onStopCodexTurn={props.onStopCodexTurn} />
           {sessionId && part.tools.length > 0 && <GeneratedFiles sessionId={sessionId} tools={part.tools} onOpenPath={onOpenPath} />}
           {part.cards && props.renderTasks?.(part.cards)}
-          {part.content ? <Markdown content={part.content} searches={part.searches} sessionId={sessionId} onOpenPath={onOpenPath} /> : null}
+          {part.content ? <Markdown content={part.content} textOnly={props.textOnly} searches={part.searches} sessionId={sessionId} onOpenPath={onOpenPath} /> : null}
         </Fragment>
       ))}
 
+      {item.extra}
       {item.pending ? <span className="caret" /> : null}
 
-      {item.error ? <div className="msg-error">{item.error}</div> : null}
+      {item.error ? <div className="msg-error" role="alert">{item.error}</div> : null}
 
       {!item.pending ? (
         <AssistantActions
@@ -736,7 +746,7 @@ function UserContent({ item, sessionId = '' }: { sessionId?: string; item: Pick<
 // 逐字输出只更新末尾的助手消息，不为每个历史提问重绘附件、搜索组和操作栏。
 const UserMessage = memo(function UserMessage({ item, index, time, continuesWithTask, onDelete, sessionId = '' }: {
   sessionId?: string
-  item: ChatItem
+  item: MessageListItem
   index: number
   time: string
   continuesWithTask: boolean
@@ -746,9 +756,10 @@ const UserMessage = memo(function UserMessage({ item, index, time, continuesWith
     <div className="msg-user" data-index={index}>
       <div className="msg-user-stack">
         <UserContent sessionId={sessionId} item={item} />
+        {item.extra}
         <SearchGroup records={item.searches} />
         {item.tools.length > 0 && <ToolGroup item={item} />}
-        {item.error ? <div className="msg-error">{item.error}</div> : null}
+        {item.error ? <div className="msg-error" role="alert">{item.error}</div> : null}
         {item.error || item.stopped || item.continued ? (
           <span className={`turn-status ${turnStatus(item)}`}>{statusText(item, continuesWithTask)}</span>
         ) : null}
@@ -781,7 +792,7 @@ type ThreadPosition = { mode: 'bottom' } | { mode: 'reading'; anchor: ReadingAnc
 
 // 历史按轮分页。已加载的消息始终按实际高度排版，滚动途中不替换占位或补偿行高。
 function MessageList({
-  items, commands, pendingTasks, subagents, subagentFocus, onRegenerate, onFeedback, onBranch, onDelete, onCancelTool, onOpenPath, sessionId,
+  items, className, role, textOnly, attachmentScope, commands, pendingTasks, subagents, subagentFocus, onRegenerate, onFeedback, onBranch, onDelete, onCancelTool, onOpenPath, sessionId,
   onStopCodexTurn,
   onScrollReady, onCurrentTurnChange, onAtBottomChange, pinned = true, earlierTurns = 0,
   hasOlderMessages = false, loadingOlderMessages = false, onLoadOlder,
@@ -1022,10 +1033,11 @@ function MessageList({
   )
   const steering = new Map(items.filter(item => item.steering?.length).map(item => [item.seq, item.steering]))
   const answered = new Set(items.filter(item => item.role === 'assistant').map(item => item.turnUserSeq))
-  const assistant = (item: ChatItem, relativeIndex: number) => (
+  const assistant = (item: MessageListItem, relativeIndex: number) => (
     <AssistantMessage
       key={replyKeys.get(relativeIndex) ?? item.id}
       item={item}
+      textOnly={textOnly}
       steering={steering.get(item.turnUserSeq ?? 0)}
       taskCards={byAssistant.get(relativeIndex)}
       renderTasks={byAssistant.has(relativeIndex) ? cards => <TaskGroup cards={cards} focus={subagentFocus} renderCard={taskRow} /> : undefined}
@@ -1048,7 +1060,8 @@ function MessageList({
     <div
       ref={handleScrollerRef}
       tabIndex={0}
-      className="thread-virtual"
+      role={role}
+      className={className ? `thread-virtual ${className}` : 'thread-virtual'}
       onClick={(event) => {
         if (!(event.target instanceof Element)) return
         const head = event.target.closest<HTMLButtonElement>('.tool-group-head, .activity-group-head, .tool-head, .reasoning-toggle, .msg-task-head')
@@ -1092,7 +1105,7 @@ function MessageList({
         if (item.role === 'assistant') return assistant(item, relativeIndex)
         const card = standalone.get(relativeIndex)
         const input = item.task ? (card ? taskRow(card) : null) : (
-          <UserMessage sessionId={sessionId} key={item.id} item={item} index={relativeIndex} time={formatRelativeTime(item.createdAt)}
+          <UserMessage sessionId={attachmentScope ?? sessionId} key={item.id} item={item} index={relativeIndex} time={formatRelativeTime(item.createdAt)}
             continuesWithTask={items[relativeIndex + 1]?.role === 'task'} onDelete={onDelete} />
         )
         // 任务从末尾转成轮首时仍须是同一层、同一个 key，不能用额外的父节点包裹。

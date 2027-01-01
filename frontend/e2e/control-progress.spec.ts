@@ -184,6 +184,7 @@ for (const transport of ['wails', 'web']) {
     await expect(log(page)).toContainText('1 次工具调用')
     await expect(draft(page)).toHaveValue('按轮隔离')
     await button(page, '新建主控对话').click()
+    await expect(log(page)).toHaveCount(0)
     await page.evaluate(() => {
       const w = window as any
       w.__e2eHandlers.ControlChat = async () => ({ text: '快速完成', progress: { revision: 1, searches: w.doneProgress.searches } })
@@ -307,3 +308,65 @@ test('长推理时模型右侧状态、清空入口和输入按钮在横竖屏�
   await expect(page.locator('.cc-running')).toHaveCount(0)
   await expect(button(page, '新建主控对话')).toBeEnabled()
 })
+
+for (const transport of ['wails', 'web']) {
+  test(`${transport} 主控重开沿用对话消息列表，恢复原件、工具详情和旧回执`, async ({ page }) => {
+    await page.addInitScript(() => {
+      const w = window as any
+      let handlers: any
+      Object.defineProperty(w, '__e2eHandlers', {
+        get: () => handlers,
+        set(api) {
+          handlers = api
+          const attachment = { name: '相同.png', mimeType: 'image/png', bytes: 68 }
+          const tool = { callId: 'control-1', index: 0, name: 'bash', arguments: '{"command":"echo ok"}',
+            content: '历史输出 [已隐藏]', durationMs: 58, error: '', status: 'ok' }
+          const record = (seq: number) => ({ seq, id: 'turn-' + seq, created: 1000 + seq, status: 'ok', question: '提问 ' + seq, answer: '回答 ' + seq })
+          api.ControlHistory = async (before: number) => before ? [
+            { ...record(1), status: 'interrupted', receipts: [{ callId: 'legacy', name: 'read', target: 'path="旧文档.txt"', status: 'ok', summary: '' }] },
+          ] : [
+            ...Array.from({ length: 39 }, (_, i) => record(i + 2)),
+            { ...record(41), question: '［附件］', attachments: ['a', 'b'].map(id => ({ ...attachment, id, path: 'attachments/' + id + '.png' })),
+              receipts: [{ callId: 'private-id', name: 'bash', target: '', status: 'ok', summary: '', tool }] },
+          ]
+          api.ReadAttachment = async () => 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII='
+          api.ControlChat = async () => ({
+            text: '新回复', progress: { revision: 1, tools: [tool] },
+            receipts: [{ callId: 'source', name: 'bash', target: '', status: 'ok', summary: '', tool }],
+          })
+        },
+      })
+    })
+    await open(page, `transport=${transport}`)
+    const thread = log(page)
+    await expect(thread.locator('.thread-inner > .msg-user')).toHaveCount(40)
+    const last = thread.locator('.msg-user').last()
+    await expect(last.locator('.msg-attachment-item')).toHaveCount(2)
+    await expect(last.locator('img')).toHaveCount(2)
+    await expect(last.locator('.msg-user-bubble')).toHaveCount(0)
+    await expect.poll(async () => (await calls(page, 'ReadAttachment')).map((args: string[]) => args[0]).sort())
+      .toEqual(['attachments/a.png', 'attachments/b.png'])
+    const reply = thread.locator('.msg-assistant').last()
+    await reply.locator('.tool-group-head').click()
+    await reply.locator('.tool-head').click()
+    await expect(reply).toContainText('历史输出 [已隐藏]')
+    await expect(reply).toContainText('echo ok')
+    await thread.getByRole('button', { name: '加载更早消息' }).click()
+    await expect(thread.locator('.msg-user')).toHaveCount(41)
+    const first = thread.locator('.msg-assistant').first()
+    await expect(first.locator('.turn-status')).toHaveText('已停止')
+    await first.locator('.tool-group-head').click()
+    await first.locator('.tool-head').click()
+    await expect(first).toContainText('旧文档.txt')
+    expect((await calls(page, 'ControlHistory')).filter(([cursor]: number[]) => cursor > 0)).toEqual([[2]])
+    await send(page, '现在执行')
+    await expect(reply).toContainText('新回复')
+    await expect(reply.locator('.tool-group-title')).toHaveText('1 次工具调用')
+    await reply.locator('.tool-group-head').click()
+    await expect(reply.locator('.tool-card')).toHaveCount(1)
+    await page.reload()
+    await expect(thread.locator('.msg-user')).toHaveCount(40)
+    await expect(last.locator('.msg-attachment-item')).toHaveCount(2)
+    await expect(reply.locator('.tool-group-title')).toHaveText('1 次工具调用')
+  })
+}

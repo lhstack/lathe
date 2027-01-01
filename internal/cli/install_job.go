@@ -79,6 +79,10 @@ func (m *Manager) runInstall(target, installer, action string) (Snapshot, error)
 
 func isClient(name string) bool { return slices.Contains(clientProtocols, name) }
 
+func isManagerInstaller(name string) bool {
+	return slices.Contains([]string{"npm", "brew", "winget", "apt-get", "dnf", "apk"}, name)
+}
+
 func (m *Manager) reserveInstall(target, installer, action string, privateDir bool) (*installJob, error) {
 	plan := installPlan{program: installer}
 	if isClient(target) {
@@ -87,7 +91,7 @@ func (m *Manager) reserveInstall(target, installer, action string, privateDir bo
 			return nil, err
 		}
 		plan.args = args
-	} else if !isManager(target) || (action != "install" && action != "update") || !slices.Contains([]string{"npm", "brew", "winget", "apt-get", "dnf", "apk"}, installer) {
+	} else if !isManager(target) || (action != "install" && action != "update") || !isManagerInstaller(installer) {
 		return nil, errors.New("不支持的包管理器或操作")
 	}
 	if privateDir && installer != "pnpm" {

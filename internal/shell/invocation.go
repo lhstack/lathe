@@ -37,6 +37,16 @@ type Invocation struct {
 //   - cmd 需要 chcp 65001 才能留下 UTF-8 输出；
 //   - Bash 与 Zsh 用 -lc 加载登录配置，不启动交互模式；通用 sh 用 -c。
 func BuildInvocation(program, id, script string) (Invocation, error) {
+	return buildInvocation(program, id, script, true)
+}
+
+// BuildIsolatedInvocation runs in a previously probed environment. Reopening
+// the login profile would import unfiltered variables and overwrite PATH.
+func BuildIsolatedInvocation(program, id, script string) (Invocation, error) {
+	return buildInvocation(program, id, script, false)
+}
+
+func buildInvocation(program, id, script string, login bool) (Invocation, error) {
 	dialect := DialectOf(id)
 	if dialect == "" {
 		return Invocation{}, &invocationError{kind: "unknown", msg: "未知的 shell 标识 " + id}
@@ -45,7 +55,7 @@ func BuildInvocation(program, id, script string) (Invocation, error) {
 		return Invocation{}, &invocationError{kind: "nul", msg: "命令里包含 NUL 字节，无法执行"}
 	}
 
-	args, err := argsFor(id, dialect, script)
+	args, err := argsFor(id, dialect, script, login)
 	if err != nil {
 		return Invocation{}, err
 	}
@@ -62,7 +72,7 @@ func BuildInvocation(program, id, script string) (Invocation, error) {
 }
 
 // argsFor 返回某 ID 的参数列表。
-func argsFor(id, dialect, script string) ([]string, error) {
+func argsFor(id, dialect, script string, login bool) ([]string, error) {
 	switch dialect {
 	case DialectPowerShell:
 		return []string{
@@ -74,10 +84,12 @@ func argsFor(id, dialect, script string) ([]string, error) {
 		// /D 关自动运行、/Q 关回显、/V:OFF 关延迟展开、/S 保留引号语义。
 		return []string{"/D", "/Q", "/V:OFF", "/S", "/C", "chcp 65001>nul && " + script}, nil
 	case DialectPosix:
-		switch id {
-		case IDGitBash:
+		switch {
+		case id == IDGitBash || (id == IDBash && !login):
 			return []string{"--noprofile", "--norc", "-c", script}, nil
-		case IDSh:
+		case id == IDZsh && !login:
+			return []string{"-f", "-c", script}, nil
+		case id == IDSh:
 			return []string{"-c", script}, nil
 		default:
 			// -l 让登录 profile 生效（nvm/conda 等工具链依赖它），

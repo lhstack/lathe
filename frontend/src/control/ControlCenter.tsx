@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { App, Button, Select, Switch, Tooltip } from 'antd'
 import {
   AudioOutlined, CheckCircleOutlined, ClockCircleOutlined, CloseOutlined, ControlOutlined,
@@ -8,14 +8,12 @@ import {
 import { backend, type ControlProgress, type ControlReference, type ControlRequest, type ControlTask, type NativeTool, type ProviderView, type Session } from '../api/backend'
 import { EVENT_APPROVAL, EVENT_CONTROL_BACKGROUND, onEvent, type ApprovalPayload } from '../api/events'
 import { isWeb } from '../api/web'
-import type { AttachmentDraft, ViewKey } from '../types/chat'
+import type { AttachmentDraft, AttachmentView, ToolCallView, ViewKey } from '../types/chat'
 import { draftToAttachment, newDraftId } from '../lib/images'
 import { useAttachmentInput } from '../components/useAttachmentInput'
 import MessageComposer, { ComposerSendButton } from '../components/MessageComposer'
-import MessageAttachments from '../components/MessageAttachments'
 import AskDrawer from '../components/AskDrawer'
-import Markdown from '../components/Markdown'
-import { AssistantActivity } from '../components/MessageList'
+import MessageList, { type MessageListItem } from '../components/MessageList'
 import PolishButton from '../components/PolishButton'
 import NativeToolsButton from '../components/NativeToolsButton'
 import { availableNativeTools } from '../lib/nativeTools'
@@ -54,7 +52,10 @@ interface Exchange {
   answer: string
   receipts?: import('../api/backend').ControlRecord['receipts']
   recording?: Recording
-  files?: AttachmentDraft[]
+  attachments?: AttachmentView[]
+  seq?: number
+  created: number
+  stopped?: boolean
   error?: string
   proposal?: Action
   target?: ControlReference
@@ -97,7 +98,7 @@ export default function ControlCenter(props: Props) {
   const [turns, setTurns] = useState<Exchange[]>([])
   const [pending, setPending] = useState<Exchange>()
   const { live: liveProgress, latest } = useControlProgress(pending?.progressId)
-  const follow = useRef(true)
+  const [pinned, setPinned] = useState(true)
   const [polishId, setPolishId] = useState('')
   const [polished, setPolished] = useState(false)
   const [network, setNetwork] = useState<{ key: string; tools: NativeTool[] }>()
@@ -112,7 +113,6 @@ export default function ControlCenter(props: Props) {
   const [stopping, setStopping] = useState('')
   const [expanded, setExpanded] = useState(false)
   const detailsButton = useRef<HTMLButtonElement>(null)
-  const transcript = useRef<HTMLDivElement>(null)
   const models = modelOptions(providers)
   const modelId = chosen ?? (models.length === 1 ? models[0].value : undefined)
   const selected = models.find(m => m.value === modelId)
@@ -147,8 +147,10 @@ export default function ControlCenter(props: Props) {
       setBefore(rows.length === 40 ? rows[0].seq : 0)
       setHistoryError('')
       const restored: Exchange[] = rows.map(r => ({
-        id: r.id, question: r.question, answer: r.answer, receipts: r.receipts,
-        error: ({ error: '这轮执行失败', interrupted: '已停止', unknown: '上次执行结果未确认，请核对后再继续', running: '正在执行' } as Record<string,string>)[r.status],
+        id: r.id, seq: r.seq, created: r.created, answer: r.answer, receipts: r.receipts,
+        question: r.attachments?.length && r.question === '［附件］' ? '' : r.question,
+        attachments: r.attachments, stopped: r.status === 'interrupted',
+        error: ({ error: '这轮执行失败', unknown: '上次执行结果未确认，请核对后再继续', running: '正在执行' } as Record<string,string>)[r.status],
       }))
       setTurns(items => [...restored, ...items])
     } catch (err) {
@@ -197,19 +199,8 @@ export default function ControlCenter(props: Props) {
 
   useEffect(() => {
     if (!active) { setConfig(undefined); setPanel(undefined); setInteraction(undefined); setExpanded(false); setCommand('') }
-    if (!active) follow.current = true
-    if (active && follow.current && transcript.current) transcript.current.scrollTop = transcript.current.scrollHeight
-  }, [turns, pending, active, liveProgress])
-
-  useEffect(() => {
-    const box = transcript.current
-    if (!active || !box) return
-    const observer = new ResizeObserver(() => {
-      if (follow.current) box.scrollTop = box.scrollHeight
-    })
-    observer.observe(box)
-    return () => observer.disconnect()
-  }, [active, dialogue])
+    if (!active) setPinned(true)
+  }, [active])
 
   // 宽屏自动展示两侧详情，收起按钮随容器布局隐藏后不能继续持有静音。
   useEffect(() => {
@@ -395,7 +386,7 @@ export default function ControlCenter(props: Props) {
     const skipShortcut = withRecording || files.length || localExcerpt || dictated || online || polished
     const local = skipShortcut ? undefined : localAction(text)
     const action = !isWeb && selected && local === 'command' && text.replace(commandPrefix, '').trim() ? undefined : local
-    follow.current = true
+    setPinned(true)
     voice.beforeSend()
     if (action) {
       setDraft('')
@@ -405,7 +396,7 @@ export default function ControlCenter(props: Props) {
       setExecuting(false)
       if (!current) { setDraft(d => d || question); return }
       const answer = `运行中的会话 ${current.running} 个，后台任务 ${current.tasks.length} 项，排队消息 ${current.queued} 条，待审批 ${current.approvals.length} 项，待回答 ${current.asks.length} 项。`
-      append({ id, question, answer, proposal: 'status' })
+      append({ id, question, answer, created: Date.now(), proposal: 'status' })
       record('查询运行状态')
       voice.reply(answer)
       return
@@ -429,7 +420,9 @@ export default function ControlCenter(props: Props) {
     if (runId) request.runId = runId
     if (audio) request.audio = audio
     if (files.length) request.files = files.map(f => ({ name: f.name, mimeType: f.mimeType, base64Data: f.dataUrl }))
-    const exchange: Exchange = { id: progressId, question, answer: '', files, recording, runId, progressId }
+    const exchange: Exchange = {
+      id: progressId, question, answer: '', created: Date.now(), attachments: files.map(draftToAttachment), recording, runId, progressId,
+    }
     let finalProgress: ControlProgress | undefined
     inFlight.current = { id: progressId, receipts: [] }
     setPending(exchange)
@@ -446,7 +439,7 @@ export default function ControlCenter(props: Props) {
       if (result.failure) throw new Error(result.failure)
       const completed = { ...exchange, progressId: undefined, progress: finalProgress, queries: result.queries }
       if (result.stopped) {
-        append({ ...completed, recording: undefined, answer: '主控推理已停止' })
+        append({ ...completed, recording: undefined, stopped: true, answer: '主控推理已停止' })
         record('主控推理已停止')
         return
       }
@@ -469,7 +462,8 @@ export default function ControlCenter(props: Props) {
       const interrupted = latest.current?.id === progressId ? interruptProgress(latest.current.progress) : undefined
       const progress = finalProgress ?? interrupted
       const attemptedAction = progress?.tools?.some(tool => !readOnlyTools.has(tool.name))
-      append({ id: progressId, question, answer: '', progress, files: attemptedAction ? files : undefined, error: humanizeError(e, '主控请求失败') })
+      append({ id: progressId, question, answer: '', created: exchange.created, progress,
+        attachments: progress || attemptedAction ? exchange.attachments : undefined, error: humanizeError(e, '主控请求失败') })
       // 命令可能已产生副作用，后续请求失败时保留工具结果，不把它重新放进待发送草稿。
       if (!attemptedAction) {
         if (files.length) setFiles(prev => [...files, ...prev])
@@ -490,6 +484,8 @@ export default function ControlCenter(props: Props) {
       if (actions.some(t => t.name.startsWith('session_') || t.name === 'control_admin')) void refresh()
     }
   }
+
+  const history = useMemo(() => turns.map(t => toMessages(t, t.progress)), [turns])
 
   // 切换页面时保留已发送问答，卸载播放器并释放麦克风。
   if (!active) return speaking ? <button aria-label="停止播报" className="cc-interrupt" onClick={voice.interrupt}><PauseOutlined /> 停止播报</button> : null
@@ -519,6 +515,38 @@ export default function ControlCenter(props: Props) {
     else if (!live) voice.cancel()
     setTurns([])
   }
+  const items: MessageListItem[] = []
+  function addMessages(t: Exchange, [user, assistant]: ReturnType<typeof toMessages>) {
+    const recording = t.recording && (t === pending ? '正在发送录音…'
+      : <RecordingCard recording={t.recording} onPlayback={voice.onPlayback} insert={insert} />)
+    const progress = t === pending ? liveProgress?.progress : t.progress
+    const notices = t.receipts?.filter(r => r.callId.startsWith('background:'))
+    items.push(recording ? { ...user, extra: recording } : user)
+    if (t !== pending && !progress?.limited && !t.queries?.length && !notices?.length && !t.proposal && !t.references?.length) {
+      items.push(assistant)
+      return
+    }
+    items.push({ ...assistant, extra: <>
+      {t === pending && !activeAsk && <div className="cc-thinking" role="status">{stopping ? '正在停止…' : '主控思考中…'}</div>}
+      {t === pending && liveProgress?.issue && <small role="alert">{liveProgress.issue}</small>}
+      {progress?.limited && <small>过程内容较长，仅展示部分记录。</small>}
+      {!!t.queries?.length && !assistant.tools.length && <small className="cc-caption">已查询：{t.queries.join(' / ')}</small>}
+      {t === pending && t.progressId && progress?.providerInput && !stopping &&
+        <ProviderInput key={progress.providerInput.requestId} progressId={t.progressId} target={progress.providerInput} />}
+      {t === pending && activeAsk && t.progressId && !stopping && <AskDrawer asks={[activeAsk]} onAnswer={async (ask, answer) => {
+        try { await backend.resolveControlAsk(t.progressId!, ask.requestId, answer) }
+        catch (err) { message.error(actionError('提交主控回答失败', err)) }
+      }} />}
+      {!!notices?.length && <details><summary>执行记录 · {notices.length}</summary>{notices.map(r =>
+        <div key={r.callId} style={{ overflowWrap: 'anywhere' }}>{r.name} · {r.status} {r.target} {r.summary}</div>)}</details>}
+      {proposalCard(t)}
+      {!!t.references?.length && <details><summary>对应会话与任务 · {t.references.length}</summary>
+        {t.references.map(ref => <div key={ref.ref}>{targetName(ref)}</div>)}
+      </details>}
+    </> })
+  }
+  turns.forEach((turn, index) => addMessages(turn, history[index]))
+  if (pending) addMessages(pending, toMessages(pending, liveProgress?.progress))
   return <main className="page-pane control-center" aria-label="主控中心">
     {noticeHolder}
     {memoryOpen && <ControlMemoryPanel close={() => setMemoryOpen(false)} />}
@@ -592,43 +620,20 @@ export default function ControlCenter(props: Props) {
           {selection.issue && <div className="cc-hint" role="alert">{selection.issue}</div>}
           {!models.length && <button className="cc-guide" onClick={() => open('providers')}>尚未配置对话模型 · 前往供应商配置</button>}
           {!!files.length && <small className="cc-hint">
-            主控对话共用附件目录和默认工作目录。先发送文件名和路径，按需读取文件；新建对话不会删除文件。
+            先向模型发送附件清单，包含文件名和绝对路径，按需读取内容。主控对话共用附件目录和默认工作目录，新建对话不会删除历史附件。
             {selected?.protocol === 'codex-cli' && 'Codex CLI 可能多次上传。'}
           </small>}
           {selected?.protocol === 'codex-cli' && direct && <small className="cc-hint">
             录音将直接发送。Codex CLI 可能多次上传；录音不写入主控历史。
           </small>}
           {!!models.length && !selected && chosen && <span className="cc-hint">上次的主控模型已不可用，请重新选择。</span>}
-          {dialogue ? <div className="cc-log" role="log" ref={transcript} onScroll={e => {
-            const box = e.currentTarget
-            follow.current = box.scrollHeight - box.clientHeight - box.scrollTop < 32
-          }}>
-            {!!before && <Button size="small" type="text" disabled={busy} onClick={() => { follow.current = false; void loadHistory(before, () => false) }}>查看更早记录</Button>}
-            {(pending ? [...turns, pending] : turns).map(t => <div key={t.id}>
-              <div className="cc-question">
-                {t.question && <div>{t.question}</div>}
-                {!!t.files?.length && <MessageAttachments items={t.files.map(draftToAttachment)} />}
-                {t.recording && (t === pending ? '正在发送录音…' : <RecordingCard recording={t.recording} onPlayback={voice.onPlayback} insert={insert} />)}
-              </div>
-              {t === pending && !activeAsk && <div className="cc-thinking" role="status">{stopping ? '正在停止…' : '主控思考中…'}</div>}
-              {t === pending && liveProgress?.issue && <small role="alert">{liveProgress.issue}</small>}
-              <ControlActivity progress={t === pending ? liveProgress?.progress : t.progress} queries={t.queries} />
-              {t === pending && t.progressId && liveProgress?.progress?.providerInput && !stopping &&
-                <ProviderInput key={liveProgress.progress.providerInput.requestId} progressId={t.progressId} target={liveProgress.progress.providerInput} />}
-              {t === pending && activeAsk && t.progressId && !stopping && <AskDrawer asks={[activeAsk]} onAnswer={async (ask, answer) => {
-                try { await backend.resolveControlAsk(t.progressId!, ask.requestId, answer) }
-                catch (err) { message.error(actionError('提交主控回答失败', err)) }
-              }} />}
-              {t.error && <div className="cc-error" role="alert">{t.error}</div>}
-              {t.answer && <Markdown content={t.answer} searches={t.progress?.searches} textOnly />}
-              {!!t.receipts?.length && <details><summary>执行记录 · {t.receipts.length}</summary>{t.receipts.map(r =>
-                <div key={r.callId} style={{ overflowWrap: 'anywhere' }}>{r.name} · {r.status} {r.target} {r.summary}</div>)}</details>}
-              {proposalCard(t)}
-              {!!t.references?.length && <details><summary>对应会话与任务 · {t.references.length}</summary>
-                {t.references.map(ref => <div key={ref.ref}>{targetName(ref)}</div>)}
-              </details>}
-            </div>)}
-          </div> : null}
+          {dialogue && <MessageList
+            className="cc-log" role="log" textOnly attachmentScope="control"
+            items={items}
+            pinned={pinned} onAtBottomChange={setPinned}
+            hasOlderMessages={before > 0} loadingOlderMessages={restoring}
+            onLoadOlder={() => { if (!restoring) void loadHistory(before, () => false) }}
+          />}
           {draft.length > 8192 && <small className="cc-error" role="alert">草稿超过 8192 个字符，请分段发送</small>}
           {recordingMode && (!!voice.preview || !!live?.duration) && <div className="cc-recording">
             <span>尚未发送 · 接收方：{recipient}</span>
@@ -730,13 +735,48 @@ function ProviderInput({ progressId, target }: { progressId: string; target: Non
   </form>
 }
 
-function ControlActivity({ progress, queries }: Pick<Exchange, 'progress' | 'queries'>) {
-  return <>
-    {progress && <div className="cc-activity">
-      <AssistantActivity reasoning={progress.reasoning} searches={progress.searches} tools={progress.tools} />
-      {progress.limited && <small>过程内容较长，仅展示部分记录。</small>}
-    </div>}
-    {!!queries?.length && !progress?.tools?.length && <small className="cc-caption">已查询：{queries.join(' / ')}</small>}
-    {progress?.text && <Markdown content={progress.text} searches={progress.searches} textOnly />}
-  </>
+function toMessages(turn: Exchange, progress?: ControlProgress): [MessageListItem, MessageListItem] {
+  const user: MessageListItem = {
+    id: `user-${turn.id}`, seq: turn.seq ?? 0, role: 'user', content: turn.question, attachments: turn.attachments ?? [],
+    createdAt: turn.created, pending: false, stopped: false, continued: false, error: '', feedback: '',
+    reasoning: '', tools: [], durationMs: 0, promptTokens: 0, completionTokens: 0,
+  }
+  const assistant: MessageListItem = {
+    ...user, id: `assistant-${turn.id}`, role: 'assistant', turnUserSeq: user.seq, attachments: [],
+    content: [progress?.text, turn.answer].filter(Boolean).join('\n\n'),
+    pending: !!turn.progressId, stopped: !!turn.stopped, error: turn.error ?? '',
+    reasoning: progress?.reasoning ?? '', searches: progress?.searches,
+    tools: controlTools(progress?.tools, turn.receipts),
+  }
+  return [user, assistant]
+}
+
+// 新回执携带工具卡的展示 ID。后台完成通知单独呈现，不重复计算为一次调用。
+function controlTools(live: ToolCallView[] = [], receipts: Receipt[] = []): ToolCallView[] {
+  const tools = new Map(live.map(tool => [tool.callId, tool]))
+  for (const r of receipts) {
+    if (r.callId.startsWith('background:')) continue
+    if (r.tool) {
+      if (!tools.has(r.tool.callId)) tools.set(r.tool.callId, r.tool)
+      continue
+    }
+    // 旧记录只有目标、执行状态和摘要。没有保存的参数和输出保持为空。
+    const callId = 'receipt-' + r.callId
+    const status = receiptStatus(r.status)
+    tools.set(callId, {
+      callId, index: tools.size, name: r.name, arguments: r.target, content: r.summary,
+      status, durationMs: 0, error: r.status === 'unknown' ? '上次执行结果未确认' : '',
+    })
+  }
+  return [...tools.values()]
+}
+
+function receiptStatus(status: string): ToolCallView['status'] {
+  switch (status) {
+    case 'ok': case 'running': case 'interrupted': case 'denied': case 'cancelled': return status
+    case 'success': return 'ok'
+    case 'duplicate': return 'cancelled'
+    case 'stopped': return 'interrupted'
+    default: return 'error'
+  }
 }

@@ -3,7 +3,6 @@ package chat
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -84,15 +83,14 @@ func (s *Service) bindCodex(ctx context.Context, session store.Session, input st
 	}
 	s.mu.Unlock()
 	client.SteerReady = wake
-	client.NextSteer = func() (cli.CodexSteer, error) {
+	client.NextSteer = func(before events.SteeringBoundary) (cli.CodexSteer, error) {
 		batch := s.takeSteering(session.ID, input.Seq, false, false)
 		if len(batch) == 0 {
 			// 与原生 taskDelivery 使用同一预算，原生线程自行管理历史压缩。
 			return p.nextTask(ctx, delivery.limit-1)
 		}
-		// Only invoked between dynamic calls. Use a separate delivery cursor:
-		// the ADK consumer owns its assistant buffers and batch offsets.
-		d := steeringDelivery{codexMedia: delivery.codexMedia, service: s, id: session.ID, searches: searches, files: delivery.files}
+		before.Searches = len(searches.snapshot())
+		d := steeringDelivery{codexMedia: delivery.codexMedia, service: s, id: session.ID, searches: searches, files: delivery.files, before: &before}
 		messages, err := d.appendInputs(ctx, input.Seq, batch)
 		return cli.CodexSteer{Messages: messages}, err
 	}
@@ -332,8 +330,13 @@ func (p *codexProgress) tool(card events.Tool) error {
 		i = len(p.cards)
 		p.cards = append(p.cards, events.Tool{})
 	}
-	card.Index = i
 	previous := p.cards[i]
+	if previous.CallID != "" {
+		card.Index = previous.Index
+	} else if p.manual && i > 0 {
+		// 手动压缩在独立执行槽中启动，附在已有记录之后。
+		card.Index = p.cards[i-1].Index + 1
+	}
 	persist := previous.CallID == "" || card.Status != events.ToolStatusRunning ||
 		(previous.Codex == nil) != (card.Codex == nil) ||
 		(previous.Codex != nil && card.Codex != nil && *previous.Codex != *card.Codex)
@@ -404,11 +407,7 @@ func (p *codexProgress) plan(items []events.TodoItem) error {
 		return err
 	}
 	p.service.emitTodos(p.input.SessionID, next)
-	raw, err := json.MarshalIndent(items, "", "  ")
-	if err != nil {
-		return err
-	}
-	return p.tool(events.Tool{CallID: "codex:steps", ToolName: "codex_plan", Status: events.ToolStatusOK, Content: string(raw)})
+	return nil
 }
 
 func (p *codexProgress) finish(u *turnUsage, failed bool) error {

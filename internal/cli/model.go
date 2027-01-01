@@ -233,11 +233,7 @@ func (t *turn) drive(o Options, exe executable, req request) {
 	defer close(t.finished)
 	dir, err := os.MkdirTemp("", "lathe-turn-*")
 	if err == nil {
-		if t.native != nil {
-			err = t.nativeCodex(o, exe, dir, req)
-		} else {
-			err = t.codex(o, exe, dir, req)
-		}
+		err = t.runCodex(o, exe, dir, req)
 		if err != nil {
 			redactCodexSource(err, o)
 		}

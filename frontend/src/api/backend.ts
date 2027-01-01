@@ -5,7 +5,7 @@ import { isWeb, webApp } from './web'
 // 字段名与 Go 侧 json tag 一一对应。
 
 import type { ToolCallView } from '../types/chat'
-import type { ToolPayload } from './events'
+import type { SteeringBoundary, ToolPayload } from './events'
 import type { ApprovalPayload, AskPayload, CompactingPayload, PersistentReasoning, QueuedItem, RetryPayload, SearchPayload, SearchRecord, SteeringTarget, SubagentPayload, SubagentRun, TaskNotice } from './events'
 
 export interface FileSystemEntry {
@@ -502,7 +502,8 @@ export interface ControlMemory {
 }
 export interface ControlRecord {
   seq: number; id: string; question: string; answer: string; status: string; created: number
-  receipts?: { name: string; target: string; status: string; summary: string; callId: string }[]
+  attachments?: MessageAttachment[]
+  receipts?: { name: string; target: string; status: string; summary: string; callId: string; tool?: ToolCallView }[]
 }
 export interface ControlRequest {
   personal?: boolean
@@ -617,6 +618,7 @@ export interface MessageToolCall {  id: string
 }
 
 export interface Message extends ResponseCounters {
+  steeringBefore?: SteeringBoundary
   /** 原生工具的展示快照；不是待执行的模型调用。 */
   nativeItems?: ToolPayload[]
   cacheDiagnostic?: CacheDiagnostic

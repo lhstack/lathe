@@ -1,7 +1,7 @@
 // 工具调用与消息的数据形状：与 internal/events 一一对应。
 //
 // 这里只做类型与纯函数，不依赖 React，方便在组件之间共享。
-import type { CommandCard, PersistentReasoning, SearchRecord, SubagentRun, TaskNotice, ToolPayload } from '../api/events'
+import type { CommandCard, PersistentReasoning, SearchRecord, SteeringBoundary, SubagentRun, TaskNotice, ToolPayload } from '../api/events'
 
 /** 工具调用状态，与后端 events.ToolStatus* 一致。 */
 export type ToolStatus = 'running' | 'ok' | 'denied' | 'error' | 'interrupted' | 'cancelled'
@@ -134,7 +134,7 @@ export interface SteeringInput {
   createdAt: number
   content: string
   attachments: AttachmentView[]
-  before: { content: number; reasoning: number; tools: number; searches: number }
+  before: SteeringBoundary
 }
 
 /** 消息在界面上的统一形态。 */

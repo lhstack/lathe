@@ -266,7 +266,7 @@ func TestControlProgressStreamedToolAndSingleUpload(t *testing.T) {
 func TestControlProgressBashArgumentsAndOutput(t *testing.T) {
 	p := &controlProgress{}
 	args := `{"command":"printf fixture","timeout_seconds":5}`
-	tool := p.startTool("bash", args)
+	tool := p.startTool("private-id", "bash", args)
 	before := p.snapshot()
 	p.endTool(tool, "fixture", 2*time.Millisecond, nil, false)
 	after := p.snapshot()

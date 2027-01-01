@@ -29,9 +29,16 @@ import (
 // A private link to this test binary is the only executable named codex on
 // the fixture PATH. No upstream, installed CLI, shell command or user profile.
 func TestMain(m *testing.M) {
-	if len(os.Args) > 1 && os.Args[1] == "app-server" && strings.TrimSuffix(filepath.Base(os.Args[0]), ".exe") == "codex" && (os.Getenv("LATHE_MODEL_API_KEY") == "codex-stdio-fixture" || strings.Contains(strings.Join(os.Args, " "), `cli_auth_credentials_store="file"`)) {
-		serveCodexFixture()
-		return
+	if len(os.Args) > 1 && strings.TrimSuffix(filepath.Base(os.Args[0]), ".exe") == "codex" {
+		if len(os.Args) > 2 && os.Args[1] == "debug" && os.Args[2] == "models" {
+			serveCodexCatalogFixture()
+			return
+		}
+		if os.Args[1] == "app-server" {
+			serveCodexFixture()
+			return
+		}
+		os.Exit(2)
 	}
 	os.Exit(m.Run())
 }
@@ -93,8 +100,14 @@ func serveCodexFixture() {
 	provider := "lathe"
 	if strings.Contains(args, `cli_auth_credentials_store="file"`) {
 		provider = "openai"
+		check(strings.Contains(args, `model_provider="openai"`), "wrong official provider")
 		check(os.Getenv("LATHE_MODEL_API_KEY") == "", "explicit key reached official session")
 		check(filepath.Base(filepath.Dir(os.Getenv("CODEX_HOME"))) == "codex-accounts", "wrong official account home")
+	} else if filepath.Base(os.Getenv("CODEX_HOME")) == "local-profile" {
+		provider = "local-gateway"
+		check(!strings.Contains(args, "model_provider") && os.Getenv("LATHE_MODEL_API_KEY") == "", "local provider was overridden")
+	} else {
+		check(os.Getenv("LATHE_MODEL_API_KEY") == "codex-stdio-fixture" || strings.Contains(args, `model_provider="lathe"`), "missing key or offline probe")
 	}
 	native := strings.Contains(args, "features.image_generation=false")
 	if native {
@@ -114,13 +127,21 @@ func serveCodexFixture() {
 	if provider == "openai" {
 		reply(read("modelProvider/list"), frame{"defaultProviderId": "openai", "data": []frame{{"id": "openai", "settings": frame{"type": "openai"}, "baseUrl": nil}}})
 		reply(read("account/read"), frame{"account": frame{"type": "chatgpt"}, "userId": filepath.Base(os.Getenv("CODEX_HOME")), "requiresOpenaiAuth": true})
-		if !native {
-			return
-		}
+	} else if provider == "local-gateway" {
+		reply(read("modelProvider/list"), frame{"defaultProviderId": provider, "data": []frame{{"id": "openai"}, {"id": provider}}})
+	}
+	if provider != "lathe" && !native {
+		check(!strings.Contains(args, "model_catalog_json"), "profile preflight received an override")
+		return
 	}
 	if !native {
 		start := read("thread/start")
 		p := start.Get("params")
+		if !p.Get("ephemeral").Bool() && p.Get("cwd").Str == os.Getenv("CODEX_HOME") {
+			serveCodexMetadataFixture(start, read, reply, check)
+			return
+		}
+		checkCodexInputCatalog(p.Get("model").Str, check)
 		check(p.Get("isolatedDynamicTools").Bool() && p.Get("ephemeral").Bool(), "unisolated subagent")
 		check(!p.Get(`dynamicTools.#(name=="read_video")`).Exists(), "debug registered video reader")
 		reply(start, frame{"thread": frame{"id": "debug"}, "modelProvider": provider, "model": p.Get("model").String(),
@@ -194,6 +215,7 @@ func serveCodexFixture() {
 	}
 	method := start.Get("method").String()
 	p := start.Get("params")
+	checkCodexInputCatalog(p.Get("model").Str, check)
 	sandbox := frame{"type": "readOnly", "networkAccess": false}
 	if p.Get("sandbox").String() == "danger-full-access" {
 		sandbox = frame{"type": "dangerFullAccess"}
@@ -267,6 +289,10 @@ func serveCodexFixture() {
 	check(scan.Scan(), "missing turn")
 	turn := gjson.Parse(scan.Text())
 	id := turn.Get("params.input.0.text").String()
+	if _, current, ok := strings.Cut(id, "\n本轮输入：\n"); ok && current == "catalog-switch" {
+		check(method == "thread/start" && strings.Contains(id, "ok-anchor"), "missing history across model switch")
+		id = current
+	}
 	if history, current, ok := strings.Cut(id, "\n本轮输入：\n"); ok && (strings.HasPrefix(current, "test-retry-") || current == "rebuilt" || current == "redo" && lost == nil) {
 		check(method == "thread/start" && thread != "primary" && strings.Count(history, "ok-anchor") == 1 && !strings.Contains(history, current), "duplicate input or missing history")
 		id = current
@@ -502,7 +528,7 @@ func serveCodexFixture() {
 	case "rebuilt":
 		check(method == "thread/start" && thread == "fresh-0", "missing rollout reused old thread")
 		usage(id, 2, 1)
-	case "anchor", "switched", "new-model", "audio-only":
+	case "anchor", "switched", "new-model", "audio-only", "catalog-switch":
 		check(method == "thread/start", "anchor was not fresh")
 		if id == "audio-only" {
 			readAudio(turn.Get("params.input"), thread, id, "a.wav", "data:audio/wav;base64,"+tinyWAV)
@@ -625,6 +651,10 @@ func serveCodexFixture() {
 		item("completed", "imageView", "img", frame{"path": "sample.png"})
 	case "second":
 		check(method == "thread/resume" && strings.Contains(args, `web_search="disabled"`), "resume resent history or kept search")
+		notify("item/agentMessage/delta", frame{"itemId": "preface", "delta": "开头🧩"})
+		item("completed", "agentMessage", "preface", frame{"text": "开头🧩"})
+		item("completed", "reasoning", "preface-reason", frame{"summary": []string{"计划🧰"}})
+		item("started", "commandExecution", "before-guide", frame{"command": "before", "cwd": work})
 		usage(id, 4, 2)
 		var guides []string
 		for len(guides) < 2 {
@@ -634,6 +664,8 @@ func serveCodexFixture() {
 			reply(steer, frame{"turnId": id})
 		}
 		check(strings.Join(guides, ",") == "guide,follow-up", "guides reordered or duplicated")
+		item("completed", "commandExecution", "before-guide", frame{"status": "completed", "exitCode": 0, "aggregatedOutput": "done"})
+		item("completed", "imageView", "after-guide", frame{"path": "after.png"})
 	case "fork":
 		check(method == "thread/fork" && thread == "branch", "branch not forked")
 		usage(id, 3, 1)
@@ -1311,7 +1343,7 @@ func TestCodexNativeChat(t *testing.T) {
 	run("main", "first")
 	rows, err := db.ListMessages(ctx, "main")
 	check(err)
-	if len(rows) != 4 || len(rows[0].NativeItems) != 3 || rows[0].NativeItems[1].Status != "denied" || rows[1].Reasoning != "public summary" || len(rows[1].ToolCalls) != 1 || rows[2].ToolCallID != "call_ask" || rows[3].Content != "ok-first" || len(rows[3].Searches) != 1 {
+	if len(rows) != 4 || len(rows[0].NativeItems) != 3 || rows[0].NativeItems[1].Status != "denied" || rows[0].NativeItems[2].Index != 3 || rows[1].Reasoning != "public summary" || len(rows[1].ToolCalls) != 1 || rows[2].ToolCallID != "call_ask" || rows[3].Content != "ok-first" || len(rows[3].Searches) != 1 {
 		t.Fatalf("history mismatch: %+v", rows)
 	}
 	_, err = db.BranchSession(ctx, "main", "branch", "fork", rows[3].Seq)
@@ -1341,8 +1373,14 @@ func TestCodexNativeChat(t *testing.T) {
 	}
 	rows, err = db.ListMessages(ctx, "main")
 	check(err)
-	if len(rows) != 10 || rows[5].Role != store.RoleSteer || rows[5].Content != "guide" || rows[6].Role != store.RoleSteer || rows[6].Content != "follow-up" || rows[7].Content != "ok-second" || !rows[8].Stopped || len(rows[8].NativeItems) != 1 || rows[8].NativeItems[0].Status != events.ToolStatusInterrupted || rows[9].Error == "" || len(rows[4].NativeItems) != 1 {
+	if len(rows) != 10 || rows[5].Role != store.RoleSteer || rows[5].Content != "guide" || rows[6].Role != store.RoleSteer || rows[6].Content != "follow-up" || rows[7].Content != "开头🧩ok-second" || rows[7].Reasoning != "计划🧰" || !rows[8].Stopped || len(rows[8].NativeItems) != 1 || rows[8].NativeItems[0].Status != events.ToolStatusInterrupted || rows[9].Error == "" || len(rows[4].NativeItems) != 3 || rows[4].NativeItems[0].Content != "done" {
 		t.Fatalf("final history: %+v", rows)
+	}
+	for _, guide := range rows[5:7] {
+		cut := guide.SteeringBefore
+		if cut == nil || cut.Content != 4 || cut.Reasoning != 4 || cut.Tools != 1 {
+			t.Fatalf("unexpected boundary for %s: %+v", guide.Content, cut)
+		}
 	}
 }
 
@@ -1629,19 +1667,20 @@ func TestCodexPendingTaskReceipt(t *testing.T) {
 	}
 }
 
+func (f *codexFixture) selectOfficialAccount() {
+	f.t.Helper()
+	generation := uuid.NewString()
+	account := store.CodexAccount{ID: uuid.NewString(), Profile: generation, Owner: fmt.Sprintf("%x", sha256.Sum256([]byte(generation+"\x00")))}
+	f.check(os.MkdirAll(filepath.Join(f.s.cfg.DataDir, "codex-accounts", generation), 0700))
+	f.check(f.db.SaveCodexAccount(f.ctx, account, ""))
+	f.check(f.db.UpdateProvider(f.ctx, store.Provider{ID: "p1", Name: "isolated", Protocol: config.ProtocolCodexCLI, Responses: config.ResponsesOptions{CLIAuth: config.CLIAuthOfficial, CodexAccountID: account.ID}}))
+}
+
 func TestCodexOfficialAccountChangeStartsFreshThread(t *testing.T) {
 	f := newCodexFixture(t)
-	selectAccount := func() {
-		t.Helper()
-		generation := uuid.NewString()
-		account := store.CodexAccount{ID: uuid.NewString(), Profile: generation, Owner: fmt.Sprintf("%x", sha256.Sum256([]byte(generation+"\x00")))}
-		f.check(os.MkdirAll(filepath.Join(f.s.cfg.DataDir, "codex-accounts", generation), 0700))
-		f.check(f.db.SaveCodexAccount(f.ctx, account, ""))
-		f.check(f.db.UpdateProvider(f.ctx, store.Provider{ID: "p1", Name: "isolated", Protocol: config.ProtocolCodexCLI, Responses: config.ResponsesOptions{CLIAuth: config.CLIAuthOfficial, CodexAccountID: account.ID}}))
-	}
-	selectAccount()
+	f.selectOfficialAccount()
 	f.run("main", "anchor")
-	selectAccount()
+	f.selectOfficialAccount()
 	if _, err := f.s.Compact(f.ctx, "main"); err == nil || !strings.Contains(err.Error(), "当前账号") {
 		t.Fatal("compacted another account's thread", err)
 	}

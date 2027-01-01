@@ -115,6 +115,7 @@ type steeringDelivery struct {
 	files             *turnAttachments
 	searches          *searchTurn
 	// 仅由消费迭代器的 goroutine 在成功提交引导后推进，不改变模型和工具的执行。
+	before                   *events.SteeringBoundary
 	turn                     *assistantTurn
 	batchStartSeq            int64
 	contentPos, reasoningPos int
@@ -191,7 +192,7 @@ func (d *steeringDelivery) appendInputs(ctx context.Context, seq int64, batch []
 		if err != nil {
 			return nil, err
 		}
-		row := store.Message{ID: uuid.NewString(), SessionID: d.id, Role: store.RoleSteer, Content: msg.Content, Attachments: saved}
+		row := store.Message{ID: uuid.NewString(), SessionID: d.id, Role: store.RoleSteer, Content: msg.Content, Attachments: saved, SteeringBefore: d.before}
 		rows = append(rows, row)
 		input, err := s.toSchemaMessage(row)
 		if err != nil {
@@ -221,7 +222,8 @@ func (d *steeringDelivery) appendInputs(ctx context.Context, seq int64, batch []
 	for i, row := range stored {
 		receipt := events.User{SessionID: d.id, InTurnSeq: seq, Seq: row.Seq, MessageID: row.ID, LocalID: batch[i].LocalID, Content: row.Content}
 		receipt.CreatedAt = row.CreatedAt
-		if d.turn != nil {
+		receipt.SteeringBefore = row.SteeringBefore
+		if d.turn != nil && !d.codexMedia.native {
 			text, thought := d.turn.content.String(), d.turn.reasoning.String()
 			receipt.Preceding = &events.AssistantSegment{Content: text[d.contentPos:], Reasoning: thought[d.reasoningPos:]}
 			d.contentPos, d.reasoningPos = len(text), len(thought)

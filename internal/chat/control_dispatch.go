@@ -129,9 +129,7 @@ func (t *controlDispatch) dispatch(ctx context.Context, calls []schema.ToolCall)
 			return nil, errControlAction
 		}
 		t.seen[calls[0].ID] = true
-		return t.trackControlTool(ctx, calls[0], func() ([]*schema.Message, error) {
-			return runControlClock(ctx, calls[0], t.backgroundDone)
-		})
+		return t.invokePersonal(ctx, calls[0])
 	}
 	batch := make([]controlCall, len(calls))
 	for i, raw := range calls {

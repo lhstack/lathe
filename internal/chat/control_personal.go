@@ -102,6 +102,11 @@ func (s *Service) personalControl(ctx context.Context, in ControlRequest, deskto
 
 func (t *controlDispatch) invokePersonal(ctx context.Context, raw schema.ToolCall) ([]*schema.Message, error) {
 	invoke := func() ([]*schema.Message, error) {
+		if t.timed && isControlClock(raw.Function.Name) {
+			return t.trackControlTool(ctx, raw, func() ([]*schema.Message, error) {
+				return runControlClock(ctx, raw, t.backgroundDone)
+			})
+		}
 		return t.node.Invoke(ctx, schema.AssistantMessage("", []schema.ToolCall{raw}))
 	}
 	p := t.personal
@@ -119,7 +124,7 @@ func (t *controlDispatch) invokePersonal(ctx context.Context, raw schema.ToolCal
 			target = append(target, key+"="+string(v))
 		}
 	}
-	// 回执保留读取路径，后续轮次可按需重读；不把文件内容或整份参数写入历史。
+	// 回放只保留读取路径，后续轮次可按需重读。展示详情不参与模型回放。
 	switch name {
 	case "read", "read_img", "read_audio", "read_video":
 		var path string
@@ -149,21 +154,17 @@ func (t *controlDispatch) invokePersonal(ctx context.Context, raw schema.ToolCal
 	}
 	messages, err := invoke()
 	r.Status = "unknown"
-	t.progress.mu.Lock()
-	if tools := t.progress.view.Tools; len(tools) > 0 {
-		last := tools[len(tools)-1]
-		if last.Name == name {
-			r.Status = last.Status
-			switch name {
-			case "control_memory", "control_admin", "read", "read_img", "read_audio", "read_video", "bash", "session_history", "session_search", "session_inspect", "ask_user":
-				// 不把全文、私密内容或被遗忘内容写回模型上下文。
-			default:
-				r.Summary = controlBrief(last.Content, 480)
-			}
+	if tool, ok := t.progress.completedTool(raw.ID); ok {
+		r.Status = tool.Status
+		r.Tool = controlToolForHistory(tool)
+		switch name {
+		case "control_memory", "control_admin", "read", "read_img", "read_audio", "read_video", "bash", "session_history", "session_search", "session_inspect", "ask_user":
+			// 不把全文、私密内容或被遗忘内容写回模型上下文。
+		default:
+			r.Summary = controlBrief(tool.Content, 480)
 		}
 	}
-	t.progress.mu.Unlock()
-	if err != nil {
+	if err != nil && r.Status != "interrupted" {
 		r.Status = "error"
 	}
 	if e := t.service.store.EndControlAction(context.WithoutCancel(ctx), r); e != nil {
@@ -173,6 +174,9 @@ func (t *controlDispatch) invokePersonal(ctx context.Context, raw schema.ToolCal
 }
 
 func personalMutating(name string, f map[string]json.RawMessage) bool {
+	if isControlClock(name) {
+		return false
+	}
 	switch name {
 	case "session_list", "session_history", "session_search", "session_inspect", "read", "read_img", "read_audio", "read_video", "control_background_list", "ask_user":
 		return false

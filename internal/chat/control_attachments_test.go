@@ -179,7 +179,13 @@ func TestControlAttachmentHistoryRead(t *testing.T) {
 	if err != nil || len(history) != 2 || len(history[1].Receipts) != 1 {
 		t.Fatal("unexpected control history", err)
 	}
+	if files := history[0].Attachments; len(files) != 2 || files[0].Name != "同名.txt" || files[0].WorkspacePath != "" || files[1].Path == "" || files[0].Path == files[1].Path {
+		t.Fatal("expected separate attachment originals in control history")
+	}
 	receipt := history[1].Receipts[0]
+	if receipt.Tool == nil || receipt.Tool.Name != "read" || receipt.Tool.Status != "ok" || receipt.Tool.Content != "" || !strings.Contains(receipt.Tool.Arguments, filepath.Base(selected)) {
+		t.Fatal("expected read details without attachment body", receipt.Tool)
+	}
 	if receipt.Name != "read" || receipt.Target != "path="+strconv.Quote(selected) || receipt.Summary != "" {
 		t.Fatalf("expected path-only read receipt: %+v", receipt)
 	}

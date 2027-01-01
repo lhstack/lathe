@@ -50,9 +50,11 @@ type CodexSession struct {
 	Warning                   func(error)
 	Reconnecting              func(attempt, limit int, reason error)
 	SteerReady                <-chan struct{}
-	NextSteer                 func() (CodexSteer, error)
-	Cancels                   CodexCancels
-	manual                    bool
+	NextSteer                 func(events.SteeringBoundary) (CodexSteer, error)
+	// 仅协议读取循环推进。跨动态工具请求保留同一轮的累计位置。
+	emitted events.SteeringBoundary
+	Cancels CodexCancels
+	manual  bool
 }
 
 // CodexSteer is one input for the current turn. Guides are already persisted.
@@ -81,7 +83,7 @@ func CompactCodex(ctx context.Context, opts Options, session *CodexSession, inst
 	req, err := prepareRequest(nil, session, catalog{}, o)
 	if err == nil {
 		req.system = instruction
-		err = t.nativeCodex(o, exe, dir, req)
+		err = t.runCodex(o, exe, dir, req)
 	}
 	return errors.Join(err, removeTurnDir(dir))
 }

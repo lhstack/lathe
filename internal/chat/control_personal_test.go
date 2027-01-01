@@ -495,12 +495,36 @@ func TestPersonalGlobalGenerationAndBackground(t *testing.T) {
 	}
 	history, err := s.ControlHistory(ctx, 0)
 	must(err)
-	if len(history) == 1 && len(history[0].Receipts) == 2 {
-		for _, r := range history[0].Receipts {
-			if r.Target == taskID && r.Status == "success" {
-				return
-			}
+	if len(history) != 1 || len(history[0].Receipts) != 4 {
+		t.Fatal("expected command, completion and two waits", history)
+	}
+	receipts := history[0].Receipts
+	var notifications, waits int
+	for _, r := range receipts {
+		if r.Target == taskID && r.Status == "success" {
+			notifications++
+		}
+		if r.Name == provider.ClockSleepTool && r.Tool != nil && r.Tool.Status == "ok" {
+			waits++
 		}
 	}
-	t.Fatal("missing background receipt")
+	if notifications != 1 || waits != 2 || strings.Contains(receiptText(receipts), provider.ClockSleepTool) {
+		t.Fatal("unexpected completion or clock replay", receipts)
+	}
+}
+
+func TestControlHistoryToolRedaction(t *testing.T) {
+	live := ControlTool{Name: "bash", CallID: "control-2", Status: "ok", DurationMs: 18,
+		Arguments: `{"command":"echo ok","env":{"X":"secret-value"},"nested":{"api_key":"secret-value"}}`,
+		Content:   `{"output":"done","extra":"{\"authorization\":\"secret-value\"}"}`, Error: "password=secret-value"}
+	saved := controlToolForHistory(live)
+	if strings.Contains(saved.Arguments+saved.Content+saved.Error, "secret-value") || !strings.Contains(saved.Arguments, "echo ok") || !strings.Contains(saved.Content, "done") || saved.DurationMs != 18 || !strings.Contains(live.Arguments, "secret-value") {
+		t.Fatal("redaction lost public fields or retained a credential")
+	}
+	for _, name := range []string{"control_admin", "control_memory", "ask_user"} {
+		live.Name = name
+		if detail := controlToolForHistory(live); detail.Arguments != "" || detail.Content != "" {
+			t.Fatal(name)
+		}
+	}
 }
