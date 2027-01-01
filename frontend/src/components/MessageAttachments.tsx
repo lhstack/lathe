@@ -9,6 +9,7 @@ import { App as AntApp, Image } from 'antd'
 import { FileImageOutlined, FileSearchOutlined, PlayCircleOutlined } from '@ant-design/icons'
 import { attachmentImage } from '../lib/chatImages'
 import { imageDragProps } from '../lib/attachmentDrop'
+import { imagePreviewTrigger } from '../lib/imagePreviewTrigger'
 import { actionError } from '../lib/errors'
 import { formatBytes } from '../lib/images'
 import { AttachmentPreviewButton, attachmentKind } from './AttachmentPreview'
@@ -104,6 +105,7 @@ function Thumb({ item, onError, sessionId }: ItemProps) {
     <div {...imageDragProps(item.name, src)}>
       <AttachmentContextMenu item={item} imageDataUrl={src} onError={onError}>
         <Image
+          {...imagePreviewTrigger}
           draggable={false}
           onError={() => { image.invalidate(); setSrc(''); setFailed(true) }}
           className="msg-attachment"

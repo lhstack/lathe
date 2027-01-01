@@ -1037,7 +1037,7 @@ function MessageList({
       }}
       onKeyDownCapture={(event) => {
         // End 是明确的回底命令。上一次翻页动画的 scrollend 可能晚于这次按键到达。
-        if (event.key === ' ' && event.target instanceof Element && event.target.closest('button')) return
+        if (event.key === ' ' && event.target instanceof Element && event.target.closest('button, [role="button"]')) return
         if (event.key === 'End' && !event.shiftKey && event.target === visibleScrollerRef.current) {
           event.preventDefault()
           scrollTo(items.length - 1, 'end')

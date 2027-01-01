@@ -3280,6 +3280,9 @@ button.dir-picker-crumb:hover {
   color: var(--text-muted);
   font-family: var(--mono);
 }
+.code-block-head > span:first-child {
+  margin-right: auto;
+}
 .code-block-head button {
   background: transparent;
   border: none;
@@ -3304,6 +3307,42 @@ button.dir-picker-crumb:hover {
   font-size: 0.86em;
   line-height: 1.6;
   background: transparent;
+}
+.mermaid-diagram {
+  padding: 12px;
+  display: flex;
+  justify-content: center;
+}
+.mermaid-diagram .ant-image {
+  max-width: 100%;
+  cursor: zoom-in;
+}
+.mermaid-diagram img {
+  display: block;
+}
+/* SVG 本身透明，预览时保持与正文相同的底色，并为关闭按钮和缩放工具栏留出空间。 */
+.mermaid-preview .ant-image-preview-img {
+  max-width: calc(100% - 32px);
+  max-height: calc(100% - 136px);
+  background: var(--code-bg);
+}
+.mermaid-preview .ant-image-preview-close {
+  top: 16px;
+  right: 16px;
+}
+.mermaid-preview .ant-image-preview-footer {
+  bottom: 16px;
+  background: var(--bg-elevated);
+  border-radius: var(--radius-sm);
+}
+.mermaid-status {
+  padding: 10px 14px;
+  font-size: 0.9em;
+  color: var(--text-secondary);
+}
+.mermaid-status[role='alert'] {
+  color: var(--danger);
+  white-space: pre-wrap;
 }
 
 /* ---------- 语法高亮配色（Atom One Dark 的色彩子集） ----------

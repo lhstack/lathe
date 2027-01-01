@@ -1,7 +1,8 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { App as AntApp, Button, Image, Modal, Spin } from 'antd'
 import { CopyOutlined, DownloadOutlined, EditOutlined, ReloadOutlined, ZoomInOutlined } from '@ant-design/icons'
-import ReactMarkdown from 'react-markdown'
+import ReactMarkdown, { type Components } from 'react-markdown'
+import { renderMermaid } from './MarkdownCodeBlock'
 import WebLink from './WebLink'
 import remarkGfm from 'remark-gfm'
 import { isStreamingMedia, previewKind } from '../lib/previewKind'
@@ -17,6 +18,8 @@ import TextFileEditor, { type EditableTextFile } from './TextFileEditor'
 import { previewDownload, useDownload } from './DownloadProvider'
 
 export type WorkspacePreview = FileContent | BinaryContent | MediaPreview
+
+const previewPre: Components['pre'] = ({ node, ...props }) => renderMermaid(node) ?? <pre {...props} />
 
 function previewLimitMB(path: string) {
   return isStreamingMedia(path) ? 200 : 24
@@ -360,6 +363,7 @@ export function TextBody({
       {reading ? (
         <div className="md-body preview-markdown">
           <ReactMarkdown remarkPlugins={[remarkGfm]} components={{
+            pre: previewPre,
             img: ({ alt, src }) => <span>[图片：{alt || src}]</span>,
             a: WebLink,
           }}>{currentFile.content}</ReactMarkdown>
