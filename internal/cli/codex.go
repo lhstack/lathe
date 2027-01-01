@@ -51,9 +51,13 @@ func (t *turn) codex(o Options, exe executable, dir string, req request) error {
 	params := fields{
 		"cwd": dir, "model": o.Model, "modelProvider": provider, "allowProviderModelFallback": false,
 		"approvalPolicy": "never", "sandbox": "read-only", "ephemeral": true, "environments": []any{},
-		"baseInstructions": req.system, "dynamicTools": tools, "isolatedDynamicTools": o.controlSearch == nil,
+		"baseInstructions": req.system, "dynamicTools": tools, "isolatedDynamicTools": o.ephemeralSearch == nil,
 	}
-	if o.controlSearch != nil {
+	if o.scheduled {
+		if err := t.configureScheduled(p, dir, params, tools, o.ephemeralSearch != nil); err != nil {
+			return err
+		}
+	} else if o.ephemeralSearch != nil {
 		if err := t.configureControlSearch(p, dir, params, tools); err != nil {
 			return err
 		}
@@ -65,14 +69,19 @@ func (t *turn) codex(o Options, exe executable, dir string, req request) error {
 		return err
 	}
 	thread := r.Get("thread.id").String()
-	if o.controlSearch != nil {
+	if o.scheduled {
+		if err := verifyScheduledThread(r, dir, provider, o.Model, o.ephemeralSearch != nil); err != nil {
+			return err
+		}
+		t.scheduled = true
+	} else if o.ephemeralSearch != nil {
 		if err := verifyControlSearchThread(r, dir, provider, o.Model); err != nil {
 			return err
 		}
-		t.controlSearch = o.controlSearch
 	} else if thread == "" || !r.Get("isolatedDynamicTools").Bool() || r.Get("modelProvider").String() != provider || r.Get("model").String() != o.Model || r.Get("approvalPolicy").String() != "never" || r.Get("sandbox.type").String() != "readOnly" || !r.Get("instructionSources").IsArray() || len(r.Get("instructionSources").Array()) != 0 {
 		return errIsolation
 	}
+	t.ephemeralSearch = o.ephemeralSearch
 	startArgs := fields{"threadId": thread, "input": req.codexInput}
 	if o.Effort != "" {
 		startArgs["effort"] = o.Effort
@@ -135,7 +144,7 @@ request_max_retries = 0
 stream_max_retries = 0
 `
 		if native == nil {
-			if o.controlSearch != nil {
+			if o.ephemeralSearch != nil {
 				cfg += "supports_standalone_web_search = true\n"
 			}
 			if err := os.WriteFile(filepath.Join(dir, "config.toml"), []byte(cfg), 0600); err != nil {
@@ -187,8 +196,10 @@ func codexProviderArgs(args []string, url string, retries int, searchEnabled boo
 
 func codexArgs(o Options) []string {
 	args := codexClientArgs(o, "app-server", "--listen", "stdio://", "--disable", "hooks")
-	if o.controlSearch != nil {
-		args = controlSearchArgs(args)
+	if o.scheduled {
+		args = scheduledArgs(args, o.ephemeralSearch != nil)
+	} else if o.ephemeralSearch != nil {
+		args = ephemeralToolArgs(args, controlNamespace, "live")
 	} else {
 		args = append(args, "-c", `web_search="disabled"`)
 	}
@@ -525,7 +536,7 @@ func (t *turn) codexEvents(p *process, thread, id string) (err error) {
 			if t.native != nil && method == "thread/tokenUsage/updated" && v.Get("turnId").String() != id {
 				continue
 			} // replay on resume
-			if t.native != nil && (method == "turn/started" || method == "turn/completed") && (v.Get("threadId").String() != thread || v.Get("turn.id").String() != id || id == "") {
+			if (t.native != nil || t.scheduled) && (method == "turn/started" || method == "turn/completed") && (v.Get("threadId").String() != thread || v.Get("turn.id").String() != id || id == "") {
 				return errPair
 			}
 			if v.Get("turnId").Exists() && v.Get("turnId").String() != id {
@@ -569,8 +580,11 @@ func (t *turn) codexEvents(p *process, thread, id string) (err error) {
 				})
 				continue
 			}
-			if t.native != nil && (strings.HasPrefix(method, "item/") || method == "turn/plan/updated" || method == "turn/diff/updated" || method == "thread/tokenUsage/updated") && (id == "" || v.Get("threadId").String() != thread || v.Get("turnId").String() != id) {
+			if (t.native != nil || t.scheduled) && (strings.HasPrefix(method, "item/") || method == "turn/plan/updated" || method == "turn/diff/updated" || method == "thread/tokenUsage/updated") && (id == "" || v.Get("threadId").String() != thread || v.Get("turnId").String() != id) {
 				return errPair
+			}
+			if t.scheduled && !scheduledEventAllowed(method, v) {
+				return codexIsolation("定时任务收到未授权的原生工具事件")
 			}
 			if t.native != nil && method != "item/tool/call" && (strings.HasPrefix(method, "item/") || method == "turn/plan/updated" || method == "turn/diff/updated") {
 				if err := items.observe(method, v); err != nil {
@@ -790,7 +804,9 @@ func (r result) codex() fields {
 func (t *turn) codexToolName(params gjson.Result) string {
 	wire := params.Get("tool").Str
 	namespace := ""
-	if t.controlSearch != nil {
+	if t.scheduled && t.ephemeralSearch != nil {
+		namespace = scheduleNamespace
+	} else if t.ephemeralSearch != nil {
 		namespace = controlNamespace
 	} else if t.native != nil && wire == codexAskTool {
 		namespace = codexAskNamespace

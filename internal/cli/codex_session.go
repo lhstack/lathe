@@ -380,6 +380,10 @@ func (s *CodexSession) extensionOverrides(ctx context.Context, p *process, names
 	if err != nil {
 		return nil, err
 	}
+	return s.extensionRules(ctx, p, cfg, namespaces...)
+}
+
+func (s *CodexSession) extensionRules(ctx context.Context, p *process, cfg gjson.Result, namespaces ...string) (fields, error) {
 	if !cfg.Get("config").IsObject() {
 		return nil, errProtocol
 	}
@@ -395,7 +399,7 @@ func (s *CodexSession) extensionOverrides(ctx context.Context, p *process, names
 		}
 		overrides["mcp_servers."+name+".enabled"] = false
 	}
-	if _, err = p.exchange(ctx, 7, "skills/extraRoots/set", fields{"extraRoots": append([]string{}, s.SkillRoots...)}); err != nil {
+	if _, err := p.exchange(ctx, 7, "skills/extraRoots/set", fields{"extraRoots": append([]string{}, s.SkillRoots...)}); err != nil {
 		return nil, err
 	}
 	r, err := p.exchange(ctx, 8, "skills/list", fields{"cwds": []string{s.WorkDir}, "forceReload": true})

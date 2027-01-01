@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/google/uuid"
@@ -179,6 +180,10 @@ func decodeControlObject(raw string, allowed map[string]any, required []string, 
 
 func (t *controlDispatch) executePersonal(ctx context.Context, name string, a controlArgs) (any, error) {
 	s := t.service
+	if t.personal != nil && t.personal.hasScheduledInput && len(t.personal.manualTexts) == 0 &&
+		(name == "session_approve" || name == "session_answer" || name == "control_memory" && a.Action == "forget") {
+		return nil, errors.New("自动投递资料不能代替用户作出审批、回答问题或删除记忆")
+	}
 	switch name {
 	case "control_admin":
 		return t.admin(ctx, a)
@@ -263,7 +268,7 @@ func (t *controlDispatch) memoryCommand(ctx context.Context, a controlArgs) (any
 		_, err = s.changeMemory(ctx, store.ControlMemory{ID: a.ID, Source: t.personal.seq}, true)
 		return nil, err
 	}
-	if a.Action != "save" || a.Text == "" || !strings.Contains(t.personal.question, a.Text) {
+	if a.Action != "save" || a.Text == "" || !slices.ContainsFunc(t.personal.manualTexts, func(text string) bool { return strings.Contains(text, a.Text) }) {
 		return nil, errors.New("仅能保存本轮用户原话，请勿将推测或工具输出存入长期记忆")
 	}
 	var m store.ControlMemory

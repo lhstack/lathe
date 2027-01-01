@@ -123,11 +123,12 @@ func (s *Service) ControlHistory(ctx context.Context, before int64) ([]store.Con
 	defer s.mu.Unlock()
 	for i := range rows {
 		r := &rows[i]
-		if r.Status == "running" && s.controlProgress[r.ID] == nil {
+		active := s.controlProgress[r.ID] != nil || s.personalActive != nil && s.personalActive.id == r.ID
+		if r.Status == "running" && !active {
 			r.Status = "unknown"
 		}
 		for j := range r.Receipts {
-			if r.Receipts[j].Status == "running" && s.controlProgress[r.ID] == nil {
+			if r.Receipts[j].Status == "running" && !active {
 				r.Receipts[j].Status = "unknown"
 			}
 		}

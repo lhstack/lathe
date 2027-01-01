@@ -19,6 +19,7 @@ import (
 	"github.com/cloudwego/eino/schema"
 
 	"lathe/internal/config"
+	"lathe/internal/events"
 )
 
 // Model is scoped to a single Lathe run. Copies returned by WithTools share
@@ -40,18 +41,19 @@ type run struct {
 }
 
 type turn struct {
-	ctx           context.Context
-	cancel        context.CancelFunc
-	finished      chan struct{}
-	events        chan event
-	catalog       catalog
-	waiting       []*invocation
-	seen          map[string]bool
-	failed        sync.Map // tool ID -> struct{}; host outcomes, never inferred from tool text
-	usage         usageLedger
-	native        *CodexSession
-	controlSearch controlSearchObserver
-	retry         codexRetries // owned by the App Server reader, not the ADK tool consumer
+	ctx             context.Context
+	cancel          context.CancelFunc
+	finished        chan struct{}
+	events          chan event
+	catalog         catalog
+	waiting         []*invocation
+	seen            map[string]bool
+	failed          sync.Map // tool ID -> struct{}; host outcomes, never inferred from tool text
+	usage           usageLedger
+	native          *CodexSession
+	scheduled       bool
+	ephemeralSearch func(events.SearchRecord)
+	retry           codexRetries // owned by the App Server reader, not the ADK tool consumer
 }
 
 type event struct {
@@ -119,7 +121,7 @@ func (m *Model) BindCodex(session *CodexSession) error {
 	r := m.state
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.options.Protocol != config.ProtocolCodexCLI || r.options.controlSearch != nil || r.busy || r.closed || r.live != nil || session == nil || session.WorkDir == "" || session.Bind == nil || session.Usage == nil {
+	if r.options.Protocol != config.ProtocolCodexCLI || r.options.scheduled || r.options.ephemeralSearch != nil || r.busy || r.closed || r.live != nil || session == nil || session.WorkDir == "" || session.Bind == nil || session.Usage == nil {
 		return errProtocol
 	}
 	r.native = session

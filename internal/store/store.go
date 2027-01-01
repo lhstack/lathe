@@ -164,6 +164,7 @@ CREATE TABLE IF NOT EXISTS messages (
 	searches          TEXT NOT NULL DEFAULT '[]',
 	task_notice       TEXT NOT NULL DEFAULT '',
 	steering_before   TEXT NOT NULL DEFAULT '',
+	schedule_sources TEXT NOT NULL DEFAULT '',
 	feedback          TEXT NOT NULL DEFAULT '',
 	-- stopped 标记这条助手消息所属的回合是被用户主动停止的。
 	-- 它是数据库事实而不是界面状态：切会话后回合登记已消失，
@@ -249,7 +250,7 @@ CREATE TABLE IF NOT EXISTS session_subagents (
 	subagent_id TEXT NOT NULL,
 	PRIMARY KEY (session_id, subagent_id)
 );
-` + generationSchema + controlSchema
+` + generationSchema + controlSchema + scheduleSchema
 
 // ErrNotFound 表示目标记录不存在。
 var ErrNotFound = errors.New("store: record not found")
@@ -267,6 +268,7 @@ type columnAddition struct {
 //
 // 新库由 schema 直接建出这些列，旧库靠这里补齐，两边结果一致。
 var columnAdditions = []columnAddition{
+	{table: "schedule_deliveries", column: "owner", def: "TEXT NOT NULL DEFAULT ''"},
 	{table: "control_receipts", column: "tool_detail", def: "TEXT NOT NULL DEFAULT ''"},
 	{table: "generation_models", column: "aliases", def: "TEXT NOT NULL DEFAULT ''"},
 	{table: "providers", column: "responses_transport", def: "TEXT NOT NULL DEFAULT 'sse'"},
@@ -285,6 +287,8 @@ var columnAdditions = []columnAddition{
 	{table: "messages", column: "searches", def: "TEXT NOT NULL DEFAULT '[]'"},
 	{table: "messages", column: "task_notice", def: "TEXT NOT NULL DEFAULT ''"},
 	{table: "messages", column: "steering_before", def: "TEXT NOT NULL DEFAULT ''"},
+	{table: "messages", column: "schedule_sources", def: "TEXT NOT NULL DEFAULT ''"},
+	{table: "control_turns", column: "schedule_sources", def: "TEXT NOT NULL DEFAULT '[]'"},
 	{table: "subagents", column: "allow_bash", def: "INTEGER NOT NULL DEFAULT 0"},
 	{table: "messages", column: "attachments", def: "TEXT NOT NULL DEFAULT '[]'"},
 	// 旧库的供应商全部是 OpenAI 兼容协议，补列默认空串正好表示这一点。
@@ -706,15 +710,17 @@ func isTurnStart(role string) bool { return role == "user" || role == RoleTask }
 
 // Message 是一条持久化的会话消息。
 type Message struct {
-	ID         string     `json:"id"`
-	SessionID  string     `json:"sessionId"`
-	Seq        int64      `json:"seq"`
-	Role       string     `json:"role"`
-	Content    string     `json:"content"`
-	Reasoning  string     `json:"reasoning"`
-	ToolName   string     `json:"toolName"`
-	ToolCallID string     `json:"toolCallId"`
-	ToolCalls  []ToolCall `json:"toolCalls"`
+	ScheduleDeliveryID string                  `json:"-"` // 仅写入时使用；回执和消息同事务提交。
+	ScheduleSources    []events.ScheduleSource `json:"scheduleSources,omitempty"`
+	ID                 string                  `json:"id"`
+	SessionID          string                  `json:"sessionId"`
+	Seq                int64                   `json:"seq"`
+	Role               string                  `json:"role"`
+	Content            string                  `json:"content"`
+	Reasoning          string                  `json:"reasoning"`
+	ToolName           string                  `json:"toolName"`
+	ToolCallID         string                  `json:"toolCallId"`
+	ToolCalls          []ToolCall              `json:"toolCalls"`
 	// 最后一次函数调用之后（或没有函数调用时）的持久化推理项，只在同协议回放。
 	ResponseTail []ResponseReasoningItem `json:"-"`
 	// Feedback 是用户对这条回复的评价：good / bad / 空串（未评价）。
@@ -1481,9 +1487,25 @@ func (s *Store) AppendTurnBatch(ctx context.Context, messages []Message, continu
 		if msg.SessionID != messages[0].SessionID {
 			return nil, fmt.Errorf("store: mixed session message batch")
 		}
+		if msg.ScheduleDeliveryID != "" {
+			source, err := scheduleSource(ctx, tx, msg.ScheduleDeliveryID)
+			if err != nil {
+				return nil, err
+			}
+			msg.ScheduleSources = []events.ScheduleSource{source}
+		}
 		stored, err := s.appendMessageTx(ctx, tx, msg)
 		if err != nil {
 			return nil, err
+		}
+		if msg.ScheduleDeliveryID != "" {
+			status := "started"
+			if msg.Role == RoleSteer {
+				status = "appended"
+			}
+			if err := confirmScheduleDelivery(ctx, tx, msg.ScheduleDeliveryID, msg.SessionID, status); err != nil {
+				return nil, err
+			}
 		}
 		rows = append(rows, stored)
 	}
@@ -1555,17 +1577,25 @@ func (s *Store) appendMessageTx(ctx context.Context, tx *sql.Tx, msg Message) (M
 	if msg.cacheUnknown {
 		cached = nil
 	}
+	var sources string
+	if len(msg.ScheduleSources) > 0 {
+		raw, err := json.Marshal(msg.ScheduleSources)
+		if err != nil {
+			return Message{}, err
+		}
+		sources = string(raw)
+	}
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO messages (id, session_id, seq, role, content, reasoning, tool_name, tool_call_id,
 		                       tool_calls, attachments, searches, task_notice, feedback, stopped, continued, error, prompt_tokens, completion_tokens, context_tokens, cached_tokens,
 		                       cache_write_tokens, cache_write_30m, cache_write_12h, web_search_requests, web_fetch_requests, image_search_requests,
-		                       cache_diagnostic, usage_inherited, response_tail, steering_before, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		                       cache_diagnostic, usage_inherited, response_tail, steering_before, schedule_sources, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		msg.ID, msg.SessionID, msg.Seq, msg.Role, msg.Content, msg.Reasoning,
 		msg.ToolName, msg.ToolCallID, encodedToolCalls, encodedAttachments, searches, notice, msg.Feedback, msg.Stopped, msg.Continued,
 		msg.Error, msg.PromptTokens, msg.CompletionTokens, msg.ContextTokens, cached,
 		msg.CacheWriteTokens, msg.CacheWrite30m, msg.CacheWrite12h, msg.WebSearchRequests, msg.WebFetchRequests, msg.ImageSearchRequests,
-		msg.CacheDiagnostic.encode(), msg.inheritedUsage, tail, before, msg.CreatedAt); err != nil {
+		msg.CacheDiagnostic.encode(), msg.inheritedUsage, tail, before, sources, msg.CreatedAt); err != nil {
 		return Message{}, fmt.Errorf("store: append message: %w", err)
 	}
 	// 直到新输入确实落库才作废上一轮的恢复入口；工具结果本身不能清除并行提问。
@@ -1805,7 +1835,7 @@ func (s *Store) ListMessagesPage(ctx context.Context, sessionID string, beforeSe
 const messageColumns = `id, session_id, seq, role, content, reasoning, tool_name, tool_call_id, tool_calls,
  attachments, searches, task_notice, feedback, stopped, continued, error, prompt_tokens, completion_tokens, context_tokens, cached_tokens,
  cache_write_tokens, cache_write_30m, cache_write_12h, web_search_requests, web_fetch_requests, image_search_requests,
- cache_diagnostic, usage_inherited, response_tail, steering_before, created_at,
+ cache_diagnostic, usage_inherited, response_tail, steering_before, schedule_sources, created_at,
  CASE WHEN role IN ('user','task') THEN (SELECT payload FROM session_extras WHERE session_id=messages.session_id AND kind='codex:items:'||messages.id) END`
 
 func scanMessageRows(rows *sql.Rows) ([]Message, error) {
@@ -1818,16 +1848,21 @@ func scanMessageRows(rows *sql.Rows) ([]Message, error) {
 		)
 		var cached sql.NullInt64
 		var native sql.NullString
-		var diagnosis, tail, before string
+		var diagnosis, tail, before, sources string
 		if err := rows.Scan(&msg.ID, &msg.SessionID, &msg.Seq, &msg.Role, &msg.Content,
 			&msg.Reasoning, &msg.ToolName, &msg.ToolCallID, &toolCall, &attachments, &searches, &notice, &msg.Feedback,
 			&msg.Stopped, &msg.Continued, &msg.Error, &msg.PromptTokens, &msg.CompletionTokens, &msg.ContextTokens, &cached,
 			&msg.CacheWriteTokens, &msg.CacheWrite30m, &msg.CacheWrite12h, &msg.WebSearchRequests, &msg.WebFetchRequests, &msg.ImageSearchRequests,
-			&diagnosis, &msg.inheritedUsage, &tail, &before, &msg.CreatedAt, &native); err != nil {
+			&diagnosis, &msg.inheritedUsage, &tail, &before, &sources, &msg.CreatedAt, &native); err != nil {
 			return nil, fmt.Errorf("store: scan message: %w", err)
 		}
 		msg.CachedTokens, msg.cacheUnknown = cached.Int64, !cached.Valid
 		msg.CacheDiagnostic = decodeDiagnostic(diagnosis)
+		if sources != "" {
+			if err := json.Unmarshal([]byte(sources), &msg.ScheduleSources); err != nil {
+				return nil, fmt.Errorf("store: decode schedule sources: %w", err)
+			}
+		}
 		if before != "" {
 			if err := json.Unmarshal([]byte(before), &msg.SteeringBefore); err != nil {
 				return nil, fmt.Errorf("store: decode steering boundary: %w", err)

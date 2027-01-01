@@ -51,6 +51,7 @@ interface Exchange {
   question: string
   answer: string
   receipts?: import('../api/backend').ControlRecord['receipts']
+  scheduleSources?: import('../api/events').ScheduleSource[]
   recording?: Recording
   attachments?: AttachmentView[]
   seq?: number
@@ -97,6 +98,7 @@ export default function ControlCenter(props: Props) {
   const [draft, setDraft] = useState('')
   const [turns, setTurns] = useState<Exchange[]>([])
   const [pending, setPending] = useState<Exchange>()
+  const [appending, setAppending] = useState(false)
   const { live: liveProgress, latest } = useControlProgress(pending?.progressId)
   const [pinned, setPinned] = useState(true)
   const [polishId, setPolishId] = useState('')
@@ -139,23 +141,31 @@ export default function ControlCenter(props: Props) {
   const [restoring, setRestoring] = useState(true)
   const [before, setBefore] = useState(0)
   const [historyError, setHistoryError] = useState('')
-  const loadHistory = useCallback(async (cursor: number, stale: () => boolean) => {
-    setRestoring(true)
+  const loadHistory = useCallback(async (cursor: number, stale: () => boolean, sync = false) => {
+    if (!sync) setRestoring(true)
     try {
       const rows = await backend.controlHistory(cursor)
       if (stale()) return
-      setBefore(rows.length === 40 ? rows[0].seq : 0)
+      if (!sync) setBefore(rows.length === 40 ? rows[0].seq : 0)
       setHistoryError('')
       const restored: Exchange[] = rows.map(r => ({
         id: r.id, seq: r.seq, created: r.created, answer: r.answer, receipts: r.receipts,
         question: r.attachments?.length && r.question === '［附件］' ? '' : r.question,
+        scheduleSources: r.scheduleSources,
         attachments: r.attachments, stopped: r.status === 'interrupted',
         error: ({ error: '这轮执行失败', unknown: '上次执行结果未确认，请核对后再继续', running: '正在执行' } as Record<string,string>)[r.status],
       }))
-      setTurns(items => [...restored, ...items])
+      setTurns(items => {
+        if (!sync) return [...restored, ...items]
+        // Keep rich local progress and local-only actions; merge scheduled turns by real ID.
+        const known = new Set(items.map(t => t.id))
+        const updated = items.map(t => t.error === '正在执行' || t.error === '上次执行结果未确认，请核对后再继续'
+          ? restored.find(r => r.id === t.id) ?? t : t)
+        return [...updated, ...restored.filter(r => !known.has(r.id) && r.id !== inFlight.current?.id)]
+      })
     } catch (err) {
       if (!stale()) setHistoryError(actionError('读取主控历史失败', err))
-    } finally { if (!stale()) setRestoring(false) }
+    } finally { if (!sync && !stale()) setRestoring(false) }
   }, [])
   useEffect(() => {
     let stale = false
@@ -170,7 +180,15 @@ export default function ControlCenter(props: Props) {
   const name = (id: string) => sessions.find(s => s.id === id)?.title || id
   const { prefs, mic, speaking, live } = voice
   const listening = mic !== 'idle' && !live
-  const busy = !!pending || executing || restoring || cutting
+  const appendId = pending?.progressId ?? (snapshot?.personalId && !turns.some(t => t.id === snapshot.personalId && t.error !== '正在执行') ? snapshot.personalId : undefined)
+  const busy = !!pending || !!appendId || executing || restoring || cutting
+  const canAppend = !!appendId && !appending && !stopping && !restoring && !executing && !cutting && !files.length
+  useEffect(() => {
+    if (!active || restoring || pending || (!snapshot?.personalId && !snapshot?.personalRevision)) return
+    let stale = false
+    void loadHistory(0, () => stale, true)
+    return () => { stale = true }
+  }, [active, restoring, pending, snapshot?.personalId, snapshot?.personalRevision, loadHistory])
   const dialogue = turns.length > 0 || !!pending
   const direct = prefs.voice && prefs.source === 'direct'
   const liveAudio = !!live && direct
@@ -373,6 +391,18 @@ export default function ControlCenter(props: Props) {
 
   async function send(withRecording = false) {
     const text = draft.trim()
+    if (appendId && !withRecording) {
+      if (!canAppend || !text || listening || recordingMode || readingAttachments()) return
+      setAppending(true)
+      try {
+        await backend.appendControl(appendId, text)
+        setDraft(d => d === draft ? '' : d)
+        setPending(p => p?.id === appendId ? { ...p, question: `${p.question}\n\n［追加］${text}` } : p)
+        message.success('已追加到当前轮')
+      } catch (err) { message.error(actionError('追加主控消息失败', err)) }
+      finally { setAppending(false) }
+      return
+    }
     if (busy) return message.info('主控请求尚未结束，请稍后发送')
     if (listening || recordingMode !== withRecording || readingAttachments()) return
     if (draft.length > 8192) return message.warning('草稿超过 8192 个字符，请校对并分段发送')
@@ -437,7 +467,7 @@ export default function ControlCenter(props: Props) {
       if (result.receipts) inFlight.current.receipts = mergeReceipts(result.receipts, inFlight.current.receipts)
       result.warnings?.forEach(warning => message.warning(warning))
       if (result.failure) throw new Error(result.failure)
-      const completed = { ...exchange, progressId: undefined, progress: finalProgress, queries: result.queries }
+      const completed = { ...exchange, question: result.question ?? question, scheduleSources: result.scheduleSources, progressId: undefined, progress: finalProgress, queries: result.queries }
       if (result.stopped) {
         append({ ...completed, recording: undefined, stopped: true, answer: '主控推理已停止' })
         record('主控推理已停止')
@@ -647,7 +677,7 @@ export default function ControlCenter(props: Props) {
             </>}
           </div>}
           <MessageComposer
-            aria-label="主控输入" placeholder={recordingMode ? '补充文字（可选）' : '输入问题或操作，可粘贴或拖入附件'}
+            aria-label="主控输入" placeholder={appendId ? '追加文字到当前轮' : recordingMode ? '补充文字（可选）' : '输入问题或操作，可粘贴或拖入附件'}
             value={draft} maxLength={8192} readOnly={cutting}
             onChange={e => {
               setDraft(e.target.value)
@@ -657,7 +687,7 @@ export default function ControlCenter(props: Props) {
             drafts={files} onRemove={id => setFiles(prev => prev.filter(file => file.id !== id))}
             hideAttachment={recordingMode} attachmentLabel="添加主控附件"
             importFiles={!recordingMode && !busy ? importFiles : undefined}
-            hint={recordingMode ? '仅点击按钮发送录音' : 'Shift+Enter 换行 · 对话保存在本机，切换模型保留记忆'}
+            hint={appendId ? 'Enter 追加文字 · 不代替审批或问题回答' : recordingMode ? '仅点击按钮发送录音' : 'Shift+Enter 换行 · 对话保存在本机，切换模型保留记忆'}
             tools={selected && <NativeToolsButton key={contextKey} available={available} enabled={enabled}
               saving={busy} running={false} deepSeek={selected.protocol === 'deepseek-responses'}
               reasoning={reasoning || selected.model.reasoning || ''} onChange={tools => setNetwork({ key: selected.contextKey, tools })} />}
@@ -668,6 +698,7 @@ export default function ControlCenter(props: Props) {
             {speaking && <button type="button" className="stop-btn" aria-label="停止播报" onClick={voice.interrupt}><SoundOutlined /> 停止播报</button>}
             {recordingMode
               ? <Button type="primary" size="small" className="cc-send-audio" disabled={!target || busy || listening || (liveAudio && !live.duration)} onClick={() => void send(true)}>发送录音</Button>
+              : appendId ? <ComposerSendButton hint="追加到当前轮 (Enter)" label={appending ? '正在追加' : '追加到当前轮'} disabled={!draft.trim() || !canAppend || listening} onClick={() => void send()} />
               : <ComposerSendButton label="发送主控消息" disabled={(!draft.trim() && !files.length) || busy || listening} onClick={() => void send()} />}
           </MessageComposer>
         </section>
@@ -738,6 +769,7 @@ function ProviderInput({ progressId, target }: { progressId: string; target: Non
 function toMessages(turn: Exchange, progress?: ControlProgress): [MessageListItem, MessageListItem] {
   const user: MessageListItem = {
     id: `user-${turn.id}`, seq: turn.seq ?? 0, role: 'user', content: turn.question, attachments: turn.attachments ?? [],
+    scheduleSources: turn.scheduleSources,
     createdAt: turn.created, pending: false, stopped: false, continued: false, error: '', feedback: '',
     reasoning: '', tools: [], durationMs: 0, promptTokens: 0, completionTokens: 0,
   }

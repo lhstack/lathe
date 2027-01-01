@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/google/uuid"
+	"lathe/internal/events"
 	"slices"
 	"time"
 )
@@ -20,6 +21,7 @@ INSERT OR IGNORE INTO control_state(id) VALUES(1);
 CREATE TABLE IF NOT EXISTS control_turns (
  seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, epoch INTEGER NOT NULL,
  question TEXT NOT NULL, answer TEXT NOT NULL DEFAULT '', status TEXT NOT NULL,
+ schedule_sources TEXT NOT NULL DEFAULT '[]',
  created INTEGER NOT NULL, digest TEXT NOT NULL DEFAULT '', distilled INTEGER NOT NULL DEFAULT 0, hidden INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS control_recent ON control_turns(epoch,seq);
@@ -47,15 +49,16 @@ END;
 `
 
 type ControlRecord struct {
-	Seq         int64            `json:"seq"`
-	ID          string           `json:"id"`
-	Question    string           `json:"question"`
-	Answer      string           `json:"answer"`
-	Status      string           `json:"status"`
-	Created     int64            `json:"created"`
-	Digest      string           `json:"digest,omitempty"`
-	Receipts    []ControlReceipt `json:"receipts,omitempty"`
-	Attachments []Attachment     `json:"attachments,omitempty"`
+	ScheduleSources []events.ScheduleSource `json:"scheduleSources,omitempty"`
+	Seq             int64                   `json:"seq"`
+	ID              string                  `json:"id"`
+	Question        string                  `json:"question"`
+	Answer          string                  `json:"answer"`
+	Status          string                  `json:"status"`
+	Created         int64                   `json:"created"`
+	Digest          string                  `json:"digest,omitempty"`
+	Receipts        []ControlReceipt        `json:"receipts,omitempty"`
+	Attachments     []Attachment            `json:"attachments,omitempty"`
 }
 
 // ControlTool 与实时工具卡共用同一个展示结构。历史只接收脱敏副本。
@@ -197,7 +200,7 @@ func (s *Store) ControlMemorySource(ctx context.Context, id string) (string, err
 
 func (s *Store) ControlRecords(ctx context.Context, before int64, limit int, recall bool) ([]ControlRecord, error) {
 	rows, err := s.db.QueryContext(ctx, `WITH recent AS (
- SELECT seq,id,question,answer,status,created,digest FROM control_turns
+ SELECT seq,id,question,answer,status,created,digest,schedule_sources FROM control_turns
  WHERE epoch=(SELECT epoch FROM control_state WHERE id=1) AND (?=0 OR seq<?)
  AND (?=0 OR (status!='running' AND hidden=0))
  ORDER BY seq DESC LIMIT ?)
@@ -213,8 +216,8 @@ func (s *Store) ControlRecords(ctx context.Context, before int64, limit int, rec
 	for rows.Next() {
 		var t ControlRecord
 		var r ControlReceipt
-		var uploads, detail string
-		if err = rows.Scan(&t.Seq, &t.ID, &t.Question, &t.Answer, &t.Status, &t.Created, &t.Digest, &r.CallID, &r.Name, &r.Target, &r.Status, &r.Summary, &r.Created, &uploads, &detail); err != nil {
+		var uploads, detail, sources string
+		if err = rows.Scan(&t.Seq, &t.ID, &t.Question, &t.Answer, &t.Status, &t.Created, &t.Digest, &sources, &r.CallID, &r.Name, &r.Target, &r.Status, &r.Summary, &r.Created, &uploads, &detail); err != nil {
 			return nil, err
 		}
 		if len(out) == 0 || out[len(out)-1].Seq != t.Seq {
@@ -223,6 +226,9 @@ func (s *Store) ControlRecords(ctx context.Context, before int64, limit int, rec
 				return nil, fmt.Errorf("store: control turn %d: %w", t.Seq, err)
 			}
 			if !recall {
+				if err := json.Unmarshal([]byte(sources), &t.ScheduleSources); err != nil {
+					return nil, fmt.Errorf("store: control schedule sources: %w", err)
+				}
 				// 与对话共用原件预览。工作区副本位置只供服务端回放。
 				for j := range t.Attachments {
 					t.Attachments[j].WorkspacePath = ""

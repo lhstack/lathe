@@ -11,8 +11,6 @@ import (
 	"lathe/internal/events"
 )
 
-type controlSearchObserver func(events.SearchRecord)
-
 const controlNamespace = "lathe_control"
 
 // NewControlSearch opts one validated control request into native search.
@@ -25,15 +23,15 @@ func NewControlSearch(ctx context.Context, o Options, observe func(events.Search
 	if err != nil {
 		return nil, err
 	}
-	m.state.options.controlSearch = observe
+	m.state.options.ephemeralSearch = observe
 	return m, nil
 }
 
-func controlSearchArgs(args []string) []string {
+func ephemeralToolArgs(args []string, namespace, search string) []string {
 	for _, option := range []string{
-		`web_search="live"`, "features.shell_tool=false", "features.view_image=false",
+		`web_search="` + search + `"`, "features.shell_tool=false", "features.view_image=false",
 		// Do not promote the CLI's built-in "functions" along with Lathe's tools.
-		`features.code_mode={enabled=false,direct_only_tool_namespaces=["web","` + controlNamespace + `"],excluded_tool_namespaces=["functions"]}`,
+		`features.code_mode={enabled=false,direct_only_tool_namespaces=["web","` + namespace + `"],excluded_tool_namespaces=["functions"]}`,
 		"features.code_mode_only=false", "features.code_mode_only_strict_3p_tools=false",
 		"features.image_generation=false", "features.multi_agent=false", "features.multi_agent_v2=false",
 		"agents.enabled=false", "features.apps=false", "features.plugins=false", "features.memories=false",
@@ -77,7 +75,7 @@ func verifyControlSearchThread(r gjson.Result, dir, provider, model string) erro
 }
 
 func (c *codexItems) observeControlSearch(method string, params gjson.Result, thread, turnID string) error {
-	if c.t.controlSearch == nil {
+	if c.t.ephemeralSearch == nil {
 		return codexIsolation("临时线程未开启原生联网搜索，却收到 webSearch 事件")
 	}
 	if params.Get("threadId").Str != thread || params.Get("turnId").Str != turnID {
@@ -95,6 +93,6 @@ func (c *codexItems) observeControlSearch(method string, params gjson.Result, th
 	if completed {
 		c.finished[id] = true
 	}
-	c.t.controlSearch(codexSearch(id, item, codexItemStatus(item, completed)))
+	c.t.ephemeralSearch(codexSearch(id, item, codexItemStatus(item, completed)))
 	return nil
 }

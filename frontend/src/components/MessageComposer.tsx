@@ -80,10 +80,10 @@ export default function MessageComposer({
   </div>
 }
 
-export function ComposerSendButton({ label, disabled, onClick }: {
-  label?: string; disabled: boolean; onClick: () => void
+export function ComposerSendButton({ label, disabled, onClick, hint = '发送 (Enter)' }: {
+  label?: string; disabled: boolean; onClick: () => void; hint?: string
 }) {
-  return <Tooltip title="发送 (Enter)">
+  return <Tooltip title={hint}>
     <button type="button" className="send-btn" aria-label={label} disabled={disabled} onClick={onClick}>
       <ArrowUpOutlined />
     </button>

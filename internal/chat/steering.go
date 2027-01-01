@@ -8,6 +8,7 @@ import (
 
 	"github.com/cloudwego/eino/adk"
 	"github.com/cloudwego/eino/schema"
+
 	"github.com/google/uuid"
 
 	"lathe/internal/agent"
@@ -182,6 +183,9 @@ func (d *steeringDelivery) appendInputs(ctx context.Context, seq int64, batch []
 		if err != nil {
 			err = errors.Join(err, files.remove())
 			for _, msg := range batch {
+				if msg.scheduleID != "" {
+					s.rejectDelivery(msg.scheduleID, "保存追加消息失败："+err.Error())
+				}
 				s.emitter.Emit(events.NameAgentError, events.Error{SessionID: d.id, LocalID: msg.LocalID, Message: "追加引导失败：" + err.Error()})
 			}
 		}
@@ -192,7 +196,7 @@ func (d *steeringDelivery) appendInputs(ctx context.Context, seq int64, batch []
 		if err != nil {
 			return nil, err
 		}
-		row := store.Message{ID: uuid.NewString(), SessionID: d.id, Role: store.RoleSteer, Content: msg.Content, Attachments: saved, SteeringBefore: d.before}
+		row := store.Message{ID: uuid.NewString(), ScheduleDeliveryID: msg.scheduleID, SessionID: d.id, Role: store.RoleSteer, Content: msg.Content, Attachments: saved, SteeringBefore: d.before}
 		rows = append(rows, row)
 		input, err := s.toSchemaMessage(row)
 		if err != nil {
@@ -221,6 +225,7 @@ func (d *steeringDelivery) appendInputs(ctx context.Context, seq int64, batch []
 	}
 	for i, row := range stored {
 		receipt := events.User{SessionID: d.id, InTurnSeq: seq, Seq: row.Seq, MessageID: row.ID, LocalID: batch[i].LocalID, Content: row.Content}
+		receipt.ScheduleSources = row.ScheduleSources
 		receipt.CreatedAt = row.CreatedAt
 		receipt.SteeringBefore = row.SteeringBefore
 		if d.turn != nil && !d.codexMedia.native {

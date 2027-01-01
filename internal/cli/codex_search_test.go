@@ -11,7 +11,7 @@ import (
 
 func TestCodexSearchPairingAndSteps(t *testing.T) {
 	var records []events.SearchRecord
-	items := newCodexItems(&turn{controlSearch: func(r events.SearchRecord) { records = append(records, r) }})
+	items := newCodexItems(&turn{ephemeralSearch: func(r events.SearchRecord) { records = append(records, r) }})
 	query := gjson.Parse(`{"threadId":"th","turnId":"t","item":{"id":"one","type":"webSearch","action":{"type":"search","queries":["alpha","beta"]}}}`)
 	if err := items.observeControlSearch("item/started", query, "other", "t"); !errors.Is(err, errPair) {
 		t.Fatal("wrong thread accepted", err)

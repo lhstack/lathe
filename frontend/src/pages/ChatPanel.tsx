@@ -966,12 +966,13 @@ export default function ChatPanel({
         const existing = prev.find((item) => item.id === localId || item.id === payload.messageId)
         if (!draft && !existing) return prev
         const confirmed: ChatItem = existing
-          ? { ...existing, id: payload.messageId, seq: payload.seq, role, task, pending: false }
+          ? { ...existing, id: payload.messageId, seq: payload.seq, role, task, scheduleSources: payload.scheduleSources, pending: false }
           : {
               id: payload.messageId,
               seq: payload.seq,
               role,
               task,
+              scheduleSources: payload.scheduleSources,
               content: draft!.content,
               reasoning: '',
               tools: [],
@@ -2354,6 +2355,7 @@ function receiveSteering(items: ChatItem[], payload: UserPayload, createdAt: num
   } : reply
   const input: SteeringInput = {
     id: payload.messageId, seq: payload.seq, createdAt, content: payload.content ?? '',
+    scheduleSources: payload.scheduleSources,
     attachments: payload.attachments ?? [], before: payload.steeringBefore ?? replyBoundary(completed),
   }
   return items.map(it => {
@@ -2413,6 +2415,7 @@ function groupHistory(history: Message[], activeUserSeq = 0): ChatItem[] {
       const owner = items[inputIndex]
       owner.steering ??= []
       owner.steering.push({ id: msg.id, seq: msg.seq, content: msg.content, createdAt: msg.createdAt,
+        scheduleSources: msg.scheduleSources,
         attachments: msg.attachments ?? [], before: msg.steeringBefore ?? replyBoundary(items[bubbleIndex]) })
       continue
     }
@@ -2433,6 +2436,7 @@ function groupHistory(history: Message[], activeUserSeq = 0): ChatItem[] {
         searches: msg.searches,
         role: msg.role,
         task: msg.task,
+        scheduleSources: msg.scheduleSources,
         content: msg.content,
         reasoning: '',
         tools: (msg.nativeItems ?? []).map(tool => historyTool(toolCallView(tool), msg.seq === activeUserSeq)),

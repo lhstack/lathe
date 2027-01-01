@@ -115,6 +115,13 @@ export default function CommandPalette({
         run: () => onSelectView('tasks'),
       },
       {
+        key: 'view-schedules',
+        label: '定时任务',
+        hint: '自动运行 LLM 或脚本，查看执行日志和投递回执',
+        icon: <CheckSquareOutlined />,
+        run: () => onSelectView('schedules'),
+      },
+      {
         key: 'view-usage',
         label: '用量',
         hint: '跨会话 token 统计',

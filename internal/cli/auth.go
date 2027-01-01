@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"lathe/internal/config"
+	"lathe/internal/events"
 )
 
 // Options is private to the backend. Never serialize resolved credentials to RPC or diagnostics.
@@ -29,8 +30,9 @@ type Options struct {
 	localProvider string
 	// Private to the current turn, shared by native reconnect attempts.
 	modelCatalog string
-	// Set only after provider resolution and the login probe, for a single control turn.
-	controlSearch controlSearchObserver
+	// Set only after provider resolution and login checks, never on a login probe.
+	scheduled       bool
+	ephemeralSearch func(events.SearchRecord)
 }
 
 var (

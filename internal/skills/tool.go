@@ -22,11 +22,20 @@ const ToolName = "read_skill"
 // 工具按 PolicyRead 注册：读技能只是读取本应用的只读文本，
 // 不触碰工作区，也不应该触发审批。
 func Tool(items []Skill) agent.Tool {
+	return readTool(items, true)
+}
+
+// BodyTool restricts unattended tasks to the selected SKILL.md bodies.
+func BodyTool(items []Skill) agent.Tool {
+	return readTool(items, false)
+}
+
+func readTool(items []Skill, resources bool) agent.Tool {
 	// 拷贝一份：工具可能在另一 goroutine 里执行，避免调用方随后改切片。
 	available := make([]Skill, len(items))
 	copy(available, items)
 
-	return agent.Tool{
+	t := agent.Tool{
 		Name: ToolName,
 		Description: "按技能名读取完整步骤或包内文本资源。名称来自可用技能清单或 skill_list。" +
 			"只在确实需要该技能的具体做法时才调用。",
@@ -58,6 +67,9 @@ func Tool(items []Skill) agent.Tool {
 				return "", fmt.Errorf("没有可用的技能「%s」", name)
 			}
 			if path := strings.TrimSpace(in.Path); path != "" && path != FileName {
+				if !resources {
+					return "", errors.New("定时任务只能读取所选技能的正文")
+				}
 				entry, err := filepath.Abs(skill.Path)
 				if err != nil {
 					return "", fmt.Errorf("定位技能目录失败：%w", err)
@@ -82,6 +94,11 @@ func Tool(items []Skill) agent.Tool {
 			return skill.Body, nil
 		},
 	}
+	if !resources {
+		t.Description = "按名称读取本任务已选择的技能正文。"
+		t.Params = mustSchema(`{"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false}`)
+	}
+	return t
 }
 
 // mustSchema 解析内置工具的参数 schema。

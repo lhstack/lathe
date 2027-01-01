@@ -1,7 +1,7 @@
 // 工具调用与消息的数据形状：与 internal/events 一一对应。
 //
 // 这里只做类型与纯函数，不依赖 React，方便在组件之间共享。
-import type { CommandCard, PersistentReasoning, SearchRecord, SteeringBoundary, SubagentRun, TaskNotice, ToolPayload } from '../api/events'
+import type { CommandCard, PersistentReasoning, ScheduleSource, SearchRecord, SteeringBoundary, SubagentRun, TaskNotice, ToolPayload } from '../api/events'
 
 /** 工具调用状态，与后端 events.ToolStatus* 一致。 */
 export type ToolStatus = 'running' | 'ok' | 'denied' | 'error' | 'interrupted' | 'cancelled'
@@ -129,6 +129,7 @@ export const TOOL_FAILURE_RESULT = '工具执行失败：'
 
 /** 引导是轮内分隔点。只记各序列的结束位置，工具和搜索的状态始终读同一份快照。 */
 export interface SteeringInput {
+  scheduleSources?: ScheduleSource[]
   id: string
   seq: number
   createdAt: number
@@ -139,6 +140,7 @@ export interface SteeringInput {
 
 /** 消息在界面上的统一形态。 */
 export interface ChatItem {
+  scheduleSources?: ScheduleSource[]
   id: string
   /** 持久化消息的序号，0 表示尚未落库（流式占位）。 */
   seq: number
@@ -335,6 +337,7 @@ export type ViewKey =
   | 'mcp'
   | 'skills'
   | 'tasks'
+  | 'schedules'
   | 'usage'
   | 'terminal'
   | 'files'
@@ -350,6 +353,7 @@ export const VIEW_LABELS: Record<ViewKey, string> = {
   mcp: 'MCP（全局）',
   skills: '技能（全局）',
   tasks: '任务与审批',
+  schedules: '定时任务',
   usage: '用量',
   terminal: '终端',
   files: '文件',

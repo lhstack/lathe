@@ -736,8 +736,13 @@ function TaskMessage({ task, run, item, output, index, onDelete, sessionId, onOp
   )
 }
 
-function UserContent({ item, sessionId = '' }: { sessionId?: string; item: Pick<ChatItem, 'attachments' | 'content'> }) {
+function UserContent({ item, sessionId = '' }: { sessionId?: string; item: Pick<ChatItem, 'attachments' | 'content' | 'scheduleSources'> }) {
   return <>
+    {item.scheduleSources?.map(src => <Tooltip key={src.deliveryId} trigger="click" title={<>
+      任务 ID：{src.taskId}<br />执行 ID：{src.runId}<br />投递 ID：{src.deliveryId}
+    </>}>
+      <button type="button" className="msg-schedule-source" aria-label={`查看定时任务来源：${src.name}`}>定时任务 · {src.name}</button>
+    </Tooltip>)}
     <MessageAttachments sessionId={sessionId} items={item.attachments} />
     {item.content ? <div className="msg-user-bubble"><MathText text={item.content} /></div> : null}
   </>

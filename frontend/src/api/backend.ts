@@ -5,7 +5,8 @@ import { isWeb, webApp } from './web'
 // 字段名与 Go 侧 json tag 一一对应。
 
 import type { ToolCallView } from '../types/chat'
-import type { SteeringBoundary, ToolPayload } from './events'
+import type { ScheduledTask, ScheduleOption, SchedulePageData, ScheduleRun, ScheduleRunSummary, ScheduleSummary, ScheduleTrigger } from '../types/schedule'
+import type { ScheduleSource, SteeringBoundary, ToolPayload } from './events'
 import type { ApprovalPayload, AskPayload, CompactingPayload, PersistentReasoning, QueuedItem, RetryPayload, SearchPayload, SearchRecord, SteeringTarget, SubagentPayload, SubagentRun, TaskNotice } from './events'
 
 export interface FileSystemEntry {
@@ -501,6 +502,7 @@ export interface ControlMemory {
   topic: string; content: string; pinned: boolean; source: number; updated: number
 }
 export interface ControlRecord {
+  scheduleSources?: ScheduleSource[]
   seq: number; id: string; question: string; answer: string; status: string; created: number
   attachments?: MessageAttachment[]
   receipts?: { name: string; target: string; status: string; summary: string; callId: string; tool?: ToolCallView }[]
@@ -530,6 +532,8 @@ export interface ControlProgress {
   limited?: boolean
 }
 export interface ControlReply {
+  scheduleSources?: ScheduleSource[]
+  question?: string
   receipts?: ControlRecord['receipts']
   warnings?: string[]
   progress?: ControlProgress
@@ -545,6 +549,8 @@ export interface ControlReply {
 export interface ControlTask { sessionId: string; kind: 'command' | 'subagent'; id: string; startedAt: number }
 export interface ControlApproval { sessionId: string; requestId: string; toolName: string }
 export interface ControlSnapshot {
+  personalId?: string
+  personalRevision?: number
   tasks: ControlTask[]
   approvals: ControlApproval[]
   asks: { sessionId: string; requestId: string }[]
@@ -619,6 +625,7 @@ export interface MessageToolCall {  id: string
 
 export interface Message extends ResponseCounters {
   steeringBefore?: SteeringBoundary
+  scheduleSources?: ScheduleSource[]
   /** 原生工具的展示快照；不是待执行的模型调用。 */
   nativeItems?: ToolPayload[]
   cacheDiagnostic?: CacheDiagnostic
@@ -1062,6 +1069,21 @@ declare global {
           ControlMemories(): Promise<ControlMemory[]>
           ChangeControlMemory(item: ControlMemory, forget: boolean): Promise<ControlMemory>
           ControlChat(request: ControlRequest): Promise<ControlReply>
+          AppendControl(id: string, text: string): Promise<void>
+          ListSchedules(keyword: string, kind: string, page: number, size: number): Promise<SchedulePageData<ScheduleSummary>>
+          GetSchedule(id: string): Promise<ScheduledTask>
+          SaveSchedule(task: ScheduledTask): Promise<ScheduledTask>
+          EnableSchedule(id: string, revision: number, enabled: boolean): Promise<ScheduledTask>
+          DeleteSchedule(id: string, revision: number): Promise<void>
+          SchedulePreview(rule: ScheduleTrigger): Promise<number[]>
+          ScheduleInterpreters(): Promise<(ScheduleOption & { path: string })[]>
+          ScheduleToolOptions(dir: string, providerId: string, modelId: string, kind: 'mcp' | 'skill'): Promise<ScheduleOption[]>
+          RunSchedule(id: string): Promise<string>
+          TestSchedule(task: ScheduledTask): Promise<string>
+          StopSchedule(id: string): Promise<void>
+          ListScheduleRuns(taskId: string, page: number, size: number): Promise<SchedulePageData<ScheduleRunSummary>>
+          GetScheduleRun(id: string): Promise<ScheduleRun>
+          RedeliverSchedule(runId: string, id: string): Promise<void>
           StopControlReasoning(runId: string): Promise<void>
           EnableControlBash(modelId: string): Promise<ControlBashGrant>
           DisableControlBash(grant: string): Promise<void>
@@ -1485,6 +1507,21 @@ export const backend = {
   controlMemories: () => app().ControlMemories(),
   changeControlMemory: (item: ControlMemory, forget: boolean) => app().ChangeControlMemory(item, forget),
   controlChat: (request: ControlRequest) => app().ControlChat(request),
+  appendControl: (id: string, text: string) => app().AppendControl(id, text),
+  listSchedules: (keyword: string, kind: string, page: number, size: number) => app().ListSchedules(keyword, kind, page, size),
+  getSchedule: (id: string) => app().GetSchedule(id),
+  saveSchedule: (task: ScheduledTask) => app().SaveSchedule(task),
+  enableSchedule: (id: string, revision: number, enabled: boolean) => app().EnableSchedule(id, revision, enabled),
+  deleteSchedule: (id: string, revision: number) => app().DeleteSchedule(id, revision),
+  schedulePreview: (rule: ScheduleTrigger) => app().SchedulePreview(rule),
+  scheduleInterpreters: async () => (await app().ScheduleInterpreters()) ?? [],
+  scheduleToolOptions: async (dir: string, providerId: string, modelId: string, kind: 'mcp' | 'skill') => (await app().ScheduleToolOptions(dir, providerId, modelId, kind)) ?? [],
+  runSchedule: (id: string) => app().RunSchedule(id),
+  testSchedule: (task: ScheduledTask) => app().TestSchedule(task),
+  stopSchedule: (id: string) => app().StopSchedule(id),
+  listScheduleRuns: (taskId: string, page: number, size: number) => app().ListScheduleRuns(taskId, page, size),
+  getScheduleRun: (id: string) => app().GetScheduleRun(id),
+  redeliverSchedule: (runId: string, id: string) => app().RedeliverSchedule(runId, id),
   stopControlReasoning: (runId: string) => app().StopControlReasoning(runId),
   enableControlBash: (modelId: string) => app().EnableControlBash(modelId),
   disableControlBash: (grant: string) => app().DisableControlBash(grant),

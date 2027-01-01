@@ -7,25 +7,26 @@ import "lathe/internal/config"
 
 // 事件名，与前端订阅保持一一对应。
 const (
-	NameControlBackground   = "control:background"
-	NameControlWindowHidden = "control:window-hidden"
-	NameCLIChecked          = "cli:checked"
-	NameAgentDelta          = "agent:delta"
-	NameAgentUser           = "agent:user"
-	NameAgentCommand        = "agent:command"
-	NameAgentTask           = "agent:task"
-	NameAgentSubagent       = "agent:subagent"
-	NameSubagentDebug       = "subagent:debug"
-	NameAgentTool           = "agent:tool"
-	NameAgentSearch         = "agent:search"
-	NameAgentDone           = "agent:done"
-	NameAgentError          = "agent:error"
-	NameGenerationWarning   = "generation:warning"
-	NameAgentSummarize      = "agent:summarize"
-	NameAgentApproval       = "agent:approval"
-	NameAgentApprovalClosed = "agent:approval-closed"
-	NameAgentUsage          = "agent:usage"
-	NameAgentTodos          = "agent:todos"
+	NameControlBackground     = "control:background"
+	NameControlWindowHidden   = "control:window-hidden"
+	NameControlHistoryChanged = "control:history-changed"
+	NameCLIChecked            = "cli:checked"
+	NameAgentDelta            = "agent:delta"
+	NameAgentUser             = "agent:user"
+	NameAgentCommand          = "agent:command"
+	NameAgentTask             = "agent:task"
+	NameAgentSubagent         = "agent:subagent"
+	NameSubagentDebug         = "subagent:debug"
+	NameAgentTool             = "agent:tool"
+	NameAgentSearch           = "agent:search"
+	NameAgentDone             = "agent:done"
+	NameAgentError            = "agent:error"
+	NameGenerationWarning     = "generation:warning"
+	NameAgentSummarize        = "agent:summarize"
+	NameAgentApproval         = "agent:approval"
+	NameAgentApprovalClosed   = "agent:approval-closed"
+	NameAgentUsage            = "agent:usage"
+	NameAgentTodos            = "agent:todos"
 	// NameAgentAsk 是一次带选项的提问，等待用户选择后才继续。
 	NameAgentAsk = "agent:ask"
 	// NameAgentCompacting 表示压缩已开始（自动或手动），供界面展示进度。
@@ -148,6 +149,7 @@ type AssistantSegment struct {
 // 前端发出消息时只能先放一个本地占位项（无真实 id/seq），
 // 没有这个回执就无法写库操作（评价、删除、分支）并为「还没落库」误拒。
 type User struct {
+	ScheduleSources []ScheduleSource `json:"scheduleSources,omitempty"`
 	// 非零时是当前轮内的真实用户引导，不是下一轮轮首。
 	InTurnSeq      int64             `json:"inTurnSeq,omitempty"`
 	Preceding      *AssistantSegment `json:"preceding,omitempty"`
@@ -539,4 +541,12 @@ type TodoItem struct {
 type Todos struct {
 	SessionID string     `json:"sessionId"`
 	Items     []TodoItem `json:"items"`
+}
+
+// ScheduleSource 标识一次后台投递，不能从用户输入的文本推断。
+type ScheduleSource struct {
+	TaskID     string `json:"taskId"`
+	Name       string `json:"name"`
+	RunID      string `json:"runId"`
+	DeliveryID string `json:"deliveryId"`
 }

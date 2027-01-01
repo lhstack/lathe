@@ -10,6 +10,7 @@ import {
   CaretRightOutlined,
   CheckOutlined,
   CheckSquareOutlined,
+  ClockCircleOutlined,
   CloseOutlined,
   DatabaseOutlined,
   FileTextOutlined,
@@ -38,6 +39,7 @@ import TasksPanel from './pages/TasksPanel'
 import ProvidersPage from './pages/ProvidersPage'
 import ModelCatalogPage from './pages/ModelCatalogPage'
 import PromptsPage from './pages/PromptsPage'
+import SchedulePage from './pages/SchedulePage'
 import MCPServersPage from './pages/MCPServersPage'
 import SkillsPage from './pages/SkillsPage'
 import MCPServersPanel from './pages/MCPServersPanel'
@@ -73,6 +75,7 @@ const NAV_ITEMS: { key: ViewKey; icon: React.ReactNode }[] = [
   { key: 'mcp', icon: <ToolOutlined /> },
   { key: 'skills', icon: <ReadOutlined /> },
   { key: 'tasks', icon: <CheckSquareOutlined /> },
+  { key: 'schedules', icon: <ClockCircleOutlined /> },
   { key: 'usage', icon: <BarChartOutlined /> },
   { key: 'terminal', icon: <CodeOutlined /> },
   { key: 'files', icon: <FolderOpenOutlined /> },
@@ -1177,6 +1180,8 @@ function AppShell() {
         />
       ) : view === 'model-catalog' ? (
         <ModelCatalogPage onChanged={refreshProviders} />
+      ) : view === 'schedules' ? (
+        <SchedulePage providers={providers} sessions={sessions} />
       ) : view === 'prompts' ? (
         <PromptsPage onChanged={handleSessionChanged} />
       ) : view === 'mcp' ? (

@@ -1,6 +1,6 @@
 import { createElement, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { App, Button, notification } from 'antd'
-import { EVENT_APPROVAL, EVENT_APPROVAL_CLOSED, EVENT_ASK, EVENT_COMMAND, EVENT_DONE, EVENT_QUEUED, EVENT_SUBAGENT, EVENT_TOOL, onEvent,
+import { EVENT_APPROVAL, EVENT_APPROVAL_CLOSED, EVENT_ASK, EVENT_COMMAND, EVENT_CONTROL_HISTORY_CHANGED, EVENT_DONE, EVENT_QUEUED, EVENT_SUBAGENT, EVENT_TOOL, onEvent,
   type DonePayload, type SubagentPayload, type ToolPayload } from '../api/events'
 import { backend, type BackgroundTaskView, type ControlSnapshot, type ControlTask, type Session } from '../api/backend'
 import { actionError } from '../lib/errors'
@@ -182,6 +182,7 @@ export function useMonitor(active: boolean, sessions: Session[], review: (item: 
       onEvent<DonePayload>(EVENT_DONE, done),
       onEvent<BackgroundTaskView>(EVENT_COMMAND, p => task('command', p)),
       onEvent<SubagentPayload>(EVENT_SUBAGENT, p => task('subagent', p)),
+      onEvent(EVENT_CONTROL_HISTORY_CHANGED, invalidate),
       onEvent(EVENT_QUEUED, invalidate),
       onEvent(EVENT_ASK, invalidate),
       onEvent(EVENT_APPROVAL, invalidate),

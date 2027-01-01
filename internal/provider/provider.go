@@ -203,12 +203,15 @@ func newProtocolModel(ctx context.Context, creds Credentials) (model.ToolCalling
 		if creds.SingleUpload {
 			return nil, errors.New("CLI 无法保证附件仅上传一次，请移除附件或切换到 HTTP 模型")
 		}
-		searchTurn := creds.Protocol == config.ProtocolCodexCLI && (creds.PromptPurpose == "chat" || creds.PromptPurpose == "control")
+		searchTurn := creds.Protocol == config.ProtocolCodexCLI && (creds.PromptPurpose == "chat" || creds.PromptPurpose == "control" || creds.PromptPurpose == "schedule")
 		if creds.ReadURL || creds.OutputSchema != nil || (creds.WebSearch && !searchTurn) {
-			return nil, errors.New("CLI 仅在 Codex 主会话和主控中支持原生搜索，不支持独立读取链接或结构化输出")
+			return nil, errors.New("CLI 仅在 Codex 主会话、主控和定时任务中支持原生搜索，不支持独立读取链接或结构化输出")
 		}
 		if err := cli.ValidateModel(creds.ModelName, creds.MaxOutputTokens); err != nil {
 			return nil, err
+		}
+		if creds.PromptPurpose == "schedule" {
+			return cli.NewScheduled(ctx, creds.CLIOptions(), creds.WebSearch, newWebSources(ctx).observe)
 		}
 		if creds.WebSearch && creds.PromptPurpose == "control" {
 			return cli.NewControlSearch(ctx, creds.CLIOptions(), newWebSources(ctx).observe)

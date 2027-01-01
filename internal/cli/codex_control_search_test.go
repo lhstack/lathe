@@ -40,7 +40,7 @@ func TestCodexControlSearchPolicy(t *testing.T) {
 		response[k] = before
 	}
 	off := strings.Join(codexArgs(Options{}), " ")
-	on := strings.Join(codexArgs(Options{controlSearch: func(events.SearchRecord) {}}), " ")
+	on := strings.Join(codexArgs(Options{ephemeralSearch: func(events.SearchRecord) {}}), " ")
 	if !strings.Contains(off, `web_search="disabled"`) || strings.Contains(off, `web_search="live"`) || strings.Contains(on, `web_search="disabled"`) {
 		t.Fatal("wrong search mode")
 	}
@@ -58,7 +58,7 @@ func TestCodexControlSearchEvents(t *testing.T) {
 	if err := c.observeControlSearch("item/started", start, "tmp", "one"); !errors.Is(err, errIsolation) {
 		t.Fatal("accepted an unrequested search", err)
 	}
-	c.t.controlSearch = func(r events.SearchRecord) { records = append(records, r) }
+	c.t.ephemeralSearch = func(r events.SearchRecord) { records = append(records, r) }
 	if c.t.codexToolName(gjson.Parse(`{"tool":"read"}`)) != "" || c.t.codexToolName(gjson.Parse(`{"tool":"read","namespace":"lathe_control"}`)) != "read" {
 		t.Fatal("wrong control tool namespace")
 	}

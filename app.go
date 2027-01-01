@@ -22,6 +22,7 @@ import (
 	"lathe/internal/mcps"
 	"lathe/internal/mockmodel"
 	"lathe/internal/provider"
+	"lathe/internal/scheduler"
 	"lathe/internal/shell"
 	"lathe/internal/skills"
 	"lathe/internal/store"
@@ -35,6 +36,7 @@ type App struct {
 	cfg               *config.Config
 	store             *store.Store
 	service           *chat.Service
+	schedules         *scheduler.Engine
 	webEvents         chat.Emitter
 	downloads         fileops.DownloadSaver
 	closeWebDownloads func()
@@ -137,10 +139,16 @@ func (a *App) SetNativeAppearance(mode string) error {
 func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx
 	a.startClients(ctx)
+	if a.service != nil && a.store != nil {
+		a.schedules = scheduler.Start(ctx, a.store, a.service)
+	}
 }
 
 // shutdown 关闭数据库与日志。
 func (a *App) shutdown(_ context.Context) {
+	if a.schedules != nil {
+		a.schedules.Close()
+	}
 	a.clients.close()
 	a.media.close()
 	if a.closeWebDownloads != nil {

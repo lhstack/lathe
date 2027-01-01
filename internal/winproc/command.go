@@ -28,6 +28,7 @@ type Command struct {
 	finished chan struct{}
 	reader   *os.File
 	copied   chan error
+	stderr   *Command // Only the pipe fields are used for separate stderr capture.
 }
 
 // Exit 由唯一调用 Wait 的协程发布；等待超时后不能并发访问 cmd.ProcessState。
@@ -40,22 +41,51 @@ func StartCommand(cmd *exec.Cmd, output io.Writer) (*Command, error) {
 	return startCommand(cmd, output, AttachTree)
 }
 
+// StartCommandStreams keeps stderr distinct for callers that need the exit code
+// and both output streams. The original merged-output API keeps its ordering.
+func StartCommandStreams(cmd *exec.Cmd, stdout, stderr io.Writer) (*Command, error) {
+	return startStreams(cmd, stdout, stderr, AttachTree)
+}
+
 func startCommand(cmd *exec.Cmd, output io.Writer, attach func(*exec.Cmd) (*Tree, error)) (*Command, error) {
+	return startStreams(cmd, output, nil, attach)
+}
+
+func startStreams(cmd *exec.Cmd, output, stderr io.Writer, attach func(*exec.Cmd) (*Tree, error)) (*Command, error) {
 	read, write, err := os.Pipe()
 	if err != nil {
 		return nil, fmt.Errorf("创建命令输出管道失败：%w", err)
 	}
 	cmd.Stdout, cmd.Stderr = write, write
+	var errRead, errWrite *os.File
+	if stderr != nil {
+		errRead, errWrite, err = os.Pipe()
+		if err != nil {
+			_ = read.Close()
+			_ = write.Close()
+			return nil, fmt.Errorf("创建错误输出管道失败：%w", err)
+		}
+		cmd.Stderr = errWrite
+	}
 	Hide(cmd)
 	SetProcessGroup(cmd)
 	if err := cmd.Start(); err != nil {
 		_ = read.Close()
 		_ = write.Close()
+		if errRead != nil {
+			_ = errRead.Close()
+			_ = errWrite.Close()
+		}
 		return nil, fmt.Errorf("启动命令失败：%w", err)
 	}
 	tree, bindErr := attach(cmd)
 	_ = write.Close()
 	p := &Command{process: cmd.Process, tree: tree, exited: make(chan Exit, 1), finished: make(chan struct{}), reader: read, copied: make(chan error, 1)}
+	if errRead != nil {
+		_ = errWrite.Close()
+		p.stderr = &Command{reader: errRead, copied: make(chan error, 1)}
+		go func() { _, err := io.Copy(stderr, errRead); p.stderr.copied <- err }()
+	}
 	go func() {
 		_, err := io.Copy(output, read)
 		p.copied <- err
@@ -128,7 +158,11 @@ func (p *Command) WaitKilled() Exit {
 }
 
 func (p *Command) Close() error {
-	return errors.Join(p.tree.Close(), p.drainOutput())
+	err := errors.Join(p.tree.Close(), p.drainOutput())
+	if p.stderr != nil {
+		err = errors.Join(err, p.stderr.drainOutput())
+	}
+	return err
 }
 
 func (p *Command) drainOutput() error {

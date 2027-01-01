@@ -67,13 +67,15 @@ type Emitter interface {
 
 // Service 是对话用例的入口。
 type Service struct {
-	controlCatalog ControlCatalog
-	timeline       *controlTimeline
-	personalMu     sync.Mutex
-	personalDone   chan struct{}
-	memoryJobs     sync.WaitGroup
-	personalProcs  *process.Manager
-	held           map[string]bool
+	controlCatalog   ControlCatalog
+	timeline         *controlTimeline
+	personalMu       sync.Mutex
+	personalDone     chan struct{}
+	personalRevision uint64
+	personalActive   *personalTurn // 注册、封口与追加均由 mu 保护。
+	memoryJobs       sync.WaitGroup
+	personalProcs    *process.Manager
+	held             map[string]bool
 
 	controlBash      *controlBashWindow          // 仅桌面窗口授权，受 mu 保护，不属于项目会话。
 	controlClocks    map[string]*controlClock    // 主控持久化推理按本轮随机标识隔离，受 mu 保护。
@@ -208,6 +210,9 @@ func (s *Service) Close() {
 	s.mu.Lock()
 	var runs []<-chan struct{}
 	if s.personalDone != nil {
+		if s.personalActive != nil {
+			s.personalActive.cancel()
+		}
 		runs = append(runs, s.personalDone)
 	}
 	for _, clock := range s.controlClocks {
@@ -233,8 +238,13 @@ func (s *Service) Close() {
 	for _, done := range s.debugDone {
 		runs = append(runs, done)
 	}
+	var undelivered []QueuedMessage
+	for id := range s.queue {
+		undelivered = append(undelivered, s.detachScheduledLocked(id)...)
+	}
 	clear(s.queue)
 	s.mu.Unlock()
+	s.rejectScheduled(undelivered, "应用退出，未追加到当前轮")
 	// 所有写入任务都在锁内检查 closed 后登记；退出后不会再增加。
 	s.memoryJobs.Wait()
 	if s.subagents != nil {
@@ -1243,6 +1253,9 @@ func (s *Service) sendTracked(ctx context.Context, sessionID, content, reasoning
 		Steer:     steer,
 		CreatedAt: time.Now(),
 	}
+	if receipt != nil {
+		message.scheduleID = receipt.scheduleID
+	}
 
 	// 引导沿用正在执行的模型，不检查下一轮的默认档位或工具授权。
 	// 可能独立开一轮时，先按实际生效的配置校验，失败不能入队。
@@ -1279,6 +1292,7 @@ func (s *Service) sendTracked(ctx context.Context, sessionID, content, reasoning
 
 // QueuedMessage 是一条已通过校验、等待执行的消息。
 type QueuedMessage struct {
+	scheduleID  string           // 不认领草稿，未消费时不能交给下一执行轮。
 	delivery    *controlDelivery // 仅同步提交时回填；不得交给后续执行轮。
 	continueSeq int64
 	// Codex 已尝试接收的通知：除非明确拒收，后续交接只能补记到原轮，不能重新发送。
@@ -1300,6 +1314,11 @@ type QueuedMessage struct {
 	Steer bool
 	// CreatedAt 记录原始入队时间；实际顺序以队列切片为准。
 	CreatedAt time.Time
+}
+
+// 自动追加和后台通知不属于用户可见、可重排的等待项。
+func (m QueuedMessage) userQueueItem() bool {
+	return m.task == nil && m.scheduleID == ""
 }
 
 // enqueueOrClaim 在同一个临界区决定入队或登记新回合。入队时返回 nil。
@@ -1347,7 +1366,7 @@ func (s *Service) enqueueOrClaim(ctx context.Context, sessionID string, message 
 		}
 		message.Options.SteerRunID = 0
 	}
-	if !busy && len(s.queue[sessionID]) == 0 {
+	if !busy && (len(s.queue[sessionID]) == 0 || message.scheduleID != "") {
 		runCtx := s.claimRunLocked(ctx, sessionID, &message.Options, nil)
 		if receipt != nil {
 			receipt.Delivery = "started"
@@ -1525,27 +1544,32 @@ func (s *Service) persistAndStart(ctx, runCtx context.Context, session store.Ses
 		return err
 	}
 	stored, err := s.store.AppendAfterTurn(ctx, store.Message{
-		ID:          uuid.NewString(),
-		SessionID:   sessionID,
-		Role:        string(schema.User),
-		Content:     message.Content,
-		Attachments: saved,
+		ID:                 uuid.NewString(),
+		ScheduleDeliveryID: message.scheduleID,
+		SessionID:          sessionID,
+		Role:               string(schema.User),
+		Content:            message.Content,
+		Attachments:        saved,
 	}, message.continueSeq)
 	if err != nil {
 		return err
 	}
 	persisted = true
+	if message.delivery != nil {
+		message.delivery.persisted = true
+	}
 	// 回传落库后的真实 id/seq：前端发出时只有本地占位项，
 	// 没有这个回执就无法把气泡对齐到数据库里的那条消息。
 	// LocalID 原样回传前端占位 id：引导插队会改变落库顺序，
 	// 只靠到达顺序配对会把真实 id 配给错的用户气泡。
 	receipt := events.User{
-		ContinuedSeq: message.continueSeq,
-		Content:      stored.Content,
-		SessionID:    sessionID,
-		MessageID:    stored.ID,
-		Seq:          stored.Seq,
-		LocalID:      message.LocalID,
+		ContinuedSeq:    message.continueSeq,
+		Content:         stored.Content,
+		ScheduleSources: stored.ScheduleSources,
+		SessionID:       sessionID,
+		MessageID:       stored.ID,
+		Seq:             stored.Seq,
+		LocalID:         message.LocalID,
 	}
 	for _, file := range stored.Attachments {
 		receipt.Attachments = append(receipt.Attachments, events.UserAttachment(file))
@@ -1641,6 +1665,7 @@ func (s *Service) finishRun(sessionID string, base context.Context) {
 		// 不能让它抢占刚取出的队头，也不能让引导取消到别的回合。
 		s.mu.Lock()
 		previous := s.sessions[sessionID]
+		rejected := s.detachScheduledLocked(sessionID)
 		if s.timeline != nil {
 			s.timeline.heads.Delete(sessionID)
 		}
@@ -1666,6 +1691,7 @@ func (s *Service) finishRun(sessionID string, base context.Context) {
 			s.sessions[sessionID].continueSeq = next.continueSeq
 		}
 		s.mu.Unlock()
+		s.rejectScheduled(rejected, "当前轮已结束，未能追加")
 		if previous != nil {
 			previous.cancel()
 			if previous.done != nil {
@@ -1775,8 +1801,8 @@ func (s *Service) MoveQueued(ctx context.Context, sessionID, localID string, dir
 			continue
 		}
 		to := i + direction
-		// 通知显示在消息流而不是队列编辑器里，移动时只交换相邻的用户项。
-		for to >= 0 && to < len(queue) && queue[to].task != nil {
+		// 按队列编辑器中相邻的用户项交换，保持不可见输入的位置。
+		for to >= 0 && to < len(queue) && !queue[to].userQueueItem() {
 			to += direction
 		}
 		if to < 0 || to >= len(queue) {
@@ -1964,7 +1990,7 @@ func (s *Service) PendingMessages(sessionID string) int {
 	defer s.mu.Unlock()
 	count := 0
 	for _, message := range s.queue[sessionID] {
-		if message.task == nil {
+		if message.userQueueItem() {
 			count++
 		}
 	}
@@ -1987,6 +2013,9 @@ func (s *Service) queuedMessagesLocked(sessionID string) ([]events.QueuedItem, [
 	var tasks []events.TaskNotice
 	items := make([]events.QueuedItem, 0, len(s.queue[sessionID]))
 	for _, message := range s.queue[sessionID] {
+		if message.scheduleID != "" {
+			continue
+		}
 		if message.task != nil {
 			tasks = append(tasks, *message.task)
 			continue
@@ -2427,6 +2456,7 @@ func (s *Service) run(
 		s.repairDanglingToolCalls(finalizeCtx, sessionID)
 		// 停止、请求失败或迭代用尽：只保存用户已提交的引导，不唤醒另一轮。
 		if batch := s.takeSteering(sessionID, userSeq, true, true); len(batch) > 0 {
+			batch = s.rejectUnconsumed(batch, "当前轮被停止或异常结束，未追加")
 			if _, err := steering.appendInputs(finalizeCtx, userSeq, batch); err != nil {
 				runErr = errors.Join(runErr, err)
 			}
@@ -2631,11 +2661,17 @@ func (s *Service) run(
 			}
 		}
 		batch := s.takeSteering(sessionID, userSeq, true, false)
+		if steering.remaining == 0 || ctx.Err() != nil {
+			batch = s.rejectUnconsumed(batch, "当前轮已停止或轮数用尽，未追加")
+		}
 		if len(batch) == 0 {
 			return
 		}
 		// 无工具的自然回答没有下一次 BeforeModel，复用原 Agent、计时、费用与预算。
 		prior, loadErr := s.loadHistory(ctx, sessionID)
+		if loadErr != nil {
+			batch = s.rejectUnconsumed(batch, "当前轮读取历史失败，未追加")
+		}
 		inputs, writeErr := steering.appendInputs(ctx, userSeq, batch)
 		if runErr = errors.Join(loadErr, writeErr); runErr != nil || ctx.Err() != nil {
 			return

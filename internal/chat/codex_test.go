@@ -118,6 +118,10 @@ func serveCodexFixture() {
 	check(!strings.Contains(args, "codex-stdio-fixture") && filepath.IsAbs(os.Getenv("CODEX_HOME")), "credential isolation")
 	check(!strings.Contains(args, "features.prefer_search_mcp"), "unsupported CLI override")
 	live := strings.Contains(args, `web_search="live"`)
+	if strings.Contains(args, "lathe_schedule") {
+		serveScheduledCodex(read, reply, send, check, live)
+		return
+	}
 	check(strings.Contains(args, `supports_standalone_web_search=true`) == (live && provider == "lathe"), "wrong standalone search grant")
 	check(!live || strings.Contains(args, "sandbox_workspace_write.network_access=false"), "search changed shell network access")
 	init := read("initialize")
@@ -142,6 +146,10 @@ func serveCodexFixture() {
 			return
 		}
 		checkCodexInputCatalog(p.Get("model").Str, check)
+		if p.Get(`dynamicTools.#(name=="session_list")`).Exists() {
+			serveScheduledControl(start, read, reply, send, check)
+			return
+		}
 		check(p.Get("isolatedDynamicTools").Bool() && p.Get("ephemeral").Bool(), "unisolated subagent")
 		check(!p.Get(`dynamicTools.#(name=="read_video")`).Exists(), "debug registered video reader")
 		reply(start, frame{"thread": frame{"id": "debug"}, "modelProvider": provider, "model": p.Get("model").String(),

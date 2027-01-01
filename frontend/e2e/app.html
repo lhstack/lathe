@@ -48,6 +48,16 @@
         })
         Object.assign(session, { reasoning: 'high', enabledNativeTools: [] })
       }
+      if (new URLSearchParams(location.search).has('scheduleCatalog')) {
+        providers = Array.from({ length: 11 }, (_, i) => {
+          const id = `p${i}`
+          const name = i < 8 ? `HTTP ${i}` : ['test', 'O10', 'Keyruo'][i - 8]
+          return { ...providers[0], id, name, protocol: i < 8 ? 'openai-chat' : 'codex-cli',
+            models: Array.from({ length: i < 9 ? 2 : 1 }, (_, j) => ({ ...model, id: `${id}-${j}`, providerId: id,
+              label: `${name} 模型 ${j}`, name: `fixture-${i}-${j}`, supportedNativeTools: ['web_search'],
+              capabilities: j === 0 ? 'text,web_search' : 'text' })) }
+        })
+      }
       const sessions = [session]
       if (new URLSearchParams(location.search).has('switchSessions')) {
         sessions.push({ ...session, id: 'second-session', title: '另一段长对话', updatedAt: now - 60000 })

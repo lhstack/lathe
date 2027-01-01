@@ -30,6 +30,8 @@ SessionRunState PendingInteractions AttachmentPath ReadAttachment StopMessage St
 RenewPersistentReasoning StopPersistentReasoning
 SetMessageFeedback DeleteMessage BranchSession CompactSession ClearSessionMessages SetSessionCompactionModel SetSessionCompactionSync ResolveAsk
 ListPrompts ListPromptPreviews GetPrompt PromptOptions SavePrompt DeletePrompts ImportPrompts ExportPrompts SetSessionPrompt
+ListSchedules GetSchedule SaveSchedule EnableSchedule DeleteSchedule RunSchedule TestSchedule StopSchedule
+SchedulePreview ScheduleInterpreters ScheduleToolOptions ListScheduleRuns GetScheduleRun RedeliverSchedule AppendControl
 ListSubAgents SaveSubAgent DeleteSubAgent SessionSubAgents SetSessionSubAgents BackgroundTasks StopBackgroundTask StopSubagentTask
 StartSubagentDebug SubagentDebugRuns StopSubagentDebug DeleteSubagentDebugRuns
 StartTerminal WriteTerminal ResizeTerminal PollTerminal StopTerminal
@@ -52,6 +54,10 @@ const webAttachmentRequestBytes = 320 << 20
 
 func webRPCBodyLimit(method string) int64 {
 	switch method {
+	case "SaveSchedule", "TestSchedule":
+		return 12 << 20
+	case "AppendControl":
+		return 64 << 10
 	case "StopCodexTurn":
 		return 8 << 10
 	case "ControlChat":
@@ -131,6 +137,8 @@ func webRPC(app *App) http.HandlerFunc {
 			method = reflect.ValueOf(func(in chat.ControlRequest) (chat.ControlReply, error) {
 				return app.controlChat(r.Context(), in)
 			})
+		} else if name == "AppendControl" {
+			method = reflect.ValueOf(func(id, text string) error { return app.appendControl(r.Context(), id, text, false) })
 		} else if name == "PolishControlDraft" {
 			method = reflect.ValueOf(func(in chat.PolishRequest) ([]string, error) {
 				return app.polishControlDraft(r.Context(), in)

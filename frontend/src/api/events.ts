@@ -4,6 +4,7 @@ import type { MessageAttachment, NativeTool } from './backend'
 
 export const EVENT_CONTROL_BACKGROUND = 'control:background'
 export const EVENT_CONTROL_WINDOW_HIDDEN = 'control:window-hidden'
+export const EVENT_CONTROL_HISTORY_CHANGED = 'control:history-changed'
 export const EVENT_CLI_CHECKED = 'cli:checked'
 export const EVENT_DELTA = 'agent:delta'
 export const EVENT_USER = 'agent:user'
@@ -82,7 +83,10 @@ export interface SteeringBoundary {
   searches: number
 }
 
+export interface ScheduleSource { taskId: string; name: string; runId: string; deliveryId: string }
+
 export interface UserPayload {
+  scheduleSources?: ScheduleSource[]
   steeringBefore?: SteeringBoundary
   /** 当前轮内的用户补充输入，不重置助手、审批或计时。 */
   inTurnSeq?: number

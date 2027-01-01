@@ -213,7 +213,7 @@ func TestNewChatModelRejectsExplicitCLIOutputBudget(t *testing.T) {
 func TestNewChatModelRejectsUnscopedCLISearch(t *testing.T) {
 	for _, purpose := range []string{"", "summary", "subagent", "polish", "control"} {
 		creds := Credentials{Protocol: config.ProtocolCodexCLI, ModelName: "fixture", PromptPurpose: purpose, WebSearch: true}
-		want := "仅在 Codex 主会话和主控中支持原生搜索"
+		want := "仅在 Codex 主会话、主控和定时任务中支持原生搜索"
 		if purpose == "control" {
 			want = "进度回调"
 		}

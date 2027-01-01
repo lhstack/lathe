@@ -12,10 +12,12 @@ import (
 )
 
 type controlDelivery struct {
-	SessionID string `json:"sessionId"`
-	LocalID   string `json:"localId"`
-	Delivery  string `json:"delivery"`
-	RunID     uint64 `json:"runId,omitempty"`
+	scheduleID string
+	persisted  bool
+	SessionID  string `json:"sessionId"`
+	LocalID    string `json:"localId"`
+	Delivery   string `json:"delivery"`
+	RunID      uint64 `json:"runId,omitempty"`
 }
 
 type controlSessionRow struct {
@@ -153,11 +155,13 @@ func (s *Service) stopWhole(ctx context.Context, id string, expected uint64) (an
 	}
 	s.held[id] = true
 	mgr := s.procs[id]
+	rejected := s.detachScheduledLocked(id)
 	for i := range s.queue[id] {
 		s.queue[id][i].Steer = false
 	}
 	s.queueRevision++
 	s.mu.Unlock()
+	s.rejectScheduled(rejected, "会话已停止，未追加")
 	defer func() { s.mu.Lock(); s.held[id] = false; s.mu.Unlock(); s.emitQueue(id, false) }()
 	var failures []error
 	if run != nil {

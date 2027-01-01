@@ -104,7 +104,7 @@ func TestPersonalToolDispatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	turn := controlDispatch{service: s, progress: &controlProgress{}, personal: &personalTurn{id: "owner", seq: seq, question: "记住按模块测试", mutations: map[string]bool{}}}
+	turn := controlDispatch{service: s, progress: &controlProgress{}, personal: &personalTurn{id: "owner", seq: seq, question: "记住按模块测试", manualTexts: []string{"记住按模块测试"}, mutations: map[string]bool{}}}
 	if _, err = turn.setupTools(ctx, provider.Credentials{Protocol: config.ProtocolOpenAIChat}, "text"); err != nil {
 		t.Fatal(err)
 	}
