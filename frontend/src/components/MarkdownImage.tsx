@@ -3,6 +3,7 @@ import { App as AntApp, Image } from 'antd'
 import { SoundOutlined, VideoCameraOutlined } from '@ant-design/icons'
 import WorkspaceImage, { useWorkspaceImage } from './WorkspaceImage'
 import { imageDragProps } from '../lib/attachmentDrop'
+import { imagePreviewTrigger } from '../lib/imagePreviewTrigger'
 import { isExternalURL } from '../lib/markdownTarget'
 import { previewKind } from '../lib/previewKind'
 import WorkspaceResourceContextMenu from './WorkspaceResourceContextMenu'
@@ -113,6 +114,7 @@ export default function MarkdownImage({ src, alt, sessionId, onOpen }: Props) {
   return (
     <div className="md-media md-media-image-frame" {...imageDragProps(baseName(src), resolved)}>
       {external ? <Image className="md-media-image" src={resolved} alt={alt ?? src}
+        {...imagePreviewTrigger}
         draggable={resolved.startsWith('data:') ? false : undefined}
         width={THUMB_WIDTH} height={THUMB_HEIGHT} style={{ objectFit: 'contain' }} preview={{ mask: '预览' }} /> :
         <WorkspaceImage sessionId={sessionId} path={src} src={resolved} mode="markdown" alt={alt ?? src}

@@ -578,6 +578,144 @@ async function waitForThreadToSettle(page: Page) {
   })).toBe(true)
 }
 
+async function expectMermaid(scope: Locator, label: string) {
+  const image = scope.getByRole('img', { name: 'Mermaid 图表' })
+  await expect(image).toBeVisible()
+  await image.evaluate(node => (node as HTMLImageElement).decode())
+  const source = await image.getAttribute('src')
+  expect(source).toMatch(/^data:image\/svg\+xml/)
+  expect(decodeURIComponent(source!)).toContain(label)
+}
+
+async function expectFittedMermaid(page: Page, inline: Locator) {
+  const preview = page.locator('.mermaid-preview .ant-image-preview-img')
+  await expect(preview).toBeVisible()
+  await expect(page.locator('.mermaid-preview .ant-image-preview')).not.toHaveClass(/ant-zoom-/)
+  await preview.evaluate((el: HTMLImageElement) => el.decode())
+  expect(await preview.getAttribute('src')).toBe(await inline.getAttribute('src'))
+  await expect(preview).toBeInViewport({ ratio: 0.999 })
+  const bounds = await preview.boundingBox()
+  const toolbar = await page.getByRole('button', { name: '适应窗口' }).boundingBox()
+  if (!bounds || !toolbar) throw new Error('Mermaid preview is missing its image or toolbar')
+  expect(bounds.y + bounds.height).toBeLessThan(toolbar.y)
+  const ratio = await inline.evaluate(el => el.clientWidth / el.clientHeight)
+  expect(bounds.width / bounds.height).toBeCloseTo(ratio, 1)
+  return preview
+}
+
+test('Mermaid fits chat width and opens a zoomable, draggable preview', async ({ page }) => {
+  await openApp(page, { width: 1100, height: 780 })
+  const sequence = `sequenceDiagram
+    actor U as 用户
+    participant F as 飞书
+    participant C as 主控中心
+    participant S as 定时任务
+    participant B as 代码审查 Bot
+    participant A as Agent Runtime
+    participant DB as SQLite
+    participant N as 通知中心
+    U->>F: 创建每日代码检查
+    F->>C: 经过身份校验的请求
+    C->>S: 创建任务
+    S->>DB: 保存调度规则`
+  await page.evaluate(code => {
+    let copied = ''
+    Object.defineProperty(navigator, 'clipboard', { value: {
+      writeText: async (text: string) => { copied = text }, readText: async () => copied,
+    } })
+    window.__e2eEmit('agent:delta', { sessionId: 'e2e-session', replace: true,
+      content: ['`mermaid`', '```mermaid', code, '```', '```js', 'const x = 1', '```'].join('\n') })
+  }, sequence)
+  const body = page.locator('.thread-virtual .md-body').filter({ has: page.locator('code.language-js') })
+  await expectMermaid(body, '保存调度规则')
+  const inline = body.locator('.mermaid-diagram img')
+  expect(await body.locator('.mermaid-diagram').evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true)
+  expect(await inline.evaluate(el => el.clientWidth < Number(el.getAttribute('width')))).toBe(true)
+  await expect(body.locator('p code')).toHaveText('mermaid')
+  await expect(body.locator('code.language-js .hljs-keyword')).toHaveText('const')
+  const block = body.locator('.code-block').filter({ has: page.locator('.mermaid-diagram') })
+  await block.getByRole('button', { name: '复制' }).click()
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(sequence)
+
+  await block.getByRole('button', { name: '查看大图' }).click()
+  const preview = await expectFittedMermaid(page, inline)
+  const geometry = () => preview.evaluate(el => {
+    const rect = el.getBoundingClientRect()
+    return { width: Math.round(rect.width), center: Math.round(rect.x + rect.width / 2) }
+  })
+  const initial = await geometry()
+  expect(initial.width).toBeGreaterThan(await inline.evaluate(el => el.clientWidth))
+  expect(initial.center).toBe(550)
+  await page.getByRole('button', { name: '放大', exact: true }).click()
+  await expect.poll(async () => (await geometry()).width).toBeGreaterThan(1100)
+  await page.mouse.move(550, 390)
+  await page.mouse.down()
+  await page.mouse.move(620, 390, { steps: 5 })
+  await page.mouse.up()
+  await expect.poll(async () => (await geometry()).center).toBe(620)
+  await page.getByRole('button', { name: '适应窗口' }).click()
+  await expect.poll(geometry).toEqual(initial)
+  await preview.hover()
+  await page.mouse.wheel(0, -100)
+  await expect.poll(async () => (await geometry()).width).toBeGreaterThan(1100)
+  await page.keyboard.press('Escape')
+  await expect(preview).toHaveCount(0)
+  await expect(block.getByRole('button', { name: '查看大图' })).toBeFocused()
+  await inline.click()
+  await expectFittedMermaid(page, inline)
+  expect(await geometry()).toEqual(initial)
+  await page.locator('.mermaid-preview .ant-image-preview-close').click()
+  await expect(preview).toBeHidden()
+  await expect(block.locator('.mermaid-diagram .ant-image')).toBeFocused()
+})
+
+test('Mermaid preserves invalid source and renders it once the stream completes', async ({ page }) => {
+  await openApp(page, { width: 1280, height: 800 }, 'web')
+  const partial = 'flowchart LR\nA[开始] --> B[结束'
+  await page.evaluate(code => window.__e2eEmit('agent:delta', {
+    sessionId: 'e2e-session', replace: true, content: '```Mermaid\n' + code,
+  }), partial)
+  const thread = page.locator('.thread-virtual')
+  await expect(thread.getByRole('alert')).toContainText('Mermaid 图表渲染失败')
+  await expect(thread.locator('code.language-mermaid')).toHaveText(partial)
+  await expect(thread.getByRole('button', { name: '查看大图' })).toHaveCount(0)
+  await page.evaluate(() => window.__e2eEmit('agent:delta', { sessionId: 'e2e-session', content: ']\n```' }))
+  await expectMermaid(thread, '结束')
+  await expect(thread.getByRole('alert')).toHaveCount(0)
+})
+
+test('Markdown file reading mode renders Mermaid without changing source mode', async ({ page }) => {
+  await openApp(page)
+  await page.evaluate(() => {
+    const steps = Array.from({ length: 12 }, (_, i) => `A${i}[检查${i}]`).join(' --> ')
+    const content = '```mermaid\nflowchart TD\n' + steps + ' --> B[通过]\n```\n\n```txt\n普通代码\n```'
+    window.__e2eHandlers.ReadWorkspaceFile = async (_, path) => ({ path, content, binary: false, size: content.length })
+    window.__e2eEmit('agent:delta', { sessionId: 'e2e-session', replace: true, content: '[流程图](README.md)' })
+  })
+  await page.locator('.thread-virtual').getByText('流程图', { exact: true }).click()
+  const dialog = page.getByRole('dialog')
+  await expectMermaid(dialog, '通过')
+  await expect(dialog.locator('pre > code.language-txt')).toHaveText('普通代码')
+  const inline = dialog.locator('.mermaid-diagram img')
+  expect(await inline.evaluate(el => el.clientHeight > innerHeight)).toBe(true)
+  await dialog.getByRole('button', { name: '查看大图' }).click()
+  const preview = await expectFittedMermaid(page, inline)
+  await page.setViewportSize({ width: 1000, height: 550 })
+  await expect(preview).toBeInViewport({ ratio: 0.999 })
+  await page.getByRole('button', { name: '放大', exact: true }).click()
+  await expect.poll(() => preview.evaluate(el => el.getBoundingClientRect().height)).toBeGreaterThan(550)
+  await page.getByRole('button', { name: '缩小', exact: true }).click()
+  await expect(preview).toBeInViewport({ ratio: 0.999 })
+  await page.keyboard.press('Escape')
+  await expect(preview).toHaveCount(0)
+  await expect(dialog.locator('.preview-markdown')).toBeVisible()
+  await dialog.getByRole('button', { name: '源码' }).click()
+  await expect(dialog.locator('.preview-code')).toContainText('```mermaid')
+  await expect(dialog.locator('.mermaid-diagram')).toHaveCount(0)
+  await dialog.getByRole('button', { name: '阅读' }).click()
+  await expectMermaid(dialog, '检查')
+})
+
 for (const transport of ['wails', 'web'] as const) {
   test(`Markdown directories use open directory and files still preview (${transport})`, async ({ page }) => {
     const errors: string[] = []
@@ -658,6 +796,53 @@ async function expectPreviewImage(container: Locator) {
       rect.right <= canvas.right && rect.bottom <= canvas.bottom && document.documentElement.scrollWidth <= innerWidth
   })).toBe(true)
 }
+
+test('closing an image preview restores the thumbnail instead of outlining the running thread', async ({ page }) => {
+  // 两个缩略图都在可见区内，避免自动点击时的滚动干扰对焦点恢复的检查。
+  await page.setViewportSize({ width: 1280, height: 960 })
+  await page.goto('/e2e/app.html?fourTurns=1')
+  await expect(page.locator('.msg-assistant')).toHaveCount(4)
+  await page.evaluate(() => {
+    const sessionId = 'e2e-session'
+    const dataUrl = document.createElement('canvas').toDataURL('image/png')
+    window.__e2eHandlers.ReadAttachment = async () => dataUrl
+    window.__e2eHandlers.ReadWorkspaceBinary = async (_, path) => ({ path, dataUrl, mimeType: 'image/png', truncated: false })
+    window.__e2eEmit('agent:user', {
+      sessionId, seq: 9, messageId: 'picture', content: '图片',
+      attachments: [{ id: 'img', name: 'shot.png', path: 'attachments/shot.png', mimeType: 'image/png', bytes: 80 }],
+    })
+    window.__e2eEmit('agent:queued', { sessionId, running: true, activeUserSeq: 9, pending: 0, queueRevision: 1 })
+    window.__e2eEmit('agent:delta', { sessionId, userSeq: 9, content: '![截图](screen.png)\n\n第五轮回复' })
+  })
+  const thread = page.locator('.thread-virtual')
+  const preview = page.locator('.ant-image-preview-img:visible')
+  await expect(page.locator('.thread-virtual + .thread-inner')).toContainText('正在生成')
+  await expect(thread.locator('.md-media-image')).toBeVisible()
+  await waitForThreadToSettle(page)
+  for (const selector of ['.msg-attachments .ant-image', '.md-media-image-frame .ant-image']) {
+    const thumbnail = thread.locator(selector)
+    await expect(thumbnail).toBeInViewport({ ratio: 0.999 })
+    for (const action of ['click', 'Enter', 'Space']) {
+      const top = await thread.evaluate(el => el.scrollTop)
+      if (action === 'click') await thumbnail.click()
+      else await page.keyboard.press(action)
+      await expect(preview).toBeVisible()
+      await expect(page.locator('.ant-image-preview:visible')).not.toHaveClass(/ant-zoom-/)
+      if (action === 'Enter') await page.locator('.ant-image-preview-close:visible').click()
+      else await page.keyboard.press('Escape')
+      await expect(preview).toHaveCount(0)
+      await expect(thumbnail).toBeFocused()
+      await expect(thread).toHaveCSS('outline-style', 'none')
+      expect(await thread.evaluate(el => el.scrollTop)).toBe(top)
+    }
+  }
+  await thread.focus()
+  const bottom = await thread.evaluate(el => el.scrollTop)
+  await page.keyboard.press('PageUp')
+  await expect.poll(() => thread.evaluate(el => el.scrollTop)).toBeLessThan(bottom)
+  await page.keyboard.press('End')
+  await expect.poll(() => thread.evaluate(el => el.scrollTop)).toBe(bottom)
+})
 
 for (const transport of ['wails', 'web'] as const) {
   test(`chat image preview follows the mouse on drag and reversal before and after zoom (${transport})`, async ({ page }) => {

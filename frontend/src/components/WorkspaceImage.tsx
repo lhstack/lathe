@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactElement } from 'react'
 import { Image } from 'antd'
 import { workspaceImage } from '../lib/chatImages'
+import { imagePreviewTrigger } from '../lib/imagePreviewTrigger'
 import { actionError } from '../lib/errors'
 import WorkspaceResourceContextMenu from './WorkspaceResourceContextMenu'
 
@@ -48,6 +49,7 @@ export default function WorkspaceImage({ sessionId, path, src, alt, visible, onV
   const menu = (node: ReactElement) => <WorkspaceResourceContextMenu sessionId={sessionId} path={path} imageDataUrl={src}>{node}</WorkspaceResourceContextMenu>
   const markdown = mode === 'markdown'
   const image = <Image src={src} alt={alt} draggable={false} onError={onError}
+    {...(mode === 'link' ? {} : imagePreviewTrigger)}
     className={markdown ? 'md-media-image' : undefined}
     width={markdown ? 240 : '100%'} height={markdown ? 160 : undefined}
     style={{ objectFit: 'contain' }} wrapperStyle={mode === 'link' ? { display: 'none' } : undefined}

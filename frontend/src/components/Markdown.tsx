@@ -1,7 +1,7 @@
 import { isValidElement, memo, useEffect, useRef, useState, type ReactNode } from 'react'
 import { createContext, useContext, useMemo } from 'react'
 import { Equation, mathMarkdown } from './MathText'
-import { CheckOutlined, CopyOutlined } from '@ant-design/icons'
+import { CodeBlock, renderMermaid } from './MarkdownCodeBlock'
 import ReactMarkdown, { type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import rehypeRaw from 'rehype-raw'
@@ -12,13 +12,7 @@ import WorkspaceResourceContextMenu from './WorkspaceResourceContextMenu'
 import { normalizeLinkTargets, parseMarkdownTarget } from '../lib/markdownTarget'
 import { renderCitations } from '../lib/citations'
 import type { SearchRecord } from '../api/events'
-import { highlightToHtml } from '../lib/highlight'
 import { backend } from '../api/backend'
-
-interface CodeBlockProps {
-  language: string
-  code: string
-}
 
 /** 子节点是否为空（`[]()` 这种空方括号写法会渲染成空节点）。 */
 function hasVisibleText(children: ReactNode): boolean {
@@ -28,50 +22,14 @@ function hasVisibleText(children: ReactNode): boolean {
   return true
 }
 
-/** 代码块：语言标签 + 高亮 + 复制。 */
-const CodeBlock = memo(function CodeBlock({ language, code }: CodeBlockProps) {
-  const [copied, setCopied] = useState(false)
-  const label = language || 'text'
-  // 高亮统一走 lib/highlight：整包语言，标记写 `Go` / `language-go` 都能认。
-  const highlighted = highlightToHtml(code, language)
-
-  const handleCopy = async () => {
-    try {
-      await navigator.clipboard.writeText(code)
-      setCopied(true)
-      window.setTimeout(() => setCopied(false), 1500)
-    } catch {
-      // 剪贴板不可用时保持原状，不伪造成功。
-      setCopied(false)
-    }
-  }
-
-  return (
-    <div className="code-block">
-      <div className="code-block-head">
-        <span>{label}</span>
-        <button type="button" onClick={handleCopy}>
-          {copied ? <CheckOutlined /> : <CopyOutlined />} {copied ? '已复制' : '复制'}
-        </button>
-      </div>
-      <pre>
-        <code
-          className={`hljs language-${label}`}
-          // 高亮结果是本地的 highlight.js 输出，来源为模型文本。
-          dangerouslySetInnerHTML={{ __html: highlighted }}
-        />
-      </pre>
-    </div>
-  )
-})
-
 const Equations = createContext<ReturnType<typeof mathMarkdown>['formulas']>(new Map())
 
 // react-markdown 会把渲染函数当作组件类型。退出跟随或流式追加时若重建 pre/code，
 // WebKit 会在旧代码块被移除的瞬间截短外层 scrollTop，导致上滚一次跳过整块代码。
+const textOnlyPre: Components['pre'] = ({ children }) => <>{children}</>
 const codeRenderers: Components = {
-  pre({ children }) {
-    return <>{children}</>
+  pre({ node, children }) {
+    return renderMermaid(node) ?? <>{children}</>
   },
   // 行内代码保持原样，只有真正的链接语法才参与路径解析。
   code({ className, children, node }) {
@@ -256,6 +214,7 @@ function Markdown({ content, searches, sessionId, onOpenPath, textOnly }: Props)
         urlTransform={urlTransform}
         components={{
           ...codeRenderers,
+          pre: textOnly ? textOnlyPre : codeRenderers.pre,
           audio({ src, children, node, autoPlay, controls, loop, muted, preload }) {
             const address = typeof src === 'string' ? src : ''
             const sources = mediaSources(children, node)
