@@ -7,6 +7,7 @@ import {
   MinusCircleOutlined,
 } from '@ant-design/icons'
 import type { TodoItem } from '../api/events'
+import { todoLabel } from './labels'
 
 interface Props {
   items: TodoItem[]
@@ -97,7 +98,7 @@ function TodoRow({ item, onJump }: { item: TodoItem; onJump?: (item: TodoItem) =
           <MinusCircleOutlined style={{ color: 'var(--text-muted)', fontSize: 12 }} />
         )}
       </span>
-      <span className="todo-row-label">{item.status === 'in_progress' ? item.activeForm || item.content : item.content}</span>
+      <span className="todo-row-label">{todoLabel(item)}</span>
     </>
   )
   // 可跳转时用真正的按钮：div 加 onClick 键盘不可达，也无法被读屏识别为可操作。

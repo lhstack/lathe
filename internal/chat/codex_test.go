@@ -1349,6 +1349,11 @@ func TestCodexNativeChat(t *testing.T) {
 	f := newCodexFixture(t)
 	s, db, ctx, check, run := f.s, f.db, f.ctx, f.check, f.run
 	run("main", "first")
+	todos, err := s.SessionTodos(ctx, "main")
+	check(err)
+	if len(todos) != 1 || todos[0].Status != "in_progress" || todos[0].Content != "inspect" || todos[0].ActiveForm != "inspect" {
+		t.Fatalf("unexpected Codex plan: %+v", todos)
+	}
 	rows, err := db.ListMessages(ctx, "main")
 	check(err)
 	if len(rows) != 4 || len(rows[0].NativeItems) != 3 || rows[0].NativeItems[1].Status != "denied" || rows[0].NativeItems[2].Index != 3 || rows[1].Reasoning != "public summary" || len(rows[1].ToolCalls) != 1 || rows[2].ToolCallID != "call_ask" || rows[3].Content != "ok-first" || len(rows[3].Searches) != 1 {

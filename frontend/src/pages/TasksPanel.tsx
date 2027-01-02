@@ -8,7 +8,7 @@ import {
   MinusCircleOutlined,
 } from '@ant-design/icons'
 import { backend, type ApprovalRecord, type Session } from '../api/backend'
-import { approvalLabel, POLICY_LABELS } from '../components/labels'
+import { approvalLabel, POLICY_LABELS, todoLabel } from '../components/labels'
 import { actionError } from '../lib/errors'
 import { formatRelativeTime, type TodoView } from '../types/chat'
 
@@ -108,7 +108,7 @@ export default function TasksPanel({ sessions, activeSessionId, todos, refreshKe
                   ) : (
                     <MinusCircleOutlined />
                   )}
-                  <span>{todo.status === 'in_progress' ? todo.activeForm : todo.content}</span>
+                  <span>{todoLabel(todo)}</span>
                 </li>
               ))}
             </ul>

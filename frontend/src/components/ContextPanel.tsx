@@ -14,7 +14,7 @@ import { backend, type ApprovalRecord, type RuntimeInfo, type Session } from '..
 import { isWeb } from '../api/web'
 import { actionError } from '../lib/errors'
 import { formatRelativeTime, formatTokens, type ChatContextState } from '../types/chat'
-import { APPROVAL_LABELS } from './labels'
+import { APPROVAL_LABELS, todoLabel } from './labels'
 import PersistentReasoningCard from './PersistentReasoningCard'
 import SessionPromptPicker from './SessionPromptPicker'
 import type { ProviderView } from '../api/backend'
@@ -174,7 +174,7 @@ export default function ContextPanel({
                 ) : (
                   <MinusCircleOutlined />
                 )}
-                <span>{todo.status === 'in_progress' ? todo.activeForm : todo.content}</span>
+                <span>{todoLabel(todo)}</span>
               </li>
             ))}
           </ul>

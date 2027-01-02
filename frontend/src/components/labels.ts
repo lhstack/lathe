@@ -2,6 +2,12 @@
 //
 // 单独成文件是为了让多个页面共享同一份文案，避免各页自行硬编码后漂移。
 
+import type { TodoView } from '../types/chat'
+
+export function todoLabel(todo: TodoView): string {
+  return todo.status === 'in_progress' ? todo.activeForm || todo.content : todo.content
+}
+
 /** 审批模式：suggest | auto-edit | full-auto。 */
 export const APPROVAL_LABELS: Record<string, string> = {
   suggest: '逐次确认',

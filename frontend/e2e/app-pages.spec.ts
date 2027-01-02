@@ -40,6 +40,37 @@ async function openApp(page: Page, viewport = { width: 1440, height: 1000 }, tra
 }
 
 for (const transport of ['wails', 'web']) {
+  test(`${transport}: Codex 进行中待办在对话、右栏和任务与审批中显示一致`, async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 900 })
+    await page.goto(`/e2e/app.html?nativeTools=codex&switchSessions&fourTurns=1&transport=${transport}`)
+    const current = page.locator('.todo-row.in_progress .todo-row-label')
+    await expect(current).toHaveText('正在检查文件浏览与编辑流程')
+    if (await page.locator('.shell.context-collapsed').count()) await page.locator('.context-toggle-btn').click()
+    const sidebar = page.locator('.context-todo.in_progress')
+    await expect(sidebar).toHaveText('正在检查文件浏览与编辑流程')
+    await expect(page.locator('.context-todo.completed')).toHaveText('梳理项目目录和入口')
+    await expect(page.locator('.context-todo.pending')).toHaveText('整理实现与验证结果')
+
+    await page.evaluate(() => {
+      const step = { id: '1', content: '梳理仓库结构', activeForm: '', status: 'in_progress' }
+      const sessionTodos = window.__e2eHandlers.SessionTodos
+      window.__e2eHandlers.SessionTodos = async id => id === 'second-session'
+        ? [{ ...step, content: '检查项目依赖' }] : sessionTodos(id)
+      window.__e2eEmit('agent:todos', { sessionId: 'e2e-session', items: [step] })
+    })
+    await expect(current).toHaveText('梳理仓库结构')
+    await expect.soft(sidebar).toHaveText('梳理仓库结构')
+    await page.getByRole('button', { name: '任务与审批', exact: true }).click()
+    await expect(page.locator('.tasks-todo.in_progress')).toHaveText('梳理仓库结构')
+
+    await page.getByRole('button', { name: '对话', exact: true }).click()
+    await page.locator('.session-row-title').filter({ hasText: '另一段长对话' }).click()
+    await expect(current).toHaveText('检查项目依赖')
+    await expect(sidebar).toHaveText('检查项目依赖')
+    await page.getByRole('button', { name: '任务与审批', exact: true }).click()
+    await expect(page.locator('.tasks-todo.in_progress')).toHaveText('检查项目依赖')
+  })
+
   test(`${transport}: session handoff keeps the finished reply settled while a task starts`, async ({ page }) => {
     await page.goto(`/e2e/app.html?switchSessions&fourTurns=1&transport=${transport}`)
     await expect(page.locator('.msg-assistant')).toHaveCount(4)

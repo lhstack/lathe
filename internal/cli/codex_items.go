@@ -53,7 +53,8 @@ func (c *codexItems) observe(method string, v gjson.Result) error {
 			default:
 				return errProtocol
 			}
-			todos = append(todos, events.TodoItem{ID: strconv.Itoa(i + 1), Content: step.Get("step").String(), Status: status})
+			content := step.Get("step").String()
+			todos = append(todos, events.TodoItem{ID: strconv.Itoa(i + 1), Content: content, ActiveForm: content, Status: status})
 		}
 		if err := s.Plan(todos); err != nil {
 			return err
